@@ -134,3 +134,24 @@ feature's commits, then replays the hand-made commits on top. Pushes use
 
 Each PR's CI summary (the "fork tooling" job) lists which changed files would be
 exported and which are fork-only.
+
+## Upstream sync
+
+[`ai2-upstream-sync`](../.github/workflows/ai2-upstream-sync.yml) runs weekly
+(and on demand from the Actions tab). It syncs the dependency forks' `main`
+with upstream, merges upstream neuralgcm `main` into
+`automation/upstream-sync`, moves the `external/` submodules to their upstream
+`main`, re-locks `ai2/uv.lock`, and opens a PR to our `main` listing the new
+upstream commits with their `PiperOrigin-RevId`s.
+
+While that PR is open, later runs add new commits to the same branch and
+update the PR description, instead of opening another PR. Commits pushed to the
+branch by hand (e.g. test fixes, a rebuilt deps-only image) are kept. If
+merging upstream conflicts, the run fails and comments the conflicting files on
+the PR. Resolve by merging `upstream/main` into the branch by hand; the next
+run continues from there. The same steps can be run locally with
+[`ai2/scripts/upstream_sync.py`](scripts/upstream_sync.py).
+
+Upstream commits arrive as separate exports per repository, so occasionally
+upstream neuralgcm and a dependency are briefly out of step; CI on the sync PR
+catches that, and waiting a week (or re-running) usually resolves it.
