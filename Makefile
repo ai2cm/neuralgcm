@@ -16,7 +16,16 @@ PYTEST_XDIST ?= -n auto
 export PYTEST_ADDOPTS := $(PYTEST_XDIST)
 PYTHON ?= 3.12
 
-.PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_deps test_all export_upstream
+# Deps-only image (see ai2/docker/Dockerfile). Its name includes a hash of the
+# files that determine its contents, so ai2/latest_deps_only_image.txt can be
+# checked against the current lockfile.
+IMAGE ?= neuralgcm-deps-only
+IMAGE_HASH = $(shell cat ai2/uv.lock ai2/docker/Dockerfile | sha256sum | cut -c1-12)
+BEAKER_WORKSPACE ?= ai2/climate-titan
+IMAGE_BUILD_DIR := build/deps-only-image
+
+.PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_deps test_all export_upstream \
+	build_deps_only_image check_deps_only_image
 
 submodules:
 	git submodule update --init --recursive
@@ -56,3 +65,25 @@ test_all: test test_ai2 test_deps
 export_upstream:
 	@test -n "$(BRANCH)" || { echo "usage: make export_upstream BRANCH=<branch> [EXPORT_ARGS=--push]"; exit 1; }
 	python3 ai2/scripts/export_upstream.py $(BRANCH) $(EXPORT_ARGS)
+
+# Build the deps-only image, upload it to Beaker, and record its name in
+# ai2/latest_deps_only_image.txt (commit that file). Needs docker and beaker.
+build_deps_only_image:
+	mkdir -p $(IMAGE_BUILD_DIR)
+	uv export $(UV_PROJECT) --frozen --no-emit-local --group cuda \
+		--no-hashes --no-header --no-annotate -o $(IMAGE_BUILD_DIR)/requirements.txt
+	DOCKER_BUILDKIT=1 docker build --platform=linux/amd64 -f ai2/docker/Dockerfile \
+		-t $(IMAGE):$(IMAGE_HASH) --target deps-only $(IMAGE_BUILD_DIR)
+	# Older beaker CLIs default to a Docker API version that Docker >= 29 rejects.
+	DOCKER_API_VERSION=$${DOCKER_API_VERSION:-1.44} \
+		beaker image create $(IMAGE):$(IMAGE_HASH) --name $(IMAGE)-$(IMAGE_HASH) --workspace $(BEAKER_WORKSPACE)
+	echo "$$(beaker account whoami --format json | jq -r '.[0].name')/$(IMAGE)-$(IMAGE_HASH)" \
+		> ai2/latest_deps_only_image.txt
+
+# Fail if ai2/latest_deps_only_image.txt was built from a different lockfile or Dockerfile.
+check_deps_only_image:
+	@grep -q -- '-$(IMAGE_HASH)$$' ai2/latest_deps_only_image.txt 2>/dev/null || { \
+		echo "ai2/latest_deps_only_image.txt is missing or stale for ai2/uv.lock +"; \
+		echo "ai2/docker/Dockerfile (expected suffix -$(IMAGE_HASH))."; \
+		echo "Run 'make build_deps_only_image' and commit the result."; exit 1; }
+	@echo "Deps-only image up to date: $$(cat ai2/latest_deps_only_image.txt)"
