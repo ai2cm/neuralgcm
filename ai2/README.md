@@ -34,7 +34,12 @@ git clone --recurse-submodules git@github.com:ai2cm/neuralgcm.git
 cd neuralgcm
 make venv              # creates .venv exactly as pinned by ai2/uv.lock
 source .venv/bin/activate
+gh repo set-default ai2cm/neuralgcm
 ```
+
+The last line matters once an `upstream` remote exists (the export script adds
+one): without it, `gh pr create` and similar commands may target
+`neuralgcm/neuralgcm` instead of this fork.
 
 `.venv` contains neuralgcm and the three submodules as editable installs, so
 edits under `external/` take effect immediately.
