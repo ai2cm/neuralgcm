@@ -12,7 +12,7 @@ name: ai2-upstream-sync
 
 on:
   schedule:
-    - cron: "0 14 * * 1"  # Mondays 14:00 UTC
+    - cron: "0 12 * * 1"  # Mondays 12:00 UTC: 7am EST / 8am EDT
   workflow_dispatch:
 
 concurrency:
