@@ -1,0 +1,30 @@
+# Ai2 fork-only development environment (never exported upstream).
+#
+# This is a virtual project: it is not installed itself, it only pins an
+# environment containing neuralgcm (this repository, editable) and the
+# coordax/dinosaur/terrax submodules under external/ (editable), plus test
+# tooling. Use it via the Makefile at the repository root, e.g. `make venv`.
+[project]
+name = "ai2-neuralgcm-dev"
+version = "0"
+requires-python = ">=3.12"
+dependencies = [
+    "neuralgcm[tests]",
+    "coordax[complete,tests]",
+    "dinosaur[tests]",
+    "terrax[tests]",
+    "pytest-xdist",
+    "scipy",
+]
+
+[tool.uv]
+package = false
+# neuralgcm declares `terrax @ git+https://...`, which conflicts with a local
+# checkout. Override it so the source below is used instead.
+override-dependencies = ["terrax"]
+
+[tool.uv.sources]
+neuralgcm = { path = "..", editable = true }
+coordax = { path = "../external/coordax", editable = true }
+dinosaur = { path = "../external/dinosaur", editable = true }
+terrax = { path = "../external/terrax", editable = true }

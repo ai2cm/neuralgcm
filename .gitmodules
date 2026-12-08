@@ -1,0 +1,12 @@
+[submodule "external/coordax"]
+	path = external/coordax
+	url = https://github.com/ai2cm/coordax.git
+	branch = main
+[submodule "external/dinosaur"]
+	path = external/dinosaur
+	url = https://github.com/ai2cm/dinosaur.git
+	branch = main
+[submodule "external/terrax"]
+	path = external/terrax
+	url = https://github.com/ai2cm/terrax.git
+	branch = main

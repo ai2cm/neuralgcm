@@ -1,0 +1,48 @@
+# Ai2 fork-only Makefile (never exported upstream). See ai2/README.md.
+
+# Environment lives at the repo root so editors and `source .venv/bin/activate` find it.
+export UV_PROJECT_ENVIRONMENT := $(CURDIR)/.venv
+# uv finds its project by searching upward from the current directory. Always
+# point it at ai2/ explicitly, including from inside a submodule, which has its
+# own pyproject.toml.
+UV_PROJECT := --project $(CURDIR)/ai2
+# Tests run by `make test`, and extra pytest arguments, e.g.
+#   make test TEST_PATH=neuralgcm/base PYTEST_ARGS="-x --durations 20"
+TEST_PATH ?= neuralgcm
+PYTEST_ARGS ?=
+# Parallelism goes through PYTEST_ADDOPTS rather than the command line: some
+# dependencies' conftest.py files parse sys.argv as absl flags and reject -n.
+PYTEST_XDIST ?= -n auto
+export PYTEST_ADDOPTS := $(PYTEST_XDIST)
+PYTHON ?= 3.12
+
+.PHONY: submodules venv lock test test_coordax test_dinosaur test_terrax test_deps test_all
+
+submodules:
+	git submodule update --init --recursive
+
+# Create or update .venv exactly as pinned by ai2/uv.lock.
+venv: submodules
+	uv sync $(UV_PROJECT) --locked --python $(PYTHON)
+
+# Re-resolve ai2/uv.lock, e.g. after bumping a submodule or editing a pyproject.toml.
+lock:
+	uv lock $(UV_PROJECT)
+
+test:
+	uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) $(TEST_PATH)
+
+# Run the dependency submodules' own test suites against this environment. We cd
+# into each submodule so pytest uses that package's own rootdir and conftest.py.
+test_coordax:
+	cd external/coordax && uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) coordax
+
+test_dinosaur:
+	cd external/dinosaur && uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) dinosaur --ignore=dinosaur/pipelines
+
+test_terrax:
+	cd external/terrax && uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) terrax
+
+test_deps: test_coordax test_dinosaur test_terrax
+
+test_all: test test_deps
