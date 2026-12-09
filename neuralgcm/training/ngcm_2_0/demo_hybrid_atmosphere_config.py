@@ -21,7 +21,7 @@ place without external configuration block helpers.
 Note: This in-place configuration variant is temporary and will be removed in
 the future in favor of modular configuration construction.
 
-* Fixed TL63 model grid (128x64 Gaussian) with 32 equidistant sigma levels and
+* Default TL63 model grid (128x64 Gaussian) with 32 equidistant sigma levels and
   an unaliased 190x95 dynamical core grid.
 * Three explicit Zarr dataset paths in `get_config`: 37-level pressure ERA5
   (`pressure_era5_path`), surface ERA5 (`surface_era5_path`), and 6-hour
@@ -515,13 +515,31 @@ def construct_model(
     *,
     mesh: parallelism.Mesh | None = None,
     rng_seed: int = 42,
+    grid: coordinates.LonLatGrid | None = None,
+    model_ylm_grid: coordinates.SphericalHarmonicGrid | None = None,
+    dycore_grid: coordinates.LonLatGrid | None = None,
+    dycore_ylm_grid: coordinates.SphericalHarmonicGrid | None = None,
+    model_levels: coordinates.SigmaLevels | None = None,
+    hidden_size: int = 384,
+    num_process_blocks: int = 5,
+    cnn_channels: Sequence[int] = (64, 64, 64, 64),
 ) -> atmosphere.LearnedParameterizationSpectralDycore:
-  """Constructs the TL63 hybrid atmospheric model to be trained.
+  """Constructs the hybrid atmospheric model to be trained (TL63 by default).
 
   Args:
     mesh: Optional `parallelism.Mesh` for sharding model fields and towers.
       Defaults to an unsharded `parallelism.Mesh()`.
     rng_seed: Random seed for initializing parameterizations and features.
+    grid: Model nodal grid. Defaults to TL63.
+    model_ylm_grid: Model spherical harmonic grid. Defaults to TL63.
+    dycore_grid: Nodal grid of the dynamical core. Defaults to an unaliased
+      190x95 Gaussian grid.
+    dycore_ylm_grid: Spherical harmonic grid of the dynamical core. Defaults to
+      63 longitude wavenumbers.
+    model_levels: Model sigma levels. Defaults to 32 equidistant levels.
+    hidden_size: Latent size of the main EPD towers.
+    num_process_blocks: Number of process blocks in the main EPD towers.
+    cnn_channels: Hidden channels of the vertical CNN column embedding.
 
   Returns:
     Configured `atmosphere.LearnedParameterizationSpectralDycore` instance.
@@ -530,20 +548,25 @@ def construct_model(
     mesh = parallelism.Mesh()
 
   # ---------------------------------------------------------------------------
-  # 1. TL63 model/dycore grids, vertical levels, and spherical harmonic maps.
+  # 1. Model/dycore grids, vertical levels, and spherical harmonic maps.
   # ---------------------------------------------------------------------------
-  grid = coordinates.LonLatGrid.TL63()
-  model_ylm_grid = coordinates.SphericalHarmonicGrid.TL63()
-  dycore_grid = coordinates.LonLatGrid.construct(
-      longitude_nodes=190,
-      latitude_nodes=95,
-      latitude_spacing='gauss',
-      longitude_offset=0.0,
-  )
-  dycore_ylm_grid = coordinates.SphericalHarmonicGrid.with_wavenumbers(
-      longitude_wavenumbers=63,
-  )
-  model_levels = coordinates.SigmaLevels.equidistant(32)
+  if grid is None:
+    grid = coordinates.LonLatGrid.TL63()
+  if model_ylm_grid is None:
+    model_ylm_grid = coordinates.SphericalHarmonicGrid.TL63()
+  if dycore_grid is None:
+    dycore_grid = coordinates.LonLatGrid.construct(
+        longitude_nodes=190,
+        latitude_nodes=95,
+        latitude_spacing='gauss',
+        longitude_offset=0.0,
+    )
+  if dycore_ylm_grid is None:
+    dycore_ylm_grid = coordinates.SphericalHarmonicGrid.with_wavenumbers(
+        longitude_wavenumbers=63,
+    )
+  if model_levels is None:
+    model_levels = coordinates.SigmaLevels.equidistant(32)
   pressure_levels = coordinates.PressureLevels.with_era5_levels()
 
   model_ylm_map = spherical_harmonics.FixedYlmMapping(
@@ -632,7 +655,9 @@ def construct_model(
   )
 
   epd_tower_factory = _build_epd_tower_factory(
-      hidden_size=384, num_process_blocks=5, n_hidden_layers=3
+      hidden_size=hidden_size,
+      num_process_blocks=num_process_blocks,
+      n_hidden_layers=3,
   )
   embedding_tower_factory = _build_epd_tower_factory(
       hidden_size=8, num_process_blocks=1, n_hidden_layers=3
@@ -644,7 +669,7 @@ def construct_model(
       apply_remat=True,
       neural_net_factory=functools.partial(
           standard_layers.CnnLevel,
-          channels=(64, 64, 64, 64),
+          channels=cnn_channels,
           kernel_sizes=5,
       ),
   )
@@ -1057,8 +1082,22 @@ def get_config(
     batch_size_per_device: int = 1,
     shuffle_buffer_size: int = 20 * 1024**3,  # in GiB (20 GiB).
     learning_rate: float = 5e-4,
+    grid: coordinates.LonLatGrid | None = None,
+    model_ylm_grid: coordinates.SphericalHarmonicGrid | None = None,
+    dycore_grid: coordinates.LonLatGrid | None = None,
+    dycore_ylm_grid: coordinates.SphericalHarmonicGrid | None = None,
+    model_levels: coordinates.SigmaLevels | None = None,
+    hidden_size: int = 384,
+    num_process_blocks: int = 5,
+    cnn_channels: Sequence[int] = (64, 64, 64, 64),
 ) -> trainer.RolloutTrainer:
-  """Constructs a minimal TL63 hybrid atmospheric `RolloutTrainer` config.
+  """Constructs a minimal hybrid atmospheric `RolloutTrainer` config.
+
+  The model is TL63 by default; `grid` through `cnn_channels` are forwarded to
+  `construct_model` and allow constructing smaller variants, e.g. for tests.
+  When calling `get_config.as_buildable`, pass grids and levels as configs,
+  e.g. `fdl.Config(coordinates.LonLatGrid.TL31)`, so that the resulting config
+  can be serialized (as `rollout_training.run_training` does).
 
   Args:
     pressure_era5_path: Path to the 37-pressure-level ERA5 Zarr dataset on the
@@ -1092,6 +1131,14 @@ def get_config(
     batch_size_per_device: Per-device batch size.
     shuffle_buffer_size: Byte capacity of the training shuffle buffer.
     learning_rate: Peak Adam learning rate.
+    grid: Model nodal grid, which datasets must be on. Defaults to TL63.
+    model_ylm_grid: Model spherical harmonic grid. Defaults to TL63.
+    dycore_grid: See `construct_model`.
+    dycore_ylm_grid: See `construct_model`.
+    model_levels: See `construct_model`.
+    hidden_size: See `construct_model`.
+    num_process_blocks: See `construct_model`.
+    cnn_channels: See `construct_model`.
 
   Returns:
     Configured `trainer.RolloutTrainer` instance (or `fdl.Config` when invoked
@@ -1124,10 +1171,23 @@ def get_config(
       spmd_mesh=spmd_mesh,
       field_partitions=field_partitions,
   )
-  model = construct_model(mesh=mesh, rng_seed=rng_seed)
+  if grid is None:
+    grid = coordinates.LonLatGrid.TL63()
+  if model_ylm_grid is None:
+    model_ylm_grid = coordinates.SphericalHarmonicGrid.TL63()
+  model = construct_model(
+      mesh=mesh,
+      rng_seed=rng_seed,
+      grid=grid,
+      model_ylm_grid=model_ylm_grid,
+      dycore_grid=dycore_grid,
+      dycore_ylm_grid=dycore_ylm_grid,
+      model_levels=model_levels,
+      hidden_size=hidden_size,
+      num_process_blocks=num_process_blocks,
+      cnn_channels=cnn_channels,
+  )
 
-  grid = coordinates.LonLatGrid.TL63()
-  model_ylm_grid = coordinates.SphericalHarmonicGrid.TL63()
   pressure_levels = coordinates.PressureLevels.with_era5_levels()
   pressure_volume_coord = cx.CartesianProduct([pressure_levels, grid])
 
