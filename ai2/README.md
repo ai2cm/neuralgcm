@@ -21,10 +21,13 @@ review), not as our original commit. We therefore merge upstream into our
 | `ai2/docker/`, `ai2/latest_deps_only_image.txt` | The deps-only Beaker image and the name of its current build. |
 | `.github/fork-only-paths` | Paths never exported upstream (see below). |
 
-The dependency forks' `main` branches mirror upstream; we make changes to them
-directly upstream. A submodule must only ever point at a commit reachable from
-its fork's `main` (or another protected branch), so that old checkouts of this
-repository stay reproducible.
+**We never commit to the dependency forks or point `external/` at fork-only
+commits.** The forks' `main` branches mirror upstream exactly (see
+[Upstream sync](#upstream-sync)), and a submodule must only ever point at a
+commit on its fork's `main`, so that old checkouts of this repository stay
+reproducible. Changes to a dependency go to it as upstream PRs. Until upstream
+accepts one, put the code you need in this repository (e.g. a module under
+`neuralgcm/`) and move it into the dependency once it lands.
 
 ## Setup
 
@@ -134,3 +137,27 @@ feature's commits, then replays the hand-made commits on top. Pushes use
 
 Each PR's CI summary (the "fork tooling" job) lists which changed files would be
 exported and which are fork-only.
+
+## Upstream sync
+
+**Do not commit to the dependency forks' `main`:** the sync only fast-forwards
+them, so a fork-only commit there makes every run fail.
+
+[`ai2-upstream-sync`](../.github/workflows/ai2-upstream-sync.yml) runs weekly
+(and on demand from the Actions tab). It syncs the dependency forks' `main`
+with upstream, merges upstream neuralgcm `main` into
+`automation/upstream-sync`, moves the `external/` submodules to their upstream
+`main`, re-locks `ai2/uv.lock`, and opens a PR to our `main` listing the new
+upstream commits with their `PiperOrigin-RevId`s.
+
+While that PR is open, later runs add new commits to the same branch and
+update the PR description, instead of opening another PR. Commits pushed to the
+branch by hand (e.g. test fixes, a rebuilt deps-only image) are kept. If
+merging upstream conflicts, the run fails and comments the conflicting files on
+the PR. Resolve by merging `upstream/main` into the branch by hand; the next
+run continues from there. The same steps can be run locally with
+[`ai2/scripts/upstream_sync.py`](scripts/upstream_sync.py).
+
+Upstream commits arrive as separate exports per repository, so occasionally
+upstream neuralgcm and a dependency are briefly out of step; CI on the sync PR
+catches that, and waiting a week (or re-running) usually resolves it.
