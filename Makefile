@@ -24,7 +24,13 @@ IMAGE_HASH = $(shell cat ai2/uv.lock ai2/docker/Dockerfile | sha256sum | cut -c1
 BEAKER_WORKSPACE ?= ai2/climate-titan
 IMAGE_BUILD_DIR := build/deps-only-image
 
-.PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_deps test_all export_upstream \
+# pre-commit hooks (see .pre-commit-config.yaml) run on the files changed since
+# the merge base with LINT_BASE.
+PRE_COMMIT ?= uvx pre-commit@4.7.0
+LINT_BASE ?= origin/main
+LINT_ARGS ?=
+
+.PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_deps test_all export_upstream lint \
 	build_deps_only_image check_deps_only_image
 
 submodules:
@@ -59,6 +65,11 @@ test_terrax:
 test_deps: test_coordax test_dinosaur test_terrax
 
 test_all: test test_ai2 test_deps
+
+# Run the pre-commit hooks on the files this branch changes relative to
+# LINT_BASE (default origin/main), fixing what they can.
+lint:
+	$(PRE_COMMIT) run --from-ref $(LINT_BASE) --to-ref HEAD $(LINT_ARGS)
 
 # Build export/<BRANCH> for an upstream PR from fork branch BRANCH.
 # See ai2/README.md. Add EXPORT_ARGS=--push to push it to origin.

@@ -1,0 +1,35 @@
+# Ai2 fork-only pre-commit hooks (never exported upstream). See ai2/README.md.
+#
+# Upstream is not formatter-clean, so these hooks are meant to run only on the
+# files a change touches (the default for `pre-commit run` on staged files, and
+# what `make lint` and CI do), never with --all-files.
+exclude: |
+  (?x)^(
+    external/.*|
+    neuralgcm/legacy/.*
+  )$
+repos:
+- repo: https://github.com/google/pyink
+  rev: 24.10.1
+  hooks:
+  - id: pyink
+    # Closest match to upstream's (Google-internal) formatting.
+    args:
+    - --pyink-indentation=2
+    - --line-length=80
+    - --pyink-use-majority-quotes
+    - --unstable
+    - "--pyink-annotation-pragmas=noqa"
+    - "--pyink-annotation-pragmas=pylint:"
+    - "--pyink-annotation-pragmas=pytype:"
+    - "--pyink-annotation-pragmas=type:"
+    - "--pyink-annotation-pragmas=pyrefly:"
+- repo: https://github.com/pre-commit/pre-commit-hooks
+  rev: v6.0.0
+  hooks:
+  - id: check-added-large-files
+    args: [--maxkb=500]
+  - id: check-merge-conflict
+  - id: check-yaml
+  - id: end-of-file-fixer
+  - id: trailing-whitespace

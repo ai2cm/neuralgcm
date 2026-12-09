@@ -18,6 +18,7 @@ review), not as our original commit. We therefore merge upstream into our
 | `external/{coordax,dinosaur,terrax}` | Submodules of the [ai2cm](https://github.com/ai2cm) forks of NeuralGCM's dependencies. |
 | `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
 | `Makefile` | Fork-only entry point for common tasks. |
+| `.pre-commit-config.yaml` | Fork-only formatting and lint hooks (see [Linting](#linting)). |
 | `ai2/docker/`, `ai2/latest_deps_only_image.txt` | The deps-only Beaker image and the name of its current build. |
 | `.github/fork-only-paths` | Paths never exported upstream (see below). |
 
@@ -36,6 +37,7 @@ cd neuralgcm
 make venv              # creates .venv exactly as pinned by ai2/uv.lock
 source .venv/bin/activate
 gh repo set-default ai2cm/neuralgcm
+uv tool install pre-commit && pre-commit install   # optional, see Linting
 ```
 
 The last line matters once an `upstream` remote exists (the export script adds
@@ -60,6 +62,30 @@ make test_all    # both
 Choose tests with `TEST_PATH` and pass extra pytest arguments with
 `PYTEST_ARGS`, e.g. `make test TEST_PATH=neuralgcm/base PYTEST_ARGS=-x`.
 Tests run in parallel (`pytest -n auto`); set `PYTEST_XDIST=` to run serially.
+
+## Linting
+
+[`.pre-commit-config.yaml`](../.pre-commit-config.yaml) formats Python with
+[pyink](https://github.com/google/pyink) (Google's fork of black) using the
+settings closest to upstream's, and runs some basic file checks.
+`neuralgcm/legacy/` and `external/` are excluded.
+
+Upstream's code doesn't all match any formatter configuration, and
+reformatting files we didn't change would conflict with upstream merges and
+add noise to upstream PRs. So the hooks only ever run on changed files, never
+with `--all-files`:
+
+```bash
+make lint   # files changed since the merge base with origin/main
+```
+
+`make lint` fixes what it can; review and commit the changes. With
+`pre-commit install` (see [Setup](#setup)) the hooks also run on staged files
+at each commit. Note that pyink formats whole files, so editing a file that
+isn't already formatted may reformat lines you didn't touch.
+
+CI (`ai2-pre-commit`) runs the same check on each PR's changed files, except on
+upstream sync PRs.
 
 ## Running on Beaker
 
