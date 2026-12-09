@@ -1,0 +1,25 @@
+# Paths whose changes stay in the ai2cm/neuralgcm fork and are never exported
+# to upstream (neuralgcm/neuralgcm). One git pathspec per line; blank lines and
+# lines starting with '#' are ignored. Wildcards follow git pathspec rules
+# ('*' also matches '/').
+#
+# Paths here may also exist upstream (e.g. README.md): our edits to them are
+# kept on our main, while upstream PR branches keep upstream's version. To
+# propose a change to such a file upstream, commit it by hand on the generated
+# upstream branch (see ai2/README.md).
+
+# Fork infrastructure
+.github/fork-only-paths
+.github/workflows/ai2-*
+.gitmodules
+external/
+ai2/
+Makefile
+
+# Agent configuration
+.claude/
+CLAUDE.md
+AGENTS.md
+
+# Upstream files we edit locally
+README.md

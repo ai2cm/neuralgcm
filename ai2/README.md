@@ -1,0 +1,63 @@
+# Ai2 fork of NeuralGCM
+
+This repository ([ai2cm/neuralgcm](https://github.com/ai2cm/neuralgcm)) is
+Ai2's development fork of [neuralgcm/neuralgcm](https://github.com/neuralgcm/neuralgcm).
+We develop here and contribute improvements upstream periodically.
+
+Upstream is mirrored from Google's internal monorepo by Copybara: commits on
+upstream `main` carry a `PiperOrigin-RevId` trailer, and an accepted upstream
+PR comes back as a *new* commit (possibly modified during Google's internal
+review), not as our original commit. We therefore merge upstream into our
+`main`; we never rebase `main`.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `neuralgcm/`, `docs/`, ... | Upstream code. Changes here are exported upstream. |
+| `external/{coordax,dinosaur,terrax}` | Submodules of the [ai2cm](https://github.com/ai2cm) forks of NeuralGCM's dependencies. |
+| `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), scripts and docs. |
+| `Makefile` | Fork-only entry point for common tasks. |
+| `.github/fork-only-paths` | Paths never exported upstream (see below). |
+
+The dependency forks' `main` branches mirror upstream; we make changes to them
+directly upstream. A submodule must only ever point at a commit reachable from
+its fork's `main` (or another protected branch), so that old checkouts of this
+repository stay reproducible.
+
+## Setup
+
+Requires [uv](https://docs.astral.sh/uv/).
+
+```bash
+git clone --recurse-submodules git@github.com:ai2cm/neuralgcm.git
+cd neuralgcm
+make venv              # creates .venv exactly as pinned by ai2/uv.lock
+source .venv/bin/activate
+```
+
+`.venv` contains neuralgcm and the three submodules as editable installs, so
+edits under `external/` take effect immediately.
+
+After pulling, run `make venv` again (it also updates submodules). After
+bumping a submodule or changing any `pyproject.toml`, run `make lock` and
+commit the updated `ai2/uv.lock`.
+
+## Testing
+
+```bash
+make test        # neuralgcm tests (pytest -n auto)
+make test_deps   # coordax, dinosaur and terrax test suites
+make test_all    # both
+```
+
+Choose tests with `TEST_PATH` and pass extra pytest arguments with
+`PYTEST_ARGS`, e.g. `make test TEST_PATH=neuralgcm/base PYTEST_ARGS=-x`.
+Tests run in parallel (`pytest -n auto`); set `PYTEST_XDIST=` to run serially.
+
+## Fork-only paths
+
+[`.github/fork-only-paths`](../.github/fork-only-paths) lists paths whose
+changes stay in this fork. It can include files that also exist upstream, such
+as `README.md`: we can edit them freely on our `main`, and branches generated
+for upstream PRs keep upstream's version of them.

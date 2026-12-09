@@ -1,5 +1,10 @@
 ![](https://github.com/neuralgcm/neuralgcm/raw/main/docs/_static/neuralgcm-logo-light.png)
 
+> [!NOTE]
+> This is the [Ai2](https://allenai.org/) development fork of
+> [neuralgcm/neuralgcm](https://github.com/neuralgcm/neuralgcm). For setup,
+> testing and how changes flow upstream, see [ai2/README.md](ai2/README.md).
+
 # Neural General Circulation Models for Weather and Climate
 
 NeuralGCM is a Python library for building hybrid ML/physics atmospheric models
