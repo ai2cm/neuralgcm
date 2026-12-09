@@ -1095,6 +1095,9 @@ def get_config(
 
   The model is TL63 by default; `grid` through `cnn_channels` are forwarded to
   `construct_model` and allow constructing smaller variants, e.g. for tests.
+  When calling `get_config.as_buildable`, pass grids and levels as configs,
+  e.g. `fdl.Config(coordinates.LonLatGrid.TL31)`, so that the resulting config
+  can be serialized (as `rollout_training.run_training` does).
 
   Args:
     pressure_era5_path: Path to the 37-pressure-level ERA5 Zarr dataset on the

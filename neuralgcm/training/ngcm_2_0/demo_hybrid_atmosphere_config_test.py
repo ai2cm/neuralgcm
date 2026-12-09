@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import itertools
+import json
 import os
 
 from absl.testing import absltest
@@ -22,6 +23,7 @@ from fiddle.experimental import serialization
 from flax import nnx
 import jax
 import jax_datetime as jdt
+from neuralgcm.training import rollout_training
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config
 import numpy as np
 import pandas as pd
@@ -32,6 +34,7 @@ from terrax.core import pytree_utils
 from terrax.core import transforms
 from terrax.core import typing
 from terrax.core import xarray_utils
+from terrax.training import checkpointing
 from terrax.training import data_loading
 from terrax.training import train_utils
 import xarray
@@ -41,19 +44,21 @@ _GAS_CONSTANT_DRY_AIR = 287.0  # J / (kg K)
 
 
 def _tiny_model_kwargs() -> dict[str, object]:
-  """`construct_model` arguments for a model that runs quickly on CPU.
+  """`get_config` arguments for a model that runs quickly on CPU.
 
   The dycore grid differs from the model grid so that the regridding path
-  between them is exercised.
+  between them is exercised. Coordinates are given as `fdl.Config`s so that
+  the trainer config remains serializable.
   """
   return dict(
-      grid=coordinates.LonLatGrid.TL31(),
-      model_ylm_grid=coordinates.SphericalHarmonicGrid.TL31(),
-      dycore_grid=coordinates.LonLatGrid.T31(),
-      dycore_ylm_grid=coordinates.SphericalHarmonicGrid.with_wavenumbers(
-          longitude_wavenumbers=31
+      grid=fdl.Config(coordinates.LonLatGrid.TL31),
+      model_ylm_grid=fdl.Config(coordinates.SphericalHarmonicGrid.TL31),
+      dycore_grid=fdl.Config(coordinates.LonLatGrid.T31),
+      dycore_ylm_grid=fdl.Config(
+          coordinates.SphericalHarmonicGrid.with_wavenumbers,
+          longitude_wavenumbers=31,
       ),
-      model_levels=coordinates.SigmaLevels.equidistant(8),
+      model_levels=fdl.Config(coordinates.SigmaLevels.equidistant, 8),
       hidden_size=16,
       num_process_blocks=1,
       cnn_channels=(8,),
@@ -419,7 +424,7 @@ class DemoHybridAtmosphereConfigTest(absltest.TestCase):
 
     # The first stage observes at 0h and 6h, i.e. every 6 model timesteps.
     times = pd.date_range('2000-01-01', periods=7, freq='h').values
-    all_data = _synthetic_era5(tiny['grid'], times)
+    all_data = _synthetic_era5(fdl.build(tiny['grid']), times)
     window = {k: v.sel(time=times[::6]) for k, v in all_data.items()}
     batch = cx.SizedAxis('batch', 1)
     ensemble = cx.SizedAxis('ensemble', 2)
@@ -463,6 +468,80 @@ class DemoHybridAtmosphereConfigTest(absltest.TestCase):
           self.assertTrue(np.all(np.isfinite(field.data)), msg=name)
     self.assertTrue(np.isfinite(loss), msg=loss)
 
+
+  def test_run_training_end_to_end(self):
+    tiny = _tiny_model_kwargs()
+    tmp_dir = self.create_tempdir().full_path
+    times = pd.date_range('2000-01-01', periods=32, freq='6h').values
+    datasets = _synthetic_era5(fdl.build(tiny['grid']), times)
+    paths = {}
+    for key in ('era5:pressure', 'era5:surface', 'era5:precip'):
+      paths[key] = os.path.join(tmp_dir, key.replace(':', '_') + '.zarr')
+      datasets[key].to_zarr(paths[key])
+
+    trainer_cfg = demo_hybrid_atmosphere_config.get_config.as_buildable(
+        pressure_era5_path=paths['era5:pressure'],
+        surface_era5_path=paths['era5:surface'],
+        precip_era5_path=paths['era5:precip'],
+        ensemble_shards=2,
+        train_unroll_lengths_in_hours=(6,),
+        train_stage_durations=(1,),
+        train_time_slice=('2000-01-01', '2000-01-04'),
+        eval_time_slice=('2000-01-05', '2000-01-08'),
+        calibration_time_slice=('2000-01-01', '2000-01-02'),
+        calibration_batch_count=1,
+        eval_unroll_length_in_hours=12,
+        eval_lead_times_in_hours=(12,),
+        eval_cadence=1,
+        # Small enough that each sample is its own block, so that all data
+        # shards (one per device) get samples from the few available times.
+        shuffle_buffer_size=1,
+        **tiny,
+    )
+    # Save the final step, so that trained parameters can be compared.
+    trainer_cfg.checkpoint_config.save_interval_steps = 1
+    experiment_dir = os.path.join(tmp_dir, 'experiment')
+    rollout_training.run_training(trainer_cfg, experiment_dir=experiment_dir)
+
+    metrics_dir = os.path.join(experiment_dir, 'metrics')
+    with open(os.path.join(metrics_dir, 'metrics_000001.json')) as f:
+      metrics = json.load(f)
+    self.assertTrue(np.isfinite(metrics['train']['loss.total']))
+    expected_eval_keys = {
+        f'eval.era5:pressure.{metric}_P{level}_12h/{var}'
+        for metric, level, var in itertools.product(
+            ('rmse', 'crps'),
+            (200, 500, 850),
+            demo_hybrid_atmosphere_config.CORE_PRESSURE_VARS,
+        )
+    }
+    for section in ('eval', 'eval_ema'):
+      self.assertContainsSubset(expected_eval_keys, metrics[section].keys())
+      for key in expected_eval_keys:
+        self.assertTrue(np.isfinite(metrics[section][key]), msg=key)
+
+    # The checkpointed model config loads, and one step changed parameters.
+    checkpoints_dir = os.path.join(experiment_dir, 'checkpoints')
+
+    def _restored_params(step):
+      model = checkpointing.model_from_training_checkpoint(
+          checkpoints_dir, step=step, use_ema_params=False
+      )
+      return jax.tree.leaves(nnx.state(model, nnx.Param))
+
+    initial, trained = _restored_params(0), _restored_params(1)
+    self.assertLen(trained, len(initial))
+    self.assertTrue(all(np.all(np.isfinite(x)) for x in trained))
+    self.assertTrue(
+        any(not np.array_equal(x, y) for x, y in zip(initial, trained))
+    )
+
+    # Re-running restores the final checkpoint and returns without training.
+    rollout_training.run_training(trainer_cfg, experiment_dir=experiment_dir)
+    self.assertCountEqual(
+        os.listdir(metrics_dir),
+        ['metrics_000000.json', 'metrics_000001.json'],
+    )
 
 if __name__ == '__main__':
   jax.config.update('jax_traceback_filtering', 'off')
