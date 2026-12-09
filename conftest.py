@@ -22,6 +22,14 @@ import pytest
 chex.set_n_cpu_devices(8)
 
 
+def pytest_configure(config):
+  config.addinivalue_line(
+      'markers',
+      'slow: tests that take minutes, e.g. compiling a full training run;'
+      ' deselect with -m "not slow"',
+  )
+
+
 @pytest.fixture(scope='session', autouse=True)
 def parse_flags():
   # Only pass the first item, because pytest flags shouldn't be parsed as absl
