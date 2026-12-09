@@ -52,7 +52,7 @@ commit the updated `ai2/uv.lock`.
 ## Testing
 
 ```bash
-make test        # neuralgcm tests (pytest -n auto)
+make test        # neuralgcm tests (pytest -n auto), except slow ones
 make test_deps   # coordax, dinosaur and terrax test suites
 make test_all    # both
 ```
@@ -60,6 +60,10 @@ make test_all    # both
 Choose tests with `TEST_PATH` and pass extra pytest arguments with
 `PYTEST_ARGS`, e.g. `make test TEST_PATH=neuralgcm/base PYTEST_ARGS=-x`.
 Tests run in parallel (`pytest -n auto`); set `PYTEST_XDIST=` to run serially.
+Tests marked `@pytest.mark.slow` (e.g. the end-to-end training run of the demo
+config) are skipped by default: run only them with `make test
+PYTEST_MARKERS=slow`, or everything with `make test PYTEST_MARKERS=`. CI runs
+them in a separate job.
 
 ## Running on Beaker
 

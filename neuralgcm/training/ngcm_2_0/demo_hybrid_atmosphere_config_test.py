@@ -27,6 +27,7 @@ from neuralgcm.training import rollout_training
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config
 import numpy as np
 import pandas as pd
+import pytest
 from terrax.core import coordinates
 from terrax.core import data_specs
 from terrax.core import parallelism
@@ -469,6 +470,9 @@ class DemoHybridAtmosphereConfigTest(absltest.TestCase):
     self.assertTrue(np.isfinite(loss), msg=loss)
 
 
+  # Compiling the (rematerialized) train step and the eval functions takes
+  # several minutes on CPU.
+  @pytest.mark.slow
   def test_run_training_end_to_end(self):
     tiny = _tiny_model_kwargs()
     tmp_dir = self.create_tempdir().full_path

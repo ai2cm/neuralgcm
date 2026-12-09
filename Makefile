@@ -10,6 +10,10 @@ UV_PROJECT := --project $(CURDIR)/ai2
 #   make test TEST_PATH=neuralgcm/base PYTEST_ARGS="-x --durations 20"
 TEST_PATH ?= neuralgcm
 PYTEST_ARGS ?=
+# Marker expression selecting tests for `make test`. By default tests marked
+# slow are skipped; run only those with PYTEST_MARKERS=slow, or everything with
+# PYTEST_MARKERS=.
+PYTEST_MARKERS ?= not slow
 # Parallelism goes through PYTEST_ADDOPTS rather than the command line: some
 # dependencies' conftest.py files parse sys.argv as absl flags and reject -n.
 PYTEST_XDIST ?= -n auto
@@ -39,7 +43,7 @@ lock:
 	uv lock $(UV_PROJECT)
 
 test:
-	uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) $(TEST_PATH)
+	uv run $(UV_PROJECT) --locked pytest -m '$(PYTEST_MARKERS)' $(PYTEST_ARGS) $(TEST_PATH)
 
 # Tests for the fork tooling in ai2/scripts.
 test_ai2:
