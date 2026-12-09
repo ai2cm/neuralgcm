@@ -1,7 +1,8 @@
 # Ai2 fork-only CI (never exported upstream). Runs the pre-commit hooks in
-# .pre-commit-config.yaml on the files each PR changes. Upstream code is not
-# formatter-clean, so this never runs on all files, and it skips upstream sync
-# PRs, whose changes are upstream's own.
+# .pre-commit-config.yaml on the files each PR changes, and fails on pyrefly
+# type errors the PR introduces. Upstream code is neither formatter- nor
+# pyrefly-clean, so neither check looks at pre-existing problems, and both
+# skip upstream sync PRs, whose changes are upstream's own.
 name: ai2-pre-commit
 
 on:
@@ -33,3 +34,24 @@ jobs:
       env:
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
       run: make lint LINT_BASE="$BASE_SHA" LINT_ARGS="--show-diff-on-failure --color=always"
+
+  pyrefly:
+    name: "pyrefly (new errors)"
+    if: github.head_ref != 'automation/upstream-sync'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        submodules: true
+        fetch-depth: 0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        enable-cache: true
+        cache-dependency-glob: ai2/uv.lock
+    - name: Install environment
+      run: make venv
+    - name: Check for new pyrefly errors
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: make typecheck LINT_BASE="$BASE_SHA"

@@ -18,7 +18,7 @@ review), not as our original commit. We therefore merge upstream into our
 | `external/{coordax,dinosaur,terrax}` | Submodules of the [ai2cm](https://github.com/ai2cm) forks of NeuralGCM's dependencies. |
 | `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
 | `Makefile` | Fork-only entry point for common tasks. |
-| `.pre-commit-config.yaml` | Fork-only formatting and lint hooks (see [Linting](#linting)). |
+| `.pre-commit-config.yaml`, `pyrefly.toml` | Fork-only formatting, lint and type-checking configuration (see [Linting](#linting)). |
 | `ai2/docker/`, `ai2/latest_deps_only_image.txt` | The deps-only Beaker image and the name of its current build. |
 | `.github/fork-only-paths` | Paths never exported upstream (see below). |
 
@@ -84,8 +84,23 @@ make lint   # files changed since the merge base with origin/main
 at each commit. Note that pyink formats whole files, so editing a file that
 isn't already formatted may reformat lines you didn't touch.
 
-CI (`ai2-pre-commit`) runs the same check on each PR's changed files, except on
-upstream sync PRs.
+### Type checking
+
+Upstream annotates code for [pyrefly](https://pyrefly.org/), but in our
+environment `neuralgcm/` (excluding `legacy/`) still has a couple of hundred
+pyrefly errors. So we only fail on new ones:
+
+```bash
+make typecheck   # pyrefly errors not present at the merge base with origin/main
+```
+
+[`ai2/scripts/typecheck.sh`](scripts/typecheck.sh) checks out the merge base
+in a temporary worktree, records its errors as a baseline (using the current
+[`pyrefly.toml`](../pyrefly.toml)), and checks your working tree against it.
+Baseline matching ignores line numbers, so moving code doesn't count as a new
+error. It needs `.venv` (`make venv`).
+
+CI (`ai2-pre-commit`) runs both checks on each PR, except on upstream sync PRs.
 
 ## Running on Beaker
 
