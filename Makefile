@@ -16,7 +16,7 @@ PYTEST_XDIST ?= -n auto
 export PYTEST_ADDOPTS := $(PYTEST_XDIST)
 PYTHON ?= 3.12
 
-.PHONY: submodules venv lock test test_coordax test_dinosaur test_terrax test_deps test_all
+.PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_deps test_all export_upstream
 
 submodules:
 	git submodule update --init --recursive
@@ -32,6 +32,10 @@ lock:
 test:
 	uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) $(TEST_PATH)
 
+# Tests for the fork tooling in ai2/scripts.
+test_ai2:
+	uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) ai2/scripts
+
 # Run the dependency submodules' own test suites against this environment. We cd
 # into each submodule so pytest uses that package's own rootdir and conftest.py.
 test_coordax:
@@ -45,4 +49,10 @@ test_terrax:
 
 test_deps: test_coordax test_dinosaur test_terrax
 
-test_all: test test_deps
+test_all: test test_ai2 test_deps
+
+# Build export/<BRANCH> for an upstream PR from fork branch BRANCH.
+# See ai2/README.md. Add EXPORT_ARGS=--push to push it to origin.
+export_upstream:
+	@test -n "$(BRANCH)" || { echo "usage: make export_upstream BRANCH=<branch> [EXPORT_ARGS=--push]"; exit 1; }
+	python3 ai2/scripts/export_upstream.py $(BRANCH) $(EXPORT_ARGS)

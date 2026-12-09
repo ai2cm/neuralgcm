@@ -16,7 +16,7 @@ review), not as our original commit. We therefore merge upstream into our
 | --- | --- |
 | `neuralgcm/`, `docs/`, ... | Upstream code. Changes here are exported upstream. |
 | `external/{coordax,dinosaur,terrax}` | Submodules of the [ai2cm](https://github.com/ai2cm) forks of NeuralGCM's dependencies. |
-| `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), scripts and docs. |
+| `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
 | `Makefile` | Fork-only entry point for common tasks. |
 | `.github/fork-only-paths` | Paths never exported upstream (see below). |
 
@@ -34,7 +34,12 @@ git clone --recurse-submodules git@github.com:ai2cm/neuralgcm.git
 cd neuralgcm
 make venv              # creates .venv exactly as pinned by ai2/uv.lock
 source .venv/bin/activate
+gh repo set-default ai2cm/neuralgcm
 ```
+
+The last line matters once an `upstream` remote exists (the export script adds
+one): without it, `gh pr create` and similar commands may target
+`neuralgcm/neuralgcm` instead of this fork.
 
 `.venv` contains neuralgcm and the three submodules as editable installs, so
 edits under `external/` take effect immediately.
@@ -61,3 +66,42 @@ Tests run in parallel (`pytest -n auto`); set `PYTEST_XDIST=` to run serially.
 changes stay in this fork. It can include files that also exist upstream, such
 as `README.md`: we can edit them freely on our `main`, and branches generated
 for upstream PRs keep upstream's version of them.
+
+## Contributing upstream
+
+Upstream PRs are made from a branch generated from your fork branch, not from
+the fork branch itself:
+
+```bash
+make export_upstream BRANCH=my-feature                     # builds export/my-feature
+make export_upstream BRANCH=my-feature EXPORT_ARGS=--push  # ...and pushes it
+gh pr create --repo neuralgcm/neuralgcm --base main --head ai2cm:export/my-feature
+```
+
+[`ai2/scripts/export_upstream.py`](scripts/export_upstream.py) (also usable
+directly; see `--help`) starts from upstream `main` and replays each non-merge
+commit on `my-feature` that isn't on our `main`, one at a time:
+
+- Changes to fork-only paths are left out, so those files keep upstream's
+  version. A commit that only touched fork-only paths is dropped.
+- Author name, email, date and message are kept, so upstream history shows
+  who wrote what. Each replayed commit gets an `Exported-From: <sha>` trailer.
+- A commit whose changes are already upstream (e.g. it came back through
+  Google's Copybara round trip) is skipped.
+- If a commit doesn't apply, nothing is written: usually the feature depends on
+  fork changes that aren't upstream yet, which need exporting first.
+
+The script lists the files the branch changes relative to upstream. It warns
+about commit authors outside `@allenai.org`, because Google's contribution
+check matches commit author emails against the signed agreement. Use your
+Ai2 address for work that will go upstream (`git config user.email`).
+
+**Proposing a change to a fork-only file** (e.g. `README.md`): after
+exporting, check out `export/my-feature`, commit the change there by hand, and
+push. These hand-made commits (no `Exported-From` trailer) are kept: running the
+export again rebuilds the branch on the latest upstream `main`, replays the
+feature's commits, then replays the hand-made commits on top. Pushes use
+`--force-with-lease`, since the branch is rebuilt each time.
+
+Each PR's CI summary (the "fork tooling" job) lists which changed files would be
+exported and which are fork-only.

@@ -69,3 +69,39 @@ jobs:
       run: make venv
     - name: Run tests
       run: make test_${{ matrix.package }} PYTEST_ARGS="--durations 20"
+
+  fork-tooling:
+    name: "fork tooling"
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        submodules: true
+        fetch-depth: 0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        enable-cache: true
+        cache-dependency-glob: ai2/uv.lock
+    - name: Install environment
+      run: make venv
+    - name: Test ai2/scripts
+      run: make test_ai2
+    - name: Summarize upstream-bound and fork-only changes
+      if: github.event_name == 'pull_request'
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        mapfile -t fork_only < <(grep -vE '^\s*(#|$)' .github/fork-only-paths)
+        excludes=("${fork_only[@]/#/:(exclude)}")
+        {
+          echo "### Files this PR changes that would be exported upstream"
+          echo '```'
+          git diff --name-status "$BASE_SHA...$HEAD_SHA" -- . "${excludes[@]}"
+          echo '```'
+          echo "### Fork-only files this PR changes (never exported)"
+          echo '```'
+          git diff --name-status "$BASE_SHA...$HEAD_SHA" -- "${fork_only[@]}"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
