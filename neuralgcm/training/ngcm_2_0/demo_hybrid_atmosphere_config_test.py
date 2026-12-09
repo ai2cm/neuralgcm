@@ -31,6 +31,7 @@ from terrax.core import pytree_utils
 from terrax.core import transforms
 from terrax.core import typing
 from terrax.training import data_loading
+from terrax.training import train_utils
 
 
 def _abstract_batch_from_spec(
@@ -92,11 +93,12 @@ class DemoHybridAtmosphereConfigTest(absltest.TestCase):
     self.assertIsNotNone(fdl.build(trainer_cfg.optimization_config))
     self.assertEqual(sum(s.duration for s in train_schedule.stages), 25_000)
 
+    for schema in [*train_schedule.stages, *eval_schedule.stages]:
+      data_specs.validate_inputs(schema.inputs_spec, model.inputs_spec)
+      data_specs.validate_inputs(
+          schema.dynamic_inputs_spec, model.dynamic_inputs_spec
+      )
     stage = train_schedule.stages[0]
-    data_specs.validate_inputs(stage.inputs_spec, model.inputs_spec)
-    data_specs.validate_inputs(
-        stage.dynamic_inputs_spec, model.dynamic_inputs_spec
-    )
 
     # 3. Trace assimilate -> unroll -> process -> loss & evals via eval_shape.
     batch = cx.SizedAxis('batch', 1)
@@ -119,13 +121,15 @@ class DemoHybridAtmosphereConfigTest(absltest.TestCase):
       scanned = nnx.scan(_step, length=outer_steps, in_axes=in_axes, out_axes=0)
       return cx.tag(scanned(model), td)
 
-    def _predict(model, in_data, dyn_data):
+    # Mirrors `RolloutTrainer._initialize_vectorized_model`.
+    def _predict(model, rng, in_data, dyn_data):
       b_model = model.to_vectorized({
           typing.SimulationVariable: batch,
           typing.DynamicInput: batch,
       })
       b_model.update_dynamic_inputs(dyn_data)
       eb_model = b_model.to_vectorized({typing.SimulationVariable: ensemble})
+      eb_model.initialize_random_processes(rng)
       eb_model.assimilate(in_data)
       in_t0 = transforms.NestedTransform(transforms.Isel({'timedelta': 0}))(
           in_data
@@ -138,7 +142,19 @@ class DemoHybridAtmosphereConfigTest(absltest.TestCase):
       proc = nnx.merge(proc_def, proc_state, copy=True)
       return proc(data_loading.select_targets(in_data, stage.queries_spec))
 
-    predictions_struct = nnx.eval_shape(_predict, model, in_data, dyn_data)
+    rng = cx.field(
+        train_utils.batch_and_ensemble_parallel_rng_key(
+            batch_size=batch.size,
+            ensemble_size=ensemble.size,
+            seeds=(0,),
+            mesh=None,
+        ),
+        batch,
+        ensemble,
+    )
+    predictions_struct = nnx.eval_shape(
+        _predict, model, rng, in_data, dyn_data
+    )
     targets_struct = nnx.eval_shape(_targets, in_data)
     self.assertCountEqual(
         predictions_struct.keys(),
