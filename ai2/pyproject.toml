@@ -28,8 +28,3 @@ neuralgcm = { path = "..", editable = true }
 coordax = { path = "../external/coordax", editable = true }
 dinosaur = { path = "../external/dinosaur", editable = true }
 terrax = { path = "../external/terrax", editable = true }
-
-[dependency-groups]
-# CUDA-enabled jax for the deps-only image (ai2/docker/Dockerfile). Not
-# installed by `make venv`.
-cuda = ["jax[cuda12]"]

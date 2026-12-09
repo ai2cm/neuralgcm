@@ -18,7 +18,6 @@ review), not as our original commit. We therefore merge upstream into our
 | `external/{coordax,dinosaur,terrax}` | Submodules of the [ai2cm](https://github.com/ai2cm) forks of NeuralGCM's dependencies. |
 | `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
 | `Makefile` | Fork-only entry point for common tasks. |
-| `ai2/docker/`, `ai2/latest_deps_only_image.txt` | The deps-only Beaker image and the name of its current build. |
 | `.github/fork-only-paths` | Paths never exported upstream (see below). |
 
 The dependency forks' `main` branches mirror upstream; we make changes to them
@@ -60,34 +59,6 @@ make test_all    # both
 Choose tests with `TEST_PATH` and pass extra pytest arguments with
 `PYTEST_ARGS`, e.g. `make test TEST_PATH=neuralgcm/base PYTEST_ARGS=-x`.
 Tests run in parallel (`pytest -n auto`); set `PYTEST_XDIST=` to run serially.
-
-## Running on Beaker
-
-[`ai2/docker/Dockerfile`](docker/Dockerfile) builds a *deps-only* image (as in
-[ai2cm/ace](https://github.com/ai2cm/ace)): every third-party dependency pinned
-by `ai2/uv.lock`, with CUDA 12 jax, but not neuralgcm or the submodules. Jobs
-install those from their git checkout, so the image only changes when
-third-party dependencies do, and a job is fully pinned by one commit of this
-repository. The current image is named in
-[`ai2/latest_deps_only_image.txt`](latest_deps_only_image.txt).
-
-With [gantry](https://github.com/allenai/beaker-gantry) (which checks out
-submodules), from a pushed commit:
-
-```bash
-gantry run \
-  --beaker-image "$(cat ai2/latest_deps_only_image.txt)" \
-  --system-python \
-  --install "uv pip install --system --no-deps -e external/coordax -e external/dinosaur -e external/terrax -e ." \
-  --workspace ai2/climate-titan --budget ai2/atec-climate --gpus 1 \
-  -- python -m <your.module> ...
-```
-
-When `ai2/uv.lock` or the Dockerfile changes, CI fails until the image is
-rebuilt: run `make build_deps_only_image` (needs docker and the beaker CLI; set
-`BEAKER_WORKSPACE` to override `ai2/climate-titan`) and commit the updated
-`ai2/latest_deps_only_image.txt`. The image name ends in a hash of those two
-files, which is what CI checks.
 
 ## Fork-only paths
 
