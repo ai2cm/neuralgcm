@@ -1,8 +1,8 @@
-"""Tests for model timing."""
+"""Tests for model timesteps."""
 
 from absl.testing import absltest
 from absl.testing import parameterized
-from neuralgcm.plus import timing
+from neuralgcm.plus import timesteps
 import numpy as np
 from terrax.core import units
 
@@ -17,18 +17,18 @@ class ParseTimedeltaTest(parameterized.TestCase):
   )
   def test_parses_whole_seconds(self, value, seconds):
     self.assertEqual(
-        timing.parse_timedelta(value), np.timedelta64(seconds, 's')
+        timesteps.parse_timedelta(value), np.timedelta64(seconds, 's')
     )
 
   def test_raises_on_fractional_seconds(self):
     with self.assertRaisesRegex(ValueError, 'whole number of seconds'):
-      timing.parse_timedelta('1.33333min')
+      timesteps.parse_timedelta('1.33333min')
 
 
-class ModelTimingTest(parameterized.TestCase):
+class ModelTimestepsTest(parameterized.TestCase):
 
-  def test_demo_timing(self):
-    t = timing.TimingConfig(timestep='1h', dycore_substeps=3).build()
+  def test_demo_timesteps(self):
+    t = timesteps.TimestepsConfig(timestep='1h', dycore_substeps=3).build()
     self.assertEqual(t.timestep, np.timedelta64(3600, 's'))
     self.assertEqual(t.aggregate_every, t.timestep)
     self.assertEqual(t.physics_timestep, t.timestep)
@@ -37,7 +37,7 @@ class ModelTimingTest(parameterized.TestCase):
     self.assertEqual(t.dycore_timestep, np.timedelta64(1200, 's'))
 
   def test_nested_counts(self):
-    t = timing.TimingConfig(
+    t = timesteps.TimestepsConfig(
         timestep='24h',
         aggregate_every='6h',
         physics_timestep='1h',
@@ -48,7 +48,7 @@ class ModelTimingTest(parameterized.TestCase):
     self.assertEqual(t.dycore_timestep, np.timedelta64(900, 's'))
 
   def test_nondim_dycore_timestep_matches_reference_formula(self):
-    t = timing.TimingConfig(timestep='1h', dycore_substeps=16).build()
+    t = timesteps.TimestepsConfig(timestep='1h', dycore_substeps=16).build()
     sim_units = units.get_si_units()
     expected = (
         sim_units.nondimensionalize_timedelta64(np.timedelta64(1, 'h')) / 16
@@ -82,9 +82,9 @@ class ModelTimingTest(parameterized.TestCase):
           message='dycore_substeps',
       ),
   )
-  def test_inconsistent_timing_raises(self, kwargs, message):
+  def test_inconsistent_timesteps_raise(self, kwargs, message):
     with self.assertRaisesRegex(ValueError, message):
-      timing.TimingConfig(**kwargs).build()
+      timesteps.TimestepsConfig(**kwargs).build()
 
 
 if __name__ == '__main__':

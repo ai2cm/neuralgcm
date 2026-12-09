@@ -31,7 +31,7 @@ def parse_timedelta(value: str) -> np.timedelta64:
 
 
 @dataclasses.dataclass(frozen=True)
-class ModelTiming:
+class ModelTimesteps:
   """Nested time stepping intervals of a hybrid model.
 
   One `timestep` consists of `num_aggregation_steps` intervals of
@@ -54,7 +54,7 @@ class ModelTiming:
   dycore_substeps: int
 
   def __post_init__(self):
-    # Validates divisibility eagerly so that inconsistent timing cannot exist.
+    # Validates divisibility eagerly so inconsistent timesteps cannot exist.
     _ = self.num_aggregation_steps
     _ = self.num_physics_steps
     _ = self.dycore_timestep
@@ -104,8 +104,8 @@ class ModelTiming:
 
 
 @dataclasses.dataclass
-class TimingConfig:
-  """Configuration of model time stepping.
+class TimestepsConfig:
+  """Configuration of model timesteps.
 
   Durations are strings parsed by `pandas.Timedelta`, e.g. '1h' or '20min'.
 
@@ -123,7 +123,7 @@ class TimingConfig:
   physics_timestep: str | None = None
   dycore_substeps: int = 1
 
-  def build(self) -> ModelTiming:
+  def build(self) -> ModelTimesteps:
     timestep = parse_timedelta(self.timestep)
     if self.aggregate_every is None:
       aggregate_every = timestep
@@ -133,7 +133,7 @@ class TimingConfig:
       physics_timestep = aggregate_every
     else:
       physics_timestep = parse_timedelta(self.physics_timestep)
-    return ModelTiming(
+    return ModelTimesteps(
         timestep=timestep,
         aggregate_every=aggregate_every,
         physics_timestep=physics_timestep,

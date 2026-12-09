@@ -11,7 +11,7 @@ import coordax as cx
 from flax import nnx
 from neuralgcm.base import stepping
 from neuralgcm.plus import grids as grids_lib
-from neuralgcm.plus import timing as timing_lib
+from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
 from terrax.atmosphere import equations as atm_equations
 from terrax.core import equations
@@ -188,7 +188,7 @@ class DycoreConfig:
   def build(
       self,
       grids: grids_lib.ModelGrids,
-      timing: timing_lib.ModelTiming,
+      timesteps: timesteps_lib.ModelTimesteps,
       orography: orographies.ModalOrography,
       sim_units: units.SimUnits,
       tracer_names: Sequence[str],
@@ -197,7 +197,7 @@ class DycoreConfig:
 
     Args:
       grids: Model grids; the dynamical core integrates on `grids.dycore`.
-      timing: Model timing, which sets the dynamical core step.
+      timesteps: Model timesteps, which set the dynamical core step.
       orography: Orography on `grids.dycore`.
       sim_units: Units used for nondimensionalization.
       tracer_names: Names of tracers advected by the dynamics.
@@ -219,7 +219,7 @@ class DycoreConfig:
     )
     modal_filter = spatial_filters.SequentialModalFilter(
         [
-            f.build(grids.dycore, timing.dycore_timestep, sim_units)
+            f.build(grids.dycore, timesteps.dycore_timestep, sim_units)
             for f in self.filters
         ],
         ylm_map=grids.dycore,
@@ -234,8 +234,8 @@ class DycoreConfig:
     return SpectralDycore(
         equation=equation,
         integrator_factory=_INTEGRATOR_FACTORIES[self.integrator],
-        dt=timing.nondim_dycore_timestep(sim_units),
-        substeps=timing.dycore_substeps,
+        dt=timesteps.nondim_dycore_timestep(sim_units),
+        substeps=timesteps.dycore_substeps,
         modal_filter=modal_filter,
         step_filter=step_filter,
         to_dycore=grids.to_dycore_regridder(),

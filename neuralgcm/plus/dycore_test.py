@@ -11,7 +11,7 @@ from neuralgcm.hybrid import atmosphere as hybrid_atmosphere
 from neuralgcm.plus import dycore
 from neuralgcm.plus import orography
 from neuralgcm.plus import test_utils
-from neuralgcm.plus import timing
+from neuralgcm.plus import timesteps
 from terrax.core import spatial_filters
 from terrax.core import step_filters
 from terrax.core import time_integrators
@@ -40,7 +40,7 @@ _DYCORE_CONFIG = dycore.DycoreConfig(
     ],
     conserve_global_mean=['log_surface_pressure'],
 )
-_TIMING_CONFIG = timing.TimingConfig(timestep='1h', dycore_substeps=3)
+_TIMESTEPS_CONFIG = timesteps.TimestepsConfig(timestep='1h', dycore_substeps=3)
 
 
 def _reference_modal_filter(ylm_map):
@@ -126,16 +126,16 @@ class SpectralDycoreTest(parameterized.TestCase):
     expected = reference.prognostics.get_value()
     self.assertEqual(expected.pop('time'), time + np.timedelta64(1, 'h'))
 
-    model_timing = _TIMING_CONFIG.build()
-    self.assertEqual(model_timing.num_aggregation_steps, 1)
-    self.assertEqual(model_timing.num_physics_steps, 1)
+    model_timesteps = _TIMESTEPS_CONFIG.build()
+    self.assertEqual(model_timesteps.num_aggregation_steps, 1)
+    self.assertEqual(model_timesteps.num_physics_steps, 1)
     self.assertEqual(
-        model_timing.nondim_dycore_timestep(test_utils.SIM_UNITS),
+        model_timesteps.nondim_dycore_timestep(test_utils.SIM_UNITS),
         reference.dycore_dt,
     )
     spectral_dycore = _DYCORE_CONFIG.build(
         grids,
-        model_timing,
+        model_timesteps,
         orographies.dycore,
         test_utils.SIM_UNITS,
         test_utils.TRACER_NAMES,
@@ -156,7 +156,7 @@ class SpectralDycoreTest(parameterized.TestCase):
     orographies = _build_orographies(grids)
     spectral_dycore = _DYCORE_CONFIG.build(
         grids,
-        _TIMING_CONFIG.build(),
+        _TIMESTEPS_CONFIG.build(),
         orographies.dycore,
         test_utils.SIM_UNITS,
         test_utils.TRACER_NAMES,
@@ -171,7 +171,7 @@ class SpectralDycoreTest(parameterized.TestCase):
     grids = test_utils.small_grids(separate_dycore=False)
     spectral_dycore = _DYCORE_CONFIG.build(
         grids,
-        _TIMING_CONFIG.build(),
+        _TIMESTEPS_CONFIG.build(),
         _build_orographies(grids).dycore,
         test_utils.SIM_UNITS,
         test_utils.TRACER_NAMES,
@@ -185,7 +185,7 @@ class SpectralDycoreTest(parameterized.TestCase):
     grids = test_utils.small_grids(separate_dycore=False)
     spectral_dycore = _DYCORE_CONFIG.build(
         grids,
-        _TIMING_CONFIG.build(),
+        _TIMESTEPS_CONFIG.build(),
         _build_orographies(grids).dycore,
         test_utils.SIM_UNITS,
         test_utils.TRACER_NAMES,
@@ -200,7 +200,7 @@ class SpectralDycoreTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'dycore grid'):
       _DYCORE_CONFIG.build(
           grids,
-          _TIMING_CONFIG.build(),
+          _TIMESTEPS_CONFIG.build(),
           _build_orographies(grids).model,
           test_utils.SIM_UNITS,
           test_utils.TRACER_NAMES,
