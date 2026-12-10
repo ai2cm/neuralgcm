@@ -72,11 +72,7 @@ the land/sea mask, each built once.
 features: learned physics, assimilation corrections and the learned
 corrections of observation operators.
 
-**Assimilation correction**: a learned correction of the state that
-assimilation derives from data on pressure levels, applied before that state
-becomes the initial prognostics.
-
 **Shared randomness** (`shared_randomness` in a model config): random
-processes declared once for a model and read as features by several
-components, each under its key. A component's own `randomness` holds random
-fields that only it reads.
+processes declared once for a model, advanced once per physics step and read
+as features by several components, each under its key. A component's own
+`randomness` holds random fields that only it reads.
