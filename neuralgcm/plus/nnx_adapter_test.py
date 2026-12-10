@@ -53,6 +53,16 @@ class _User(nnx.Module):
     return self.factor * self.shared.weight.get_value() * x
 
 
+class _Remat(nnx.Module):
+  """Module calling an nnx transform, which writes back its variables."""
+
+  def __init__(self):
+    self.weight = nnx.Param(jnp.array(2.0))
+
+  def __call__(self, x):
+    return nnx.remat(lambda m, x: m.weight.get_value() * x)(self, x)
+
+
 class _Pair(nnx.Module):
 
   def __init__(self, shared):
@@ -80,6 +90,17 @@ class NnxAdapterTest(absltest.TestCase):
 
         with self.assertRaisesRegex(ValueError, f'changed {name!r}'):
           adapter.apply(adapter.init_context(None), {}, change)
+
+  def test_nnx_transforms_are_allowed_when_traced(self):
+    adapter = nnx_adapter.NnxAdapter(_Remat())
+
+    def call(adapter, x):
+      context = adapter.init_context(None)
+      output, _ = adapter.apply(context, {}, lambda m: m(x))
+      return output
+
+    x = jnp.ones(3)
+    np.testing.assert_array_equal(nnx.jit(call)(adapter, x), call(adapter, x))
 
   def test_changing_constants_outside_apply_raises(self):
     class _AdvancesConstant(random_processes.RandomProcessModule):

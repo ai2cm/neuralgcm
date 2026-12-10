@@ -207,7 +207,7 @@ class ConstrainWaterBudget(transforms.TransformABC):
       diagnosed_key = self.precipitation_key
       bound = lambda x, a, b: jnp.minimum(x, jnp.minimum(a, b))
     constrained = cx.cmap(bound)(observation, p_plus_e, 0)
-    return {
+    return inputs | {
         self.var_to_constrain: constrained,
         diagnosed_key: p_plus_e - constrained,
     }
