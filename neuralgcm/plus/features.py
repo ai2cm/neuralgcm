@@ -11,7 +11,7 @@ prognostics, which it builds itself and which are not configured here.
 from __future__ import annotations
 
 import abc
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 import dataclasses
 import functools
 import re
@@ -164,55 +164,74 @@ class FeatureConfig(abc.ABC):
 FEATURES: registry.Registry[FeatureConfig] = registry.Registry('Feature')
 
 
-@FEATURES.register('latitude')
-@dataclasses.dataclass
-class LatitudeConfig(FeatureConfig):
-  """Cosine and sine of latitude."""
-
-  def build(self, name, context):
-    return Feature(feature_transforms.LatitudeFeatures(context.grid))
+_BuildFn = Callable[[FeatureContext], Feature]
 
 
-@FEATURES.register('radiation')
-@dataclasses.dataclass
-class RadiationConfig(FeatureConfig):
-  """Incoming top-of-atmosphere solar radiation at the input time."""
+def register_builder(
+    name: str,
+) -> Callable[[_BuildFn], _BuildFn]:
+  """Registers a feature with no settings, built by a function of the context.
 
-  def build(self, name, context):
-    return Feature(feature_transforms.RadiationFeatures(grid=context.grid))
+  The feature is selected in YAML by `type` alone, as `{type: latitude}`.
 
+  Args:
+    name: Type name the feature is selected by.
 
-@FEATURES.register('orography')
-@dataclasses.dataclass
-class OrographyConfig(FeatureConfig):
-  """Orography from data on the model's nodal grid."""
+  Returns:
+    A decorator registering a function that builds the feature from a
+    `FeatureContext`.
+  """
 
-  def build(self, name, context):
-    return Feature(feature_transforms.OrographyFeatures(context.nodal_orography))
-
-
-@FEATURES.register('orography_gradients')
-@dataclasses.dataclass
-class OrographyGradientsConfig(FeatureConfig):
-  """Horizontal gradients and Laplacian of the model's orography."""
-
-  def build(self, name, context):
-    return Feature(
-        feature_transforms.OrographyWithGradsFeatures(
-            context.orography.model,
-            compute_gradients_transform=context.gradients,
-            include_raw_orography=False,
-        )
+  def decorator(build_fn):
+    config_type = dataclasses.make_dataclass(
+        f'{build_fn.__name__}_config',
+        [],
+        bases=(FeatureConfig,),
+        namespace={
+            '__doc__': build_fn.__doc__,
+            'build': lambda self, name, context: build_fn(context),
+        },
     )
+    FEATURES.register(name)(config_type)
+    return build_fn
+
+  return decorator
 
 
-@FEATURES.register('land_sea_mask')
-@dataclasses.dataclass
-class LandSeaMaskConfig(FeatureConfig):
+@register_builder('latitude')
+def latitude(context: FeatureContext) -> Feature:
+  """Cosine and sine of latitude."""
+  return Feature(feature_transforms.LatitudeFeatures(context.grid))
+
+
+@register_builder('radiation')
+def radiation(context: FeatureContext) -> Feature:
+  """Incoming top-of-atmosphere solar radiation at the input time."""
+  return Feature(feature_transforms.RadiationFeatures(grid=context.grid))
+
+
+@register_builder('orography')
+def orography(context: FeatureContext) -> Feature:
+  """Orography from data on the model's nodal grid."""
+  return Feature(feature_transforms.OrographyFeatures(context.nodal_orography))
+
+
+@register_builder('orography_gradients')
+def orography_gradients(context: FeatureContext) -> Feature:
+  """Horizontal gradients and Laplacian of the model's orography."""
+  return Feature(
+      feature_transforms.OrographyWithGradsFeatures(
+          context.orography.model,
+          compute_gradients_transform=context.gradients,
+          include_raw_orography=False,
+      )
+  )
+
+
+@register_builder('land_sea_mask')
+def land_sea_mask(context: FeatureContext) -> Feature:
   """Land fraction from data."""
-
-  def build(self, name, context):
-    return Feature(context.land_sea_mask)
+  return Feature(context.land_sea_mask)
 
 
 @FEATURES.register('learned')

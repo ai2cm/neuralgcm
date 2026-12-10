@@ -21,6 +21,11 @@ class FeatureSelectorTest(absltest.TestCase):
     with self.assertRaisesRegex(Exception, 'sizee'):
       features.FeatureSelector('learned', {'sizee': 3})
 
+  def test_feature_without_settings_rejects_options(self):
+    features.FeatureSelector('latitude')
+    with self.assertRaisesRegex(Exception, 'size'):
+      features.FeatureSelector('latitude', {'size': 3})
+
 
 class FeaturesTest(absltest.TestCase):
 
