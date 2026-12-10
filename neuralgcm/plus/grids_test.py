@@ -18,7 +18,7 @@ class GridsConfigTest(parameterized.TestCase):
         truncation=63,
         levels=grids.SigmaLevelsConfig(n_levels=32),
         dycore=grids.DycoreGridConfig(
-            longitude_nodes=190, latitude_nodes=95, longitude_wavenumbers=63
+            longitude_nodes=190, latitude_nodes=95, truncation=62
         ),
     )
     built = config.build(mesh)
@@ -75,6 +75,24 @@ class GridsConfigTest(parameterized.TestCase):
     )
     self.assertIs(built.dycore, built.model)
 
+  def test_equal_but_distinct_grids_are_not_separate(self):
+    def ylm_map():
+      return spherical_harmonics.FixedYlmMapping(
+          lon_lat_grid=coordinates.LonLatGrid.TL31(),
+          ylm_grid=coordinates.SphericalHarmonicGrid.TL31(),
+          mesh=parallelism.Mesh(),
+          radius=1.0,
+      )
+
+    built = grids.ModelGrids(
+        model=ylm_map(),
+        dycore=ylm_map(),
+        levels=coordinates.SigmaLevels.equidistant(8),
+    )
+    self.assertIsNot(built.dycore, built.model)
+    self.assertFalse(built.has_separate_dycore_grid)
+    self.assertIsNone(built.to_dycore_regridder())
+
   def test_even_truncation_raises(self):
     with self.assertRaisesRegex(ValueError, 'odd truncation'):
       grids.GridsConfig(truncation=62, levels=grids.SigmaLevelsConfig(8))
@@ -84,7 +102,7 @@ class GridsConfigTest(parameterized.TestCase):
         truncation=31,
         levels=grids.SigmaLevelsConfig(n_levels=8),
         dycore=grids.DycoreGridConfig(
-            longitude_nodes=32, latitude_nodes=16, longitude_wavenumbers=32
+            longitude_nodes=32, latitude_nodes=16, truncation=31
         ),
     )
     with self.assertRaisesRegex(ValueError, 'too coarse'):

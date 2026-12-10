@@ -73,13 +73,15 @@ class PhysicsStep(nnx.Module):
     for name, diagnostic in tendency_diagnostics.items():
       if diagnostic.has_random_processes:
         raise ValueError(f'Tendency diagnostic {name!r} has random processes.')
-    nnx_adapter.check_no_shared_state(
-        [learned_physics, *tendency_diagnostics.values()]
-    )
     self.learned_physics = learned_physics
     self.dycore = dycore
     self.timestep = timestep
     self.tendency_diagnostics = nnx.data(dict(tendency_diagnostics))
+    nnx_adapter.check_no_shared_state(self.adapters())
+
+  def adapters(self) -> list[nnx_adapter.NnxAdapter]:
+    """Returns the adapters of every wrapped component of the step."""
+    return [self.learned_physics, *self.tendency_diagnostics.values()]
 
   def init_context(self, rng: cx.Field | None) -> PhysicsStepContext:
     """Returns the initial context, sampling random processes from `rng`."""

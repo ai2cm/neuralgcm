@@ -82,6 +82,11 @@ def _split(rng: cx.Field, n: int) -> tuple[cx.Field, ...]:
   return cx.cmap(lambda k: tuple(jax.random.split(k, n)))(rng)
 
 
+def _validate_remat(remat: str):
+  if remat not in get_args(Remat):
+    raise ValueError(f'remat must be one of {get_args(Remat)}, got {remat!r}.')
+
+
 def _maybe_remat(fn: StepFn, remat: bool) -> StepFn:
   return nnx.remat(fn) if remat else fn
 
@@ -135,8 +140,7 @@ class Model(nnx.Module):
         step.
       remat: Granularity of rematerialization in `step`.
     """
-    if remat not in get_args(Remat):
-      raise ValueError(f'remat must be one of {get_args(Remat)}, got {remat}.')
+    _validate_remat(remat)
     reserved = [
         k
         for k in operators
@@ -149,8 +153,7 @@ class Model(nnx.Module):
       )
     shared_randomness = shared_randomness or {}
     nnx_adapter.check_no_shared_state([
-        physics_step.learned_physics,
-        *physics_step.tendency_diagnostics.values(),
+        *physics_step.adapters(),
         *(p.process for p in shared_randomness.values()),
         *operators.values(),
         *module_utils.retrieve_subclass_modules(
@@ -400,8 +403,8 @@ class ModelConfig:
   Parameters:
     timesteps: Model timesteps.
     grids: Model and dynamical core grids.
-    orography: Orography.
     dycore: Dynamical core.
+    orography: Orography.
     tracers: Names of tracers in the prognostic state.
     prognostics_data_key: Key of the prognostics dataset read at
       initialization and of the operator observing prognostics.
@@ -413,11 +416,9 @@ class ModelConfig:
 
   timesteps: timesteps_lib.TimestepsConfig
   grids: grids_lib.GridsConfig
+  dycore: dycore_lib.DycoreConfig
   orography: orography_lib.OrographyConfig = dataclasses.field(
       default_factory=orography_lib.OrographyConfig
-  )
-  dycore: dycore_lib.DycoreConfig = dataclasses.field(
-      default_factory=dycore_lib.DycoreConfig
   )
   tracers: list[str] = dataclasses.field(
       default_factory=lambda: ['specific_humidity']
@@ -427,6 +428,9 @@ class ModelConfig:
       dataclasses.field(default_factory=dict)
   )
   remat: Remat = 'none'
+
+  def __post_init__(self):
+    _validate_remat(self.remat)
 
   def build(
       self,

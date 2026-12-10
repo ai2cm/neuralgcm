@@ -183,12 +183,13 @@ class NnxAdapter(nnx.Module):
     """Returns names of the values of the wrapped diagnostic modules."""
     return set(self.diagnostic_values(self.init_context(None)))
 
-  def _context_variable_ids(self) -> set[int]:
-    state = nnx.state(self.module, nnx.Not(_HELD))
-    leaves = jax.tree.leaves(
+  def _context_variable_paths(self) -> dict[int, str]:
+    """Returns the paths of context variables, keyed by variable identity."""
+    state = nnx.state(self.module, _CONTEXT)
+    leaves = jax.tree_util.tree_leaves_with_path(
         state, is_leaf=lambda x: isinstance(x, nnx.Variable)
     )
-    return {id(v) for v in leaves}
+    return {id(v): _format_path(path) for path, v in leaves}
 
 
 def check_no_shared_state(adapters: Iterable[NnxAdapter]) -> None:
@@ -200,20 +201,24 @@ def check_no_shared_state(adapters: Iterable[NnxAdapter]) -> None:
   Args:
     adapters: Adapters to check.
   """
-  seen: set[int] = set()
+  seen: dict[int, str] = {}
   for adapter in adapters:
-    ids = adapter._context_variable_ids()  # pylint: disable=protected-access
-    if ids & seen:
-      raise ValueError(
-          f'{type(adapter.module).__name__} shares mutable state with another'
-          ' wrapped module, which each adapter would update separately.'
-      )
-    seen |= ids
+    name = type(adapter.module).__name__
+    paths = adapter._context_variable_paths()  # pylint: disable=protected-access
+    for variable_id, path in paths.items():
+      if variable_id in seen:
+        raise ValueError(
+            f'{name} shares mutable state at {path!r} with {seen[variable_id]},'
+            ' which each adapter would update separately.'
+        )
+    seen |= {k: f'{name} at {path!r}' for k, path in paths.items()}
 
 
 def _format_path(path) -> str:
   """Returns the module attribute path of a state leaf, e.g. `'a/b'`."""
   # Leaves of variables end in an attribute key (`.value`), which is dropped.
   return '/'.join(
-      str(k.key) for k in path if not isinstance(k, jax.tree_util.GetAttrKey)
+      str(getattr(k, 'key', getattr(k, 'idx', k)))
+      for k in path
+      if not isinstance(k, jax.tree_util.GetAttrKey)
   )

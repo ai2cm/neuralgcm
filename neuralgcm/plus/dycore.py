@@ -131,8 +131,8 @@ class ModalFilterConfig:
   """Exponential spectral filter applied after every dynamical core step.
 
   Parameters:
-    timescale: E-folding timescale of the highest wavenumber, as a string
-      parsed by pint (e.g. '40 minutes').
+    timescale: E-folding timescale of the highest wavenumber, as a duration
+      string parsed like timestep durations (e.g. '40min' or '40 minutes').
     order: Order of the filter; higher is sharper.
     cutoff: Fraction of the maximum wavenumber below which nothing is damped.
   """
@@ -150,7 +150,7 @@ class ModalFilterConfig:
     return spatial_filters.ExponentialModalFilter.from_timescale(
         ylm_map=ylm_map,
         dt=dt,
-        timescale=self.timescale,
+        timescale=timesteps_lib.parse_duration(self.timescale),
         order=self.order,
         cutoff=self.cutoff,
         sim_units=sim_units,
@@ -168,13 +168,14 @@ class DycoreConfig:
 
   Parameters:
     filters: Spectral filters applied in order after every dynamical core
-      step.
+      step. Required, because a spectral dynamical core is usually unstable
+      without one; give an empty list to integrate without filtering.
     conserve_global_mean: Prognostic variables whose global mean is held fixed
       by every dynamical core step, e.g. `log_surface_pressure`.
     integrator: Time integration scheme.
   """
 
-  filters: list[ModalFilterConfig] = dataclasses.field(default_factory=list)
+  filters: list[ModalFilterConfig]
   conserve_global_mean: list[str] = dataclasses.field(default_factory=list)
   integrator: Literal['imex_rk3_sil'] = 'imex_rk3_sil'
 
