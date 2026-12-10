@@ -64,7 +64,6 @@ options. Each kind of config has a `registry.Registry` of its types.
 reads. A feature read by several components is one module, so its parameters
 are shared.
 
-**Feature parts** (`FeatureParts`): what the features of one model are built
-from: build inputs such as grids, model data and units, and modules that
-several features share, such as the gradients transform and the land/sea
-mask. Each shared module is built once, when a feature first uses it.
+**Feature parts** (`FeatureParts`): what a model's features are built from:
+grids, model data, units, and modules that several features share, such as
+the land/sea mask, each built once.
