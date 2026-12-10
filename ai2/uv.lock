@@ -32,63 +32,14 @@ wheels = [
 ]
 
 [[package]]
-name = "ai2-neuralgcm"
-version = "0"
-source = { editable = "lib" }
-dependencies = [
-    { name = "absl-py" },
-    { name = "coordax" },
-    { name = "dinosaur" },
-    { name = "etils", extra = ["epath"] },
-    { name = "fiddle" },
-    { name = "flax" },
-    { name = "gcsfs" },
-    { name = "h5netcdf", extra = ["h5py"] },
-    { name = "jax" },
-    { name = "matplotlib" },
-    { name = "neuralgcm" },
-    { name = "numpy" },
-    { name = "orbax-checkpoint" },
-    { name = "pandas" },
-    { name = "pillow" },
-    { name = "terrax" },
-    { name = "wandb" },
-    { name = "xarray" },
-    { name = "zarr" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "absl-py" },
-    { name = "coordax" },
-    { name = "dinosaur" },
-    { name = "etils", extras = ["epath"] },
-    { name = "fiddle" },
-    { name = "flax" },
-    { name = "gcsfs" },
-    { name = "h5netcdf", extras = ["h5py"], specifier = "==1.8.3" },
-    { name = "jax" },
-    { name = "matplotlib", specifier = "==3.11.2" },
-    { name = "neuralgcm" },
-    { name = "numpy" },
-    { name = "orbax-checkpoint" },
-    { name = "pandas" },
-    { name = "pillow" },
-    { name = "terrax" },
-    { name = "wandb", specifier = "==0.31.0" },
-    { name = "xarray" },
-    { name = "zarr" },
-]
-
-[[package]]
 name = "ai2-neuralgcm-dev"
 version = "0"
 source = { virtual = "." }
 dependencies = [
-    { name = "ai2-neuralgcm" },
     { name = "coordax", extra = ["complete", "tests"] },
     { name = "dinosaur", extra = ["tests"] },
     { name = "neuralgcm", extra = ["tests"] },
+    { name = "ngcm-tools" },
     { name = "pytest-xdist" },
     { name = "scipy" },
     { name = "terrax" },
@@ -101,10 +52,10 @@ cuda = [
 
 [package.metadata]
 requires-dist = [
-    { name = "ai2-neuralgcm", editable = "lib" },
     { name = "coordax", extras = ["complete", "tests"], editable = "../external/coordax" },
     { name = "dinosaur", extras = ["tests"], editable = "../external/dinosaur" },
     { name = "neuralgcm", extras = ["tests"], editable = "../" },
+    { name = "ngcm-tools", editable = "ngcm_tools" },
     { name = "pytest-xdist" },
     { name = "scipy" },
     { name = "terrax", extras = ["tests"], editable = "../external/terrax" },
@@ -2420,6 +2371,55 @@ requires-dist = [
     { name = "xarray" },
 ]
 provides-extras = ["tests"]
+
+[[package]]
+name = "ngcm-tools"
+version = "0"
+source = { editable = "ngcm_tools" }
+dependencies = [
+    { name = "absl-py" },
+    { name = "coordax" },
+    { name = "dinosaur" },
+    { name = "etils", extra = ["epath"] },
+    { name = "fiddle" },
+    { name = "flax" },
+    { name = "gcsfs" },
+    { name = "h5netcdf", extra = ["h5py"] },
+    { name = "jax" },
+    { name = "matplotlib" },
+    { name = "neuralgcm" },
+    { name = "numpy" },
+    { name = "orbax-checkpoint" },
+    { name = "pandas" },
+    { name = "pillow" },
+    { name = "terrax" },
+    { name = "wandb" },
+    { name = "xarray" },
+    { name = "zarr" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "absl-py" },
+    { name = "coordax" },
+    { name = "dinosaur" },
+    { name = "etils", extras = ["epath"] },
+    { name = "fiddle" },
+    { name = "flax" },
+    { name = "gcsfs" },
+    { name = "h5netcdf", extras = ["h5py"], specifier = "==1.8.3" },
+    { name = "jax" },
+    { name = "matplotlib", specifier = "==3.11.2" },
+    { name = "neuralgcm" },
+    { name = "numpy" },
+    { name = "orbax-checkpoint" },
+    { name = "pandas" },
+    { name = "pillow" },
+    { name = "terrax" },
+    { name = "wandb", specifier = "==0.31.0" },
+    { name = "xarray" },
+    { name = "zarr" },
+]
 
 [[package]]
 name = "numcodecs"

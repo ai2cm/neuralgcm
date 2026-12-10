@@ -9,7 +9,7 @@ checkpoints or, where the run has lost it, from a stored one (`model_config_sour
 model the run trained (`model_config_check`); `ReleasedModelForecaster` runs a checkpoint of Google's released
 NeuralGCM (Kochkov et al. 2024) through neuralgcm's legacy API.
 `ensemble_forecasts` runs a forecaster's members from each start date. `Era5` reads the forecasts' inputs and the
-ERA5 they are compared with, from the stores the demo config trains on (`ai2_neuralgcm.era5`).
+ERA5 they are compared with, from the stores the demo config trains on (`ngcm_tools.era5`).
 """
 
 import abc
@@ -26,9 +26,9 @@ import fiddle as fdl
 from flax import nnx
 import jax
 import neuralgcm
-from ai2_neuralgcm import era5
-from ai2_neuralgcm.scoring import fields
-from ai2_neuralgcm.scoring import model_config_check
+from ngcm_tools import era5
+from ngcm_tools.scoring import fields
+from ngcm_tools.scoring import model_config_check
 import numpy as np
 import orbax.checkpoint as ocp
 import pandas as pd

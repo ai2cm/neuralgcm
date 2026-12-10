@@ -3,8 +3,8 @@ ai2cm/ace keys its inference runs, so the two read and compare alike.
 
 A scoring run sits in the training run's project, in a group named for the training run, so its scores can be read
 beside the training curves; Google's released model is scored once, tagged `REFERENCE_TAG`. Its config is flat,
-nested keys joined by dots (`sources.ai2_neuralgcm.commit`), as ACE's; as ACE's, a run scored in a beaker job keeps
-the experiment's page as its notes and the job's identifiers as its `environment` config (`ai2_neuralgcm.beaker`).
+nested keys joined by dots (`sources.ngcm_tools.commit`), as ACE's; as ACE's, a run scored in a beaker job keeps
+the experiment's page as its notes and the job's identifiers as its `environment` config (`ngcm_tools.beaker`).
 
 Skill is logged one row per forecast step (`STEP_KEY`, 6 h each; `LEAD_KEY` gives the lead in hours), under
 `inference/mean/<metric>/<field>` for each of `fields.SKILL_FIELDS`, with `METRICS` naming each `metrics.Scores.skill`
@@ -19,11 +19,11 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
-from ai2_neuralgcm import beaker
-from ai2_neuralgcm import tracking
-from ai2_neuralgcm.scoring import fields
-from ai2_neuralgcm.scoring import metrics
-from ai2_neuralgcm.scoring import plotting
+from ngcm_tools import beaker
+from ngcm_tools import tracking
+from ngcm_tools.scoring import fields
+from ngcm_tools.scoring import metrics
+from ngcm_tools.scoring import plotting
 import wandb
 import xarray
 
@@ -87,7 +87,7 @@ def start_run(
     output_dir: where the scoring writes its files; wandb keeps its local files there if it is local
       (`tracking.wandb_directory`).
     reference: whether the model scored is a reference, tagged `REFERENCE_TAG`.
-    source_problems: what keeps the record from rebuilding the source (`ai2_neuralgcm.provenance`), recorded as
+    source_problems: what keeps the record from rebuilding the source (`ngcm_tools.provenance`), recorded as
       the run's `source_problems` config; a run with any is tagged `tracking.UNREPRODUCIBLE_TAG`.
 
   Returns:

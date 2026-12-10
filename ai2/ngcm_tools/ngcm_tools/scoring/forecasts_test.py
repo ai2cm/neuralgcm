@@ -24,11 +24,11 @@ from terrax.toy_model_examples import lorenz96_configurations
 from terrax.training import checkpointing
 import xarray
 
-from ai2_neuralgcm import era5
-from ai2_neuralgcm.scoring import fields
-from ai2_neuralgcm.scoring import forecasts
-from ai2_neuralgcm.scoring import model_config_check
-from ai2_neuralgcm.scoring import scoring_testing as testing
+from ngcm_tools import era5
+from ngcm_tools.scoring import fields
+from ngcm_tools.scoring import forecasts
+from ngcm_tools.scoring import model_config_check
+from ngcm_tools.scoring import scoring_testing as testing
 
 
 class _SeedForecaster(forecasts.Forecaster):

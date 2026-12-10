@@ -5,8 +5,8 @@ import tempfile
 from unittest import mock
 
 from absl.testing import absltest
-from ai2_neuralgcm import beaker
-from ai2_neuralgcm.scoring import scoring_testing
+from ngcm_tools import beaker
+from ngcm_tools.scoring import scoring_testing
 import wandb
 
 EXPERIMENT_ID = '01M91J3XSAAK9RFCCM5A4VZR68'

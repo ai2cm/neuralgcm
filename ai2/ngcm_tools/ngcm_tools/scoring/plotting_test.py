@@ -5,7 +5,7 @@ import matplotlib.colors
 import numpy as np
 import xarray
 
-from ai2_neuralgcm.scoring import plotting
+from ngcm_tools.scoring import plotting
 
 LONGITUDES = np.arange(0.0, 360.0, 22.5)  # 16
 LATITUDES = np.array([-60.0, -20.0, 20.0, 60.0])

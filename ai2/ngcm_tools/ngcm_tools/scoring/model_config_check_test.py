@@ -9,8 +9,8 @@ from unittest import mock
 
 from absl.testing import absltest
 import fiddle as fdl
-from ai2_neuralgcm.scoring import model_config_check
-from ai2_neuralgcm.scoring import scoring_testing as testing
+from ngcm_tools.scoring import model_config_check
+from ngcm_tools.scoring import scoring_testing as testing
 from terrax.core import parallelism
 from terrax.toy_model_examples import lorenz96_configurations
 

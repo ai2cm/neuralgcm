@@ -7,7 +7,7 @@ ERA5, and logs the scores to Weights & Biases as an inference run.
       [--name NAME] [--n-starts 64] [--members 2] [--first K] [--start-dates ISO,ISO,...]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
 
-The forecasts (`ai2_neuralgcm.scoring.forecasts`) run from `--n-starts` start dates, every 11 days from
+The forecasts (`ngcm_tools.scoring.forecasts`) run from `--n-starts` start dates, every 11 days from
 2024-01-03 alternating 00 and 12 UTC (`forecasts.eval_start_dates`), or from the `--start-dates` given, with
 `--members` members each, with float32 matmuls at `--matmul-precision` (default highest: no TF32 on GPUs);
 `--first K` scores only the first K start dates, for a quick check. A training checkpoint's model is built from
@@ -16,18 +16,18 @@ warning, from `--model-config` (a serialized fiddle model config, as in a run's 
 `custom_metadata.fiddle_model_config`) or else from the demo config stored in the package
 (`forecasts.model_config_source`). A config whose parameters do not fit the checkpoint's is refused. A fallback
 config must also match the model the training run trained, as the run's record on wandb gives it (the trainer's fiddle
-config, `ai2_neuralgcm.scoring.model_config_check`): on a mismatch, or if the run keeps no wandb id or wandb cannot
+config, `ngcm_tools.scoring.model_config_check`): on a mismatch, or if the run keeps no wandb id or wandb cannot
 give its record, scoring stops unless --allow-model-config-mismatch, and the outcome is recorded as the wandb
 config's `model_config_check`. The scores
-(`ai2_neuralgcm.scoring.metrics`) are written to OUTPUT_DIR (local or gs://): `skill.nc` (RMSE, ensemble-mean
+(`ngcm_tools.scoring.metrics`) are written to OUTPUT_DIR (local or gs://): `skill.nc` (RMSE, ensemble-mean
 RMSE, CRPS and global-mean bias by field and lead), `scores_per_start.nc` (the area means of each start date)
 and `bias_maps.nc` (forecast minus ERA5 at days 1, 3 and 7).
 
-The wandb run (`ai2_neuralgcm.scoring.wandb_logging`, keyed as ACE's inference runs) is named NAME (default: the group and the step, or the
+The wandb run (`ngcm_tools.scoring.wandb_logging`, keyed as ACE's inference runs) is named NAME (default: the group and the step, or the
 released checkpoint's file name) and grouped under the training run's name: `--group`, or else the name of the wandb
 run whose id the training run directory (the parent of DIR) keeps. Google's released model is grouped as
 `google-released` and tagged `reference`. It refuses to start from uncommitted or unpushed source, or submodules off their pins
-(`ai2_neuralgcm.provenance`), unless --allow-unreproducible. The entity and project default to
+(`ngcm_tools.provenance`), unless --allow-unreproducible. The entity and project default to
 WANDB_ENTITY and WANDB_PROJECT. --no-wandb writes only the files.
 """
 
@@ -42,13 +42,13 @@ import time
 from etils import epath
 import jax
 import numpy as np
-from ai2_neuralgcm import provenance
-from ai2_neuralgcm import tracking
-from ai2_neuralgcm.scoring import fields
-from ai2_neuralgcm.scoring import forecasts
-from ai2_neuralgcm.scoring import metrics
-from ai2_neuralgcm.scoring import model_config_check
-from ai2_neuralgcm.scoring import wandb_logging
+from ngcm_tools import provenance
+from ngcm_tools import tracking
+from ngcm_tools.scoring import fields
+from ngcm_tools.scoring import forecasts
+from ngcm_tools.scoring import metrics
+from ngcm_tools.scoring import model_config_check
+from ngcm_tools.scoring import wandb_logging
 import pandas as pd
 import wandb
 import xarray

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Submits a checkpoint's scoring (score_checkpoint.py) to beaker with gantry: the deps-only image in
 # ai2/latest_deps_only_image.txt, this repository cloned at the current commit (which must be pushed), and
-# gantry_install_scoring.sh installing it, its submodules and ai2/lib onto the image.
+# gantry_install_scoring.sh installing it, its submodules and ai2/ngcm_tools onto the image.
 #
 #   WANDB_USERNAME=you ai2/scripts/atmosphere/gantry_score_checkpoint.sh NAME OUTPUT_DIR -- SCORE_CHECKPOINT_ARGS...
 #   DRY_RUN=1 ...                                     print gantry's spec without submitting

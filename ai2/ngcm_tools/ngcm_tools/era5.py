@@ -3,7 +3,7 @@
 Google's stores (gs://neuralgcm/datasets/, multi-region US) are copied unchanged to us-central1, next to the GPUs.
 `STORES` names them by the keyword arguments of the demo config's `get_config`
 (`neuralgcm.training.ngcm_2_0.demo_hybrid_atmosphere_config`), which our training runs pass them as
-(ai2cm/neuralgcm_ocean_temp's `scripts/atmosphere/run_demo_config.py`) and scoring reads them by (`ai2_neuralgcm.scoring`).
+(ai2cm/neuralgcm_ocean_temp's `scripts/atmosphere/run_demo_config.py`) and scoring reads them by (`ngcm_tools.scoring`).
 """
 
 import xarray

@@ -6,12 +6,12 @@ from unittest import mock
 
 from absl.testing import absltest
 import numpy as np
-from ai2_neuralgcm import beaker
-from ai2_neuralgcm import tracking
-from ai2_neuralgcm.scoring import fields
-from ai2_neuralgcm.scoring import metrics
-from ai2_neuralgcm.scoring import scoring_testing as testing
-from ai2_neuralgcm.scoring import wandb_logging
+from ngcm_tools import beaker
+from ngcm_tools import tracking
+from ngcm_tools.scoring import fields
+from ngcm_tools.scoring import metrics
+from ngcm_tools.scoring import scoring_testing as testing
+from ngcm_tools.scoring import wandb_logging
 
 
 def _scores() -> metrics.Scores:
@@ -40,7 +40,7 @@ class _WandbTestCase(absltest.TestCase):
         config={
             'step': 17000,
             'n_ensemble_members': 2,
-            'sources': {'ai2_neuralgcm': {'commit': 'abc'}},
+            'sources': {'ngcm_tools': {'commit': 'abc'}},
         },
         output_dir=self.directory,
         **kwargs,
@@ -55,7 +55,7 @@ class StartRunTest(_WandbTestCase):
       self.assertEqual(run.group, 'demo')
       self.assertEqual(run.tags, ())
       self.assertEqual(run.config['step'], 17000)
-      self.assertEqual(run.config['sources.ai2_neuralgcm.commit'], 'abc')
+      self.assertEqual(run.config['sources.ngcm_tools.commit'], 'abc')
 
   def test_tags_a_reference_model_and_an_unreproducible_source(self):
     with self._start(
@@ -152,10 +152,10 @@ class FlattenTest(absltest.TestCase):
     self.assertEqual(
         wandb_logging.flatten({
             'step': 1,
-            'sources': {'ai2_neuralgcm': {'commit': 'abc'}},
+            'sources': {'ngcm_tools': {'commit': 'abc'}},
             'dates': ['x'],
         }),
-        {'step': 1, 'sources.ai2_neuralgcm.commit': 'abc', 'dates': ['x']},
+        {'step': 1, 'sources.ngcm_tools.commit': 'abc', 'dates': ['x']},
     )
 
 

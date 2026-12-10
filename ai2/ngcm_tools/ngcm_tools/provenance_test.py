@@ -6,7 +6,7 @@ import tempfile
 from unittest import mock
 
 from absl.testing import absltest
-from ai2_neuralgcm import provenance
+from ngcm_tools import provenance
 
 # who commits to the tests' scratch repositories
 COMMITTER = ('-c', 'user.name=test', '-c', 'user.email=test@example.com')

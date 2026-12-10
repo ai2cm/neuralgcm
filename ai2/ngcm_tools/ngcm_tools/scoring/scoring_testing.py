@@ -27,8 +27,8 @@ import numpy as np
 import pandas as pd
 import xarray
 
-from ai2_neuralgcm import tracking
-from ai2_neuralgcm.scoring import fields
+from ngcm_tools import tracking
+from ngcm_tools.scoring import fields
 
 LONGITUDES = np.arange(0.0, 360.0, 45.0)
 LATITUDES = np.array([-60.0, -20.0, 20.0, 60.0])
@@ -119,7 +119,7 @@ def expected_global_mean_bias() -> xarray.DataArray:
 
 @dataclasses.dataclass
 class _Trainer:
-  """A trainer's config's shape, as `ai2_neuralgcm.tracking` saves it: settings before and after the model."""
+  """A trainer's config's shape, as `ngcm_tools.tracking` saves it: settings before and after the model."""
 
   experiment_dir: str
   model: Any

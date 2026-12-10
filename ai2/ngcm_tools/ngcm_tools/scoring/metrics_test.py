@@ -5,9 +5,9 @@ import numpy as np
 import pandas as pd
 import xarray
 
-from ai2_neuralgcm.scoring import fields
-from ai2_neuralgcm.scoring import metrics
-from ai2_neuralgcm.scoring import scoring_testing as testing
+from ngcm_tools.scoring import fields
+from ngcm_tools.scoring import metrics
+from ngcm_tools.scoring import scoring_testing as testing
 
 
 def _scores(start_count: int = 3) -> metrics.Scores:

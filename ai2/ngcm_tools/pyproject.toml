@@ -6,7 +6,7 @@ requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ai2-neuralgcm"
+name = "ngcm-tools"
 version = "0"
 requires-python = ">=3.12"
 dependencies = [
@@ -32,7 +32,7 @@ dependencies = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["ai2_neuralgcm*"]
+include = ["ngcm_tools*"]
 
 [tool.setuptools.package-data]
-"ai2_neuralgcm.scoring" = ["*.json"]
+"ngcm_tools.scoring" = ["*.json"]

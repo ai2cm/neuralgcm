@@ -6,7 +6,7 @@ import tempfile
 from unittest import mock
 
 from absl.testing import absltest
-from ai2_neuralgcm import tracking
+from ngcm_tools import tracking
 
 REMOTE = 'gs://bucket/run'
 

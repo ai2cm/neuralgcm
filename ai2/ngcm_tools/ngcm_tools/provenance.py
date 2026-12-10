@@ -18,7 +18,7 @@ import pathlib
 import subprocess
 from typing import Any
 
-from ai2_neuralgcm import tracking
+from ngcm_tools import tracking
 
 # the key of this repository's checkout in `source_states`
 REPOSITORY = 'neuralgcm'

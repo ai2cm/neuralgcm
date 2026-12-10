@@ -27,7 +27,7 @@ import tempfile
 
 import fiddle as fdl
 from fiddle import printing
-from ai2_neuralgcm import tracking
+from ngcm_tools import tracking
 import wandb
 
 # the outcomes of the check, recorded as a scoring run's `model_config_check`

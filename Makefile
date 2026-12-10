@@ -46,9 +46,10 @@ lock:
 test:
 	uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) $(TEST_PATH)
 
-# Tests for the fork tooling in ai2/scripts and the fork-only package in ai2/lib.
+# Tests for the fork tooling in ai2/scripts and the fork-only package in
+# ai2/ngcm_tools.
 test_ai2:
-	uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) ai2/scripts ai2/lib
+	uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) ai2/scripts ai2/ngcm_tools
 
 # Run the dependency submodules' own test suites against this environment. We cd
 # into each submodule so pytest uses that package's own rootdir and conftest.py.

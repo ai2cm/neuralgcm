@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 import xarray
 
-from ai2_neuralgcm.scoring import fields
+from ngcm_tools.scoring import fields
 
 START_DIM = 'start'
 FIELD_DIM = 'field'
