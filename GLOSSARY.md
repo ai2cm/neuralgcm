@@ -5,9 +5,9 @@
 Terms of the YAML configuration frontend in `neuralgcm/plus`.
 
 **Config**: a dataclass read from YAML that builds one part of a model, such
-as `DycoreConfig`. Its fields are the options a user sets. Values that follow
-from other options, such as the nodal grid of a spectral truncation, are
-derived when the model is built rather than configured.
+as `DycoreConfig`. Values that follow from other options, such as the
+nodal grid of a spectral truncation, are derived when the model is built
+rather than configured.
 
 **Model grid** and **dycore grid** (`ModelGrids`): the model grid holds the
 prognostics, and learned components and observation operators run on it. The
