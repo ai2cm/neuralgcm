@@ -1,4 +1,9 @@
-"""Neural networks applied to each grid column, selected by type name."""
+"""Neural networks applied to each grid column, selected by type name.
+
+A column network runs once per horizontal grid point, with the same weights
+at every point, and sees only that point's column. terrax builds them as
+`towers.ForwardTower`s.
+"""
 
 from __future__ import annotations
 
@@ -23,8 +28,8 @@ class ColumnNetworkConfig(abc.ABC):
   """
 
   @abc.abstractmethod
-  def tower_factory(self) -> towers.ForwardTowerFactory:
-    """Returns a factory of towers taking input and output sizes."""
+  def column_network_factory(self) -> towers.ForwardTowerFactory:
+    """Returns a factory of column networks taking input and output sizes."""
 
 
 NETWORKS: registry.Registry[ColumnNetworkConfig] = registry.Registry(
@@ -47,7 +52,7 @@ class EpdConfig(ColumnNetworkConfig):
   num_process_blocks: int
   n_hidden_layers: int = 3
 
-  def tower_factory(self) -> towers.ForwardTowerFactory:
+  def column_network_factory(self) -> towers.ForwardTowerFactory:
     mlp_factory = functools.partial(
         standard_layers.MlpUniform,
         hidden_size=self.hidden_size,
@@ -90,8 +95,8 @@ class NetworkSelector:
     """The configuration of the selected network type."""
     return self._network
 
-  def tower_factory(self) -> towers.ForwardTowerFactory:
-    return self._network.tower_factory()
+  def column_network_factory(self) -> towers.ForwardTowerFactory:
+    return self._network.column_network_factory()
 
 
 @dataclasses.dataclass
@@ -106,7 +111,9 @@ class LevelCnnConfig:
   channels: list[int]
   kernel_size: int
 
-  def tower_factory(self, levels: cx.Coordinate) -> towers.ForwardTowerFactory:
+  def column_network_factory(
+      self, levels: cx.Coordinate
+  ) -> towers.ForwardTowerFactory:
     return functools.partial(
         towers.ForwardTower.build_using_factories,
         inputs_in_dims=('channel', levels),

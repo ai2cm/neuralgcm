@@ -120,7 +120,7 @@ class DerivedSettingsTest(absltest.TestCase):
         features.concat_dims(shapes),
         tuple(sorted(levels.dims + ('channel_axis',))),
     )
-    self.assertEqual(features.concat_dims(shapes, (levels,)), ('channel_axis',))
+    self.assertEqual(features.concat_dims(shapes, levels), ('channel_axis',))
 
   def test_stream_norm_skips_exact_keys(self):
     grid = demo_test_utils.grids().model.lon_lat_grid
