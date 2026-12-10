@@ -21,10 +21,15 @@ PYTHON ?= 3.12
 # checked against the current lockfile.
 IMAGE ?= neuralgcm-deps-only
 IMAGE_HASH = $(shell cat ai2/uv.lock ai2/docker/Dockerfile | sha256sum | cut -c1-12)
-BEAKER_WORKSPACE ?= ai2/climate-titan
+BEAKER_WORKSPACE ?= ai2/ngcm
 IMAGE_BUILD_DIR := build/deps-only-image
 
-.PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_deps test_all export_upstream \
+# pre-commit hooks (see .pre-commit-config.yaml). Keep the version in step with
+# the `uv tool install` line in ai2/README.md.
+PRE_COMMIT ?= uvx pre-commit@4.7.0
+LINT_ARGS ?=
+
+.PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_deps test_all export_upstream lint \
 	build_deps_only_image check_deps_only_image
 
 submodules:
@@ -59,6 +64,10 @@ test_terrax:
 test_deps: test_coordax test_dinosaur test_terrax
 
 test_all: test test_ai2 test_deps
+
+# Run the pre-commit hooks on all files, fixing what they can.
+lint:
+	$(PRE_COMMIT) run --all-files $(LINT_ARGS)
 
 # Build export/<BRANCH> for an upstream PR from fork branch BRANCH.
 # See ai2/README.md. Add EXPORT_ARGS=--push to push it to origin.

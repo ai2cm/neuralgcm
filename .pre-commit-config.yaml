@@ -1,0 +1,50 @@
+# Ai2 fork-only pre-commit hooks (never exported upstream). See ai2/README.md.
+#
+# `pre-commit run --all-files` must pass (`make lint`, and CI on every PR).
+# Upstream is not entirely formatter-clean, and reformatting its code here
+# would conflict with upstream merges and add noise to upstream PRs, so the
+# upstream files that fail a hook are excluded below instead of fixed. When an
+# upstream sync brings in another such file, add it to the list; when upstream
+# fixes one, remove it.
+exclude: |
+  (?x)^(
+    external/.*|
+    neuralgcm/legacy/.*|
+    # Upstream files that pyink would reformat.
+    docs/conf\.py|
+    neuralgcm/base/operator_utils\.py|
+    neuralgcm/base/operator_utils_test\.py|
+    neuralgcm/classical/primitive_equations_test\.py|
+    neuralgcm/coupled/auxiliary\.py|
+    neuralgcm/coupled/auxiliary_test\.py|
+    neuralgcm/training/ngcm_2_0/demo_hybrid_atmosphere_config\.py|
+    # Upstream files that don't end in exactly one newline.
+    CONTRIBUTING\.md|
+    docs/index\.md|
+    pyproject\.toml
+  )$
+repos:
+- repo: https://github.com/google/pyink
+  rev: 24.10.1
+  hooks:
+  - id: pyink
+    # Closest match to upstream's (Google-internal) formatting.
+    args:
+    - --pyink-indentation=2
+    - --line-length=80
+    - --pyink-use-majority-quotes
+    - --unstable
+    - "--pyink-annotation-pragmas=noqa"
+    - "--pyink-annotation-pragmas=pylint:"
+    - "--pyink-annotation-pragmas=pytype:"
+    - "--pyink-annotation-pragmas=type:"
+    - "--pyink-annotation-pragmas=pyrefly:"
+- repo: https://github.com/pre-commit/pre-commit-hooks
+  rev: v6.0.0
+  hooks:
+  - id: check-added-large-files
+    args: [--maxkb=500]
+  - id: check-merge-conflict
+  - id: check-yaml
+  - id: end-of-file-fixer
+  - id: trailing-whitespace

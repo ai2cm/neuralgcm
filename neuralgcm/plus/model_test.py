@@ -112,9 +112,11 @@ class _Correction(nnx.Module):
     noise = self.grf.state_values(ylm_grid)
     noise = self.ylm_map.to_nodal(cx.field(noise.data.sum(axis=0), ylm_grid))
     sst = self.forcing(inputs['time'])['sea_surface_temperature']
-    base = self.scale.get_value() * (
-        column_mean - column_mean.mean()
-    ) + 1e-3 * noise.data + 1e-6 * (sst.data - 280.0)
+    base = (
+        self.scale.get_value() * (column_mean - column_mean.mean())
+        + 1e-3 * noise.data
+        + 1e-6 * (sst.data - 280.0)
+    )
     volume = cx.coords.compose(self.levels, grid)
     profile = jnp.linspace(0.5, 1.0, self.levels.shape[0])[:, None, None]
     as_volume = lambda c: cx.field(c * profile * base[None], volume)
@@ -609,7 +611,7 @@ class ModelTest(parameterized.TestCase):
     def reference_loss(reference):
       reference.advance()
       temperature = reference.prognostics.get_value()['temperature']
-      return jnp.mean(temperature.data ** 2)
+      return jnp.mean(temperature.data**2)
 
     grads = nnx.grad(loss)(model, state)
     reference_grads = nnx.grad(reference_loss)(reference)
@@ -750,9 +752,7 @@ class AssimilationTest(parameterized.TestCase):
           separate_dycore=True,
       ),
   )
-  def test_matches_reference_model(
-      self, correction_timedelta, separate_dycore
-  ):
+  def test_matches_reference_model(self, correction_timedelta, separate_dycore):
     source = _source(correction_timedelta)
     model = _build(separate_dycore, source=source)
     reference = _reference_model(model, source=source)
