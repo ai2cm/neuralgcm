@@ -207,9 +207,7 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
       moisture_species=test_utils.TRACER_NAMES,
       sim_units=sim_units,
   )
-  p_plus_e = diagnostics.InstantDiagnostic(
-      extract_p_plus_e, {_P_PLUS_E: grid}
-  )
+  p_plus_e = diagnostics.InstantDiagnostic(extract_p_plus_e, {_P_PLUS_E: grid})
   constraint_keys = dict(
       var_to_constrain='mean_evaporation_rate',
       precipitation_key='precipitation',
@@ -853,7 +851,6 @@ class AssimilationTest(parameterized.TestCase):
       _build(False, source=_source(['-6h']))
 
 
-
 def _build_coupled(remat='none', components=None):
   if components is None:
     components = functools.partial(_coupled_components, shared=True)
@@ -928,9 +925,9 @@ class CoupledTest(parameterized.TestCase):
     surface = model.observe(state, _coupled_queries(grids), forcings)[
         'nondim_surface'
     ]
-    p_plus_e = model.physics_step.diagnostic_values(
-        state.context.physics_step
-    )[_P_PLUS_E].data
+    p_plus_e = model.physics_step.diagnostic_values(state.context.physics_step)[
+        _P_PLUS_E
+    ].data
     evaporation = surface['mean_evaporation_rate'].data
     np.testing.assert_allclose(
         evaporation + surface['precipitation'].data, p_plus_e, rtol=1e-6
@@ -1042,6 +1039,7 @@ class CoupledTest(parameterized.TestCase):
           _forcings(grids),
           lambda m: m.observe(inputs, query),
       )
+
 
 if __name__ == '__main__':
   jax.config.parse_flags_with_absl()
