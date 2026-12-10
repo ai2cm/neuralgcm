@@ -9,6 +9,7 @@ import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
 from neuralgcm.hybrid import atmosphere as hybrid_atmosphere
+from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import orography
@@ -110,6 +111,7 @@ def _config(separate_dycore, remat='none'):
           dycore_substeps=2,
       ),
       grids=test_utils.small_grids_config(separate_dycore),
+      dycore=dycore_lib.DycoreConfig(filters=[]),
       remat=remat,
   )
 
