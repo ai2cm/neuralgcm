@@ -41,7 +41,6 @@ args=(
   --description "NeuralGCM demo config: $NAME (commit $(git rev-parse --short HEAD))"
   --beaker-image "$(cat "$ROOT/ai2/latest_deps_only_image.txt")"
   --workspace ai2/ngcm
-  --cluster ai2/cm-cloud
   --priority "${PRIORITY:-low}"
   --min-runtime "${MIN_RUNTIME:-2h}"
   --budget ai2/atec-climate
@@ -56,7 +55,13 @@ args=(
   --install "bash ai2/scripts/atmosphere/gantry_install_scoring.sh"  # a command: gantry sources a bare script path, breaking its $0
   --yes
 )
-if [[ -n "${HOSTNAME_CONSTRAINT:-}" ]]; then args+=(--hostname "$HOSTNAME_CONSTRAINT"); fi
+# gantry takes a node or a cluster, not both
+if [[ -n "${HOSTNAME_CONSTRAINT:-}" ]]; then
+  [[ "$HOSTNAME_CONSTRAINT" == *.ngcm-plus.internal ]] || { echo "ERROR: $HOSTNAME_CONSTRAINT is not an ai2/cm-cloud node" >&2; exit 1; }
+  args+=(--hostname "$HOSTNAME_CONSTRAINT")
+else
+  args+=(--cluster ai2/cm-cloud)
+fi
 if [[ -n "${DRY_RUN:-}" ]]; then args+=(--dry-run); fi
 gantry run "${args[@]}" -- \
   python ai2/scripts/atmosphere/train_demo_config.py "$GCS_DIR" \
