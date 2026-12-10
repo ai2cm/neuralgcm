@@ -89,15 +89,15 @@ jobs:
       run: make venv
     - name: Test ai2/scripts
       run: make test_ai2
-    - name: Check vendored dependencies
+    - name: Check synced directories
       run: |
         status=0
-        make -s check_vendored > vendored.txt 2>&1 || status=$?
-        cat vendored.txt
+        make -s check_directories > synced-directories.txt 2>&1 || status=$?
+        cat synced-directories.txt
         {
-          echo "### Changes carried in vendored dependencies (ai2/vendored.toml)"
+          echo "### Changes carried in synced directories (ai2/synced_directories.toml)"
           echo '```'
-          cat vendored.txt
+          cat synced-directories.txt
           echo '```'
         } >> "$GITHUB_STEP_SUMMARY"
         exit $status

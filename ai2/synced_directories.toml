@@ -1,9 +1,9 @@
-# Dependencies copied into this repository rather than added as submodules, so
-# that our changes to them are made and reviewed here, beside the code that
-# uses them. See "Vendored dependencies" in ai2/README.md and
-# ai2/scripts/vendor.py.
+# Directories holding a copy of another repository, kept in step with it by
+# ai2/scripts/sync_directory.py, so that our changes to that repository are
+# made and reviewed here, beside the code that uses them. See "Directories
+# synced with other repositories" in ai2/README.md.
 #
-# One table per dependency, with exactly these keys:
+# One table per directory, with exactly these keys:
 #
 # [name]
 # directory = "external/name"   # the copy, relative to the repository root
@@ -14,5 +14,5 @@
 # commit = ""                   # the upstream commit the copy is based on
 #
 # Add a table with commit = "", then import the copy with
-# `make sync_vendored NAME=<name> REV=<upstream commit>`. After that, change
-# `commit` only through `make sync_vendored`.
+# `make sync_directory NAME=<name> REV=<upstream commit>`. After that, change
+# `commit` only through `make sync_directory`.

@@ -1,8 +1,8 @@
-"""Tests for vendor.py using throwaway git repositories.
+"""Tests for sync_directory.py using throwaway git repositories.
 
 Each test has an upstream repository, a bare fork of it (the Ai2 fork), a bare
 "origin" standing in for ai2cm/neuralgcm on GitHub, and a clone of origin that
-vendors the upstream at external/dep.
+copies the upstream into external/dep.
 """
 
 import os
@@ -13,9 +13,9 @@ import tomllib
 
 import pytest
 
-SCRIPT = pathlib.Path(__file__).with_name('vendor.py')
+SCRIPT = pathlib.Path(__file__).with_name('sync_directory.py')
 DIRECTORY = 'external/dep'
-CONFIG = 'ai2/vendored.toml'
+CONFIG = 'ai2/synced_directories.toml'
 CORE = f'{DIRECTORY}/pkg/core.py'
 
 FORK_DEV = ('Fork Dev', 'dev@allenai.org')
@@ -64,7 +64,7 @@ def core(**changes):
   return '\n'.join(lines) + '\n'
 
 
-def vendor(repo, *args):
+def run_script(repo, *args):
   return subprocess.run(
       [sys.executable, str(SCRIPT), *args],
       cwd=repo,
@@ -76,7 +76,7 @@ def vendor(repo, *args):
 
 def config_entry(upstream, fork, commit_sha=''):
   return (
-      '# Vendored dependencies.\n'
+      '# Synced directories.\n'
       '[dep]  # the test dependency\n'
       f'directory = "{DIRECTORY}"\n'
       f'upstream = "{upstream}"\n'
@@ -142,9 +142,9 @@ def repos(tmp_path):
 def synced(repos):
   """As repos, with upstream's main imported and committed."""
   upstream, fork, repo = repos
-  result = vendor(repo, 'sync', 'dep', 'main')
+  result = run_script(repo, 'sync', 'dep', 'main')
   assert result.returncode == 0, result.stderr
-  git(repo, 'commit', '-q', '-m', 'Vendor dep')
+  git(repo, 'commit', '-q', '-m', 'Copy dep')
   git(repo, 'push', '-q', 'origin', 'main')
   return upstream, fork, repo
 
@@ -161,7 +161,7 @@ def synced(repos):
 def test_first_sync_imports_upstream_exactly(repos, rev):
   upstream, _, repo = repos
 
-  result = vendor(repo, 'sync', 'dep', rev(upstream))
+  result = run_script(repo, 'sync', 'dep', rev(upstream))
 
   assert result.returncode == 0, result.stderr
   assert copy_tree(repo) == ref(upstream, 'main^{tree}')
@@ -175,7 +175,7 @@ def test_first_sync_refuses_an_existing_directory(repos):
   upstream, _, repo = repos
   commit(repo, {f'{DIRECTORY}/ours.py': 'ours\n'}, 'Unrecorded copy')
 
-  result = vendor(repo, 'sync', 'dep', 'main')
+  result = run_script(repo, 'sync', 'dep', 'main')
 
   assert result.returncode == 1
   assert DIRECTORY in result.stderr
@@ -193,7 +193,7 @@ def test_sync_keeps_our_changes_on_newer_upstream(synced):
       'Upstream change',
   )
 
-  result = vendor(repo, 'sync', 'dep', 'main')
+  result = run_script(repo, 'sync', 'dep', 'main')
 
   assert result.returncode == 0, result.stderr
   assert read(repo, CORE) == core(l2='ours', l9='upstream')
@@ -201,7 +201,7 @@ def test_sync_keeps_our_changes_on_newer_upstream(synced):
   assert recorded_commit(repo) == new
   assert ref(fork, 'main') == new, 'the fork was not fast-forwarded'
   git(repo, 'commit', '-q', '-m', 'Sync dep')
-  check = vendor(repo, 'check')
+  check = run_script(repo, 'check')
   assert check.returncode == 0, check.stdout + check.stderr
   assert 'pkg/core.py' in check.stdout
   assert 'pkg/new.py' not in check.stdout
@@ -216,7 +216,7 @@ def test_sync_drops_a_change_upstream_has_merged(synced):
       'Merge our change, and more',
   )
 
-  result = vendor(repo, 'sync', 'dep', 'main')
+  result = run_script(repo, 'sync', 'dep', 'main')
 
   assert result.returncode == 0, result.stderr
   assert copy_tree(repo) == ref(upstream, 'main^{tree}')
@@ -231,7 +231,7 @@ def test_sync_conflict_is_left_marked_and_check_fails(synced):
       'Conflicting upstream change',
   )
 
-  result = vendor(repo, 'sync', 'dep', 'main')
+  result = run_script(repo, 'sync', 'dep', 'main')
 
   assert result.returncode == 1
   assert CORE in result.stdout
@@ -243,7 +243,7 @@ def test_sync_conflict_is_left_marked_and_check_fails(synced):
       line[3:].startswith((f'{DIRECTORY}/', CONFIG))
       for line in changed.splitlines()
   )
-  check = vendor(repo, 'check', 'dep')
+  check = run_script(repo, 'check', 'dep')
   assert check.returncode == 1
   assert 'pkg/core.py' in check.stdout
 
@@ -252,7 +252,7 @@ def test_sync_refuses_uncommitted_changes(synced):
   _, _, repo = synced
   pathlib.Path(repo, CORE).write_text(core(l2='uncommitted'))
 
-  result = vendor(repo, 'sync', 'dep', 'main')
+  result = run_script(repo, 'sync', 'dep', 'main')
 
   assert result.returncode == 1
   assert 'pkg/core.py' in result.stderr
@@ -264,7 +264,7 @@ def test_sync_refuses_a_commit_not_on_upstream(synced):
   fork_head = ref(fork, 'main')
   local = commit(repo, {'model.py': 'changed\n'}, 'A fork commit')
 
-  result = vendor(repo, 'sync', 'dep', local)
+  result = run_script(repo, 'sync', 'dep', local)
 
   assert result.returncode == 1
   assert local[:7] in result.stderr and str(upstream) in result.stderr
@@ -282,7 +282,7 @@ def test_sync_stops_when_fork_and_upstream_diverged(synced, tmp_path):
   fork_head = ref(fork, 'main')
   commit(upstream, {'pkg/core.py': core(l9='new')}, 'Upstream change')
 
-  result = vendor(repo, 'sync', 'dep', 'main')
+  result = run_script(repo, 'sync', 'dep', 'main')
 
   assert result.returncode == 1
   assert fork_head[:7] in result.stderr
@@ -329,7 +329,7 @@ def test_export_of_merged_pr_keeps_its_commits_and_only_the_copy(synced):
   commit(repo, {f'{DIRECTORY}/README.md': 'later\n'}, 'Later change (#8)')
   git(repo, 'push', '-q', 'origin', 'main')
 
-  result = vendor(repo, 'export', 'dep', '--pr', '7')
+  result = run_script(repo, 'export', 'dep', '--pr', '7')
 
   assert result.returncode == 0, result.stderr
   branch = 'export-dep/pr-7'
@@ -354,7 +354,9 @@ def test_export_of_one_commit(synced):
   commit(repo, {CORE: core(l2='first')}, 'First feature', ALICE)
   second = commit(repo, {CORE: core(l2='first', l9='second')}, 'Second', BOB)
 
-  result = vendor(repo, 'export', 'dep', '--commit', second, '--name', 'second')
+  result = run_script(
+      repo, 'export', 'dep', '--commit', second, '--name', 'second'
+  )
 
   assert result.returncode == 0, result.stderr
   branch = 'export-dep/second'
@@ -367,12 +369,12 @@ def test_export_push_creates_and_updates_the_fork_branch(synced):
   git(repo, 'checkout', '-q', '-b', 'feature')
   commit(repo, {CORE: core(l2='a')}, 'Change a', ALICE)
 
-  first = vendor(repo, 'export', 'dep', '--branch', 'feature', '--push')
+  first = run_script(repo, 'export', 'dep', '--branch', 'feature', '--push')
   assert first.returncode == 0, first.stderr
   assert ref(fork, 'export/feature') == ref(repo, 'export-dep/feature')
 
   commit(repo, {CORE: core(l2='a', l9='b')}, 'Change b', BOB)
-  second = vendor(repo, 'export', 'dep', '--branch', 'feature', '--push')
+  second = run_script(repo, 'export', 'dep', '--branch', 'feature', '--push')
   assert second.returncode == 0, second.stderr
   assert subjects(fork, 'main..export/feature') == [
       'Alice|Change a',
@@ -386,7 +388,7 @@ def test_export_conflict_writes_and_pushes_nothing(synced):
   commit(repo, {CORE: core(l2='ours')}, 'Our change', ALICE)
   commit(upstream, {'pkg/core.py': core(l2='theirs')}, 'Upstream change')
 
-  result = vendor(repo, 'export', 'dep', '--branch', 'feature', '--push')
+  result = run_script(repo, 'export', 'dep', '--branch', 'feature', '--push')
 
   assert result.returncode == 1
   assert 'Our change' in result.stderr
@@ -398,7 +400,7 @@ def test_export_of_a_pr_without_changes_to_the_copy_fails(synced):
   _, _, repo = synced
   make_pr(repo, 9, [({'model.py': 'only\n'}, 'Model only', CAROL)])
 
-  result = vendor(repo, 'export', 'dep', '--pr', '9')
+  result = run_script(repo, 'export', 'dep', '--pr', '9')
 
   assert result.returncode == 1
   assert 'PR #9' in result.stderr and DIRECTORY in result.stderr
@@ -410,7 +412,7 @@ def test_check_fails_when_recorded_commit_is_not_on_fork(synced):
   pathlib.Path(repo, CONFIG).write_text(config_entry(upstream, fork, new))
   git(repo, 'commit', '-q', '-am', 'Record a commit by hand')
 
-  result = vendor(repo, 'check')
+  result = run_script(repo, 'check')
 
   assert result.returncode == 1
   assert new[:7] in result.stdout
@@ -420,10 +422,10 @@ def test_check_with_no_dependencies(tmp_path):
   git(tmp_path, 'init', '-q', '-b', 'main')
   commit(tmp_path, {CONFIG: '# None yet.\n'}, 'Empty config')
 
-  result = vendor(tmp_path, 'check')
+  result = run_script(tmp_path, 'check')
 
   assert result.returncode == 0, result.stderr
-  assert 'No vendored dependencies' in result.stdout
+  assert 'No synced directories' in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -447,7 +449,7 @@ def test_config_errors_name_the_problem(repos, edit, name):
   config = pathlib.Path(repo, CONFIG)
   config.write_text(edit(config.read_text()))
 
-  result = vendor(repo, 'check')
+  result = run_script(repo, 'check')
 
   assert result.returncode == 1
   assert name in result.stderr and 'Traceback' not in result.stderr

@@ -30,7 +30,7 @@ PRE_COMMIT ?= uvx pre-commit@4.7.0
 LINT_ARGS ?=
 
 .PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_deps test_all export_upstream lint \
-	sync_vendored export_vendored check_vendored build_deps_only_image check_deps_only_image
+	sync_directory export_directory check_directories build_deps_only_image check_deps_only_image
 
 submodules:
 	git submodule update --init --recursive
@@ -75,22 +75,23 @@ export_upstream:
 	@test -n "$(BRANCH)" || { echo "usage: make export_upstream BRANCH=<branch> [EXPORT_ARGS=--push]"; exit 1; }
 	python3 ai2/scripts/export_upstream.py $(BRANCH) $(EXPORT_ARGS)
 
-# Dependencies copied into this repository (ai2/vendored.toml; see ai2/README.md).
-# Move a copy onto another upstream commit, keeping our changes (staged, not
-# committed). Fast-forwards the dependency's ai2cm fork to that commit.
-sync_vendored:
-	@test -n "$(NAME)" -a -n "$(REV)" || { echo "usage: make sync_vendored NAME=<name> REV=<upstream commit, branch or tag>"; exit 1; }
-	python3 ai2/scripts/vendor.py sync $(NAME) $(REV)
+# Directories holding a copy of another repository (ai2/synced_directories.toml;
+# see ai2/README.md). Move a copy onto another upstream commit, keeping our
+# changes (staged, not committed). Fast-forwards the repository's ai2cm fork to
+# that commit.
+sync_directory:
+	@test -n "$(NAME)" -a -n "$(REV)" || { echo "usage: make sync_directory NAME=<name> REV=<upstream commit, branch or tag>"; exit 1; }
+	python3 ai2/scripts/sync_directory.py sync $(NAME) $(REV)
 
 # Build export-<NAME>/<name> for an upstream PR from PRs, branches or commits of
 # this repository, e.g. EXPORT_ARGS="--pr 25 --push".
-export_vendored:
-	@test -n "$(NAME)" -a -n "$(EXPORT_ARGS)" || { echo 'usage: make export_vendored NAME=<name> EXPORT_ARGS="--pr <n> [--push]"'; exit 1; }
-	python3 ai2/scripts/vendor.py export $(NAME) $(EXPORT_ARGS)
+export_directory:
+	@test -n "$(NAME)" -a -n "$(EXPORT_ARGS)" || { echo 'usage: make export_directory NAME=<name> EXPORT_ARGS="--pr <n> [--push]"'; exit 1; }
+	python3 ai2/scripts/sync_directory.py export $(NAME) $(EXPORT_ARGS)
 
-# Check every copy (or just NAME) and list the changes it carries.
-check_vendored:
-	python3 ai2/scripts/vendor.py check $(NAME)
+# Check every synced directory (or just NAME) and list the changes it carries.
+check_directories:
+	python3 ai2/scripts/sync_directory.py check $(NAME)
 
 # Build the deps-only image, upload it to Beaker, and record its name in
 # ai2/latest_deps_only_image.txt (commit that file). Needs docker and beaker.
