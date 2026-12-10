@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Keep dependencies copied into this repository in step with their upstreams.
 
-A vendored dependency is a directory of this repository (e.g. external/fesom_jax)
-holding a copy of another repository's files. ai2/vendored.toml records, for
-each one, the directory, its upstream repository, an Ai2 fork of that
-repository, and the upstream commit the copy is based on. The copy is always
+A vendored dependency is a directory of this repository, such as
+external/fesom_jax, holding a copy of another repository's files.
+ai2/vendored.toml records, for each one, the directory, its upstream
+repository, an Ai2 fork of that repository, and the upstream commit the copy is
+based on. The copy is always
 that commit plus our own changes, so our changes are the difference between
 the two.
 
@@ -81,13 +82,13 @@ def git_bytes(
     *args: str, cwd: str | None = None, input: bytes | None = None
 ) -> bytes:
   """Runs git, raising VendorError on failure. Returns stdout unchanged."""
-  proc = _run(args, cwd=cwd, input=input)
-  if proc.returncode != 0:
+  process = _run(args, cwd=cwd, input=input)
+  if process.returncode != 0:
     raise VendorError(
-        f'git {" ".join(args)} failed ({proc.returncode}):\n'
-        + _decode(proc.stdout + proc.stderr)
+        f'git {" ".join(args)} failed ({process.returncode}):\n'
+        + _decode(process.stdout + process.stderr)
     )
-  return proc.stdout
+  return process.stdout
 
 
 def git(*args: str, cwd: str | None = None, check: bool = True) -> str:
@@ -235,7 +236,7 @@ def set_commit(name: str, sha: str, path: str = CONFIG) -> None:
     raise VendorError(f'{path}: could not record commit {sha} in [{name}].')
 
 
-def fetch_upstream(v: Vendored, everything: bool) -> None:
+def fetch_upstream(dependency: Vendored, everything: bool) -> None:
   """Fetches upstream's branch, or all its branches and tags."""
   if everything:
     git(
@@ -243,27 +244,27 @@ def fetch_upstream(v: Vendored, everything: bool) -> None:
         '--quiet',
         '--no-tags',
         '--prune',
-        v.upstream,
-        f'+refs/heads/*:{v.upstream_heads}/*',
-        f'+refs/tags/*:{v.upstream_tags}/*',
+        dependency.upstream,
+        f'+refs/heads/*:{dependency.upstream_heads}/*',
+        f'+refs/tags/*:{dependency.upstream_tags}/*',
     )
   else:
     git(
         'fetch',
         '--quiet',
         '--no-tags',
-        v.upstream,
-        f'+refs/heads/{v.branch}:{v.upstream_branch}',
+        dependency.upstream,
+        f'+refs/heads/{dependency.branch}:{dependency.upstream_branch}',
     )
 
 
-def fetch_fork(v: Vendored) -> None:
+def fetch_fork(dependency: Vendored) -> None:
   git(
       'fetch',
       '--quiet',
       '--no-tags',
-      v.fork,
-      f'+refs/heads/{v.branch}:{v.fork_branch}',
+      dependency.fork,
+      f'+refs/heads/{dependency.branch}:{dependency.fork_branch}',
   )
 
 
@@ -275,14 +276,17 @@ def is_ancestor(ancestor: str, descendant: str) -> bool:
   return git_succeeds('merge-base', '--is-ancestor', ancestor, descendant)
 
 
-def resolve_upstream(v: Vendored, rev: str) -> str:
+def resolve_upstream(dependency: Vendored, rev: str) -> str:
   """Returns the commit REV names, refusing one that is not upstream's."""
-  for ref in (f'{v.upstream_heads}/{rev}', f'{v.upstream_tags}/{rev}'):
+  for ref in (
+      f'{dependency.upstream_heads}/{rev}',
+      f'{dependency.upstream_tags}/{rev}',
+  ):
     if commit_exists(ref):
       return git('rev-parse', f'{ref}^{{commit}}').strip()
   if not (re.fullmatch(r'[0-9a-f]{7,40}', rev) and commit_exists(rev)):
     raise VendorError(
-        f'{rev!r} is not a branch, tag or commit of {v.upstream}.'
+        f'{rev!r} is not a branch, tag or commit of {dependency.upstream}.'
     )
   sha = git('rev-parse', f'{rev}^{{commit}}').strip()
   containing = git(
@@ -290,23 +294,23 @@ def resolve_upstream(v: Vendored, rev: str) -> str:
       '--contains',
       sha,
       '--format=%(refname)',
-      v.upstream_heads,
-      v.upstream_tags,
+      dependency.upstream_heads,
+      dependency.upstream_tags,
   )
   if not containing.strip():
     raise VendorError(
-        f'{short(sha)} is not on any branch or tag of {v.upstream}.'
+        f'{short(sha)} is not on any branch or tag of {dependency.upstream}.'
     )
   return sha
 
 
-def require_clean(v: Vendored) -> None:
+def require_clean(dependency: Vendored) -> None:
   status = git(
       'status',
       '--porcelain',
       '--untracked-files=all',
       '--',
-      v.directory,
+      dependency.directory,
       CONFIG,
   )
   if status.strip():
@@ -318,7 +322,7 @@ def require_clean(v: Vendored) -> None:
 @contextlib.contextmanager
 def temporary_worktree(start: str) -> Iterator[str]:
   with tempfile.TemporaryDirectory(prefix='vendor-') as tmp:
-    path = os.path.join(tmp, 'wt')
+    path = os.path.join(tmp, 'worktree')
     git('worktree', 'add', '--quiet', '--detach', path, start)
     try:
       yield path
@@ -333,130 +337,155 @@ def tree_diff(old: str, new: str) -> bytes:
 # sync
 
 
-def sync(v: Vendored, rev: str) -> int:
-  require_clean(v)
-  fetch_upstream(v, everything=True)
-  new = resolve_upstream(v, rev)
-  fetch_fork(v)
-  if v.commit and not commit_exists(v.commit):
+def sync(dependency: Vendored, rev: str) -> int:
+  require_clean(dependency)
+  fetch_upstream(dependency, everything=True)
+  new = resolve_upstream(dependency, rev)
+  fetch_fork(dependency)
+  if dependency.commit and not commit_exists(dependency.commit):
     raise VendorError(
-        f'The recorded commit {short(v.commit)} is on neither {v.upstream} '
-        f'nor {v.fork}.'
+        f'The recorded commit {short(dependency.commit)} is on neither'
+        f' {dependency.upstream} nor {dependency.fork}.'
     )
-  if v.commit == new:
-    print(f'{v.name} is already based on {short(new)}.')
+  if dependency.commit == new:
+    print(f'{dependency.name} is already based on {short(new)}.')
     return 0
-  fast_forward_fork(v, new)
+  if not dependency.commit:
+    require_free_directory(dependency)
+  fast_forward_fork(dependency, new)
 
-  if v.commit:
-    conflicts = rebase_copy(v, new)
+  if dependency.commit:
+    conflicts = rebase_copy(dependency, new)
   else:
-    import_copy(v, new)
+    git(
+        'read-tree',
+        f'--prefix={dependency.directory}/',
+        '-u',
+        f'{new}^{{tree}}',
+    )
     conflicts = []
-  set_commit(v.name, new)
+  set_commit(dependency.name, new)
   git('add', CONFIG)
-  report_sync(v, new, conflicts)
+  report_sync(dependency, new, conflicts)
   return 1 if conflicts else 0
 
 
-def fast_forward_fork(v: Vendored, new: str) -> None:
+def fast_forward_fork(dependency: Vendored, new: str) -> None:
   """Moves the fork's branch to NEW, refusing anything but a fast-forward."""
-  if is_ancestor(new, v.fork_branch):
+  if is_ancestor(new, dependency.fork_branch):
     return
-  if not is_ancestor(v.fork_branch, new):
-    fork_head = git('rev-parse', v.fork_branch).strip()
+  if not is_ancestor(dependency.fork_branch, new):
+    fork_head = git('rev-parse', dependency.fork_branch).strip()
     raise VendorError(
-        f'{v.fork} {v.branch} ({short(fork_head)}) is not an ancestor of '
-        f'{short(new)}: the fork and upstream have diverged (did upstream '
-        "rewrite its history?). Nothing was changed. Keep the fork's commits "
-        'on another branch of the fork before moving its '
-        f'{v.branch}, since earlier copies were based on them.'
+        f'{dependency.fork} {dependency.branch} ({short(fork_head)}) is not an'
+        f' ancestor of {short(new)}: the fork and upstream have diverged (did'
+        " upstream rewrite its history?). Nothing was changed. Keep the fork's"
+        ' commits on another branch of the fork before moving its'
+        f' {dependency.branch}, since earlier copies were based on them.'
     )
-  git('push', '--quiet', v.fork_push, f'{new}:refs/heads/{v.branch}')
-  fetch_fork(v)
-  print(f'Fast-forwarded {v.fork} {v.branch} to {short(new)}.')
-
-
-def import_copy(v: Vendored, new: str) -> None:
-  occupied = git_succeeds(
-      'rev-parse', '--verify', '--quiet', f'HEAD:{v.directory}'
+  git(
+      'push',
+      '--quiet',
+      dependency.fork_push,
+      f'{new}:refs/heads/{dependency.branch}',
   )
-  occupied |= os.path.lexists(v.directory) and not (
-      os.path.isdir(v.directory) and not os.listdir(v.directory)
+  fetch_fork(dependency)
+  print(
+      f'Fast-forwarded {dependency.fork} {dependency.branch} to {short(new)}.'
+  )
+
+
+def require_free_directory(dependency: Vendored) -> None:
+  """Refuses a first import over files whose upstream commit is unknown."""
+  occupied = git_succeeds(
+      'rev-parse', '--verify', '--quiet', f'HEAD:{dependency.directory}'
+  )
+  occupied |= os.path.lexists(dependency.directory) and not (
+      os.path.isdir(dependency.directory)
+      and not os.listdir(dependency.directory)
   )
   if occupied:
     raise VendorError(
-        f'{v.directory} already exists, but {CONFIG} records no commit for '
-        f'[{v.name}], so it is not known which upstream commit it holds.'
+        f'{dependency.directory} already exists, but {CONFIG} records no commit'
+        f' for [{dependency.name}], so it is not known which upstream commit it'
+        ' holds.'
     )
-  git('read-tree', f'--prefix={v.directory}/', '-u', f'{new}^{{tree}}')
 
 
-def rebase_copy(v: Vendored, new: str) -> list[str]:
+def rebase_copy(dependency: Vendored, new: str) -> list[str]:
   """Reapplies our changes to the copy onto NEW. Returns conflicted files."""
-  current = git('rev-parse', '--verify', f'HEAD:{v.directory}').strip()
-  ours = tree_diff(f'{v.commit}^{{tree}}', current)
+  current = git('rev-parse', '--verify', f'HEAD:{dependency.directory}').strip()
+  ours = tree_diff(f'{dependency.commit}^{{tree}}', current)
   conflicts = []
-  with temporary_worktree(new) as wt:
+  with temporary_worktree(new) as worktree:
     if ours.strip():
-      proc = _run(
-          ['apply', '--3way', '--whitespace=nowarn'], cwd=wt, input=ours
+      process = _run(
+          ['apply', '--3way', '--whitespace=nowarn'], cwd=worktree, input=ours
       )
-      conflicts = git('diff', '--name-only', '--diff-filter=U', cwd=wt).split()
-      if proc.returncode != 0 and not conflicts:
+      conflicts = git(
+          'diff', '--name-only', '--diff-filter=U', cwd=worktree
+      ).split()
+      if process.returncode != 0 and not conflicts:
         raise VendorError(
-            f'Our changes to {v.directory} could not be reapplied onto '
-            f'{short(new)}:\n{_decode(proc.stdout + proc.stderr)}'
+            f'Our changes to {dependency.directory} could not be reapplied onto'
+            f' {short(new)}:\n{_decode(process.stdout + process.stderr)}'
         )
-      git('add', '--all', cwd=wt)
-    result = git('write-tree', cwd=wt).strip()
+      git('add', '--all', cwd=worktree)
+    result = git('write-tree', cwd=worktree).strip()
   change = tree_diff(current, result)
   if change.strip():
     git_bytes(
         'apply',
         '--index',
-        f'--directory={v.directory}',
+        f'--directory={dependency.directory}',
         '--whitespace=nowarn',
         input=change,
     )
   return conflicts
 
 
-def staged_tree(v: Vendored) -> str:
-  return git('write-tree', f'--prefix={v.directory}/').strip()
+def staged_tree(dependency: Vendored) -> str:
+  return git('write-tree', f'--prefix={dependency.directory}/').strip()
 
 
-def carried_changes(v: Vendored, commit: str) -> str:
+def carried_changes(dependency: Vendored, commit: str) -> str:
   return git(
-      'diff', '--stat=100', f'{commit}^{{tree}}', staged_tree(v)
+      'diff', '--stat=100', f'{commit}^{{tree}}', staged_tree(dependency)
   ).rstrip()
 
 
-def report_sync(v: Vendored, new: str, conflicts: Sequence[str]) -> None:
-  old = short(v.commit) if v.commit else 'nothing'
-  print(f'{v.name}: {old} -> {short(new)} ({v.upstream})')
-  carried = carried_changes(v, new)
+def report_sync(
+    dependency: Vendored, new: str, conflicts: Sequence[str]
+) -> None:
+  old = short(dependency.commit) if dependency.commit else 'nothing'
+  print(f'{dependency.name}: {old} -> {short(new)} ({dependency.upstream})')
+  carried = carried_changes(dependency, new)
   print(
       f'Changes we carry relative to {short(new)}:\n{indent(carried)}'
       if carried
-      else f'{v.directory} is exactly upstream at {short(new)}.'
+      else f'{dependency.directory} is exactly upstream at {short(new)}.'
   )
   if conflicts:
-    paths = '\n'.join(f'{v.directory}/{c}' for c in conflicts)
+    paths = '\n'.join(
+        f'{dependency.directory}/{conflict}' for conflict in conflicts
+    )
     print(
-        f'\nConflicts, left marked in:\n{indent(paths)}\n'
-        'Resolve them and `git add` the files; `make check_vendored` fails '
-        'while markers remain.\nTo abandon this sync instead:\n'
-        f'  git restore --source=HEAD --staged --worktree -- {v.directory} '
-        f'{CONFIG}'
+        f'\nConflicts, left marked in:\n{indent(paths)}\nResolve them and `git'
+        ' add` the files; `make check_vendored` fails while markers'
+        ' remain.\nTo abandon this sync instead:\n  git restore --source=HEAD'
+        f' --staged --worktree -- {dependency.directory} {CONFIG}'
     )
   changed = git(
-      'diff', '--cached', '--name-only', '--', f'{v.directory}/pyproject.toml'
+      'diff',
+      '--cached',
+      '--name-only',
+      '--',
+      f'{dependency.directory}/pyproject.toml',
   )
   if changed.strip():
     print(
-        f'\n{v.directory}/pyproject.toml changed: run `make lock` and commit '
-        'ai2/uv.lock with this sync.'
+        f'\n{dependency.directory}/pyproject.toml changed: run `make lock` and'
+        ' commit ai2/uv.lock with this sync.'
     )
   print(
       '\nThe result is staged: review it with `git diff --cached`, test it '
@@ -475,22 +504,24 @@ class _AppendSource(argparse.Action):
 
 
 def export(
-    v: Vendored,
+    dependency: Vendored,
     sources: Sequence[tuple[str, str]],
     name: str | None,
     base: str | None,
     remote: str,
     push: bool,
 ) -> int:
-  if not v.commit:
-    raise VendorError(f'[{v.name}] has not been synced yet; nothing to export.')
+  if not dependency.commit:
+    raise VendorError(
+        f'[{dependency.name}] has not been synced yet; nothing to export.'
+    )
   name = name or default_export_name(sources)
   if base is None:
     git('fetch', '--quiet', '--no-tags', remote, 'main')
     base = f'refs/remotes/{remote}/main'
-  commits = collect_commits(v, sources, base, remote)
-  fetch_upstream(v, everything=False)
-  onto = v.upstream_branch
+  commits = collect_commits(dependency, sources, base, remote)
+  fetch_upstream(dependency, everything=False)
+  onto = dependency.upstream_branch
 
   with tempfile.TemporaryDirectory(prefix='vendor-patches-') as tmp:
     patches = []
@@ -502,32 +533,35 @@ def export(
               '-1',
               '--stdout',
               '--keep-subject',
-              f'--relative={v.directory}',
+              f'--relative={dependency.directory}',
               commit,
               '--',
-              v.directory,
+              dependency.directory,
           )
       )
       patches.append(str(patch))
-    with temporary_worktree(onto) as wt:
-      proc = _run(['am', '--3way', '--keep', '--quiet', *patches], cwd=wt)
-      if proc.returncode != 0:
-        git('am', '--abort', cwd=wt, check=False)
+    with temporary_worktree(onto) as worktree:
+      process = _run(
+          ['am', '--3way', '--keep', '--quiet', *patches], cwd=worktree
+      )
+      if process.returncode != 0:
+        git('am', '--abort', cwd=worktree, check=False)
         raise VendorError(
-            f'The commits do not apply to {v.upstream} {v.branch}; nothing '
-            f'was written or pushed:\n{_decode(proc.stdout + proc.stderr)}\n'
-            'Upstream has probably changed the same lines, or a commit '
-            'depends on one that is not exported with it.'
+            'The commits do not apply to'
+            f' {dependency.upstream} {dependency.branch}; nothing was written'
+            f' or pushed:\n{_decode(process.stdout + process.stderr)}\nUpstream'
+            ' has probably changed the same lines, or a commit depends on one'
+            ' that is not exported with it.'
         )
-      head = git('rev-parse', 'HEAD', cwd=wt).strip()
+      head = git('rev-parse', 'HEAD', cwd=worktree).strip()
 
-  local = f'export-{v.name}/{name}'
+  local = f'export-{dependency.name}/{name}'
   git('branch', '--force', local, head)
-  report_export(v, commits, onto, local)
+  report_export(dependency, commits, onto, local)
   remote_branch = f'{EXPORT_PREFIX}{name}'
   if push:
-    push_export(v, head, remote_branch)
-  print_pr_command(v, remote_branch, pushed=push)
+    push_export(dependency, head, remote_branch)
+  print_pr_command(dependency, remote_branch, pushed=push)
   return 0
 
 
@@ -543,7 +577,7 @@ def default_export_name(sources: Sequence[tuple[str, str]]) -> str:
 
 
 def collect_commits(
-    v: Vendored,
+    dependency: Vendored,
     sources: Sequence[tuple[str, str]],
     base: str,
     remote: str,
@@ -560,10 +594,10 @@ def collect_commits(
           remote,
           f'+refs/pull/{value}/head:{ref}',
       )
-      found = commits_touching(v, f'{base}..{ref}')
+      found = commits_touching(dependency, f'{base}..{ref}')
       label = f'PR #{value}'
     elif kind == 'branch':
-      found = commits_touching(v, f'{base}..{value}')
+      found = commits_touching(dependency, f'{base}..{value}')
       label = f'branch {value}'
     else:
       sha = git('rev-parse', '--verify', f'{value}^{{commit}}').strip()
@@ -571,20 +605,25 @@ def collect_commits(
         raise VendorError(
             f'{short(sha)} is a merge commit; export its parents.'
         )
-      found = [sha] if touches_directory(v, sha) else []
+      found = [sha] if touches_directory(dependency, sha) else []
       label = f'commit {short(sha)}'
     if not found:
       raise VendorError(
-          f'{label} has no commits that change {v.directory}/'
+          f'{label} has no commits that change {dependency.directory}/'
           + (f' (relative to {base}).' if kind != 'commit' else '.')
       )
-    commits += [c for c in found if c not in commits]
+    commits += [commit for commit in found if commit not in commits]
   return commits
 
 
-def commits_touching(v: Vendored, rev_range: str) -> list[str]:
+def commits_touching(dependency: Vendored, rev_range: str) -> list[str]:
   return git(
-      'rev-list', '--reverse', '--no-merges', rev_range, '--', v.directory
+      'rev-list',
+      '--reverse',
+      '--no-merges',
+      rev_range,
+      '--',
+      dependency.directory,
   ).split()
 
 
@@ -601,52 +640,54 @@ def changed_paths(commit: str, *pathspecs: str) -> str:
   ).strip()
 
 
-def touches_directory(v: Vendored, commit: str) -> bool:
-  return bool(changed_paths(commit, v.directory))
+def touches_directory(dependency: Vendored, commit: str) -> bool:
+  return bool(changed_paths(commit, dependency.directory))
 
 
-def touches_outside(v: Vendored, commit: str) -> bool:
-  return bool(changed_paths(commit, '.', f':(exclude){v.directory}'))
+def touches_outside(dependency: Vendored, commit: str) -> bool:
+  return bool(changed_paths(commit, '.', f':(exclude){dependency.directory}'))
 
 
 def report_export(
-    v: Vendored, commits: Sequence[str], onto: str, local: str
+    dependency: Vendored, commits: Sequence[str], onto: str, local: str
 ) -> None:
   exported = git('log', '--reverse', '--format=%h %an: %s', f'{onto}..{local}')
+  base = short(git('rev-parse', onto).strip())
   print(
       f'Built {local}: {len(commits)} commit(s) from this repository, on '
-      f'{v.upstream} {v.branch} ({short(git("rev-parse", onto).strip())}):\n'
+      f'{dependency.upstream} {dependency.branch} ({base}):\n'
       f'{indent(exported)}'
   )
   dropped = len(commits) - len(exported.splitlines())
   if dropped:
     print(f'{dropped} commit(s) were already upstream and were left out.')
-  mixed = [c for c in commits if touches_outside(v, c)]
+  mixed = [commit for commit in commits if touches_outside(dependency, commit)]
   if mixed:
     subjects = '\n'.join(
-        git('log', '-1', '--format=%h %s', c).strip() for c in mixed
+        git('log', '-1', '--format=%h %s', commit).strip() for commit in mixed
     )
     print(
-        f'\nThese commits also changed files outside {v.directory}/. Only '
-        'their changes to it were exported, with their messages unchanged; '
-        f'check that the messages suit upstream:\n{indent(subjects)}'
+        f'\nThese commits also changed files outside {dependency.directory}/.'
+        ' Only their changes to it were exported, with their messages'
+        ' unchanged; check that the messages suit'
+        f' upstream:\n{indent(subjects)}'
     )
   stat = git('diff', '--stat=100', onto, local).rstrip()
   print(f'\nFiles changed relative to upstream:\n{indent(stat)}')
 
 
-def push_export(v: Vendored, head: str, remote_branch: str) -> None:
+def push_export(dependency: Vendored, head: str, remote_branch: str) -> None:
   ref = f'refs/heads/{remote_branch}'
-  existing = git('ls-remote', v.fork_push, ref).split()
+  existing = git('ls-remote', dependency.fork_push, ref).split()
   expected = existing[0] if existing else ''
   git(
       'push',
       '--quiet',
       f'--force-with-lease={ref}:{expected}',
-      v.fork_push,
+      dependency.fork_push,
       f'{head}:{ref}',
   )
-  print(f'\nPushed {remote_branch} to {v.fork_push}.')
+  print(f'\nPushed {remote_branch} to {dependency.fork_push}.')
 
 
 def github_repo(url: str) -> str | None:
@@ -657,14 +698,18 @@ def github_repo(url: str) -> str | None:
   return None
 
 
-def print_pr_command(v: Vendored, remote_branch: str, pushed: bool) -> None:
-  upstream, fork = github_repo(v.upstream), github_repo(v.fork_push)
+def print_pr_command(
+    dependency: Vendored, remote_branch: str, pushed: bool
+) -> None:
+  upstream, fork = github_repo(dependency.upstream), github_repo(
+      dependency.fork_push
+  )
   if not (upstream and fork):
     return
   action = 'Open' if pushed else 'Push it with --push, then open'
   print(
       f'\n{action} the upstream PR with:\n'
-      f'  gh pr create --repo {upstream} --base {v.branch} '
+      f'  gh pr create --repo {upstream} --base {dependency.branch} '
       f'--head {fork.split("/")[0]}:{remote_branch}'
   )
 
@@ -677,51 +722,62 @@ def check(entries: Sequence[Vendored]) -> int:
     print(f'No vendored dependencies in {CONFIG}.')
     return 0
   failed = False
-  for v in entries:
-    problems = check_entry(v)
+  for dependency in entries:
+    problems = check_entry(dependency)
     if problems:
       failed = True
-      print(f'{v.name}: FAILED')
+      print(f'{dependency.name}: FAILED')
       for problem in problems:
         print(indent(f'- {problem}'))
   return 1 if failed else 0
 
 
-def check_entry(v: Vendored) -> list[str]:
+def check_entry(dependency: Vendored) -> list[str]:
   """Checks one entry, printing what it carries. Returns its problems."""
-  if not v.commit:
+  if not dependency.commit:
     return [
-        f'no recorded commit: run `make sync_vendored NAME={v.name} '
+        f'no recorded commit: run `make sync_vendored NAME={dependency.name} '
         'REV=<upstream commit>`.'
     ]
-  if not git('ls-files', '--', v.directory).strip():
-    return [f'{v.directory} is not in the repository.']
+  if not git('ls-files', '--', dependency.directory).strip():
+    return [f'{dependency.directory} is not in the repository.']
   problems = []
-  fetch_fork(v)
-  if not (commit_exists(v.commit) and is_ancestor(v.commit, v.fork_branch)):
+  fetch_fork(dependency)
+  if not (
+      commit_exists(dependency.commit)
+      and is_ancestor(dependency.commit, dependency.fork_branch)
+  ):
     problems.append(
-        f'the recorded commit {short(v.commit)} is not on {v.fork} '
-        f'{v.branch}. `make sync_vendored` fast-forwards the fork; otherwise '
-        'push the commit there.'
+        f'the recorded commit {short(dependency.commit)} is not on'
+        f' {dependency.fork} {dependency.branch}. `make sync_vendored`'
+        ' fast-forwards the fork; otherwise push the commit there.'
     )
-  markers = git(
+  grep = _run([
       'grep',
       '--cached',
       '-l',
       '-E',
       CONFLICT_MARKER,
       '--',
-      v.directory,
-      check=False,
-  )
+      dependency.directory,
+  ])
+  if grep.returncode > 1:  # 1 means no match.
+    raise VendorError(
+        f'Searching {dependency.directory} for conflict markers failed:\n'
+        + _decode(grep.stdout + grep.stderr)
+    )
+  markers = _decode(grep.stdout)
   if markers.strip():
     problems.append(f'conflict markers left in:\n{indent(markers)}')
-  if git('ls-files', '--unmerged', '--', v.directory).strip():
-    problems.append(f'{v.directory} has unmerged files; resolve and add them.')
-  elif commit_exists(v.commit):
-    carried = carried_changes(v, v.commit)
+  if git('ls-files', '--unmerged', '--', dependency.directory).strip():
+    problems.append(
+        f'{dependency.directory} has unmerged files; resolve and add them.'
+    )
+  elif commit_exists(dependency.commit):
+    carried = carried_changes(dependency, dependency.commit)
     print(
-        f'{v.name}: {v.directory}/ = {v.upstream} at {short(v.commit)} + '
+        f'{dependency.name}: {dependency.directory}/ = {dependency.upstream} at'
+        f' {short(dependency.commit)} + '
         + (f'these changes:\n{indent(carried)}' if carried else 'no changes.')
     )
   return problems

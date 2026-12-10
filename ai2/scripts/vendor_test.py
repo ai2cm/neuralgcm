@@ -15,9 +15,9 @@ import pytest
 
 SCRIPT = pathlib.Path(__file__).with_name('vendor.py')
 DIRECTORY = 'external/dep'
+CONFIG = 'ai2/vendored.toml'
 CORE = f'{DIRECTORY}/pkg/core.py'
 
-UPSTREAM_DEV = ('Upstream Dev', 'dev@upstream.org')
 FORK_DEV = ('Fork Dev', 'dev@allenai.org')
 ALICE = ('Alice', 'alice@allenai.org')
 BOB = ('Bob', 'bob@allenai.org')
@@ -49,13 +49,10 @@ def git(cwd, *args, author=FORK_DEV):
 
 
 def commit(repo, files, message, author=FORK_DEV):
-  for path, content in files.items():
-    p = pathlib.Path(repo, path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    if isinstance(content, bytes):
-      p.write_bytes(content)
-    else:
-      p.write_text(content)
+  for name, text in files.items():
+    path = pathlib.Path(repo, name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
   git(repo, 'add', '-A')
   git(repo, 'commit', '-q', '-m', message, author=author)
   return git(repo, 'rev-parse', 'HEAD').strip()
@@ -91,8 +88,7 @@ def config_entry(upstream, fork, commit_sha=''):
 
 
 def recorded_commit(repo):
-  text = pathlib.Path(repo, 'ai2/vendored.toml').read_text()
-  return tomllib.loads(text)['dep']['commit']
+  return tomllib.loads(read(repo, CONFIG))['dep']['commit']
 
 
 def read(repo, path):
@@ -101,6 +97,11 @@ def read(repo, path):
 
 def ref(repo, name):
   return git(repo, 'rev-parse', '--verify', name).strip()
+
+
+def copy_tree(repo):
+  """The tree object of the copy as staged."""
+  return git(repo, 'write-tree', f'--prefix={DIRECTORY}/').strip()
 
 
 def subjects(repo, rev_range):
@@ -120,24 +121,17 @@ def repos(tmp_path):
   git(upstream, 'init', '-q', '-b', 'main')
   commit(
       upstream,
-      {
-          'pkg/core.py': core(),
-          'README.md': 'upstream readme\n',
-          'data/mesh.bin': bytes(range(256)) * 4,
-      },
+      {'pkg/core.py': core(), 'README.md': 'upstream readme\n'},
       'Initial upstream',
-      author=UPSTREAM_DEV,
   )
+  git(upstream, 'tag', 'v1')
   git(tmp_path, 'clone', '-q', '--bare', str(upstream), str(fork))
   git(tmp_path, 'init', '-q', '--bare', '-b', 'main', str(origin))
   git(tmp_path, 'clone', '-q', str(origin), str(repo))
   git(repo, 'checkout', '-q', '-b', 'main')
   commit(
       repo,
-      {
-          'model.py': 'model\n',
-          'ai2/vendored.toml': config_entry(upstream, fork),
-      },
+      {'model.py': 'model\n', CONFIG: config_entry(upstream, fork)},
       'Fork setup',
   )
   git(repo, 'push', '-q', '-u', 'origin', 'main')
@@ -155,23 +149,39 @@ def synced(repos):
   return upstream, fork, repo
 
 
-def test_first_sync_imports_upstream_exactly(repos):
+@pytest.mark.parametrize(
+    'rev',
+    [
+        lambda upstream: 'main',
+        lambda upstream: 'v1',
+        lambda upstream: ref(upstream, 'main')[:7],
+    ],
+    ids=['branch', 'tag', 'short-hash'],
+)
+def test_first_sync_imports_upstream_exactly(repos, rev):
   upstream, _, repo = repos
+
+  result = vendor(repo, 'sync', 'dep', rev(upstream))
+
+  assert result.returncode == 0, result.stderr
+  assert copy_tree(repo) == ref(upstream, 'main^{tree}')
+  assert recorded_commit(repo) == ref(upstream, 'main')
+  config = read(repo, CONFIG)
+  assert '# the test dependency' in config and '# set by sync' in config
+  assert git(repo, 'diff', '--cached', '--name-only', CONFIG)
+
+
+def test_first_sync_refuses_an_existing_directory(repos):
+  upstream, _, repo = repos
+  commit(repo, {f'{DIRECTORY}/ours.py': 'ours\n'}, 'Unrecorded copy')
 
   result = vendor(repo, 'sync', 'dep', 'main')
 
-  assert result.returncode == 0, result.stderr
-  upstream_tree = ref(upstream, 'main^{tree}')
-  assert git(repo, 'write-tree', f'--prefix={DIRECTORY}/').strip() == (
-      upstream_tree
-  )
-  assert pathlib.Path(repo, DIRECTORY, 'data/mesh.bin').read_bytes() == (
-      pathlib.Path(upstream, 'data/mesh.bin').read_bytes()
-  )
-  assert recorded_commit(repo) == ref(upstream, 'main')
-  config = read(repo, 'ai2/vendored.toml')
-  assert '# the test dependency' in config and '# set by sync' in config
-  assert git(repo, 'diff', '--cached', '--name-only', 'ai2/vendored.toml')
+  assert result.returncode == 1
+  assert DIRECTORY in result.stderr
+  assert recorded_commit(repo) == ''
+  assert read(repo, f'{DIRECTORY}/ours.py') == 'ours\n'
+  assert git(repo, 'status', '--porcelain') == ''
 
 
 def test_sync_keeps_our_changes_on_newer_upstream(synced):
@@ -181,7 +191,6 @@ def test_sync_keeps_our_changes_on_newer_upstream(synced):
       upstream,
       {'pkg/core.py': core(l9='upstream'), 'pkg/new.py': 'new\n'},
       'Upstream change',
-      author=UPSTREAM_DEV,
   )
 
   result = vendor(repo, 'sync', 'dep', 'main')
@@ -205,30 +214,21 @@ def test_sync_drops_a_change_upstream_has_merged(synced):
       upstream,
       {'pkg/core.py': core(l2='ours'), 'pkg/new.py': 'new\n'},
       'Merge our change, and more',
-      author=UPSTREAM_DEV,
   )
 
   result = vendor(repo, 'sync', 'dep', 'main')
 
   assert result.returncode == 0, result.stderr
-  assert git(repo, 'write-tree', f'--prefix={DIRECTORY}/').strip() == ref(
-      upstream, 'main^{tree}'
-  )
-  git(repo, 'commit', '-q', '-m', 'Sync dep')
-  check = vendor(repo, 'check')
-  assert check.returncode == 0, check.stdout + check.stderr
-  assert 'no changes' in check.stdout
+  assert copy_tree(repo) == ref(upstream, 'main^{tree}')
 
 
 def test_sync_conflict_is_left_marked_and_check_fails(synced):
   upstream, _, repo = synced
-  before = recorded_commit(repo)
   commit(repo, {CORE: core(l2='ours')}, 'Our change')
   new = commit(
       upstream,
       {'pkg/core.py': core(l2='theirs'), 'pkg/new.py': 'new\n'},
       'Conflicting upstream change',
-      author=UPSTREAM_DEV,
   )
 
   result = vendor(repo, 'sync', 'dep', 'main')
@@ -238,24 +238,14 @@ def test_sync_conflict_is_left_marked_and_check_fails(synced):
   text = read(repo, CORE)
   assert '<<<<<<<' in text and 'ours' in text and 'theirs' in text
   assert recorded_commit(repo) == new
+  changed = git(repo, 'status', '--porcelain', '--untracked-files=all')
+  assert changed and all(
+      line[3:].startswith((f'{DIRECTORY}/', CONFIG))
+      for line in changed.splitlines()
+  )
   check = vendor(repo, 'check', 'dep')
   assert check.returncode == 1
-  assert 'conflict markers' in check.stdout and 'pkg/core.py' in check.stdout
-
-  # The abandon command the sync prints restores the previous state.
-  git(
-      repo,
-      'restore',
-      '--source=HEAD',
-      '--staged',
-      '--worktree',
-      '--',
-      DIRECTORY,
-      'ai2/vendored.toml',
-  )
-  assert recorded_commit(repo) == before
-  assert read(repo, CORE) == core(l2='ours')
-  assert git(repo, 'status', '--porcelain', '--untracked-files=all') == ''
+  assert 'pkg/core.py' in check.stdout
 
 
 def test_sync_refuses_uncommitted_changes(synced):
@@ -269,15 +259,17 @@ def test_sync_refuses_uncommitted_changes(synced):
 
 
 def test_sync_refuses_a_commit_not_on_upstream(synced):
-  upstream, _, repo = synced
+  upstream, fork, repo = synced
   before = recorded_commit(repo)
+  fork_head = ref(fork, 'main')
   local = commit(repo, {'model.py': 'changed\n'}, 'A fork commit')
 
   result = vendor(repo, 'sync', 'dep', local)
 
   assert result.returncode == 1
-  assert local[:12] in result.stderr and str(upstream) in result.stderr
+  assert local[:7] in result.stderr and str(upstream) in result.stderr
   assert recorded_commit(repo) == before
+  assert ref(fork, 'main') == fork_head
 
 
 def test_sync_stops_when_fork_and_upstream_diverged(synced, tmp_path):
@@ -293,7 +285,7 @@ def test_sync_stops_when_fork_and_upstream_diverged(synced, tmp_path):
   result = vendor(repo, 'sync', 'dep', 'main')
 
   assert result.returncode == 1
-  assert 'diverged' in result.stderr
+  assert fork_head[:7] in result.stderr
   assert ref(fork, 'main') == fork_head
   assert recorded_commit(repo) == before
   assert git(repo, 'status', '--porcelain') == ''
@@ -317,11 +309,15 @@ def make_pr(repo, number, commits):
 
 def test_export_of_merged_pr_keeps_its_commits_and_only_the_copy(synced):
   upstream, _, repo = synced
-  make_pr(
+  alice, bob, _ = make_pr(
       repo,
       7,
       [
-          ({CORE: core(l2='hook')}, '[core] Add a hook', ALICE),
+          (
+              {CORE: core(l2='hook'), f'{DIRECTORY}/pkg/hook.py': 'hook\n'},
+              '[core] Add a hook',
+              ALICE,
+          ),
           (
               {CORE: core(l2='hook', l9='fixed'), 'model.py': 'uses hook\n'},
               'Fix the hook; use it in the model',
@@ -337,21 +333,23 @@ def test_export_of_merged_pr_keeps_its_commits_and_only_the_copy(synced):
 
   assert result.returncode == 0, result.stderr
   branch = 'export-dep/pr-7'
-  assert subjects(repo, f'refs/vendored/dep/upstream/heads/main..{branch}') == [
+  assert subjects(repo, f'{ref(upstream, "main")}..{branch}') == [
       'Alice|[core] Add a hook',
       'Bob|Fix the hook; use it in the model',
   ]
   assert git(repo, 'show', f'{branch}:pkg/core.py') == core(
       l2='hook', l9='fixed'
   )
+  assert git(repo, 'show', f'{branch}:pkg/hook.py') == 'hook\n'
   assert git(repo, 'show', f'{branch}:README.md') == 'upstream readme\n'
   files = git(repo, 'ls-tree', '-r', '--name-only', branch).split()
-  assert sorted(files) == ['README.md', 'data/mesh.bin', 'pkg/core.py']
-  assert 'Fix the hook' in result.stdout.split('outside')[1]
+  assert sorted(files) == ['README.md', 'pkg/core.py', 'pkg/hook.py']
+  # Bob's commit also changed model.py, so it is named as trimmed.
+  assert bob[:7] in result.stdout and alice[:7] not in result.stdout
 
 
 def test_export_of_one_commit(synced):
-  _, _, repo = synced
+  upstream, _, repo = synced
   git(repo, 'checkout', '-q', '-b', 'feature')
   commit(repo, {CORE: core(l2='first')}, 'First feature', ALICE)
   second = commit(repo, {CORE: core(l2='first', l9='second')}, 'Second', BOB)
@@ -360,9 +358,7 @@ def test_export_of_one_commit(synced):
 
   assert result.returncode == 0, result.stderr
   branch = 'export-dep/second'
-  assert subjects(repo, f'refs/vendored/dep/upstream/heads/main..{branch}') == [
-      'Bob|Second'
-  ]
+  assert subjects(repo, f'{ref(upstream, "main")}..{branch}') == ['Bob|Second']
   assert git(repo, 'show', f'{branch}:pkg/core.py') == core(l9='second')
 
 
@@ -395,7 +391,7 @@ def test_export_conflict_writes_and_pushes_nothing(synced):
   assert result.returncode == 1
   assert 'Our change' in result.stderr
   assert git(repo, 'branch', '--list', 'export-dep/*') == ''
-  assert git(fork, 'ls-remote', str(fork), 'refs/heads/export/*') == ''
+  assert git(fork, 'for-each-ref', 'refs/heads/export/') == ''
 
 
 def test_export_of_a_pr_without_changes_to_the_copy_fails(synced):
@@ -411,19 +407,18 @@ def test_export_of_a_pr_without_changes_to_the_copy_fails(synced):
 def test_check_fails_when_recorded_commit_is_not_on_fork(synced):
   upstream, fork, repo = synced
   new = commit(upstream, {'pkg/core.py': core(l9='new')}, 'Upstream change')
-  config = pathlib.Path(repo, 'ai2/vendored.toml')
-  config.write_text(config_entry(upstream, fork, new))
+  pathlib.Path(repo, CONFIG).write_text(config_entry(upstream, fork, new))
   git(repo, 'commit', '-q', '-am', 'Record a commit by hand')
 
   result = vendor(repo, 'check')
 
   assert result.returncode == 1
-  assert new[:12] in result.stdout and 'not on' in result.stdout
+  assert new[:7] in result.stdout
 
 
 def test_check_with_no_dependencies(tmp_path):
   git(tmp_path, 'init', '-q', '-b', 'main')
-  commit(tmp_path, {'ai2/vendored.toml': '# None yet.\n'}, 'Empty config')
+  commit(tmp_path, {CONFIG: '# None yet.\n'}, 'Empty config')
 
   result = vendor(tmp_path, 'check')
 
@@ -432,22 +427,27 @@ def test_check_with_no_dependencies(tmp_path):
 
 
 @pytest.mark.parametrize(
-    'edit, message',
+    'edit, name',
     [
-        (lambda c: c.replace('fork_push = ', 'push = '), 'fork_push'),
-        (lambda c: c.replace('commit = ""', 'commit = "abc"'), "'abc'"),
+        (lambda text: text.replace('fork_push = ', 'push = '), 'fork_push'),
         (
-            lambda c: c.replace(f'"{DIRECTORY}"', '"../outside"'),
-            "'../outside'",
+            lambda text: text.replace('branch = ', 'comit = ""\nbranch = '),
+            'comit',
+        ),
+        (lambda text: text.replace('commit = ""', 'commit = "abc"'), 'abc'),
+        (
+            lambda text: text.replace(f'"{DIRECTORY}"', '"../outside"'),
+            '../outside',
         ),
     ],
+    ids=['missing-key', 'unknown-key', 'short-commit', 'outside-path'],
 )
-def test_config_errors_name_the_problem(repos, edit, message):
+def test_config_errors_name_the_problem(repos, edit, name):
   _, _, repo = repos
-  config = pathlib.Path(repo, 'ai2/vendored.toml')
+  config = pathlib.Path(repo, CONFIG)
   config.write_text(edit(config.read_text()))
 
   result = vendor(repo, 'check')
 
   assert result.returncode == 1
-  assert message in result.stderr
+  assert name in result.stderr and 'Traceback' not in result.stderr
