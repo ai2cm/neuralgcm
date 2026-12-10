@@ -2,8 +2,9 @@
 #
 # This is a virtual project: it is not installed itself, it only pins an
 # environment containing neuralgcm (this repository, editable) and the
-# coordax/dinosaur/terrax submodules under external/ (editable), plus test
-# tooling. Use it via the Makefile at the repository root, e.g. `make venv`.
+# coordax/dinosaur/terrax submodules under external/ (editable), our fork-only
+# package in lib/ (editable), plus test tooling. Use it via the Makefile at the
+# repository root, e.g. `make venv`.
 [project]
 name = "ai2-neuralgcm-dev"
 version = "0"
@@ -15,6 +16,7 @@ dependencies = [
     "terrax[tests]",
     "pytest-xdist",
     "scipy",
+    "ai2-neuralgcm",
 ]
 
 [tool.uv]
@@ -28,6 +30,7 @@ neuralgcm = { path = "..", editable = true }
 coordax = { path = "../external/coordax", editable = true }
 dinosaur = { path = "../external/dinosaur", editable = true }
 terrax = { path = "../external/terrax", editable = true }
+ai2-neuralgcm = { path = "lib", editable = true }
 
 [dependency-groups]
 # CUDA-enabled jax for the deps-only image (ai2/docker/Dockerfile). Not

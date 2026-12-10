@@ -1,0 +1,37 @@
+# Ai2 fork-only Python package (never exported upstream): code we run on top of
+# neuralgcm, such as checkpoint scoring. Installed editable by ai2/pyproject.toml
+# (`make venv`) and by Beaker jobs (see ai2/scripts/atmosphere/).
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai2-neuralgcm"
+version = "0"
+requires-python = ">=3.12"
+dependencies = [
+    "absl-py",
+    "coordax",
+    "dinosaur",
+    "etils[epath]",
+    "fiddle",
+    "flax",
+    "gcsfs",
+    "jax",
+    "matplotlib==3.11.2",
+    "neuralgcm",
+    "numpy",
+    "orbax-checkpoint",
+    "pandas",
+    "pillow",
+    "terrax",
+    "wandb==0.31.0",
+    "xarray",
+    "zarr",
+]
+
+[tool.setuptools.packages.find]
+include = ["ai2_neuralgcm*"]
+
+[tool.setuptools.package-data]
+"ai2_neuralgcm.scoring" = ["*.json"]
