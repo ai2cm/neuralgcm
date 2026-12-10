@@ -44,7 +44,8 @@ class NnxAdapter(nnx.Module):
 
   Modules wrapped by different adapters must not share state carried in
   contexts: each adapter carries its own copy, so updates through one would not
-  be seen by another. Shared parameters and dynamic inputs are fine. Use `check_no_shared_state` on a group of adapters to enforce this.
+  be seen by another. Shared parameters and dynamic inputs are fine. Use
+  `check_no_shared_state` on a group of adapters to enforce this.
   """
 
   def __init__(self, module: nnx.Module):
@@ -152,12 +153,16 @@ class NnxAdapter(nnx.Module):
       values |= diagnostic.diagnostic_values()
     return values
 
-  def _context_variable_ids(self) -> set[int]:
+  def _context_variable_paths(self) -> dict[int, str]:
+    """Returns the paths of context variables, keyed by variable identity."""
     state = nnx.state(self.module, nnx.Not(_HELD))
-    leaves = jax.tree.leaves(
+    leaves = jax.tree_util.tree_leaves_with_path(
         state, is_leaf=lambda x: isinstance(x, nnx.Variable)
     )
-    return {id(v) for v in leaves}
+    return {
+        id(v): '/'.join(str(getattr(k, 'key', k)) for k in path)
+        for path, v in leaves
+    }
 
 
 def check_no_shared_state(adapters: Iterable[NnxAdapter]) -> None:
@@ -169,12 +174,14 @@ def check_no_shared_state(adapters: Iterable[NnxAdapter]) -> None:
   Args:
     adapters: Adapters to check.
   """
-  seen: set[int] = set()
+  seen: dict[int, str] = {}
   for adapter in adapters:
-    ids = adapter._context_variable_ids()  # pylint: disable=protected-access
-    if ids & seen:
-      raise ValueError(
-          f'{type(adapter.module).__name__} shares mutable state with another'
-          ' wrapped module, which each adapter would update separately.'
-      )
-    seen |= ids
+    name = type(adapter.module).__name__
+    paths = adapter._context_variable_paths()  # pylint: disable=protected-access
+    for variable_id, path in paths.items():
+      if variable_id in seen:
+        raise ValueError(
+            f'{name} shares mutable state at {path!r} with {seen[variable_id]},'
+            ' which each adapter would update separately.'
+        )
+    seen |= {k: f'{name} at {path!r}' for k, path in paths.items()}

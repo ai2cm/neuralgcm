@@ -179,6 +179,11 @@ def _repeat(fn: StepFn, n: int) -> StepFn:
   )
 
 
+def _validate_remat(remat: str):
+  if remat not in get_args(Remat):
+    raise ValueError(f'remat must be one of {get_args(Remat)}, got {remat!r}.')
+
+
 def _maybe_remat(fn: StepFn, remat: bool) -> StepFn:
   return nnx.remat(fn) if remat else fn
 
@@ -222,8 +227,7 @@ class Model(nnx.Module):
         that compute them, such as the grids' spherical harmonic transforms.
       remat: Granularity of rematerialization in `step`.
     """
-    if remat not in get_args(Remat):
-      raise ValueError(f'remat must be one of {get_args(Remat)}, got {remat}.')
+    _validate_remat(remat)
     reserved = [
         k
         for k in operators
@@ -234,11 +238,9 @@ class Model(nnx.Module):
           f'Operator keys must not start with {NONDIM_PREFIX!r} or be'
           f' {DIAGNOSTICS_KEY!r}, got {reserved}.'
       )
-    nnx_adapter.check_no_shared_state([
-        physics_step.learned_physics,
-        *physics_step.tendency_diagnostics.values(),
-        *operators.values(),
-    ])
+    nnx_adapter.check_no_shared_state(
+        [*physics_step.adapters(), *operators.values()]
+    )
     self.initializer = initializer
     self.physics_step = physics_step
     self.operators = nnx.data(dict(operators))
@@ -443,6 +445,9 @@ class ModelConfig:
   )
   prognostics_data_key: str = 'atmosphere_prognostics'
   remat: Remat = 'none'
+
+  def __post_init__(self):
+    _validate_remat(self.remat)
 
   def build(
       self,
