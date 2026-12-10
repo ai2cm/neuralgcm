@@ -441,7 +441,7 @@ class ModelTest(parameterized.TestCase):
     def reference_loss(reference):
       reference.advance()
       temperature = reference.prognostics.get_value()['temperature']
-      return jnp.mean(temperature.data ** 2)
+      return jnp.mean(temperature.data**2)
 
     grads = nnx.grad(loss)(model, state)
     reference_grads = nnx.grad(reference_loss)(reference)

@@ -68,9 +68,7 @@ def _repeat(fn: StepFn, n: int) -> StepFn:
   """Returns `fn` applied `n` times, broadcasting the (unmutated) model."""
   if n == 1:
     return fn
-  return nnx.scan(
-      fn, length=n, in_axes=(None, nnx.Carry), out_axes=nnx.Carry
-  )
+  return nnx.scan(fn, length=n, in_axes=(None, nnx.Carry), out_axes=nnx.Carry)
 
 
 def _validate_remat(remat: str):
@@ -204,6 +202,7 @@ class Model(nnx.Module):
     Returns:
       The advanced state.
     """
+
     # The model is passed through nnx transforms rather than closed over,
     # because nnx transforms inside it refuse modules from outer traces.
     def physics_step(model: Model, state: ModelState) -> ModelState:
@@ -238,9 +237,7 @@ class Model(nnx.Module):
             lambda m, q=query: m.observe(prognostics, q),
         )
       elif k == DIAGNOSTICS_KEY:
-        values = self.physics_step.diagnostic_values(
-            state.context.physics_step
-        )
+        values = self.physics_step.diagnostic_values(state.context.physics_step)
         operator = observation_operators.DataObservationOperator(values)
         outputs[k] = operator.observe({}, query)
       else:
