@@ -56,9 +56,7 @@ def orography_dataset(lon_lat_grid: coordinates.LonLatGrid) -> xarray.Dataset:
   return orography.to_dataset(name='orography')
 
 
-def _jw_dynamics(
-    grids: grids_lib.ModelGrids, **kwargs
-) -> dict[str, cx.Field]:
+def _jw_dynamics(grids: grids_lib.ModelGrids, **kwargs) -> dict[str, cx.Field]:
   state = idealized_states.perturbed_jw(
       grids.model,
       grids.levels,
