@@ -27,11 +27,11 @@ class LearnedPhysicsConfigTest(absltest.TestCase):
 
   def test_matches_demo(self):
     reference = demo_test_utils.reference_model().learned_physics
-    context = demo_test_utils.feature_context()
+    parts = demo_test_utils.feature_parts()
     built = features.build_features(
-        demo_test_utils.feature_configs(), context
+        demo_test_utils.feature_configs(), parts
     )
-    physics = _demo_config().build(built, context)
+    physics = _demo_config().build(built, parts)
 
     demo_test_utils.randomize_statistics(reference)
     demo_test_utils.init_random_processes(reference)
@@ -100,23 +100,23 @@ class LearnedPhysicsConfigTest(absltest.TestCase):
       )
 
   def test_unknown_feature_raises(self):
-    context = demo_test_utils.feature_context()
+    parts = demo_test_utils.feature_parts()
     config = learned_physics.LearnedPhysicsConfig(
         network=networks.NetworkSelector(**demo_test_utils.EPD_384),
         tendency_scales='physics_tendency',
         features=['missing'],
     )
     with self.assertRaisesRegex(ValueError, r"\['missing'\] that are not"):
-      config.build({}, context)
+      config.build({}, parts)
 
   def test_unknown_scale_table_raises(self):
-    context = demo_test_utils.feature_context()
+    parts = demo_test_utils.feature_parts()
     config = learned_physics.LearnedPhysicsConfig(
         network=networks.NetworkSelector(**demo_test_utils.EPD_384),
         tendency_scales='missing',
     )
     with self.assertRaisesRegex(ValueError, 'not in the model data'):
-      config.build({}, context)
+      config.build({}, parts)
 
 
 if __name__ == '__main__':

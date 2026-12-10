@@ -1126,7 +1126,7 @@ class ModelConfigTest(absltest.TestCase):
         parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0)
     )
     config._build_components(parts)
-    self.assertEqual(parts.context.shared_values.values.get_value(), {})
+    self.assertEqual(parts.feature_parts.shared_values.values.get_value(), {})
 
 _FEATURE_MODULES = ('transforms', 0, 'feature_modules')
 

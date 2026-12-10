@@ -468,10 +468,10 @@ class RandomFieldConfig:
     )
 
 
-def shared_randomness_feature(name: str, context: FeatureContext) -> Feature:
+def shared_randomness_feature(name: str, parts: FeatureParts) -> Feature:
   """The sample of the model's shared random process `name`, as a feature."""
   return Feature(
-      shared_values_lib.SharedValueFeatures(context.shared_values, [name]),
+      shared_values_lib.SharedValueFeatures(parts.shared_values, [name]),
       normalized=True,
   )
 
@@ -508,7 +508,7 @@ def component_features(
     names: Sequence[str],
     randomness: Mapping[str, RandomFieldConfig],
     shared_randomness: Sequence[str],
-    context: FeatureContext,
+    parts: FeatureParts,
     reads_state: bool = True,
 ) -> dict[str, Feature]:
   """The features a component reads besides those of its own inputs.
@@ -519,7 +519,7 @@ def component_features(
     names: Names of the model features the component reads.
     randomness: The component's own random fields, by feature name.
     shared_randomness: Names of the shared random processes it reads.
-    context: Pieces shared by features of the model.
+    parts: Parts that the features of the model are built from.
     reads_state: Whether the component's inputs are model states.
 
   Returns:
@@ -527,10 +527,10 @@ def component_features(
   """
   selected = select(features, names, component, reads_state)
   selected |= {
-      name: c.build_feature(name, context) for name, c in randomness.items()
+      name: c.build_feature(name, parts) for name, c in randomness.items()
   }
   selected |= {
-      name: shared_randomness_feature(name, context)
+      name: shared_randomness_feature(name, parts)
       for name in shared_randomness
   }
   return selected

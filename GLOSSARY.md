@@ -79,3 +79,16 @@ are shared.
 from: build inputs such as grids, model data and units, and modules that
 several features share, such as the gradients transform and the land/sea
 mask. Each shared module is built once, when a feature first uses it.
+
+**Learned component**: a part of a model with a column network that reads
+features: learned physics, assimilation corrections and the learned
+corrections of observation operators.
+
+**Assimilation correction**: a learned correction of the state that
+assimilation derives from data on pressure levels, applied before that state
+becomes the initial prognostics.
+
+**Shared randomness** (`shared_randomness` in a model config): random
+processes declared once for a model and read as features by several
+components, each under its key. A component's own `randomness` holds random
+fields that only it reads.

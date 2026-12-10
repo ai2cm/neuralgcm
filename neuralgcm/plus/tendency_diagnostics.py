@@ -23,13 +23,13 @@ class TendencyDiagnosticConfig(abc.ABC):
   @abc.abstractmethod
   def build(
       self,
-      context: features_lib.FeatureContext,
+      parts: features_lib.FeatureParts,
       operators: Mapping[str, typing.ObservationOperator],
   ) -> diagnostics.DiagnosticModule:
     """Builds the diagnostic.
 
     Args:
-      context: Pieces shared by components of the model.
+      parts: Parts that the features of the model are built from.
       operators: Observation operators of the model, by key.
     """
 
@@ -39,12 +39,12 @@ TENDENCY_DIAGNOSTICS: registry.Registry[TendencyDiagnosticConfig] = (
 )
 
 
-def _extract_p_plus_e(context: features_lib.FeatureContext):
+def _extract_p_plus_e(parts: features_lib.FeatureParts):
   return atm_diagnostics.ExtractPrecipitationPlusEvaporation(
-      ylm_map=context.grids.model,
-      levels=context.grids.levels,
-      moisture_species=context.tracers,
-      sim_units=context.sim_units,
+      ylm_map=parts.grids.model,
+      levels=parts.grids.levels,
+      moisture_species=parts.tracers,
+      sim_units=parts.sim_units,
   )
 
 
@@ -57,10 +57,10 @@ class PrecipitationPlusEvaporationConfig(TendencyDiagnosticConfig):
   water budget constraints of operators.
   """
 
-  def build(self, context, operators):
+  def build(self, parts, operators):
     del operators  # unused
     return diagnostics.InstantDiagnostic(
-        _extract_p_plus_e(context), {P_PLUS_E_KEY: context.grid}
+        _extract_p_plus_e(parts), {P_PLUS_E_KEY: parts.grid}
     )
 
 
@@ -86,25 +86,25 @@ class PrecipitationAndEvaporationConfig(TendencyDiagnosticConfig):
   resolution: str
   evaporation_key: str = 'mean_evaporation_rate'
 
-  def build(self, context, operators):
+  def build(self, parts, operators):
     if self.operator not in operators:
       raise ValueError(
           f'Precipitation and evaporation reads operator {self.operator!r},'
           f' available: {sorted(operators)}.'
       )
-    grid = context.grid
+    grid = parts.grid
     extract = atm_diagnostics.ExtractPrecipitationAndEvaporation(
         observation_operator=operators[self.operator],
         operator_query={self.evaporation_key: grid},
-        extract_p_plus_e=_extract_p_plus_e(context),
+        extract_p_plus_e=_extract_p_plus_e(parts),
         prognostics_arg_key='prognostics',
-        dt=context.physics_timestep,
+        dt=parts.physics_timestep,
         evaporation_key=self.evaporation_key,
         output_precipitation_key='total_precipitation',
         output_evaporation_key='total_evaporation',
         evaporation_scaling='cumulative',
         precipitation_scaling='cumulative',
-        sim_units=context.sim_units,
+        sim_units=parts.sim_units,
     )
     return diagnostics.IntervalDiagnostic(
         extract,
@@ -135,5 +135,5 @@ class TendencyDiagnosticSelector:
   def __post_init__(self):
     self._diagnostic = TENDENCY_DIAGNOSTICS.from_dict(self.type, self.config)
 
-  def build(self, context, operators) -> diagnostics.DiagnosticModule:
-    return self._diagnostic.build(context, operators)
+  def build(self, parts, operators) -> diagnostics.DiagnosticModule:
+    return self._diagnostic.build(parts, operators)

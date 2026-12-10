@@ -369,13 +369,13 @@ class AssimilationSourceConfig:
   def build_correction(
       self,
       features: dict[str, features_lib.Feature],
-      context: features_lib.FeatureContext,
+      parts: features_lib.FeatureParts,
   ) -> AssimilationCorrection | None:
     """Builds the configured correction, if any."""
     if self.correction is None:
       return None
     return AssimilationCorrection(
-        self.correction.build(features, context, self.levels()),
+        self.correction.build(features, parts, self.levels()),
         self.correction.timedelta_coord(),
     )
 

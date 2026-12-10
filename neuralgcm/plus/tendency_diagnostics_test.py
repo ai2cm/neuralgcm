@@ -33,7 +33,7 @@ class TendencyDiagnosticSelectorTest(absltest.TestCase):
         **_DIAGNOSTICS['precip_and_evap']
     )
     with self.assertRaisesRegex(ValueError, "reads operator 'era5:surface'"):
-      selector.build(demo_test_utils.feature_context(), operators={})
+      selector.build(demo_test_utils.feature_parts(), operators={})
 
 
 if __name__ == '__main__':

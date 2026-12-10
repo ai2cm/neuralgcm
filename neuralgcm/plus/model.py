@@ -365,28 +365,29 @@ class _ModelParts:
   """Built pieces of a model that its components are built from.
 
   Attributes:
-    context: Pieces shared by components, such as grids and orography.
+    feature_parts: Parts that features and other components are built
+      from, such as grids and orography.
     timesteps: Model timesteps.
     units: Units of the model.
     dycore: Dynamical core.
   """
 
-  context: features_lib.FeatureContext
+  feature_parts: features_lib.FeatureParts
   timesteps: timesteps_lib.ModelTimesteps
   units: model_units_lib.ModelUnits
   dycore: dycore_lib.DynamicalCore
 
   @property
   def grids(self) -> grids_lib.ModelGrids:
-    return self.context.grids
+    return self.feature_parts.grids
 
   @property
   def sim_units(self) -> units.SimUnits:
-    return self.context.sim_units
+    return self.feature_parts.sim_units
 
   @property
   def tracers(self) -> tuple[str, ...]:
-    return self.context.tracers
+    return self.feature_parts.tracers
 
 
 @dataclasses.dataclass
@@ -532,7 +533,7 @@ class ModelConfig:
     dycore = self.dycore.build(
         grids, timesteps, orography.dycore, sim_units, tracers
     )
-    context = features_lib.FeatureContext(
+    feature_parts = features_lib.FeatureParts(
         grids=grids,
         orography=orography,
         data=data,
@@ -542,7 +543,7 @@ class ModelConfig:
         rngs=rngs,
     )
     return _ModelParts(
-        context=context,
+        feature_parts=feature_parts,
         timesteps=timesteps,
         units=model_units_lib.ModelUnits.create(sim_units, tracers),
         dycore=dycore,
@@ -557,43 +558,48 @@ class ModelConfig:
     Returns:
       The components.
     """
-    context = parts.context
+    feature_parts = parts.feature_parts
     shared_randomness = {
         name: shared_values_lib.SharedRandomProcess(
-            config.build(context), context.grid
+            config.build(feature_parts), feature_parts.grid
         )
         for name, config in self.shared_randomness.items()
     }
     shapes = {k: v.sample_shape() for k, v in shared_randomness.items()}
-    with context.shared_values.placeholders(shapes):
-      return self._build_components_from_context(context, shared_randomness)
+    with feature_parts.shared_values.placeholders(shapes):
+      return self._build_components_from_feature_parts(
+          feature_parts, shared_randomness
+      )
 
-  def _build_components_from_context(
+  def _build_components_from_feature_parts(
       self,
-      context: features_lib.FeatureContext,
+      feature_parts: features_lib.FeatureParts,
       shared_randomness: dict[str, shared_values_lib.SharedRandomProcess],
   ) -> _ModelComponents:
-    features = features_lib.build_features(self.features, context)
+    features = features_lib.build_features(self.features, feature_parts)
     operators = {
-        k: op.build(k, features, context) for k, op in self.operators.items()
+        k: op.build(k, features, feature_parts)
+        for k, op in self.operators.items()
     }
     tendency_diagnostics = {}
     for name, selector in self.tendency_diagnostics.items():
-      diagnostic = selector.build(context, operators)
+      diagnostic = selector.build(feature_parts, operators)
       tendency_diagnostics[name] = diagnostic
       if selector.observed_as is not None:
         names = nnx_adapter.NnxAdapter(diagnostic).diagnostic_value_names()
         operators[selector.observed_as] = (
-            operators_lib.shared_values_operator(context.shared_values, names)
+            operators_lib.shared_values_operator(
+                feature_parts.shared_values, names
+            )
         )
     return _ModelComponents(
-        learned_physics=self.learned_physics.build(features, context),
+        learned_physics=self.learned_physics.build(features, feature_parts),
         tendency_diagnostics=tendency_diagnostics,
         operators=operators,
         assimilation_corrections={
             name: correction
             for name, source in self.assimilation_sources.items()
-            if (correction := source.build_correction(features, context))
+            if (correction := source.build_correction(features, feature_parts))
             is not None
         },
         shared_randomness=shared_randomness,
@@ -650,7 +656,7 @@ class ModelConfig:
             source.build(
                 tracers=tracers,
                 grids=grids,
-                orography=parts.context.orography.model,
+                orography=parts.feature_parts.orography.model,
                 units=parts.units,
                 correction=corrections.get(name),
             )

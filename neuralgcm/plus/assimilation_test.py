@@ -50,13 +50,13 @@ class AssimilationCorrectionConfigTest(absltest.TestCase):
       _correction(features=['input_state'])
 
   def test_feature_of_model_state_raises(self):
-    context = demo_test_utils.feature_context()
+    parts = demo_test_utils.feature_parts()
     built = features.build_features(
-        demo_test_utils.feature_configs(['cnn_embedding']), context
+        demo_test_utils.feature_configs(['cnn_embedding']), parts
     )
     with self.assertRaisesRegex(ValueError, 'inputs are not model states'):
       _correction(features=['cnn_embedding']).build(
-          built, context, initializers.AssimilationSourceConfig().levels()
+          built, parts, initializers.AssimilationSourceConfig().levels()
       )
 
 

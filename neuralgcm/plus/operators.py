@@ -30,7 +30,7 @@ class OperatorConfig(abc.ABC):
       self,
       name: str,
       features: dict[str, features_lib.Feature],
-      context: features_lib.FeatureContext,
+      parts: features_lib.FeatureParts,
   ) -> typing.ObservationOperator:
     """Builds the operator, keyed by `name` in the model."""
 
@@ -52,7 +52,7 @@ def _column_network(
     config,
     component: str,
     features: dict[str, features_lib.Feature],
-    context: features_lib.FeatureContext,
+    parts: features_lib.FeatureParts,
     target_split_axes: dict[str, cx.Coordinate],
 ):
   """Column network from normalized prognostics and features to unit outputs."""
@@ -62,21 +62,21 @@ def _column_network(
       names=config.features,
       randomness=config.randomness,
       shared_randomness=config.shared_randomness,
-      context=context,
+      parts=parts,
   )
-  state_shapes = context.state_shapes
+  state_shapes = parts.state_shapes
   return features_lib.normalized_column_network(
       input_shapes=state_shapes,
       raw_features=transforms.Merge(
           {k: f.transform for k, f in selected.items()}
-          | {_PROGNOSTICS: context.prognostics}
+          | {_PROGNOSTICS: parts.prognostics}
       ),
       target_split_axes=target_split_axes,
       network_factory=config.network.column_network_factory(),
-      mesh=context.mesh,
-      rngs=context.rngs,
+      mesh=parts.mesh,
+      rngs=parts.rngs,
       skip_normalization=features_lib.normalized_keys(selected, state_shapes),
-      independent_axes=(context.grids.levels,),
+      independent_axes=(parts.grids.levels,),
       post_norm_transforms=(transforms.TanhClip(config.input_clip),),
       result_sharding_schema='horizontal',
   )
@@ -127,33 +127,33 @@ class PressureLevelsOperatorConfig(OperatorConfig):
       return coordinates.PressureLevels.with_era5_levels()
     return coordinates.PressureLevels(self.pressure_levels)
 
-  def build(self, name, features, context):
+  def build(self, name, features, parts):
     component = f'Operator {name!r}'
     levels = self._levels()
     network = _column_network(
         self,
         component,
         features,
-        context,
+        parts,
         target_split_axes={k: levels for k in self.variables},
     )
     correction = transforms.Sequential([
         network,
         model_data_lib.standardize_from_normalized(
-            context.data.scale_table(self.correction_scales),
+            parts.data.scale_table(self.correction_scales),
             self.variables,
             levels,
         ),
     ])
     return atm_observations.StandardVariablesObservationOperator(
-        ylm_map=context.grids.model,
-        orography=context.orography.model,
+        ylm_map=parts.grids.model,
+        orography=parts.orography.model,
         levels=levels,
-        sim_units=context.sim_units,
+        sim_units=parts.sim_units,
         observation_correction=correction,
         below_ground_extrapolation='lapse_rate',
         pressure_interpolation_space='log',
-        mesh=context.mesh,
+        mesh=parts.mesh,
     )
 
 
@@ -240,26 +240,26 @@ class SurfaceOperatorConfig(OperatorConfig):
           f' is not a predicted variable of {self.variables}.'
       )
 
-  def build(self, name, features, context):
+  def build(self, name, features, parts):
     component = f'Operator {name!r}'
     network = _column_network(
         self,
         component,
         features,
-        context,
+        parts,
         target_split_axes={k: cx.Scalar() for k in self.variables},
     )
     predict = [
         network,
         model_data_lib.standardize_from_normalized(
-            context.data.scale_table(self.stds),
+            parts.data.scale_table(self.stds),
             self.variables,
-            context.grids.levels,
-            shifts=context.data.scale_table(self.means),
+            parts.grids.levels,
+            shifts=parts.data.scale_table(self.means),
         ),
     ]
     if self.water_budget is not None:
-      predict.append(self.water_budget.build(context.shared_values))
+      predict.append(self.water_budget.build(parts.shared_values))
     return observation_operators.TransformObservationOperator(
         transforms.Sequential([
             transforms.Sequential(predict),
@@ -288,8 +288,8 @@ class OperatorSelector:
     """The configuration of the selected operator type."""
     return self._operator
 
-  def build(self, name, features, context) -> typing.ObservationOperator:
-    return self._operator.build(name, features, context)
+  def build(self, name, features, parts) -> typing.ObservationOperator:
+    return self._operator.build(name, features, parts)
 
 
 def shared_values_operator(

@@ -87,14 +87,14 @@ class AssimilationCorrectionConfig:
   def build(
       self,
       features: dict[str, features_lib.Feature],
-      context: features_lib.FeatureContext,
+      parts: features_lib.FeatureParts,
       levels: coordinates.PressureLevels,
   ) -> learned_transforms.ForwardTowerTransform:
     """Builds the correction.
 
     Args:
       features: Features of the model, by name.
-      context: Pieces shared by features of the model.
+      parts: Parts that the features of the model are built from.
       levels: Pressure levels of the data.
 
     Returns:
@@ -108,50 +108,50 @@ class AssimilationCorrectionConfig:
         names=self.features,
         randomness=self.randomness,
         shared_randomness=self.shared_randomness,
-        context=context,
+        parts=parts,
         reads_state=False,
     )
     timedelta = self.timedelta_coord()
     data_coord = cx.coords.compose(
-        *([timedelta] if timedelta is not None else []), levels, context.grid
+        *([timedelta] if timedelta is not None else []), levels, parts.grid
     )
-    time_shape = context.state_shapes['time']
+    time_shape = parts.state_shapes['time']
     input_shapes = {
         k: cx.shape_struct_field(data_coord)
-        for k in source_variables(context.tracers)
+        for k in source_variables(parts.tracers)
     } | {'time': time_shape}
     input_state = transforms.Sequential([
         transforms.SelectKeys(
             [_GEOPOTENTIAL, 'time'], invert=True, strict=False
         ),
         atm_transforms.PrognosticsWithVelocityAndGrads(
-            ylm_map=context.grids.model,
-            compute_grads_transform=context.gradients,
+            ylm_map=parts.grids.model,
+            compute_grads_transform=parts.gradients,
         ),
     ])
     raw_features = transforms.Merge(
         {k: f.transform for k, f in selected.items()}
         | {_INPUT_STATE: input_state}
     )
-    model_levels = context.grids.levels
+    model_levels = parts.grids.levels
     split_axes = {_SURFACE_PRESSURE: cx.Scalar()} | {
         k: model_levels
-        for k in ('temperature', *_WINDS, *context.tracers)
+        for k in ('temperature', *_WINDS, *parts.tracers)
     }
     return features_lib.normalized_column_network(
         input_shapes=input_shapes,
         raw_features=raw_features,
         target_split_axes=split_axes,
         network_factory=self.network.column_network_factory(),
-        mesh=context.mesh,
-        rngs=context.rngs,
+        mesh=parts.mesh,
+        rngs=parts.rngs,
         skip_normalization=features_lib.normalized_keys(
             selected, input_shapes
         ),
         independent_axes=(levels,),
         post_norm_transforms=(transforms.TanhClip(self.input_clip),),
         out_transform=model_data_lib.standardize_from_normalized(
-            context.data.scale_table(self.correction_scales),
+            parts.data.scale_table(self.correction_scales),
             tuple(split_axes),
             model_levels,
         ),

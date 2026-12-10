@@ -62,13 +62,13 @@ class LearnedPhysicsConfig:
   def build(
       self,
       features: dict[str, features_lib.Feature],
-      context: features_lib.FeatureContext,
+      parts: features_lib.FeatureParts,
   ) -> parameterizations.ModalParameterization:
     """Builds the learned physics.
 
     Args:
       features: Features of the model, by name.
-      context: Pieces shared by features of the model.
+      parts: Parts that the features of the model are built from.
 
     Returns:
       Learned physics mapping prognostics to their tendencies.
@@ -79,38 +79,38 @@ class LearnedPhysicsConfig:
         names=self.features,
         randomness=self.randomness,
         shared_randomness=self.shared_randomness,
-        context=context,
+        parts=parts,
     )
-    state_shapes = context.state_shapes
+    state_shapes = parts.state_shapes
     raw_features = transforms.Merge(
         {k: f.transform for k, f in selected.items()}
-        | {_PROGNOSTICS: context.prognostics}
+        | {_PROGNOSTICS: parts.prognostics}
     )
     feature_shapes = raw_features.output_shapes(state_shapes)
-    levels = context.grids.levels
+    levels = parts.grids.levels
     norm = features_lib.stream_norm(
         feature_shapes,
         independent_axes=(levels,),
         skip=features_lib.normalized_keys(selected, state_shapes),
     )
-    ylm_map = context.grids.model
+    ylm_map = parts.grids.model
     tendency_variables = (
         'u_component_of_wind',
         'v_component_of_wind',
         'temperature',
-        *context.tracers,
+        *parts.tracers,
         _SURFACE_PRESSURE,
     )
     modal_filter = None
     if self.filter is not None:
       modal_filter = self.filter.build(
-          ylm_map, context.physics_timestep, context.sim_units
+          ylm_map, parts.physics_timestep, parts.sim_units
       )
     return parameterizations.ModalParameterization.build_using_factories(
         input_state_shapes=state_shapes,
         ylm_map=ylm_map,
         levels=levels,
-        volume_field_names=features_lib.volume_variables(context.tracers),
+        volume_field_names=features_lib.volume_variables(parts.tracers),
         surface_field_names=(_SURFACE_PRESSURE,),
         features_transform=transforms.Sequential([
             raw_features,
@@ -123,14 +123,14 @@ class LearnedPhysicsConfig:
             concat_dims=features_lib.concat_dims(feature_shapes),
             feature_sharding_schema='horizontal',
             result_sharding_schema='vertical',
-            mesh=context.mesh,
+            mesh=parts.mesh,
         ),
         tendency_transform=model_data_lib.standardize_from_normalized(
-            context.data.scale_table(self.tendency_scales),
+            parts.data.scale_table(self.tendency_scales),
             tendency_variables,
             levels,
         ),
         modal_filter=modal_filter,
-        rngs=context.rngs,
-        mesh=context.mesh,
+        rngs=parts.rngs,
+        mesh=parts.mesh,
     )
