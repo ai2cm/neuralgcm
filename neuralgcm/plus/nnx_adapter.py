@@ -42,9 +42,9 @@ class NnxAdapter(nnx.Module):
   reads the context back from the copy, so the wrapped module itself is never
   mutated.
 
-  Modules wrapped by different adapters must not share mutable state: each
-  adapter carries its own copy, so updates through one would not be seen by
-  another. Use `check_no_shared_state` on a group of adapters to enforce this.
+  Modules wrapped by different adapters must not share state carried in
+  contexts: each adapter carries its own copy, so updates through one would not
+  be seen by another. Shared parameters and dynamic inputs are fine. Use `check_no_shared_state` on a group of adapters to enforce this.
   """
 
   def __init__(self, module: nnx.Module):
@@ -152,8 +152,8 @@ class NnxAdapter(nnx.Module):
       values |= diagnostic.diagnostic_values()
     return values
 
-  def _mutable_variable_ids(self) -> set[int]:
-    state = nnx.state(self.module, nnx.Not(nnx.Param))
+  def _context_variable_ids(self) -> set[int]:
+    state = nnx.state(self.module, nnx.Not(_HELD))
     leaves = jax.tree.leaves(
         state, is_leaf=lambda x: isinstance(x, nnx.Variable)
     )
@@ -161,10 +161,17 @@ class NnxAdapter(nnx.Module):
 
 
 def check_no_shared_state(adapters: Iterable[NnxAdapter]) -> None:
-  """Raises if modules wrapped by different adapters share mutable state."""
+  """Raises if modules wrapped by different adapters share context state.
+
+  Parameters and dynamic inputs may be shared: parameters are not updated
+  within a step, and every adapter sets dynamic inputs from the same forcings.
+
+  Args:
+    adapters: Adapters to check.
+  """
   seen: set[int] = set()
   for adapter in adapters:
-    ids = adapter._mutable_variable_ids()  # pylint: disable=protected-access
+    ids = adapter._context_variable_ids()  # pylint: disable=protected-access
     if ids & seen:
       raise ValueError(
           f'{type(adapter.module).__name__} shares mutable state with another'
