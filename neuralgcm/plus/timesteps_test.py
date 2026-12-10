@@ -20,6 +20,12 @@ class ParseTimedeltaTest(parameterized.TestCase):
         timesteps.parse_timedelta(value), np.timedelta64(seconds, 's')
     )
 
+  def test_parse_duration_keeps_fractional_seconds(self):
+    self.assertEqual(
+        timesteps.parse_duration('1.33333 minutes'),
+        np.timedelta64(79_999_800_000, 'ns'),
+    )
+
   def test_raises_on_fractional_seconds(self):
     with self.assertRaisesRegex(ValueError, 'whole number of seconds'):
       timesteps.parse_timedelta('1.33333min')

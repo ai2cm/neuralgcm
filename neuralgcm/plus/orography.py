@@ -82,9 +82,12 @@ class OrographyConfig:
       dycore = self._build_one(grids.dycore, rngs)
     else:
       dycore = model
-    # TODO: revisit with the user whether orography should be computed from
-    # data before module construction instead of set via `update_from_xarray`.
-    # Setting it here, during the build, keeps the returned modules complete.
+    # Orography is set from data here, inside the build, so returned modules
+    # are always complete, and terrax's own conversion from data is reused.
+    # Open question: orography is model state saved in checkpoints, yet every
+    # build requires `surface_data`, including builds whose values will be
+    # replaced by a restored checkpoint. Deciding whether such builds may omit
+    # the data is deferred to the stage that adds checkpoint restoring.
     for module in {id(model): model, id(dycore): dycore}.values():
       module.update_from_xarray(
           surface_data, sim_units=sim_units, data_ylm_map=grids.model

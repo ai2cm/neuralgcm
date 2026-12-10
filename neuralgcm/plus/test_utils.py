@@ -37,7 +37,7 @@ def small_grids_config(separate_dycore: bool) -> grids_lib.GridsConfig:
       truncation=31,
       levels=grids_lib.SigmaLevelsConfig(n_levels=8),
       dycore=grids_lib.DycoreGridConfig(
-          longitude_nodes=96, latitude_nodes=48, longitude_wavenumbers=31
+          longitude_nodes=96, latitude_nodes=48, truncation=30
       )
       if separate_dycore
       else None,
