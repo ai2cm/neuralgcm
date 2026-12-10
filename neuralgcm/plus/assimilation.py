@@ -136,11 +136,11 @@ class AssimilationCorrectionConfig:
         k: model_levels
         for k in ('temperature', *_WINDS, *context.tracers)
     }
-    return features_lib.normalized_tower(
+    return features_lib.normalized_column_network(
         input_shapes=input_shapes,
         raw_features=raw_features,
         target_split_axes=split_axes,
-        tower_factory=self.network.tower_factory(),
+        network_factory=self.network.column_network_factory(),
         mesh=context.mesh,
         rngs=context.rngs,
         skip_normalization=features_lib.normalized_keys(

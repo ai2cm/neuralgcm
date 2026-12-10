@@ -117,7 +117,7 @@ class LearnedPhysicsConfig:
         ]),
         transform_factory=functools.partial(
             learned_transforms.ForwardTowerTransform.build_using_factories,
-            tower_factory=self.network.tower_factory(),
+            tower_factory=self.network.column_network_factory(),
             concat_dims=features_lib.concat_dims(feature_shapes),
             feature_sharding_schema='horizontal',
             result_sharding_schema='vertical',

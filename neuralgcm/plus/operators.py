@@ -48,14 +48,14 @@ def _check_inputs(config, component: str) -> None:
   )
 
 
-def _column_tower(
+def _column_network(
     config,
     component: str,
     features: dict[str, features_lib.Feature],
     context: features_lib.FeatureContext,
     target_split_axes: dict[str, cx.Coordinate],
 ):
-  """A tower from normalized features of the prognostics to unit outputs."""
+  """Column network from normalized prognostics and features to unit outputs."""
   selected = features_lib.component_features(
       component=component,
       features=features,
@@ -65,14 +65,14 @@ def _column_tower(
       context=context,
   )
   state_shapes = context.state_shapes
-  return features_lib.normalized_tower(
+  return features_lib.normalized_column_network(
       input_shapes=state_shapes,
       raw_features=transforms.Merge(
           {k: f.transform for k, f in selected.items()}
           | {_PROGNOSTICS: context.prognostics}
       ),
       target_split_axes=target_split_axes,
-      tower_factory=config.network.tower_factory(),
+      network_factory=config.network.column_network_factory(),
       mesh=context.mesh,
       rngs=context.rngs,
       skip_normalization=features_lib.normalized_keys(selected, state_shapes),
@@ -128,7 +128,7 @@ class PressureLevelsOperatorConfig(OperatorConfig):
   def build(self, name, features, context):
     component = f'Operator {name!r}'
     levels = self._levels()
-    tower = _column_tower(
+    network = _column_network(
         self,
         component,
         features,
@@ -136,7 +136,7 @@ class PressureLevelsOperatorConfig(OperatorConfig):
         target_split_axes={k: levels for k in self.variables},
     )
     correction = transforms.Sequential([
-        tower,
+        network,
         model_data_lib.standardize_from_normalized(
             context.data.scale_table(self.correction_scales),
             self.variables,
@@ -238,7 +238,7 @@ class SurfaceOperatorConfig(OperatorConfig):
 
   def build(self, name, features, context):
     component = f'Operator {name!r}'
-    tower = _column_tower(
+    network = _column_network(
         self,
         component,
         features,
@@ -246,7 +246,7 @@ class SurfaceOperatorConfig(OperatorConfig):
         target_split_axes={k: cx.Scalar() for k in self.variables},
     )
     predict = [
-        tower,
+        network,
         model_data_lib.standardize_from_normalized(
             context.data.scale_table(self.stds),
             self.variables,
