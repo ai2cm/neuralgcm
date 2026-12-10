@@ -77,13 +77,11 @@ make lint   # runs every hook on all files
 `pre-commit install` (see [Setup](#setup)) the hooks also run on staged files
 at each commit. CI (`ai2-pre-commit`) runs `make lint` on every PR.
 
-Upstream's code doesn't all pass these hooks, and reformatting it here would
-conflict with upstream merges and add noise to upstream PRs. So the config
-excludes `neuralgcm/legacy/`, `external/`, and an explicit list of the other
-upstream files that fail. Excluded files are never reformatted, including when
-you edit them. If an upstream sync PR fails the check, add the new failing
-files to that list in the sync PR rather than reformatting them; if upstream
-later fixes a file, remove it from the list.
+The hooks cover upstream's code as well as ours, apart from
+`neuralgcm/legacy/` and `external/`, which the config excludes. Upstream
+doesn't run these hooks, so an upstream sync can bring in files that fail
+them. If a sync PR fails the check, run `make lint` on its branch and commit
+the fixes there.
 
 ## Running on Beaker
 
