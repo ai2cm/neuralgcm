@@ -12,6 +12,7 @@
 .github/fork-only-paths
 .github/workflows/ai2-*
 .gitmodules
+.pre-commit-config.yaml
 external/
 ai2/
 Makefile
