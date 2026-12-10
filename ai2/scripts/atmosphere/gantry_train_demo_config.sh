@@ -8,6 +8,8 @@
 #   DRY_RUN=1 ...                                     print gantry's spec without submitting
 #   PRIORITY=normal MIN_RUNTIME=4h ...                beaker priority (default low) and the runtime guaranteed
 #                                                     before preemption (default 2h)
+#   HOSTNAME_CONSTRAINT=deb-l4x4-flex-group-... ...    run only on that node, e.g. ai2/cm-cloud's L4 node (`beaker
+#                                                     cluster nodes ai2/cm-cloud` lists them); N_GPUS must fit it
 #
 # NAME names the beaker experiment and the wandb run (ai2cm/ngcm-era5, or WANDB_ENTITY/WANDB_PROJECT); WANDB_USERNAME
 # attributes the run to you, since the key (wandb-api-key-ai2cm-sa) is a service account's. GCS_DIR is the
@@ -54,6 +56,7 @@ args=(
   --install "bash ai2/scripts/atmosphere/gantry_install_scoring.sh"  # a command: gantry sources a bare script path, breaking its $0
   --yes
 )
+if [[ -n "${HOSTNAME_CONSTRAINT:-}" ]]; then args+=(--hostname "$HOSTNAME_CONSTRAINT"); fi
 if [[ -n "${DRY_RUN:-}" ]]; then args+=(--dry-run); fi
 gantry run "${args[@]}" -- \
   python ai2/scripts/atmosphere/train_demo_config.py "$GCS_DIR" \
