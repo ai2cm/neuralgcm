@@ -37,9 +37,11 @@ version = "0"
 source = { virtual = "." }
 dependencies = [
     { name = "coordax", extra = ["complete", "tests"] },
+    { name = "dacite" },
     { name = "dinosaur", extra = ["tests"] },
     { name = "neuralgcm", extra = ["tests"] },
     { name = "pytest-xdist" },
+    { name = "pyyaml" },
     { name = "scipy" },
     { name = "terrax" },
 ]
@@ -52,9 +54,11 @@ cuda = [
 [package.metadata]
 requires-dist = [
     { name = "coordax", extras = ["complete", "tests"], editable = "../external/coordax" },
+    { name = "dacite" },
     { name = "dinosaur", extras = ["tests"], editable = "../external/dinosaur" },
     { name = "neuralgcm", extras = ["tests"], editable = "../" },
     { name = "pytest-xdist" },
+    { name = "pyyaml" },
     { name = "scipy" },
     { name = "terrax", extras = ["tests"], editable = "../external/terrax" },
 ]
@@ -641,6 +645,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/e3/73/6503028a2105194d139a463e6b9c5586ace65ba6fb8120852e444a1a1c15/cryptography-51.0.1-pp312-pypy312_pp80-manylinux_2_34_aarch64.whl", hash = "sha256:113c0b44fd338759c34f3abeb13e702f1eafba3208ab17657a837871ce6be955", size = 4841127, upload-time = "2026-12-04T04:10:33.062Z" },
     { url = "https://files.pythonhosted.org/packages/76/4c/828e5e5b73593ed694896aaaa5ee532883529090932f6e1704169b56da0b/cryptography-51.0.1-pp312-pypy312_pp80-manylinux_2_34_x86_64.whl", hash = "sha256:1f4ade0139eedcecb3777744c75b200b1886ca5d039f817030f5b6f49fdc40b8", size = 4878349, upload-time = "2026-12-04T04:10:34.726Z" },
     { url = "https://files.pythonhosted.org/packages/e5/b7/c528a77e13748c9cca7c23a270e5bd7400ef3697cf0951b768ffab254d3a/cryptography-51.0.1-pp312-pypy312_pp80-win_amd64.whl", hash = "sha256:8d0835ab911560fe3f05a7788962702100bdc7a0673448f9079fe1daf5218a80", size = 3930455, upload-time = "2026-12-04T04:10:36.457Z" },
+]
+
+[[package]]
+name = "dacite"
+version = "1.9.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/cf/b5/d6ffee20bd4de195d49c9d0587e79bea07e995246e9fc4bd3369f9c491de/dacite-1.9.3.tar.gz", hash = "sha256:0941c63c6c87eb148cea1560ef65db883a1515bd1440275ad1b9330806ba4be8", size = 22777, upload-time = "2026-11-24T08:44:08.065Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/37/b65fe29f4dd0edb6c550916439bda4b351f1bda385740ebe29a4fcc1fead/dacite-1.9.3-py3-none-any.whl", hash = "sha256:709a5ce19b3e888ddc488aa07c3cb6c9829197645e5ecd4e517a7cc1d9f40529", size = 16973, upload-time = "2026-11-24T08:44:07.035Z" },
 ]
 
 [[package]]
