@@ -43,12 +43,7 @@ physics step rather than from the state.
 each variable entering or leaving the model. Datasets and queries whose keys
 start with `nondim_` are in sim units instead.
 
-**Shared values**: values one component computes and others read: samples of
-shared random processes and values of tendency diagnostics. Components wrapped
-by separate NNX adapters cannot share state, so the model owns these values
-and passes them to components with the forcings. A component may read only
-the values available when it is called, which the model checks when built.
-
-**Shared random process** (`SharedRandomProcess`): a random process that
-several components read, advanced once per physics step, whose sample is a
-shared value.
+**Shared values**: values one component computes and others read, such as
+samples of shared random processes and tendency diagnostics. Components
+wrapped by separate NNX adapters cannot share state, so the model passes
+these values to them with the forcings.
