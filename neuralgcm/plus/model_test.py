@@ -112,9 +112,11 @@ class _Correction(nnx.Module):
     noise = self.grf.state_values(ylm_grid)
     noise = self.ylm_map.to_nodal(cx.field(noise.data.sum(axis=0), ylm_grid))
     sst = self.forcing(inputs['time'])['sea_surface_temperature']
-    base = self.scale.get_value() * (
-        column_mean - column_mean.mean()
-    ) + 1e-3 * noise.data + 1e-6 * (sst.data - 280.0)
+    base = (
+        self.scale.get_value() * (column_mean - column_mean.mean())
+        + 1e-3 * noise.data
+        + 1e-6 * (sst.data - 280.0)
+    )
     volume = cx.coords.compose(self.levels, grid)
     profile = jnp.linspace(0.5, 1.0, self.levels.shape[0])[:, None, None]
     as_volume = lambda c: cx.field(c * profile * base[None], volume)
@@ -205,9 +207,7 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
       moisture_species=test_utils.TRACER_NAMES,
       sim_units=sim_units,
   )
-  p_plus_e = diagnostics.InstantDiagnostic(
-      extract_p_plus_e, {_P_PLUS_E: grid}
-  )
+  p_plus_e = diagnostics.InstantDiagnostic(extract_p_plus_e, {_P_PLUS_E: grid})
   constraint_keys = dict(
       var_to_constrain='mean_evaporation_rate',
       precipitation_key='precipitation',
@@ -609,7 +609,7 @@ class ModelTest(parameterized.TestCase):
     def reference_loss(reference):
       reference.advance()
       temperature = reference.prognostics.get_value()['temperature']
-      return jnp.mean(temperature.data ** 2)
+      return jnp.mean(temperature.data**2)
 
     grads = nnx.grad(loss)(model, state)
     reference_grads = nnx.grad(reference_loss)(reference)
@@ -750,9 +750,7 @@ class AssimilationTest(parameterized.TestCase):
           separate_dycore=True,
       ),
   )
-  def test_matches_reference_model(
-      self, correction_timedelta, separate_dycore
-  ):
+  def test_matches_reference_model(self, correction_timedelta, separate_dycore):
     source = _source(correction_timedelta)
     model = _build(separate_dycore, source=source)
     reference = _reference_model(model, source=source)
@@ -853,7 +851,6 @@ class AssimilationTest(parameterized.TestCase):
       _build(False, source=_source(['-6h']))
 
 
-
 def _build_coupled(remat='none', components=None):
   if components is None:
     components = functools.partial(_coupled_components, shared=True)
@@ -928,9 +925,9 @@ class CoupledTest(parameterized.TestCase):
     surface = model.observe(state, _coupled_queries(grids), forcings)[
         'nondim_surface'
     ]
-    p_plus_e = model.physics_step.diagnostic_values(
-        state.context.physics_step
-    )[_P_PLUS_E].data
+    p_plus_e = model.physics_step.diagnostic_values(state.context.physics_step)[
+        _P_PLUS_E
+    ].data
     evaporation = surface['mean_evaporation_rate'].data
     np.testing.assert_allclose(
         evaporation + surface['precipitation'].data, p_plus_e, rtol=1e-6
@@ -1042,6 +1039,7 @@ class CoupledTest(parameterized.TestCase):
           _forcings(grids),
           lambda m: m.observe(inputs, query),
       )
+
 
 if __name__ == '__main__':
   jax.config.parse_flags_with_absl()
