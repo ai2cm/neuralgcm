@@ -5,9 +5,9 @@
 Terms of the YAML configuration frontend in `neuralgcm/plus`.
 
 **Config**: a dataclass read from YAML that builds one part of a model, such
-as `DycoreConfig`. Its fields are the options a user sets. Values that follow
-from other options, such as the nodal grid of a spectral truncation, are
-derived when the model is built rather than configured.
+as `DycoreConfig`. Values that follow from other options, such as the
+nodal grid of a spectral truncation, are derived when the model is built
+rather than configured.
 
 **Model grid** and **dycore grid** (`ModelGrids`): the model grid holds the
 prognostics, and learned components and observation operators run on it. The
@@ -24,8 +24,9 @@ divide the one containing it exactly.
 the prognostics and the model context.
 
 **Model context** (`ModelContext`): the part of the model state besides the
-prognostics, such as random process samples and diagnostic accumulators. It
-is opaque outside the model, which takes it back unchanged.
+prognostics, such as random process samples and diagnostic accumulators.
+Code outside the model passes it from one step to the next without reading
+it.
 
 **NNX adapter** (`NnxAdapter`): a wrapper that moves a stateful nnx module's
 simulation variables into an explicit context, passed in and returned by each
@@ -35,13 +36,8 @@ call, so a model step is a function of its state.
 dynamical core integrating over one physics timestep with those tendencies
 held fixed, then the tendency diagnostics.
 
-**Tendency diagnostic**: a diagnostic computed from the tendencies of each
-physics step, such as precipitation plus evaporation from the tendency of
-water.
-
-**Initializer** (`Initializer`): computes a model's initial prognostics from
-input datasets, either reading them from a dataset of model state or by
-assimilation from data on pressure levels.
+**Tendency diagnostic**: a diagnostic computed from the tendencies of a
+physics step rather than from the state.
 
 **Model units** (`ModelUnits`): sim units together with the physical units of
 each variable entering or leaving the model. Datasets and queries whose keys
