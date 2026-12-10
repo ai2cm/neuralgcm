@@ -332,7 +332,7 @@ def _build(separate_dycore, remat='none', source=None, with_correction=None):
     with_correction = source is not None
   return _config(separate_dycore, remat, source).build(
       parallelism.Mesh(),
-      test_utils.orography_dataset(
+      test_utils.model_data(
           test_utils.small_grids(separate_dycore).model.lon_lat_grid
       ),
       functools.partial(_components, with_correction=with_correction),
@@ -358,7 +358,7 @@ def _reference_model(model, remat='none', source=None, components=None):
   separate = grids.has_separate_dycore_grid
   orographies = orography.OrographyConfig().build(
       grids,
-      test_utils.orography_dataset(grids.model.lon_lat_grid),
+      test_utils.model_data(grids.model.lon_lat_grid),
       test_utils.SIM_UNITS,
       nnx.Rngs(0),
   )
@@ -685,7 +685,7 @@ class ModelTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'shares mutable state'):
       _config(separate_dycore=False).build(
           parallelism.Mesh(),
-          test_utils.orography_dataset(grids.model.lon_lat_grid),
+          test_utils.model_data(grids.model.lon_lat_grid),
           components,
           nnx.Rngs(0),
       )
@@ -705,7 +705,7 @@ class ModelTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'diagnostics'):
       _config(separate_dycore=False).build(
           parallelism.Mesh(),
-          test_utils.orography_dataset(grids.model.lon_lat_grid),
+          test_utils.model_data(grids.model.lon_lat_grid),
           components,
           nnx.Rngs(0),
       )
@@ -860,7 +860,7 @@ def _build_coupled(remat='none', components=None):
   grids = test_utils.small_grids(False)
   return _config(separate_dycore=False, remat=remat).build(
       parallelism.Mesh(),
-      test_utils.orography_dataset(grids.model.lon_lat_grid),
+      test_utils.model_data(grids.model.lon_lat_grid),
       components,
       nnx.Rngs(0),
   )

@@ -6,10 +6,10 @@ import dataclasses
 
 from flax import nnx
 from neuralgcm.plus import grids as grids_lib
+from neuralgcm.plus import model_data as model_data_lib
 from terrax.core import orographies
 from terrax.core import spherical_harmonics
 from terrax.core import units
-import xarray
 
 
 @dataclasses.dataclass(frozen=True)
@@ -61,21 +61,20 @@ class OrographyConfig:
   def build(
       self,
       grids: grids_lib.ModelGrids,
-      surface_data: xarray.Dataset,
+      data: model_data_lib.ModelData,
       sim_units: units.SimUnits,
       rngs: nnx.Rngs,
   ) -> Orographies:
-    """Builds orography from `surface_data`.
+    """Builds orography from `data`.
 
     Args:
       grids: Model grids.
-      surface_data: Dataset with an `orography` or `geopotential_at_surface`
-        variable on the model's nodal grid.
+      data: Model data with orography on the model's nodal grid.
       sim_units: Units used to nondimensionalize orography.
       rngs: Random number generators for parameter initialization.
 
     Returns:
-      Orography modules with values set from `surface_data`.
+      Orography modules with values set from `data`.
     """
     model = self._build_one(grids.model, rngs)
     if grids.has_separate_dycore_grid:
@@ -84,12 +83,8 @@ class OrographyConfig:
       dycore = model
     # Orography is set from data here, inside the build, so returned modules
     # are always complete, and terrax's own conversion from data is reused.
-    # Open question: orography is model state saved in checkpoints, yet every
-    # build requires `surface_data`, including builds whose values will be
-    # replaced by a restored checkpoint. Deciding whether such builds may omit
-    # the data is deferred to the stage that adds checkpoint restoring.
     for module in {id(model): model, id(dycore): dycore}.values():
       module.update_from_xarray(
-          surface_data, sim_units=sim_units, data_ylm_map=grids.model
+          data.surface, sim_units=sim_units, data_ylm_map=grids.model
       )
     return Orographies(model=model, dycore=dycore)
