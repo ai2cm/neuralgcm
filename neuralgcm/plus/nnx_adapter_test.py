@@ -1,6 +1,7 @@
 """Tests of `NnxAdapter` sharing rules."""
 
 from absl.testing import absltest
+import coordax as cx
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -72,6 +73,17 @@ class NnxAdapterTest(absltest.TestCase):
 
         with self.assertRaisesRegex(ValueError, 'changed a constant'):
           adapter.apply(adapter.init_context(None), {}, change)
+
+  def test_shared_normalization_is_allowed(self):
+    pair = _Pair(transforms.StreamNorm({'x': cx.Scalar()}))
+    nnx_adapter.check_no_shared_state([pair.a, pair.b])
+
+  def test_updating_normalization_statistics_raises(self):
+    norm = transforms.StreamNorm({'x': cx.Scalar()}, update_stats=True)
+    adapter = nnx_adapter.NnxAdapter(norm)
+    inputs = {'x': cx.field(jnp.ones(()))}
+    with self.assertRaisesRegex(ValueError, 'changed a constant'):
+      adapter.apply(adapter.init_context(None), {}, lambda m: m(inputs))
 
   def test_shared_context_state_raises(self):
     pair = _Pair(_Stateful())

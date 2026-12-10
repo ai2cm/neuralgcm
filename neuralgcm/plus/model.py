@@ -17,6 +17,7 @@ from neuralgcm.plus import model_units as model_units_lib
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import orography as orography_lib
 from neuralgcm.plus import physics_step as physics_step_lib
+from neuralgcm.plus import shared_values as shared_values_lib
 from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
 from terrax.core import diagnostics
@@ -88,7 +89,10 @@ class Model(nnx.Module):
     observations = model.observe(state, queries, forcings)
 
   Forcings are datasets of dynamic inputs, keyed like model inputs, passed to
-  every dynamic input module of the wrapped components.
+  every dynamic input module of the wrapped components. The model adds shared
+  values to them, see `shared_values`: operators and the initializer read the
+  shared values of the state they are given, and components of the physics
+  step those described in `PhysicsStep`.
   """
 
   def __init__(
@@ -131,6 +135,7 @@ class Model(nnx.Module):
     nnx_adapter.check_no_shared_state([
         physics_step.learned_physics,
         *physics_step.tendency_diagnostics.values(),
+        *(p.process for p in physics_step.shared_randomness.values()),
         *operators.values(),
         *module_utils.retrieve_subclass_modules(
             initializer, nnx_adapter.NnxAdapter
@@ -174,6 +179,9 @@ class Model(nnx.Module):
             k: op.init_context(key)
             for (k, op), key in zip(self.operators.items(), operator_rngs)
         },
+    )
+    forcings = physics_step_lib.with_shared_values(
+        forcings, self.physics_step.shared_values(context.physics_step)
     )
     prognostics = self.initializer(inputs, forcings, initializer_rng)
     return ModelState(prognostics, context)
@@ -225,6 +233,9 @@ class Model(nnx.Module):
   ) -> typing.Observation:
     prognostics = self.mesh.with_sharding_constraint(
         state.prognostics, 'vertical'
+    )
+    forcings = physics_step_lib.with_shared_values(
+        forcings, self.physics_step.shared_values(state.context.physics_step)
     )
     outputs = {}
     for k, query in queries.items():
@@ -302,6 +313,8 @@ class ModelComponents:
     operators: Observation operators on nondimensional prognostics.
     assimilation_corrections: Learned corrections of assimilation sources,
       keyed by source name, see `initializers.AssimilationInitializer`.
+    shared_randomness: Random processes whose samples are shared by several
+      components, keyed by the name of their sample, see `shared_values`.
   """
 
   learned_physics: nnx.Module
@@ -313,6 +326,9 @@ class ModelComponents:
   )
   assimilation_corrections: dict[str, nnx.Module] = dataclasses.field(
       default_factory=dict
+  )
+  shared_randomness: dict[str, shared_values_lib.SharedRandomProcess] = (
+      dataclasses.field(default_factory=dict)
   )
 
 
@@ -403,6 +419,7 @@ class ModelConfig:
             k: nnx_adapter.NnxAdapter(d)
             for k, d in built.tendency_diagnostics.items()
         },
+        shared_randomness=built.shared_randomness,
     )
     if unknown := set(built.assimilation_corrections) - set(
         self.assimilation_sources

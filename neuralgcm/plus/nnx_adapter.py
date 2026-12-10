@@ -13,6 +13,7 @@ import numpy as np
 from terrax.core import diagnostics
 from terrax.core import dynamic_io
 from terrax.core import module_utils
+from terrax.core import normalizations
 from terrax.core import orographies
 from terrax.core import random_processes
 from terrax.core import transforms
@@ -27,9 +28,14 @@ NnxContext = nnx.State
 Forcings = dict[str, dict[str, cx.Field]]
 
 # Variables that no call may change: parameters, and values set once when the
-# module is built, such as orography and land-sea masks.
+# module is built or calibrated, such as orography, land-sea masks and
+# normalization statistics.
 _CONSTANT = nnx.Any(
-    nnx.Param, orographies.OrographyVariable, transforms.TransformParams
+    nnx.Param,
+    orographies.OrographyVariable,
+    transforms.TransformParams,
+    normalizations.StreamingCounter,
+    normalizations.StreamingValue,
 )
 # Variables held by the wrapped module rather than carried in its context:
 # constants, and dynamic inputs, which are set from forcings on every call.
@@ -43,12 +49,12 @@ class NnxAdapter(nnx.Module):
   terrax modules keep auxiliary state (random process samples, diagnostic
   accumulators, dynamic inputs) in nnx variables that they mutate in place. The
   adapter moves everything except constants and dynamic inputs into an
-  explicit context. Constants are parameters, orography variables and
-  transform parameters, which are set when the module is built; a call that
-  changes one raises. Every call merges the context into a fresh copy of the
-  module, sets dynamic inputs on the copy from forcings, runs the call, and
-  reads the context back from the copy, so the wrapped module itself is never
-  mutated.
+  explicit context. Constants are parameters, orography variables, transform
+  parameters and `StreamNorm` statistics, which are set when the module is
+  built or calibrated; a call that changes one raises. Every call merges the
+  context into a fresh copy of the module, sets dynamic inputs on the copy from
+  forcings, runs the call, and reads the context back from the copy, so the
+  wrapped module itself is never mutated.
 
   Modules wrapped by different adapters must not share state carried in
   contexts: each adapter carries its own copy, so updates through one would not
@@ -137,7 +143,8 @@ class NnxAdapter(nnx.Module):
     if any(a is not b for a, b in zip(actual, expected, strict=True)):
       raise ValueError(
           f'{type(self.module).__name__} changed a constant variable, such as a'
-          ' parameter, orography or transform parameter, during a call.'
+          ' parameter, orography, transform parameter or normalization'
+          ' statistic, during a call.'
       )
 
   def advance(self, context: NnxContext) -> NnxContext:
