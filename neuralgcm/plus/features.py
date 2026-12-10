@@ -33,6 +33,7 @@ from terrax.core import orographies
 from terrax.core import parallelism
 from terrax.core import pytree_utils
 from terrax.core import random_processes
+from terrax.core import towers
 from terrax.core import transforms
 from terrax.core import typing
 from terrax.core import units
@@ -273,12 +274,12 @@ class LevelCnnEmbeddingConfig(FeatureConfig):
         ),
         transforms.ExpandDims(axis=cx.DummyAxis('feature', 1), loc=levels),
     ])
-    tower = normalized_tower(
+    network = normalized_column_network(
         input_shapes=context.state_shapes,
         raw_features=raw_features,
         target_split_axes={f'{name}_{i}': cx.Scalar() for i in range(self.size)},
-        tower_factory=self.network.tower_factory(levels),
-        tower_dims=(levels,),
+        network_factory=self.network.column_network_factory(levels),
+        levels=levels,
         mesh=context.mesh,
         rngs=context.rngs,
         # Embeddings are scaled to roughly unit size.
@@ -287,7 +288,7 @@ class LevelCnnEmbeddingConfig(FeatureConfig):
         ),
         result_sharding_schema='horizontal',
     )
-    return Feature(tower, normalized=True, reads_state=True)
+    return Feature(network, normalized=True, reads_state=True)
 
 
 _SEA_SURFACE_TEMPERATURE = 'sea_surface_temperature'
@@ -297,16 +298,17 @@ _SEA_ICE_COVER = 'sea_ice_cover'
 @FEATURES.register('land_sea_ice_embedding')
 @dataclasses.dataclass
 class LandSeaIceEmbeddingConfig(FeatureConfig):
-  """Surface embedding blended from land, open sea and sea ice towers.
+  """Surface embedding blended from land, open sea and sea ice networks.
 
-  Over open sea, a tower embeds sea surface temperature and sea ice cover.
-  Over land and sea ice, a tower embeds sea ice cover and the lowest level's
+  Over open sea, a column network embeds sea surface temperature and sea ice
+  cover. Over land and sea ice, a second column network embeds sea ice cover
+  and the lowest level's
   prognostics. The two are blended by land fraction and sea ice cover into
   one embedding output under the feature's name.
 
   Parameters:
     size: Size of the embedding.
-    network: Network of each tower.
+    network: Network of each of the two column networks.
     forcing_key: Key of the forcing dataset with sea surface temperature and
       sea ice cover.
     input_clip: Normalized inputs are clipped smoothly to this magnitude.
@@ -358,25 +360,25 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
     clip = transforms.TanhClip(self.input_clip)
     axis = cx.SizedAxis(f'{name}_axis', self.size)
 
-    def tower(raw_features):
-      return normalized_tower(
+    def column_network(raw_features):
+      return normalized_column_network(
           input_shapes=context.state_shapes,
           raw_features=raw_features,
           target_split_axes={name: axis},
-          tower_factory=self.network.tower_factory(),
+          network_factory=self.network.column_network_factory(),
           mesh=context.mesh,
           rngs=context.rngs,
           post_norm_transforms=(clip,),
           result_sharding_schema='horizontal',
       )
 
-    sea_tower = tower(sea_features)
-    ice_tower = tower(surface_level_features)
+    sea_network = column_network(sea_features)
+    ice_network = column_network(surface_level_features)
     return Feature(
         learned_transforms.LandSeaIceTowersTransform(
-            land_transform=ice_tower,
-            sea_transform=sea_tower,
-            sea_ice_transform=ice_tower,
+            land_transform=ice_network,
+            sea_transform=sea_network,
+            sea_ice_transform=ice_network,
             land_sea_mask_transform=context.land_sea_mask,
             sea_ice_value_transform=sea_ice,
             mesh=context.mesh,
@@ -534,60 +536,61 @@ def stream_norm(
 
 def concat_dims(
     feature_shapes: dict[str, cx.Field],
-    tower_dims: tuple[cx.Coordinate, ...] = (),
+    levels: cx.Coordinate | None = None,
 ) -> tuple[str, ...]:
-  """Dimensions of features concatenated into a tower's input channels.
+  """Feature dimensions folded into a column network's input channels.
 
-  Every dimension other than the horizontal ones and those the tower itself
-  maps over, such as levels for a CNN along levels.
+  Every dimension other than the horizontal ones, which the network is
+  repeated over, and `levels`, if the network operates along levels.
   """
-  kept = set(_HORIZONTAL_DIMS) | {d for c in tower_dims for d in c.dims}
+  kept = set(_HORIZONTAL_DIMS) | set(levels.dims if levels else ())
   return tuple(
       sorted({d for f in feature_shapes.values() for d in f.dims} - kept)
   )
 
 
-def normalized_tower(
+def normalized_column_network(
     *,
     input_shapes: dict[str, cx.Field],
     raw_features: typing.Transform,
     target_split_axes: dict[str, cx.Coordinate],
-    tower_factory,
+    network_factory: towers.ForwardTowerFactory,
     mesh: parallelism.Mesh,
     rngs: nnx.Rngs,
     skip_normalization: Collection[str] = (),
     independent_axes: tuple[cx.Coordinate, ...] = (),
-    tower_dims: tuple[cx.Coordinate, ...] = (),
+    levels: cx.Coordinate | None = None,
     post_norm_transforms: Sequence[typing.Transform] = (),
     out_transform: typing.Transform | None = None,
     result_sharding_schema: str = 'vertical',
 ) -> learned_transforms.ForwardTowerTransform:
-  """A tower reading normalized features of its inputs.
+  """A column network reading normalized features of its inputs.
 
   Args:
-    input_shapes: Shapes of the tower's inputs.
+    input_shapes: Shapes of the network's inputs.
     raw_features: Maps inputs to features.
     target_split_axes: Output names and the axes each output spans.
-    tower_factory: Builds the tower from input and output sizes.
+    network_factory: Builds the network from input and output sizes.
     mesh: Mesh of the model.
     rngs: Random number generators for parameter initialization.
     skip_normalization: Keys of features that are not normalized.
     independent_axes: Axes along which normalization statistics are separate.
-    tower_dims: Input dimensions the tower maps over besides channels.
+    levels: Levels the network operates along, as a CNN along levels does,
+      rather than folded into its input channels.
     post_norm_transforms: Transforms of normalized features, e.g. a clip.
-    out_transform: Transform of the tower's outputs.
+    out_transform: Transform of the network's outputs.
     result_sharding_schema: Sharding of outputs.
 
   Returns:
-    The tower.
+    The network, as a terrax `ForwardTowerTransform`.
   """
   feature_shapes = raw_features.output_shapes(input_shapes)
   norm = stream_norm(feature_shapes, independent_axes, skip_normalization)
   return learned_transforms.ForwardTowerTransform.build_using_factories(
       input_shapes=input_shapes,
       target_split_axes=target_split_axes,
-      tower_factory=tower_factory,
-      concat_dims=concat_dims(feature_shapes, tower_dims),
+      tower_factory=network_factory,
+      concat_dims=concat_dims(feature_shapes, levels),
       inputs_transform=transforms.Sequential(
           [raw_features, norm, *post_norm_transforms]
       ),
