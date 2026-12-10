@@ -41,12 +41,21 @@ class ExportError(Exception):
   pass
 
 
-def git(*args: str, cwd: str | None = None, env: dict[str, str] | None = None,
-        input: str | None = None, check: bool = True) -> str:
+def git(
+    *args: str,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    input: str | None = None,
+    check: bool = True,
+) -> str:
   full_env = None if env is None else {**os.environ, **env}
   proc = subprocess.run(
-      ['git', *args], cwd=cwd, env=full_env, input=input,
-      capture_output=True, text=True,
+      ['git', *args],
+      cwd=cwd,
+      env=full_env,
+      input=input,
+      capture_output=True,
+      text=True,
   )
   if check and proc.returncode != 0:
     raise ExportError(
@@ -57,10 +66,14 @@ def git(*args: str, cwd: str | None = None, env: dict[str, str] | None = None,
 
 
 def ref_exists(ref: str, cwd: str | None = None) -> bool:
-  return subprocess.run(
-      ['git', 'rev-parse', '--verify', '--quiet', f'{ref}^{{commit}}'],
-      cwd=cwd, capture_output=True,
-  ).returncode == 0
+  return (
+      subprocess.run(
+          ['git', 'rev-parse', '--verify', '--quiet', f'{ref}^{{commit}}'],
+          cwd=cwd,
+          capture_output=True,
+      ).returncode
+      == 0
+  )
 
 
 def parse_fork_only_paths(text: str) -> list[str]:
@@ -76,10 +89,15 @@ def exclude_pathspecs(paths: Sequence[str]) -> list[str]:
   return ['.'] + [f':(exclude){p}' for p in paths]
 
 
-def trailer_value(commit: str, key: str = TRAILER, cwd: str | None = None) -> str:
+def trailer_value(
+    commit: str, key: str = TRAILER, cwd: str | None = None
+) -> str:
   return git(
-      'log', '-1', f'--format=%(trailers:key={key},valueonly,separator=%x2C)',
-      commit, cwd=cwd,
+      'log',
+      '-1',
+      f'--format=%(trailers:key={key},valueonly,separator=%x2C)',
+      commit,
+      cwd=cwd,
   ).strip()
 
 
@@ -95,9 +113,11 @@ def manual_commits(upstream: str, branch: str) -> list[str]:
 
 
 def author_env(commit: str) -> dict[str, str]:
-  name, email, date = git(
-      'log', '-1', '--format=%an%x00%ae%x00%aD', commit
-  ).rstrip('\n').split('\x00')
+  name, email, date = (
+      git('log', '-1', '--format=%an%x00%ae%x00%aD', commit)
+      .rstrip('\n')
+      .split('\x00')
+  )
   return {
       'GIT_AUTHOR_NAME': name,
       'GIT_AUTHOR_EMAIL': email,
@@ -108,8 +128,12 @@ def author_env(commit: str) -> dict[str, str]:
 def message_with_trailer(commit: str) -> str:
   message = git('log', '-1', '--format=%B', commit)
   return git(
-      'interpret-trailers', '--if-exists', 'replace',
-      '--trailer', f'{TRAILER}: {commit}', input=message,
+      'interpret-trailers',
+      '--if-exists',
+      'replace',
+      '--trailer',
+      f'{TRAILER}: {commit}',
+      input=message,
   )
 
 
@@ -127,14 +151,24 @@ def temporary_worktree(start: str) -> Iterator[str]:
 def replay_filtered(commit: str, pathspecs: Sequence[str], wt: str) -> str:
   """Applies commit's changes outside fork-only paths. Returns a status."""
   patch = git(
-      'diff-tree', '-p', '--binary', '--full-index', '--no-renames',
-      f'{commit}^', commit, '--', *pathspecs,
+      'diff-tree',
+      '-p',
+      '--binary',
+      '--full-index',
+      '--no-renames',
+      f'{commit}^',
+      commit,
+      '--',
+      *pathspecs,
   )
   if not patch.strip():
     return 'skipped (only fork-only paths)'
   proc = subprocess.run(
       ['git', 'apply', '--3way', '--index', '--whitespace=nowarn'],
-      cwd=wt, input=patch, capture_output=True, text=True,
+      cwd=wt,
+      input=patch,
+      capture_output=True,
+      text=True,
   )
   if proc.returncode != 0:
     raise ExportError(
@@ -146,8 +180,14 @@ def replay_filtered(commit: str, pathspecs: Sequence[str], wt: str) -> str:
   if not git('diff', '--cached', '--name-only', cwd=wt).strip():
     return 'skipped (already upstream)'
   git(
-      'commit', '--quiet', '--no-verify', '-F', '-',
-      cwd=wt, env=author_env(commit), input=message_with_trailer(commit),
+      'commit',
+      '--quiet',
+      '--no-verify',
+      '-F',
+      '-',
+      cwd=wt,
+      env=author_env(commit),
+      input=message_with_trailer(commit),
   )
   return 'exported'
 
@@ -155,7 +195,9 @@ def replay_filtered(commit: str, pathspecs: Sequence[str], wt: str) -> str:
 def replay_unfiltered(commit: str, wt: str) -> None:
   proc = subprocess.run(
       ['git', 'cherry-pick', '--allow-empty', commit],
-      cwd=wt, capture_output=True, text=True,
+      cwd=wt,
+      capture_output=True,
+      text=True,
   )
   if proc.returncode != 0:
     git('cherry-pick', '--abort', cwd=wt, check=False)
@@ -167,23 +209,46 @@ def replay_unfiltered(commit: str, wt: str) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
   parser = argparse.ArgumentParser(
-      description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+      description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+  )
   parser.add_argument('feature', help='Branch or commit to export.')
-  parser.add_argument('--base', default='main',
-                      help='Fork branch FEATURE was developed on (default: main).')
-  parser.add_argument('--name', help='Export branch name, without the '
-                      f'{BRANCH_PREFIX!r} prefix (default: FEATURE).')
-  parser.add_argument('--upstream-remote', default='upstream',
-                      help='Remote for neuralgcm/neuralgcm; added if missing.')
+  parser.add_argument(
+      '--base',
+      default='main',
+      help='Fork branch FEATURE was developed on (default: main).',
+  )
+  parser.add_argument(
+      '--name',
+      help=(
+          'Export branch name, without the '
+          f'{BRANCH_PREFIX!r} prefix (default: FEATURE).'
+      ),
+  )
+  parser.add_argument(
+      '--upstream-remote',
+      default='upstream',
+      help='Remote for neuralgcm/neuralgcm; added if missing.',
+  )
   parser.add_argument('--upstream-branch', default='main')
-  parser.add_argument('--no-fetch', action='store_true',
-                      help='Use the already-fetched upstream branch.')
-  parser.add_argument('--push', action='store_true',
-                      help='Force-push (with lease) the branch to origin.')
-  parser.add_argument('--author-domain', default='allenai.org',
-                      help='Warn about commit authors outside this email domain, '
-                      "since Google's CLA check matches author emails. "
-                      "Pass '' to disable.")
+  parser.add_argument(
+      '--no-fetch',
+      action='store_true',
+      help='Use the already-fetched upstream branch.',
+  )
+  parser.add_argument(
+      '--push',
+      action='store_true',
+      help='Force-push (with lease) the branch to origin.',
+  )
+  parser.add_argument(
+      '--author-domain',
+      default='allenai.org',
+      help=(
+          'Warn about commit authors outside this email domain, '
+          "since Google's CLA check matches author emails. "
+          "Pass '' to disable."
+      ),
+  )
   args = parser.parse_args(argv)
 
   try:
@@ -210,18 +275,27 @@ def export(args: argparse.Namespace) -> int:
   branch_ref = f'refs/heads/{branch}'
 
   fork_only = parse_fork_only_paths(
-      git('show', f'{feature}:{FORK_ONLY_FILE}', check=False))
+      git('show', f'{feature}:{FORK_ONLY_FILE}', check=False)
+  )
   if not fork_only:
-    raise ExportError(f'{FORK_ONLY_FILE} is missing or empty on {args.feature}.')
+    raise ExportError(
+        f'{FORK_ONLY_FILE} is missing or empty on {args.feature}.'
+    )
   pathspecs = exclude_pathspecs(fork_only)
 
   commits = commits_to_export(args.base, feature)
   if not commits:
-    raise ExportError(f'No commits on {args.feature} that are not on {args.base}.')
-  manual = manual_commits(upstream, branch_ref) if ref_exists(branch_ref) else []
+    raise ExportError(
+        f'No commits on {args.feature} that are not on {args.base}.'
+    )
+  manual = (
+      manual_commits(upstream, branch_ref) if ref_exists(branch_ref) else []
+  )
 
-  print(f'Exporting {len(commits)} commit(s) from {args.feature} onto '
-        f'{remote}/{args.upstream_branch} as {branch}')
+  print(
+      f'Exporting {len(commits)} commit(s) from {args.feature} onto '
+      f'{remote}/{args.upstream_branch} as {branch}'
+  )
   with temporary_worktree(upstream) as wt:
     for commit in commits:
       status = replay_filtered(commit, pathspecs, wt)
@@ -234,8 +308,9 @@ def export(args: argparse.Namespace) -> int:
     head = git('rev-parse', 'HEAD', cwd=wt).strip()
 
   if head == git('rev-parse', upstream).strip():
-    raise ExportError('Nothing to export: every change is fork-only or '
-                      'already upstream.')
+    raise ExportError(
+        'Nothing to export: every change is fork-only or already upstream.'
+    )
   git('branch', '--force', branch, head)
 
   report(upstream, branch, fork_only, args.author_domain)
@@ -245,27 +320,35 @@ def export(args: argparse.Namespace) -> int:
     print(f'\nPushed {branch} to origin.')
   owner = github_owner()
   if owner:
-    print('\nOpen the upstream PR with:\n'
-          f'  gh pr create --repo {UPSTREAM_REPO} --base {args.upstream_branch}'
-          f' --head {owner}:{branch}')
+    print(
+        '\nOpen the upstream PR with:\n'
+        f'  gh pr create --repo {UPSTREAM_REPO} --base {args.upstream_branch}'
+        f' --head {owner}:{branch}'
+    )
   return 0
 
 
-def report(upstream: str, branch: str,
-           fork_only: Sequence[str], author_domain: str) -> None:
+def report(
+    upstream: str, branch: str, fork_only: Sequence[str], author_domain: str
+) -> None:
   changed = git('diff', '--name-status', upstream, branch).strip()
   print(f'\nFiles changed relative to upstream:\n{indent(changed)}')
   fork_only_changed = git(
-      'diff', '--name-only', upstream, branch, '--', *fork_only).strip()
+      'diff', '--name-only', upstream, branch, '--', *fork_only
+  ).strip()
   if fork_only_changed:
-    print('\nNote: fork-only paths changed by hand-made commits '
-          f'(these WILL be in the upstream PR):\n{indent(fork_only_changed)}')
+    print(
+        '\nNote: fork-only paths changed by hand-made commits '
+        f'(these WILL be in the upstream PR):\n{indent(fork_only_changed)}'
+    )
   if author_domain:
     emails = set(git('log', '--format=%ae', f'{upstream}..{branch}').split())
     outside = sorted(e for e in emails if not e.endswith('@' + author_domain))
     if outside:
-      print(f'\nWarning: authors outside @{author_domain} (check they are '
-            f'covered by the contribution agreement):\n{indent(chr(10).join(outside))}')
+      print(
+          f'\nWarning: authors outside @{author_domain} (check they are covered'
+          f' by the contribution agreement):\n{indent(chr(10).join(outside))}'
+      )
 
 
 def github_owner() -> str | None:

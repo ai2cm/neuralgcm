@@ -37,7 +37,7 @@ cd neuralgcm
 make venv              # creates .venv exactly as pinned by ai2/uv.lock
 source .venv/bin/activate
 gh repo set-default ai2cm/neuralgcm
-uv tool install pre-commit && pre-commit install   # optional, see Linting
+uv tool install pre-commit==4.7.0 && pre-commit install   # optional, see Linting
 ```
 
 The last line matters once an `upstream` remote exists (the export script adds
@@ -68,24 +68,22 @@ Tests run in parallel (`pytest -n auto`); set `PYTEST_XDIST=` to run serially.
 [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) formats Python with
 [pyink](https://github.com/google/pyink) (Google's fork of black) using the
 settings closest to upstream's, and runs some basic file checks.
-`neuralgcm/legacy/` and `external/` are excluded.
-
-Upstream's code doesn't all match any formatter configuration, and
-reformatting files we didn't change would conflict with upstream merges and
-add noise to upstream PRs. So the hooks only ever run on changed files, never
-with `--all-files`:
 
 ```bash
-make lint   # files changed since the merge base with origin/main
+make lint   # runs every hook on all files
 ```
 
 `make lint` fixes what it can; review and commit the changes. With
 `pre-commit install` (see [Setup](#setup)) the hooks also run on staged files
-at each commit. Note that pyink formats whole files, so editing a file that
-isn't already formatted may reformat lines you didn't touch.
+at each commit. CI (`ai2-pre-commit`) runs `make lint` on every PR.
 
-CI (`ai2-pre-commit`) runs the same check on each PR's changed files, except on
-upstream sync PRs.
+Upstream's code doesn't all pass these hooks, and reformatting it here would
+conflict with upstream merges and add noise to upstream PRs. So the config
+excludes `neuralgcm/legacy/`, `external/`, and an explicit list of the other
+upstream files that fail. Excluded files are never reformatted, including when
+you edit them. If an upstream sync PR fails the check, add the new failing
+files to that list in the sync PR rather than reformatting them; if upstream
+later fixes a file, remove it from the list.
 
 ## Running on Beaker
 
