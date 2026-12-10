@@ -44,6 +44,18 @@ def with_shared_values(
   return forcings | {_SHARED_VALUES_KEY: values}
 
 
+def merge_shared_values(
+    shared: dict[str, cx.Field], values: dict[str, cx.Field], source: str
+) -> dict[str, cx.Field]:
+  """Returns `shared` with `values` of `source` added, raising on overlap."""
+  if duplicate := set(shared) & set(values):
+    raise ValueError(
+        f'Shared values {sorted(duplicate)} of {source!r} are already shared'
+        ' by another random process or diagnostic.'
+    )
+  return shared | values
+
+
 @final
 class SharedValues(dynamic_io.DynamicInputModule):
   """Exposes the shared values a model passes with forcings.

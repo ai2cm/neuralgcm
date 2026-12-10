@@ -426,8 +426,7 @@ class _Rngs:
 def _rngs(rng):
   """Keys `Model.initial_state` derives from `rng`."""
   split = lambda n: lambda k: tuple(jax.random.split(k, n))
-  physics_step, _, initializer = cx.cmap(split(3))(rng)
-  physics, shared = cx.cmap(split(2))(physics_step)
+  physics, _, initializer, shared = cx.cmap(split(4))(rng)
   return _Rngs(physics, shared, initializer)
 
 

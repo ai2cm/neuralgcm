@@ -24,7 +24,6 @@ class PhysicsStepContext:
 
   learned_physics: nnx_adapter.NnxContext
   tendency_diagnostics: dict[str, nnx_adapter.NnxContext]
-  shared_randomness: dict[str, nnx_adapter.NnxContext]
 
 
 def check_coordinates(
@@ -39,15 +38,6 @@ def check_coordinates(
       )
 
 
-def _publish(shared: State, values: State, source: str) -> State:
-  if duplicate := set(shared) & set(values):
-    raise ValueError(
-        f'Shared values {sorted(duplicate)} of {source!r} are already shared'
-        ' by another random process or diagnostic.'
-    )
-  return shared | values
-
-
 @final
 class PhysicsStep(nnx.Module):
   """Advances prognostics by one physics timestep.
@@ -57,9 +47,9 @@ class PhysicsStep(nnx.Module):
   dynamical core, advances `time`, advances diagnostic clocks and finally
   advances random processes, which therefore take one value per physics step.
 
-  Components read shared values, see `shared_values`: samples of the shared
-  random processes, and values of the tendency diagnostics updated earlier in
-  the same step, in order. Learned physics therefore reads only the samples.
+  Components read shared values, see `shared_values`: those given to the step,
+  and values of the tendency diagnostics updated earlier in the same step, in
+  order. Learned physics therefore reads only the shared values given.
   """
 
   def __init__(
@@ -69,9 +59,6 @@ class PhysicsStep(nnx.Module):
       dycore: dycore_lib.DynamicalCore,
       timestep: np.timedelta64,
       tendency_diagnostics: Mapping[str, nnx_adapter.NnxAdapter],
-      shared_randomness: (
-          Mapping[str, shared_values_lib.SharedRandomProcess] | None
-      ) = None,
   ):
     """Initializes the physics step.
 
@@ -82,66 +69,47 @@ class PhysicsStep(nnx.Module):
       timestep: Duration of one physics step.
       tendency_diagnostics: Diagnostic modules called with the tendencies and
         `prognostics=` the prognostics at the start of the step, in order.
-      shared_randomness: Random processes whose samples are shared values,
-        keyed by the name of their sample.
     """
     for name, diagnostic in tendency_diagnostics.items():
       if diagnostic.has_random_processes:
         raise ValueError(f'Tendency diagnostic {name!r} has random processes.')
-    shared_randomness = shared_randomness or {}
-    nnx_adapter.check_no_shared_state([
-        learned_physics,
-        *tendency_diagnostics.values(),
-        *(p.process for p in shared_randomness.values()),
-    ])
+    nnx_adapter.check_no_shared_state(
+        [learned_physics, *tendency_diagnostics.values()]
+    )
     self.learned_physics = learned_physics
     self.dycore = dycore
     self.timestep = timestep
     self.tendency_diagnostics = nnx.data(dict(tendency_diagnostics))
-    self.shared_randomness = nnx.data(dict(shared_randomness))
 
-  def init_context(self, rng: cx.Field) -> PhysicsStepContext:
-    """Returns the initial context, sampling random processes from `rng`.
-
-    Args:
-      rng: Key for random processes. It is split into keys for learned physics
-        and for the shared random processes, and the latter is split again
-        across shared random processes in order.
-
-    Returns:
-      The initial context.
-    """
-    split_two = lambda k: tuple(jax.random.split(k, 2))
-    physics_rng, shared_rng = cx.cmap(split_two)(rng)
-    shared = self.shared_randomness
-    split_shared = lambda k: tuple(jax.random.split(k, len(shared)))
-    shared_rngs = cx.cmap(split_shared)(shared_rng) if shared else ()
+  def init_context(self, rng: cx.Field | None) -> PhysicsStepContext:
+    """Returns the initial context, sampling random processes from `rng`."""
     return PhysicsStepContext(
-        learned_physics=self.learned_physics.init_context(physics_rng),
+        learned_physics=self.learned_physics.init_context(rng),
         tendency_diagnostics={
             k: d.init_context(None)
             for k, d in self.tendency_diagnostics.items()
         },
-        shared_randomness={
-            k: p.init_context(key)
-            for (k, p), key in zip(shared.items(), shared_rngs)
-        },
     )
-
-  def _random_samples(self, context: PhysicsStepContext) -> State:
-    return {
-        k: p.value(context.shared_randomness[k])
-        for k, p in self.shared_randomness.items()
-    }
 
   def __call__(
       self,
       prognostics: State,
       context: PhysicsStepContext,
       forcings: nnx_adapter.Forcings,
+      shared: State,
   ) -> tuple[State, PhysicsStepContext]:
-    """Returns prognostics and context advanced by one physics step."""
-    shared = self._random_samples(context)
+    """Returns prognostics and context advanced by one physics step.
+
+    Args:
+      prognostics: Prognostics at the start of the step.
+      context: Context at the start of the step.
+      forcings: Dynamic inputs covering the step.
+      shared: Shared values at the start of the step, such as samples of
+        random processes shared with other components.
+
+    Returns:
+      Prognostics and context at the end of the step.
+    """
     tendencies, physics_context = self.learned_physics.apply(
         context.learned_physics,
         shared_values_lib.with_shared_values(forcings, shared),
@@ -166,7 +134,7 @@ class PhysicsStep(nnx.Module):
           lambda m: m(tendencies, prognostics=prognostics),
       )
       values = diagnostic.diagnostic_values(diagnostics_context[name])
-      shared = _publish(shared, values, name)
+      shared = shared_values_lib.merge_shared_values(shared, values, name)
 
     state = {k: v for k, v in prognostics.items() if k != 'time'}
     state = self.dycore.step(state, tendencies)
@@ -180,37 +148,15 @@ class PhysicsStep(nnx.Module):
     return state, PhysicsStepContext(
         learned_physics=physics_context,
         tendency_diagnostics=diagnostics_context,
-        shared_randomness={
-            k: p.advance(context.shared_randomness[k])
-            for k, p in self.shared_randomness.items()
-        },
     )
 
   def diagnostic_values(self, context: PhysicsStepContext) -> State:
     """Returns nondimensional values of the tendency diagnostics."""
     values = {}
     for name, diagnostic in self.tendency_diagnostics.items():
-      values = _publish(
+      values = shared_values_lib.merge_shared_values(
           values,
           diagnostic.diagnostic_values(context.tendency_diagnostics[name]),
           name,
       )
     return values
-
-  def shared_values(self, context: PhysicsStepContext) -> State:
-    """Returns the shared values of `context`.
-
-    These are samples of the shared random processes and values of the
-    tendency diagnostics as of the end of the last physics step.
-
-    Args:
-      context: Context of the physics step.
-
-    Returns:
-      Shared values keyed by name.
-    """
-    return _publish(
-        self._random_samples(context),
-        self.diagnostic_values(context),
-        'tendency diagnostics',
-    )
