@@ -64,7 +64,8 @@ the dynamical core does not resolve, such as radiation, convection and clouds.
 after a step to keep it numerically stable.
 
 **Transform** (`terrax.core.transforms`): a module mapping a dictionary of
-fields to a dictionary of fields. Most pieces of a model are transforms.
+named fields (`terrax.core.typing.Fields`) to another. Most pieces of a model
+are transforms.
 
 **Feature**: one group of fields that a learned component's network reads,
 such as cosine and sine of latitude, orography or an embedding
@@ -82,8 +83,9 @@ towers (`terrax.core.towers.ForwardTower`).
 features to zero mean and unit variance, by statistics accumulated over
 training data.
 
-**Random process** (`terrax.core.random_processes`): a module producing random
-fields that evolve in time, such as a Gaussian random field.
+**Random process**: random fields that evolve in time, such as a Gaussian
+random field, read by stochastic components. A `terrax.core.random_processes`
+module produces one and holds its current sample as a simulation variable.
 
 ## Data and observation
 
