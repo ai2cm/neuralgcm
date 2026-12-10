@@ -39,10 +39,6 @@ held fixed, then the tendency diagnostics.
 **Tendency diagnostic**: a diagnostic computed from the tendencies of a
 physics step rather than from the state.
 
-**Initializer** (`Initializer`): computes a model's initial prognostics from
-input datasets, either reading them from a dataset of model state or by
-assimilation from data on pressure levels.
-
 **Model units** (`ModelUnits`): sim units together with the physical units of
 each variable entering or leaving the model. Datasets and queries whose keys
 start with `nondim_` are in sim units instead.
