@@ -17,6 +17,7 @@ dependencies = [
     "fiddle",
     "flax",
     "gcsfs",
+    "h5netcdf[h5py]==1.8.3",
     "jax",
     "matplotlib==3.11.2",
     "neuralgcm",
