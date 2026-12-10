@@ -13,33 +13,29 @@ import numpy as np
 from terrax.core import diagnostics
 from terrax.core import dynamic_io
 from terrax.core import module_utils
-from terrax.core import normalizations
-from terrax.core import orographies
 from terrax.core import random_processes
-from terrax.core import transforms
 from terrax.core import typing
 
 
 T = TypeVar('T')
 
-# Pure (array-valued) nnx state of a wrapped module, excluding constants and
-# dynamic inputs. Opaque to everything but the adapter that created it.
+# Pure (array-valued) simulation state of a wrapped module. Opaque to
+# everything but the adapter that created it.
 NnxContext = nnx.State
 Forcings = dict[str, dict[str, cx.Field]]
 
-# Variables that no call may change: parameters, and values set once when the
-# module is built or calibrated, such as orography, land-sea masks and
-# normalization statistics.
-_CONSTANT = nnx.Any(
-    nnx.Param,
-    orographies.OrographyVariable,
-    transforms.TransformParams,
-    normalizations.StreamingCounter,
-    normalizations.StreamingValue,
-)
-# Variables held by the wrapped module rather than carried in its context:
-# constants, and dynamic inputs, which are set from forcings on every call.
-_HELD = nnx.Any(_CONSTANT, typing.DynamicInput)
+# Variables carried in contexts: terrax's simulation state, which evolves as a
+# model runs (prognostics, diagnostic accumulators, random process samples and
+# coupling values).
+_CONTEXT = typing.SimulationVariable
+# Variables held by the wrapped module rather than carried in its context.
+_HELD = nnx.Not(_CONTEXT)
+# Held variables that no call may change: everything but dynamic inputs, which
+# are set from forcings on every call. This includes parameters, orography,
+# transform parameters, normalization statistics and random process parameters,
+# and any variable type terrax adds later, so that a call changing a variable
+# that is not simulation state raises rather than the change being dropped.
+_CONSTANT = nnx.All(_HELD, nnx.Not(typing.DynamicInput))
 
 
 @final
@@ -48,13 +44,13 @@ class NnxAdapter(nnx.Module):
 
   terrax modules keep auxiliary state (random process samples, diagnostic
   accumulators, dynamic inputs) in nnx variables that they mutate in place. The
-  adapter moves everything except constants and dynamic inputs into an
-  explicit context. Constants are parameters, orography variables, transform
-  parameters and `StreamNorm` statistics, which are set when the module is
-  built or calibrated; a call that changes one raises. Every call merges the
-  context into a fresh copy of the module, sets dynamic inputs on the copy from
-  forcings, runs the call, and reads the context back from the copy, so the
-  wrapped module itself is never mutated.
+  adapter moves simulation state (`terrax.core.typing.SimulationVariable`)
+  into an explicit context. Every other variable other than dynamic inputs is a
+  constant, such as a parameter, orography or a normalization statistic, set
+  when the module is built or calibrated; a call that changes one raises. Every
+  call merges the context into a fresh copy of the module, sets dynamic inputs
+  on the copy from forcings, runs the call, and reads the context back from the
+  copy, so the wrapped module itself is never mutated.
 
   Modules wrapped by different adapters must not share state carried in
   contexts: each adapter carries its own copy, so updates through one would not
@@ -102,7 +98,7 @@ class NnxAdapter(nnx.Module):
       split_fn = lambda k: tuple(jax.random.split(k, len(processes)))
       for process, key in zip(processes, cx.cmap(split_fn)(rng)):
         process.unconditional_sample(key)
-    return self._context_of(module)
+    return self._context_after_call(module)
 
   @property
   def has_random_processes(self) -> bool:
@@ -134,18 +130,23 @@ class NnxAdapter(nnx.Module):
     ):
       dynamic_input.update_dynamic_inputs(forcings)
     output = fn(module)
-    self._check_constants_unchanged(module)
-    return output, self._context_of(module)
+    return output, self._context_after_call(module)
 
-  def _check_constants_unchanged(self, module: nnx.Module) -> None:
-    expected = jax.tree.leaves(nnx.state(self.module, _CONSTANT))
+  def _context_after_call(self, module: nnx.Module) -> NnxContext:
+    """Returns the context of a copy, raising if it changed a constant."""
+    expected = jax.tree_util.tree_leaves_with_path(
+        nnx.state(self.module, _CONSTANT)
+    )
     actual = jax.tree.leaves(nnx.state(module, _CONSTANT))
-    if any(a is not b for a, b in zip(actual, expected, strict=True)):
-      raise ValueError(
-          f'{type(self.module).__name__} changed a constant variable, such as a'
-          ' parameter, orography, transform parameter or normalization'
-          ' statistic, during a call.'
-      )
+    for (path, b), a in zip(expected, actual, strict=True):
+      if a is not b:
+        raise ValueError(
+            f'{type(self.module).__name__} changed {_format_path(path)!r}'
+            ' during a call. Only simulation state'
+            ' (`terrax.core.typing.SimulationVariable`) and dynamic inputs may'
+            ' change; other variables are constants.'
+        )
+    return self._context_of(module)
 
   def advance(self, context: NnxContext) -> NnxContext:
     """Returns the context with every random process advanced once."""
@@ -154,7 +155,7 @@ class NnxAdapter(nnx.Module):
         module, random_processes.RandomProcessModule
     ):
       process.advance()
-    return self._context_of(module)
+    return self._context_after_call(module)
 
   def advance_clocks(
       self, context: NnxContext, timedelta: np.timedelta64
@@ -166,7 +167,7 @@ class NnxAdapter(nnx.Module):
         module, diagnostics.TemporalDiagnosticModule
     ):
       diagnostic.advance_clock(inputs)
-    return self._context_of(module)
+    return self._context_after_call(module)
 
   def diagnostic_values(self, context: NnxContext) -> dict[str, cx.Field]:
     """Returns values of the diagnostic modules held in `context`."""
@@ -177,6 +178,10 @@ class NnxAdapter(nnx.Module):
     ):
       values |= diagnostic.diagnostic_values()
     return values
+
+  def diagnostic_value_names(self) -> set[str]:
+    """Returns names of the values of the wrapped diagnostic modules."""
+    return set(self.diagnostic_values(self.init_context(None)))
 
   def _context_variable_ids(self) -> set[int]:
     state = nnx.state(self.module, nnx.Not(_HELD))
@@ -204,3 +209,11 @@ def check_no_shared_state(adapters: Iterable[NnxAdapter]) -> None:
           ' wrapped module, which each adapter would update separately.'
       )
     seen |= ids
+
+
+def _format_path(path) -> str:
+  """Returns the module attribute path of a state leaf, e.g. `'a/b'`."""
+  # Leaves of variables end in an attribute key (`.value`), which is dropped.
+  return '/'.join(
+      str(k.key) for k in path if not isinstance(k, jax.tree_util.GetAttrKey)
+  )

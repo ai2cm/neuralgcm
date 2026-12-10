@@ -110,6 +110,37 @@ class SharedValuesTest(parameterized.TestCase):
     context = nnx_adapter.NnxAdapter(features).init_context(None)
     self.assertEqual(jax.tree.leaves(context), [])
 
+  def test_check_shared_keys_accepts_available_keys(self):
+    shared = shared_values.SharedValues()
+    module = nnx.List([
+        shared_values.SharedValueFeatures(shared, ['a']),
+        shared_values.ConstrainWaterBudget(
+            shared,
+            var_to_constrain='precipitation',
+            precipitation_key='precipitation',
+            evaporation_key='evaporation',
+        ),
+    ])
+    shared_values.check_shared_keys(module, {'a', _P_PLUS_E}, 'Component')
+
+  @parameterized.parameters('a', _P_PLUS_E)
+  def test_check_shared_keys_raises_on_unavailable_key(self, missing):
+    shared = shared_values.SharedValues()
+    module = nnx.List([
+        shared_values.SharedValueFeatures(shared, ['a']),
+        shared_values.ConstrainWaterBudget(
+            shared,
+            var_to_constrain='precipitation',
+            precipitation_key='precipitation',
+            evaporation_key='evaporation',
+        ),
+    ])
+    available = {'a', _P_PLUS_E} - {missing}
+    with self.assertRaisesRegex(
+        ValueError, f"Component reads shared values \\['{missing}'\\]"
+    ):
+      shared_values.check_shared_keys(module, available, 'Component')
+
 
 if __name__ == '__main__':
   absltest.main()

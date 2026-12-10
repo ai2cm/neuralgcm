@@ -157,6 +157,12 @@ class Model(nnx.Module):
             initializer, nnx_adapter.NnxAdapter
         ),
     ])
+    available = physics_step.check_shared_keys(shared_randomness)
+    for name, operator in operators.items():
+      shared_values_lib.check_shared_keys(
+          operator.module, available, f'Operator {name!r}'
+      )
+    shared_values_lib.check_shared_keys(initializer, available, 'Initializer')
     self.initializer = initializer
     self.physics_step = physics_step
     self.operators = nnx.data(dict(operators))

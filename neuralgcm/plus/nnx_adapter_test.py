@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 from neuralgcm.plus import nnx_adapter
 from terrax.core import orographies
+from terrax.core import random_processes
 from terrax.core import transforms
 from terrax.core import typing
 
@@ -20,6 +21,10 @@ class _Embedding(nnx.Module):
     self.dynamic = typing.DynamicInput(jnp.zeros(()))
 
 
+class _UnknownVariable(nnx.Variable):
+  """A variable type the adapter has no knowledge of."""
+
+
 class _Constants(nnx.Module):
   """Shared module with values set once when built."""
 
@@ -27,6 +32,8 @@ class _Constants(nnx.Module):
     self.weight = nnx.Param(jnp.array(2.0))
     self.orography = orographies.OrographyVariable(jnp.ones(()))
     self.mask = transforms.TransformParams(jnp.ones(()))
+    self.correlation = random_processes.RandomnessParam(jnp.ones(()))
+    self.unknown = _UnknownVariable(jnp.ones(()))
 
 
 class _Stateful(nnx.Module):
@@ -64,15 +71,44 @@ class NnxAdapterTest(absltest.TestCase):
     nnx_adapter.check_no_shared_state([pair.a, pair.b])
 
   def test_changing_constants_raises(self):
-    for name in ('weight', 'orography', 'mask'):
+    for name in ('weight', 'orography', 'mask', 'correlation', 'unknown'):
       with self.subTest(name):
         adapter = nnx_adapter.NnxAdapter(_Constants())
 
         def change(m, name=name):
           getattr(m, name).set_value(jnp.zeros(()))
 
-        with self.assertRaisesRegex(ValueError, 'changed a constant'):
+        with self.assertRaisesRegex(ValueError, f'changed {name!r}'):
           adapter.apply(adapter.init_context(None), {}, change)
+
+  def test_changing_constants_outside_apply_raises(self):
+    class _AdvancesConstant(random_processes.RandomProcessModule):
+      """A random process whose advance changes a constant."""
+
+      def __init__(self):
+        super().__init__(samplers={})
+        self.unknown = _UnknownVariable(jnp.ones(()))
+
+      def unconditional_sample(self, rng):
+        del rng  # unused
+
+      def advance(self):
+        self.unknown.set_value(jnp.zeros(()))
+
+      def state_values(self, coord=None):
+        del coord  # unused
+
+    adapter = nnx_adapter.NnxAdapter(_AdvancesConstant())
+    context = adapter.init_context(cx.field(jax.random.key(0)))
+    with self.assertRaisesRegex(ValueError, "changed 'unknown'"):
+      adapter.advance(context)
+
+  def test_context_holds_only_simulation_state(self):
+    module = _Constants()
+    module.count = typing.Diagnostic(jnp.zeros(()))
+    module.dynamic = typing.DynamicInput(jnp.zeros(()))
+    context = nnx_adapter.NnxAdapter(module).init_context(None)
+    self.assertEqual(set(context.keys()), {'count'})
 
   def test_shared_normalization_is_allowed(self):
     pair = _Pair(transforms.StreamNorm({'x': cx.Scalar()}))
@@ -82,7 +118,7 @@ class NnxAdapterTest(absltest.TestCase):
     norm = transforms.StreamNorm({'x': cx.Scalar()}, update_stats=True)
     adapter = nnx_adapter.NnxAdapter(norm)
     inputs = {'x': cx.field(jnp.ones(()))}
-    with self.assertRaisesRegex(ValueError, 'changed a constant'):
+    with self.assertRaisesRegex(ValueError, 'changed'):
       adapter.apply(adapter.init_context(None), {}, lambda m: m(inputs))
 
   def test_shared_context_state_raises(self):

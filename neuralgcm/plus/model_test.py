@@ -943,10 +943,39 @@ class CoupledTest(parameterized.TestCase):
       }
       return built
 
-    model = _build_coupled(components=components)
-    grids = test_utils.small_grids(False)
     with self.assertRaisesRegex(ValueError, 'already shared'):
-      _initial_state(model, grids)
+      _build_coupled(components=components)
+
+  def test_reading_later_diagnostic_raises(self):
+    def components(grids, model_timesteps, sim_units):
+      built = _coupled_components(
+          grids, model_timesteps, sim_units, shared=True
+      )
+      # The surface operator in `precip_and_evap` reads the value of
+      # `p_plus_e`, which is not yet updated if called first.
+      built.tendency_diagnostics = dict(
+          reversed(built.tendency_diagnostics.items())
+      )
+      return built
+
+    with self.assertRaisesRegex(
+        ValueError, f"Tendency diagnostic 'precip_and_evap' reads.*{_P_PLUS_E}"
+    ):
+      _build_coupled(components=components)
+
+  def test_reading_unknown_shared_value_raises(self):
+    def components(grids, model_timesteps, sim_units):
+      built = _coupled_components(
+          grids, model_timesteps, sim_units, shared=True
+      )
+      [features] = module_utils.retrieve_subclass_modules(
+          built.operators['precip'], shared_values.SharedValueFeatures
+      )
+      features.keys = ('unknown',)
+      return built
+
+    with self.assertRaisesRegex(ValueError, "Operator 'precip' reads"):
+      _build_coupled(components=components)
 
   def test_shared_operator_requires_model(self):
     model = _build_coupled()

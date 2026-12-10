@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 import dataclasses
 from typing import final
 
@@ -149,6 +149,28 @@ class PhysicsStep(nnx.Module):
         learned_physics=physics_context,
         tendency_diagnostics=diagnostics_context,
     )
+
+  def check_shared_keys(self, given: Collection[str]) -> set[str]:
+    """Raises if a component reads shared values not available to it.
+
+    Args:
+      given: Names of the shared values given to the step.
+
+    Returns:
+      Names of the shared values given and of the tendency diagnostics' values.
+    """
+    available = set(given)
+    shared_values_lib.check_shared_keys(
+        self.learned_physics.module, available, 'Learned physics'
+    )
+    for name, diagnostic in self.tendency_diagnostics.items():
+      shared_values_lib.check_shared_keys(
+          diagnostic.module, available, f'Tendency diagnostic {name!r}'
+      )
+      available = shared_values_lib.add_shared_names(
+          available, diagnostic.diagnostic_value_names(), name
+      )
+    return available
 
   def diagnostic_values(self, context: PhysicsStepContext) -> State:
     """Returns nondimensional values of the tendency diagnostics."""

@@ -5,11 +5,18 @@ values one component computes and others read are owned by the model and passed
 to every component alongside forcings, see `with_shared_values`. Shared values
 are samples of the model's shared random processes and values of its tendency
 diagnostics. Components read them through a `SharedValues` submodule.
+
+Which values a component can read depends on when it is called. Learned physics
+reads only random samples, since it runs before the tendency diagnostics of
+its step. The k-th tendency diagnostic additionally reads values of the
+diagnostics before it, updated earlier in the same step. Operators and the
+initializer read every shared value. A model checks when built that each
+component reads only values available to it, see `check_shared_keys`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import final
 
 import coordax as cx
@@ -17,6 +24,7 @@ from flax import nnx
 import jax.numpy as jnp
 from neuralgcm.plus import nnx_adapter
 from terrax.core import dynamic_io
+from terrax.core import module_utils
 from terrax.core import random_processes
 from terrax.core import transforms
 from terrax.core import typing
@@ -48,12 +56,44 @@ def merge_shared_values(
     shared: dict[str, cx.Field], values: dict[str, cx.Field], source: str
 ) -> dict[str, cx.Field]:
   """Returns `shared` with `values` of `source` added, raising on overlap."""
-  if duplicate := set(shared) & set(values):
+  add_shared_names(shared, values, source)
+  return shared | values
+
+
+def add_shared_names(
+    names: Collection[str], new: Collection[str], source: str
+) -> set[str]:
+  """Returns `names` with `new` of `source` added, raising on overlap."""
+  if duplicate := set(names) & set(new):
     raise ValueError(
         f'Shared values {sorted(duplicate)} of {source!r} are already shared'
         ' by another random process or diagnostic.'
     )
-  return shared | values
+  return set(names) | set(new)
+
+
+def check_shared_keys(
+    module: nnx.Module, available: Collection[str], component: str
+) -> None:
+  """Raises if `module` reads shared values not in `available`.
+
+  Args:
+    module: Module whose `SharedValueFeatures` and `ConstrainWaterBudget`
+      submodules read shared values.
+    available: Names of the shared values available to `module` when called.
+    component: Description of `module` used in errors.
+  """
+  readers = module_utils.retrieve_subclass_modules(
+      module, (SharedValueFeatures, ConstrainWaterBudget)
+  )
+  for reader in readers:
+    if missing := [k for k in reader.shared_keys if k not in available]:
+      raise ValueError(
+          f'{component} reads shared values {missing} that are not available'
+          f' to it, available: {sorted(available)}. Learned physics reads'
+          ' only random samples, and a tendency diagnostic reads values of'
+          ' the diagnostics before it.'
+      )
 
 
 @final
@@ -113,6 +153,11 @@ class SharedValueFeatures(transforms.TransformABC):
     del inputs  # unused
     return self.shared.get(self.keys)
 
+  @property
+  def shared_keys(self) -> tuple[str, ...]:
+    """Names of the shared values read."""
+    return self.keys
+
 
 @final
 class ConstrainWaterBudget(transforms.TransformABC):
@@ -144,6 +189,11 @@ class ConstrainWaterBudget(transforms.TransformABC):
     self.precipitation_key = precipitation_key
     self.evaporation_key = evaporation_key
     self.p_plus_e_key = p_plus_e_key
+
+  @property
+  def shared_keys(self) -> tuple[str, ...]:
+    """Names of the shared values read."""
+    return (self.p_plus_e_key,)
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     [p_plus_e] = self.shared.get([self.p_plus_e_key]).values()
