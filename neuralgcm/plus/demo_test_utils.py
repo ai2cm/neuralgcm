@@ -1,0 +1,289 @@
+"""The demo configuration at test resolution, as reference for configs.
+
+`reference_model` builds the model of
+`neuralgcm.training.ngcm_2_0.demo_hybrid_atmosphere_config` with the grids of
+`test_utils.small_grids(separate_dycore=True)` and fewer pressure levels.
+Configurations in this module build the same components from `neuralgcm.plus`
+configs, with feature names chosen so features have the demo's output keys.
+"""
+
+from collections.abc import Mapping
+import contextlib
+import functools
+from typing import Any
+from unittest import mock
+
+import coordax as cx
+from flax import nnx
+import jax
+import jax_datetime as jdt
+import numpy as np
+from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import model_data as model_data_lib
+from neuralgcm.plus import orography as orography_lib
+from neuralgcm.plus import test_utils
+from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
+from terrax.core import coordinates
+from terrax.core import dynamic_io
+from terrax.core import module_utils
+from terrax.core import normalizations
+from terrax.core import random_processes
+
+PRESSURE_LEVELS = (50.0, 200.0, 500.0, 850.0, 1000.0)
+OCEAN_KEY = 'era5:ocean_surface'
+START = '2020-01-01T00:00'
+
+# Reference feature keys of the demo's merged features, by plus feature name.
+FEATURE_RENAMES = {
+    'learned_surface': 'learned_surface_features',
+    'cnn_embeddings': 'cnn_embedding',
+    'land_sea_ice_embedding': 'surface_embedding',
+}
+
+FEATURES = {
+    'lon_lat': {'type': 'latitude'},
+    'radiation': {'type': 'radiation'},
+    'orography': {'type': 'orography'},
+    'orography_grad': {'type': 'orography_gradients'},
+    'surface_covariates': {'type': 'land_sea_mask'},
+    'learned_surface_features': {'type': 'learned', 'config': {'size': 8}},
+    'cnn_embedding': {
+        'type': 'level_cnn_embedding',
+        'config': {
+            'size': 32,
+            'network': {'channels': [64, 64, 64, 64], 'kernel_size': 5},
+        },
+    },
+    'surface_embedding': {
+        'type': 'land_sea_ice_embedding',
+        'config': {
+            'size': 8,
+            'network': {
+                'type': 'epd',
+                'config': {'hidden_size': 8, 'num_process_blocks': 1},
+            },
+            'forcing_key': OCEAN_KEY,
+        },
+    },
+}
+DEFAULT_FEATURES = [
+    'lon_lat',
+    'radiation',
+    'orography',
+    'orography_grad',
+    'surface_covariates',
+    'learned_surface_features',
+]
+EPD_384 = {
+    'type': 'epd',
+    'config': {'hidden_size': 384, 'num_process_blocks': 5},
+}
+
+
+def grids():
+  return test_utils.small_grids(separate_dycore=True)
+
+
+@functools.cache
+def reference_model():
+  """The demo model at test resolution, with placeholder data values."""
+  small = grids()
+  levels = small.levels
+  patches = [
+      (coordinates.LonLatGrid, 'TL63', small.model.lon_lat_grid),
+      (coordinates.SphericalHarmonicGrid, 'TL63', small.model.ylm_grid),
+      (coordinates.LonLatGrid, 'construct', small.dycore.lon_lat_grid),
+      (
+          coordinates.SphericalHarmonicGrid,
+          'with_wavenumbers',
+          small.dycore.ylm_grid,
+      ),
+      (coordinates.SigmaLevels, 'equidistant', levels),
+      (
+          coordinates.PressureLevels,
+          'with_era5_levels',
+          coordinates.PressureLevels(PRESSURE_LEVELS),
+      ),
+  ]
+  with contextlib.ExitStack() as stack:
+    for cls, name, value in patches:
+      stack.enter_context(
+          mock.patch.object(
+              cls, name, staticmethod(lambda *a, _v=value, **k: _v)
+          )
+      )
+    return demo.construct_model()
+
+
+def scale_tables() -> dict[str, model_data_lib.xarray.Dataset]:
+  """The demo's output scales as scale tables."""
+  table = model_data_lib.scale_table
+  return {
+      'physics_tendency': table(
+          demo._SIGMA_TENDENCY_SCALAR_STDS,
+          demo._SIGMA_TENDENCY_VERTICAL_STDS,
+          'sigma',
+      ),
+      'assimilation_correction': table(
+          demo._SIGMA_CORRECTION_SCALAR_STDS,
+          demo._SIGMA_CORRECTION_VERTICAL_STDS,
+          'sigma',
+      ),
+      'pressure_correction': table(
+          demo._PRESSURE_CORRECTION_SCALAR_STDS,
+          demo._PRESSURE_CORRECTION_VERTICAL_STDS,
+          'pressure',
+      ),
+      'surface_means': table(demo._SURFACE_STATE_MEANS, {}, 'sigma'),
+      'surface_stds': table(demo._SURFACE_STATE_STDS, {}, 'sigma'),
+  }
+
+
+def model_data() -> model_data_lib.ModelData:
+  return test_utils.model_data(grids().model.lon_lat_grid, scale_tables())
+
+
+def orographies(data=None) -> orography_lib.Orographies:
+  return orography_lib.OrographyConfig(correction_scale=63.71).build(
+      grids(), data or model_data(), test_utils.SIM_UNITS, nnx.Rngs(0)
+  )
+
+
+def feature_context(seed: int = 0) -> features_lib.FeatureContext:
+  data = model_data()
+  return features_lib.FeatureContext(
+      grids=grids(),
+      orography=orographies(data),
+      data=data,
+      sim_units=test_utils.SIM_UNITS,
+      tracers=test_utils.TRACER_NAMES,
+      physics_timestep=np.timedelta64(1, 'h'),
+      rngs=nnx.Rngs(seed),
+  )
+
+
+def feature_configs(names=None) -> dict[str, features_lib.FeatureSelector]:
+  names = list(FEATURES) if names is None else names
+  return {
+      n: features_lib.FeatureSelector(
+          FEATURES[n]['type'], FEATURES[n].get('config', {})
+      )
+      for n in names
+  }
+
+
+def flat_state(module, renames: Mapping[str, str] = FEATURE_RENAMES):
+  """State leaves keyed by path, with path keys renamed by `renames`."""
+  return {
+      tuple(renames.get(k, k) for k in path): value
+      for path, value in nnx.to_flat_state(nnx.state(module))
+  }
+
+
+def copy_state(
+    source,
+    target,
+    renames: Mapping[str, str] = FEATURE_RENAMES,
+    aliases: Mapping[tuple[Any, ...], tuple[Any, ...]] | None = None,
+):
+  """Sets every variable of `target` to the value of `source`'s.
+
+  Raises if the two modules' variables differ in paths, after renaming, or in
+  types.
+
+  Args:
+    source: Module whose values to copy.
+    target: Module with the same variables as `source`.
+    renames: Renames of `source`'s path keys to `target`'s.
+    aliases: Paths of `target` by renamed path of `source`, for variables
+      shared by several submodules, which nnx lists only under the path that
+      sorts first.
+  """
+  aliases = aliases or {}
+  expected = {
+      aliases.get(path, path): value
+      for path, value in flat_state(source, renames).items()
+  }
+  actual = dict(nnx.to_flat_state(nnx.state(target)))
+  if set(expected) != set(actual):
+    raise AssertionError(
+        f'Only in source: {sorted(set(expected) - set(actual))}; only in'
+        f' target: {sorted(set(actual) - set(expected))}'
+    )
+  for path, variable in actual.items():
+    if type(variable) is not type(expected[path]):
+      raise AssertionError(
+          f'{path}: {type(variable).__name__} !='
+          f' {type(expected[path]).__name__}'
+      )
+    variable.set_value(expected[path].get_value())
+
+
+def randomize_statistics(module, seed: int = 0):
+  """Sets normalization statistics to random, valid values."""
+  rng = np.random.default_rng(seed)
+
+  def random_like(field, low, high):
+    return cx.field(
+        rng.uniform(low, high, field.shape).astype(field.data.dtype),
+        field.coordinate,
+    )
+
+  for _, variable in nnx.to_flat_state(nnx.state(module)):
+    if isinstance(variable, normalizations.StreamingCounter):
+      variable.set_value(
+          {k: random_like(v, 10, 20) for k, v in variable.get_value().items()}
+      )
+    elif isinstance(variable, normalizations.StreamingValue):
+      variable.set_value(
+          {k: random_like(v, 0.5, 2) for k, v in variable.get_value().items()}
+      )
+
+
+def init_random_processes(module, seed: int = 0):
+  """Samples every random process of `module`."""
+  processes = module_utils.retrieve_subclass_modules(
+      module, random_processes.RandomProcessModule
+  )
+  keys = jax.random.split(jax.random.key(seed), len(processes))
+  for process, key in zip(processes, keys):
+    process.unconditional_sample(cx.field(key))
+
+
+def forcings() -> dict[str, dict[str, cx.Field]]:
+  """Sea surface temperature and sea ice cover, NaN over land, hourly."""
+  grid = grids().model.lon_lat_grid
+  timedelta = coordinates.TimeDelta(np.arange(8, dtype='timedelta64[h]'))
+  time = jdt.to_datetime(START) + jdt.to_timedelta(1, 'h') * np.arange(8)
+  lat = np.deg2rad(grid.fields['latitude'].data)
+  lon = np.deg2rad(grid.fields['longitude'].data)
+  hours = np.arange(8)[:, None, None]
+  land = (np.sin(lon)[:, None] * np.cos(2 * lat)[None, :] > 0.3)[None]
+  sst = 280.0 + 15 * np.cos(lat)[None, None, :] + 0.1 * hours
+  sst = np.where(land, np.nan, sst * np.ones((1,) + grid.shape))
+  ice = np.clip(np.abs(np.sin(lat))[None, None, :] - 0.6, 0, 1) * np.ones(
+      (8,) + grid.shape
+  )
+  ice = np.where(land, np.nan, ice)
+  volume = cx.coords.compose(timedelta, grid)
+  return {
+      OCEAN_KEY: {
+          'sea_surface_temperature': cx.field(sst, volume),
+          'sea_ice_cover': cx.field(ice, volume),
+          'time': cx.field(time, timedelta),
+      }
+  }
+
+
+def set_forcings(module, values=None):
+  values = forcings() if values is None else values
+  for m in module_utils.retrieve_subclass_modules(
+      module, dynamic_io.DynamicInputSlice
+  ):
+    m.update_dynamic_inputs(values)
+
+
+def prognostics(hours: int = 1) -> dict[str, cx.Field]:
+  """Model prognostics with time, `hours` after the forcings start."""
+  time = jdt.to_datetime(START) + jdt.to_timedelta(hours, 'h')
+  return test_utils.initial_state(grids()) | {'time': cx.field(time)}

@@ -13,6 +13,7 @@ from neuralgcm.base import operator_utils
 from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import initializers as initializers_lib
+from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import model_units as model_units_lib
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import orography as orography_lib
@@ -26,7 +27,6 @@ from terrax.core import observation_operators
 from terrax.core import parallelism
 from terrax.core import typing
 from terrax.core import units
-import xarray
 
 State = dict[str, cx.Field]
 Forcings = nnx_adapter.Forcings
@@ -435,7 +435,7 @@ class ModelConfig:
   def build(
       self,
       mesh: parallelism.Mesh,
-      surface_data: xarray.Dataset,
+      data: model_data_lib.ModelData,
       components: ComponentsFactory,
       rngs: nnx.Rngs,
   ) -> Model:
@@ -443,7 +443,7 @@ class ModelConfig:
 
     Args:
       mesh: Mesh for the model grids.
-      surface_data: Dataset with orography on the model's nodal grid.
+      data: Values derived from data, on the model's grids.
       components: Builds the components without configuration of their own.
       rngs: Random number generators for parameter initialization.
 
@@ -455,7 +455,8 @@ class ModelConfig:
     model_units = model_units_lib.ModelUnits.create(sim_units, tracers)
     timesteps = self.timesteps.build()
     grids = self.grids.build(mesh)
-    orography = self.orography.build(grids, surface_data, sim_units, rngs)
+    data.check_grid(grids.model.lon_lat_grid)
+    orography = self.orography.build(grids, data, sim_units, rngs)
     dycore = self.dycore.build(
         grids, timesteps, orography.dycore, sim_units, tracers
     )

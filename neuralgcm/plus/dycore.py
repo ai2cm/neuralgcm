@@ -128,7 +128,7 @@ class SpectralDycore(DynamicalCore):
 
 @dataclasses.dataclass
 class ModalFilterConfig:
-  """Exponential spectral filter applied after every dynamical core step.
+  """Exponential spectral filter, applied once per step of its user.
 
   Parameters:
     timescale: E-folding timescale of the highest wavenumber, as a duration
