@@ -82,9 +82,7 @@ def model_data(
   return model_data_lib.ModelData.from_datasets(surface, scales)
 
 
-def _jw_dynamics(
-    grids: grids_lib.ModelGrids, **kwargs
-) -> dict[str, cx.Field]:
+def _jw_dynamics(grids: grids_lib.ModelGrids, **kwargs) -> dict[str, cx.Field]:
   state = idealized_states.perturbed_jw(
       grids.model,
       grids.levels,

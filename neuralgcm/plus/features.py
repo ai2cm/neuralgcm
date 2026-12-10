@@ -288,7 +288,9 @@ class LevelCnnEmbeddingConfig(FeatureConfig):
     network = normalized_column_network(
         input_shapes=parts.state_shapes,
         raw_features=raw_features,
-        target_split_axes={f'{name}_{i}': cx.Scalar() for i in range(self.size)},
+        target_split_axes={
+            f'{name}_{i}': cx.Scalar() for i in range(self.size)
+        },
         network_factory=self.network.column_network_factory(levels),
         levels=levels,
         mesh=parts.mesh,
@@ -353,9 +355,7 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
         ),
         transforms.Isel({parts.grids.levels.dims[0]: -1}),
     ])
-    expand = transforms.ExpandDims(
-        axis=cx.DummyAxis('feature', 1), loc=grid
-    )
+    expand = transforms.ExpandDims(axis=cx.DummyAxis('feature', 1), loc=grid)
     sea_features = transforms.Sequential([
         sea_ice,
         transforms.MergeFromSource(sst),

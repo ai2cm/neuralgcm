@@ -172,9 +172,7 @@ class AssimilationInitializer(Initializer):
     self.units = units
     self.correction = correction
     self.correction_timedelta = correction_timedelta
-    self.to_modal_with_div_curl = atm_transforms.ToModalWithDivCurl(
-        grids.model
-    )
+    self.to_modal_with_div_curl = atm_transforms.ToModalWithDivCurl(grids.model)
     self.clip = transforms.ClipWavenumbers.for_grids(
         grids.model.ylm_grid, wavenumbers_to_clip=1, skip_missing=True
     )
@@ -231,9 +229,7 @@ class AssimilationInitializer(Initializer):
         orography=self.orography,
         sim_units=self.units.sim_units,
     )
-    nodal_state = self._mesh.with_sharding_constraint(
-        nodal_state, 'horizontal'
-    )
+    nodal_state = self._mesh.with_sharding_constraint(nodal_state, 'horizontal')
     state = self.to_modal_with_div_curl(nodal_state)
     if self.correction is not None:
       if self.correction_timedelta is None:
@@ -309,7 +305,7 @@ class FirstSelectedInitializer(Initializer):
     selected_by = [k for init in initializers for k in init.selected_by]
     if len(set(selected_by)) != len(selected_by):
       raise ValueError(
-          f'Initializers must be selected by distinct datasets, got'
+          'Initializers must be selected by distinct datasets, got'
           f' {selected_by}.'
       )
     self.initializers = nnx.List(initializers)
