@@ -530,8 +530,7 @@ def component_features(
       name: c.build_feature(name, parts) for name, c in randomness.items()
   }
   selected |= {
-      name: shared_randomness_feature(name, parts)
-      for name in shared_randomness
+      name: shared_randomness_feature(name, parts) for name in shared_randomness
   }
   return selected
 

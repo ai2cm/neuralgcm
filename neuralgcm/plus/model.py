@@ -584,10 +584,8 @@ class ModelConfig:
       tendency_diagnostics[name] = diagnostic
       if selector.observed_as is not None:
         names = nnx_adapter.NnxAdapter(diagnostic).diagnostic_value_names()
-        operators[selector.observed_as] = (
-            operators_lib.shared_values_operator(
-                feature_parts.shared_values, names
-            )
+        operators[selector.observed_as] = operators_lib.shared_values_operator(
+            feature_parts.shared_values, names
         )
     return _ModelComponents(
         learned_physics=self.learned_physics.build(features, feature_parts),

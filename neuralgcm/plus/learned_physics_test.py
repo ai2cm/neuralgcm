@@ -28,9 +28,7 @@ class LearnedPhysicsConfigTest(absltest.TestCase):
   def test_matches_demo(self):
     reference = demo_test_utils.reference_model().learned_physics
     parts = demo_test_utils.feature_parts()
-    built = features.build_features(
-        demo_test_utils.feature_configs(), parts
-    )
+    built = features.build_features(demo_test_utils.feature_configs(), parts)
     physics = _demo_config().build(built, parts)
 
     demo_test_utils.randomize_statistics(reference)
