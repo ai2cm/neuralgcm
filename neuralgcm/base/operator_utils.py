@@ -194,8 +194,8 @@ def build_coupler_query(*couplers: DataCoupler | None) -> typing.Queries:
       dataset_query = query.setdefault(coupler.time_data_key, {})
       if 'time' in dataset_query and dataset_query['time'] != cx.Scalar():
         raise ValueError(
-            f"Conflicting coordinates for 'time' in dataset "
-            f'{coupler.time_data_key!r}: {dataset_query["time"]} vs '
+            "Conflicting coordinates for 'time' in dataset "
+            f"{coupler.time_data_key!r}: {dataset_query['time']} vs "
             f'{cx.Scalar()}.'
         )
       dataset_query['time'] = cx.Scalar()
