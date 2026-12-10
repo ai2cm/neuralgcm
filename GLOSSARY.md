@@ -1,13 +1,110 @@
 # Glossary
 
+Terms used across NeuralGCM and its dependencies (coordax, terrax, dinosaur)
+that have a specific meaning here. Code names are given where a term maps to
+one class or module.
+
+## Model state
+
+**Prognostics** (prognostic variables): the variables a model steps forward in
+time.
+
+**Tracers**: prognostic variables carried by the flow, such as specific
+humidity and cloud water and ice. They affect the dynamical core only through
+virtual temperature, and are listed by name, so the set differs between models.
+
+**Diagnostics** (diagnostic variables): values computed from the model state
+rather than stepped forward, such as precipitation.
+
+**Tendency**: the time derivative of a prognostic variable.
+
+**Forcings**: data a model reads but does not predict, such as sea surface
+temperature. They reach modules as dynamic inputs.
+
+**Dynamic input** (`terrax.core.typing.DynamicInput`): a module variable set
+from forcings before each call. It changes with time but is not model state.
+
+**Simulation variable** (`terrax.core.typing.SimulationVariable`): module state
+carried between steps, such as a random process's current sample.
+
+**Constants**: module state fixed during a simulation, whether trained
+(`nnx.Param`) or set from data before training, such as orography and
+normalization statistics.
+
+## Grids and units
+
+**Nodal** and **modal**: values on a longitude-latitude grid of points (nodal),
+or as coefficients of spherical harmonics (modal). The dynamical core works in
+modal space; most learned components read nodal values.
+
+**Spherical harmonic grid** (`ylm` grid): coordinates of modal values, set by a
+truncation, the highest total wavenumber kept.
+
+**Model levels**: the vertical coordinate of prognostics: sigma levels
+(fractions of surface pressure) or hybrid levels (a blend of pressure and
+sigma).
+
+**Sim units** (`terrax.core.units.SimUnits`): the nondimensional units the
+model computes in. By default lengths are in Earth radii and times in units of
+1/(2Ω), with Ω Earth's angular velocity.
+
+**Orography**: surface height. Kept as a nodal field for features
+(`terrax.core.orographies.Orography`) and as modal coefficients for the
+dynamical core (`ModalOrography`).
+
+## Model structure
+
+**Dynamical core** (dycore): the numerical solver of the primitive equations,
+from dinosaur.
+
+**Learned physics**: a learned component that predicts tendencies of processes
+the dynamical core does not resolve, such as radiation, convection and clouds.
+
+**Modal filter**: an exponential damping of the highest wavenumbers, applied
+after a step to keep it numerically stable.
+
+**Transform** (`terrax.core.transforms`): a module mapping a dictionary of
+named fields (`terrax.core.typing.Fields`) to another. Most pieces of a model
+are transforms.
+
+**Feature**: one group of fields that a learned component's network reads,
+such as cosine and sine of latitude, orography or an embedding
+(`terrax.core.feature_transforms`).
+
+**Embedding**: a feature computed by a network of its own, trained with the
+component that reads it.
+
+**Column network**: the network of a learned component. It maps the features
+of one grid column to outputs, with the same weights at every grid point, so
+grid points are coupled only through its features. terrax builds these as
+towers (`terrax.core.towers.ForwardTower`).
+
+**Normalization** (`terrax.core.normalizations.StreamNorm`): scaling of
+features to zero mean and unit variance, by statistics accumulated over
+training data.
+
+**Random process**: random fields that evolve in time, such as a Gaussian
+random field, read by stochastic components. A `terrax.core.random_processes`
+module produces one and holds its current sample as a simulation variable.
+
+## Data and observation
+
+**Observation operator** (`terrax.core.observation_operators`): maps model
+state to the variables and coordinates of a dataset, such as ERA5 on pressure
+levels, so the model can be compared with that data.
+
+**Assimilation** (in initialization): building the initial prognostics from a
+dataset by interpolation, optionally with a learned correction. Unlike data
+assimilation, it does not combine data with a prior forecast.
+
 ## neuralgcm/plus
 
 Terms of the YAML configuration frontend in `neuralgcm/plus`.
 
 **Config**: a dataclass read from YAML that builds one part of a model, such
-as `DycoreConfig`. Its fields are the options a user sets. Values that follow
-from other options, such as the nodal grid of a spectral truncation, are
-derived when the model is built rather than configured.
+as `DycoreConfig`. Values that follow from other options, such as the
+nodal grid of a spectral truncation, are derived when the model is built
+rather than configured.
 
 **Model grid** and **dycore grid** (`ModelGrids`): the model grid holds the
 prognostics, and learned components and observation operators run on it. The
@@ -24,8 +121,9 @@ divide the one containing it exactly.
 the prognostics and the model context.
 
 **Model context** (`ModelContext`): the part of the model state besides the
-prognostics, such as random process samples and diagnostic accumulators. It
-is opaque outside the model, which takes it back unchanged.
+prognostics, such as random process samples and diagnostic accumulators.
+Code outside the model passes it from one step to the next without reading
+it.
 
 **NNX adapter** (`NnxAdapter`): a wrapper that moves a stateful nnx module's
 simulation variables into an explicit context, passed in and returned by each
@@ -35,36 +133,24 @@ call, so a model step is a function of its state.
 dynamical core integrating over one physics timestep with those tendencies
 held fixed, then the tendency diagnostics.
 
-**Tendency diagnostic**: a diagnostic computed from the tendencies of each
-physics step, such as precipitation plus evaporation from the tendency of
-water.
-
-**Initializer** (`Initializer`): computes a model's initial prognostics from
-input datasets, either reading them from a dataset of model state or by
-assimilation from data on pressure levels.
+**Tendency diagnostic**: a diagnostic computed from the tendencies of a
+physics step rather than from the state.
 
 **Model units** (`ModelUnits`): sim units together with the physical units of
 each variable entering or leaving the model. Datasets and queries whose keys
 start with `nondim_` are in sim units instead.
 
-**Shared values**: values one component computes and others read: samples of
-shared random processes and values of tendency diagnostics. Components wrapped
-by separate NNX adapters cannot share state, so the model owns these values
-and passes them to components with the forcings. A component may read only
-the values available when it is called, which the model checks when built.
-
-**Shared random process** (`SharedRandomProcess`): a random process that
-several components read, advanced once per physics step, whose sample is a
-shared value.
+**Shared values**: values one component computes and others read, such as
+samples of shared random processes and tendency diagnostics. Components
+wrapped by separate NNX adapters cannot share state, so the model passes
+these values to them with the forcings.
 
 **Model data** (`ModelData`): values read from data files that a model is
-built from: orography, the land/sea mask and scale tables. They are read and
-checked before the model is built, and can be saved with a checkpoint so that
-loading the model needs no data files.
+built from: orography, the land/sea mask and scale tables. They can be saved
+with a checkpoint so that loading the model needs no data files.
 
 **Scale table**: the physical scale of each output variable, a scalar or a
 vertical profile, which maps network outputs of unit scale to physical values.
-It is read from netCDF or given in YAML.
 
 **Selector**: YAML that chooses one of several config types by name, as in
 `{type: epd, config: {hidden_size: 384}}`, where `config` holds that type's
@@ -75,20 +161,15 @@ options. Each kind of config has a `registry.Registry` of its types.
 reads. A feature read by several components is one module, so its parameters
 are shared.
 
-**Feature parts** (`FeatureParts`): what the features of one model are built
-from: build inputs such as grids, model data and units, and modules that
-several features share, such as the gradients transform and the land/sea
-mask. Each shared module is built once, when a feature first uses it.
+**Feature parts** (`FeatureParts`): what a model's features are built from:
+grids, model data, units, and modules that several features share, such as
+the land/sea mask, each built once.
 
 **Learned component**: a part of a model with a column network that reads
 features: learned physics, assimilation corrections and the learned
 corrections of observation operators.
 
-**Assimilation correction**: a learned correction of the state that
-assimilation derives from data on pressure levels, applied before that state
-becomes the initial prognostics.
-
 **Shared randomness** (`shared_randomness` in a model config): random
-processes declared once for a model and read as features by several
-components, each under its key. A component's own `randomness` holds random
-fields that only it reads.
+processes declared once for a model, advanced once per physics step and read
+as features by several components, each under its key. A component's own
+`randomness` holds random fields that only it reads.

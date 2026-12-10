@@ -135,8 +135,7 @@ class AssimilationCorrectionConfig:
     )
     model_levels = parts.grids.levels
     split_axes = {_SURFACE_PRESSURE: cx.Scalar()} | {
-        k: model_levels
-        for k in ('temperature', *_WINDS, *parts.tracers)
+        k: model_levels for k in ('temperature', *_WINDS, *parts.tracers)
     }
     return features_lib.normalized_column_network(
         input_shapes=input_shapes,
@@ -145,9 +144,7 @@ class AssimilationCorrectionConfig:
         network_factory=self.network.column_network_factory(),
         mesh=parts.mesh,
         rngs=parts.rngs,
-        skip_normalization=features_lib.normalized_keys(
-            selected, input_shapes
-        ),
+        skip_normalization=features_lib.normalized_keys(selected, input_shapes),
         independent_axes=(levels,),
         post_norm_transforms=(transforms.TanhClip(self.input_clip),),
         out_transform=model_data_lib.standardize_from_normalized(

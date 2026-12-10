@@ -55,7 +55,7 @@ class ModelDataTest(parameterized.TestCase):
     data = model_data.ModelData.from_datasets(
         test_utils.orography_dataset(grid)
     )
-    with self.assertRaisesRegex(ValueError, 'no \'land_sea_mask\''):
+    with self.assertRaisesRegex(ValueError, "no 'land_sea_mask'"):
       data.land_sea_mask()
 
   def test_check_grid_raises_on_other_grid(self):
@@ -106,7 +106,9 @@ class StandardizeFromNormalizedTest(parameterized.TestCase):
   )
   def test_matches_reference(self, levels, dim):
     if dim == 'pressure':
-      profiles = {'specific_humidity': ((30.0, 500.0, 1000.0), (1e-7, 1e-5, 5e-4))}
+      profiles = {
+          'specific_humidity': ((30.0, 500.0, 1000.0), (1e-7, 1e-5, 5e-4))
+      }
     else:
       profiles = _PROFILES
     variables = (*_SCALARS, *profiles)

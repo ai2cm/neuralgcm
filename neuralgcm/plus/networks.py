@@ -35,9 +35,7 @@ class ColumnNetworkConfig(abc.ABC):
     """Returns a factory of column networks taking input and output sizes."""
 
 
-NETWORKS: registry.Registry[ColumnNetworkConfig] = registry.Registry(
-    'Network'
-)
+NETWORKS: registry.Registry[ColumnNetworkConfig] = registry.Registry('Network')
 
 
 @NETWORKS.register('epd')

@@ -18,6 +18,7 @@ review), not as our original commit. We therefore merge upstream into our
 | `external/{coordax,dinosaur,terrax}` | Submodules of the [ai2cm](https://github.com/ai2cm) forks of NeuralGCM's dependencies. |
 | `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
 | `Makefile` | Fork-only entry point for common tasks. |
+| `.pre-commit-config.yaml` | Fork-only formatting and lint hooks (see [Linting](#linting)). |
 | `ai2/docker/`, `ai2/latest_deps_only_image.txt` | The deps-only Beaker image and the name of its current build. |
 | `.github/fork-only-paths` | Paths never exported upstream (see below). |
 
@@ -36,6 +37,7 @@ cd neuralgcm
 make venv              # creates .venv exactly as pinned by ai2/uv.lock
 source .venv/bin/activate
 gh repo set-default ai2cm/neuralgcm
+uv tool install pre-commit==4.7.0 && pre-commit install   # optional, see Linting
 ```
 
 The last line matters once an `upstream` remote exists (the export script adds
@@ -61,6 +63,28 @@ Choose tests with `TEST_PATH` and pass extra pytest arguments with
 `PYTEST_ARGS`, e.g. `make test TEST_PATH=neuralgcm/base PYTEST_ARGS=-x`.
 Tests run in parallel (`pytest -n auto`); set `PYTEST_XDIST=` to run serially.
 
+## Linting
+
+[`.pre-commit-config.yaml`](../.pre-commit-config.yaml) formats Python with
+[pyink](https://github.com/google/pyink) (Google's fork of black) using the
+settings closest to upstream's, and runs some basic file checks.
+
+```bash
+make lint   # runs every hook on all files
+```
+
+`make lint` fixes what it can; review and commit the changes. With
+`pre-commit install` (see [Setup](#setup)) the hooks also run on staged files
+at each commit. CI (`ai2-pre-commit`) runs `make lint` on every PR.
+
+Upstream's code doesn't all pass these hooks, and reformatting it here would
+conflict with upstream merges and add noise to upstream PRs. So the config
+excludes `neuralgcm/legacy/`, `external/`, and an explicit list of the other
+upstream files that fail. Excluded files are never reformatted, including when
+you edit them. If an upstream sync PR fails the check, add the new failing
+files to that list in the sync PR rather than reformatting them; if upstream
+later fixes a file, remove it from the list.
+
 ## Running on Beaker
 
 [`ai2/docker/Dockerfile`](docker/Dockerfile) builds a *deps-only* image (as in
@@ -79,13 +103,13 @@ gantry run \
   --beaker-image "$(cat ai2/latest_deps_only_image.txt)" \
   --system-python \
   --install "uv pip install --system --no-deps -e external/coordax -e external/dinosaur -e external/terrax -e ." \
-  --workspace ai2/climate-titan --budget ai2/atec-climate --gpus 1 \
+  --workspace ai2/ngcm --budget ai2/atec-climate --gpus 1 \
   -- python -m <your.module> ...
 ```
 
 When `ai2/uv.lock` or the Dockerfile changes, CI fails until the image is
 rebuilt: run `make build_deps_only_image` (needs docker and the beaker CLI; set
-`BEAKER_WORKSPACE` to override `ai2/climate-titan`) and commit the updated
+`BEAKER_WORKSPACE` to override `ai2/ngcm`) and commit the updated
 `ai2/latest_deps_only_image.txt`. The image name ends in a hash of those two
 files, which is what CI checks.
 
