@@ -22,5 +22,8 @@ Makefile
 CLAUDE.md
 AGENTS.md
 
+# Fork documentation
+GLOSSARY.md
+
 # Upstream files we edit locally
 README.md
