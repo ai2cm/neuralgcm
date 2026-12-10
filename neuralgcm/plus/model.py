@@ -361,7 +361,7 @@ class Model(nnx.Module):
 
 
 @dataclasses.dataclass(frozen=True)
-class ModelParts:
+class _ModelParts:
   """Built pieces of a model that its components are built from.
 
   Attributes:
@@ -390,8 +390,8 @@ class ModelParts:
 
 
 @dataclasses.dataclass
-class ModelComponents:
-  """Learned and diagnostic components of a model, see `ModelConfig.assemble`.
+class _ModelComponents:
+  """Learned and diagnostic components of a model, see `ModelConfig._assemble`.
 
   Attributes:
     learned_physics: Maps nondimensional prognostics, including `time`, to
@@ -504,15 +504,15 @@ class ModelConfig:
     Returns:
       The model.
     """
-    parts = self.build_parts(mesh, data, rngs)
-    return self.assemble(parts, self.build_components(parts))
+    parts = self._build_parts(mesh, data, rngs)
+    return self._assemble(parts, self._build_components(parts))
 
-  def build_parts(
+  def _build_parts(
       self,
       mesh: parallelism.Mesh,
       data: model_data_lib.ModelData,
       rngs: nnx.Rngs,
-  ) -> ModelParts:
+  ) -> _ModelParts:
     """Builds the pieces of the model that components are built from.
 
     Args:
@@ -541,18 +541,18 @@ class ModelConfig:
         physics_timestep=timesteps.physics_timestep,
         rngs=rngs,
     )
-    return ModelParts(
+    return _ModelParts(
         context=context,
         timesteps=timesteps,
         units=model_units_lib.ModelUnits.create(sim_units, tracers),
         dycore=dycore,
     )
 
-  def build_components(self, parts: ModelParts) -> ModelComponents:
+  def _build_components(self, parts: _ModelParts) -> _ModelComponents:
     """Builds the configured learned and diagnostic components.
 
     Args:
-      parts: Parts of the model, see `build_parts`.
+      parts: Parts of the model, see `_build_parts`.
 
     Returns:
       The components.
@@ -566,13 +566,13 @@ class ModelConfig:
     }
     shapes = {k: v.sample_shape() for k, v in shared_randomness.items()}
     with context.shared_values.placeholders(shapes):
-      return self._build_components(context, shared_randomness)
+      return self._build_components_from_context(context, shared_randomness)
 
-  def _build_components(
+  def _build_components_from_context(
       self,
       context: features_lib.FeatureContext,
       shared_randomness: dict[str, shared_values_lib.SharedRandomProcess],
-  ) -> ModelComponents:
+  ) -> _ModelComponents:
     features = features_lib.build_features(self.features, context)
     operators = {
         k: op.build(k, features, context) for k, op in self.operators.items()
@@ -586,7 +586,7 @@ class ModelConfig:
         operators[selector.observed_as] = (
             operators_lib.shared_values_operator(context.shared_values, names)
         )
-    return ModelComponents(
+    return _ModelComponents(
         learned_physics=self.learned_physics.build(features, context),
         tendency_diagnostics=tendency_diagnostics,
         operators=operators,
@@ -599,13 +599,15 @@ class ModelConfig:
         shared_randomness=shared_randomness,
     )
 
-  def assemble(self, parts: ModelParts, components: ModelComponents) -> Model:
+  def _assemble(
+      self, parts: _ModelParts, components: _ModelComponents
+  ) -> Model:
     """Builds the model from its parts and components.
 
     Args:
-      parts: Parts of the model, see `build_parts`.
+      parts: Parts of the model, see `_build_parts`.
       components: Learned and diagnostic components, such as those of
-        `build_components`.
+        `_build_components`.
 
     Returns:
       The model.

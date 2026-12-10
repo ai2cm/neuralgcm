@@ -42,8 +42,10 @@ class AssimilationCorrectionConfig:
       each corrected variable.
     features: Names of model features read besides the data. Features of the
       model state, such as embeddings of it, cannot be read.
-    randomness: Random fields of its own read as features, by feature name.
-    shared_randomness: Names of shared random processes read as features.
+    randomness: Random fields only this component reads, as features named
+      by the keys.
+    shared_randomness: Names of random processes shared with other
+      components, read as features.
     timedelta: Timedeltas of the data read, such as `['-6h', '0h']`. Must
       include zero. If None, only data at zero timedelta, without a
       `timedelta` axis.

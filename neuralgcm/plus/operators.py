@@ -101,8 +101,10 @@ class PressureLevelsOperatorConfig(OperatorConfig):
     pressure_levels: Pressure levels in hPa of the corrections. If None, the
       37 ERA5 pressure levels.
     features: Names of model features read besides the prognostics.
-    randomness: Random fields of its own read as features, by feature name.
-    shared_randomness: Names of shared random processes read as features.
+    randomness: Random fields only this component reads, as features named
+      by the keys.
+    shared_randomness: Names of random processes shared with other
+      components, read as features.
     input_clip: Normalized features are clipped smoothly to this magnitude.
   """
 
@@ -209,8 +211,10 @@ class SurfaceOperatorConfig(OperatorConfig):
     stds: Name of the model data scale table of variable standard deviations.
     water_budget: Constraint of precipitation or evaporation, if any.
     features: Names of model features read besides the prognostics.
-    randomness: Random fields of its own read as features, by feature name.
-    shared_randomness: Names of shared random processes read as features.
+    randomness: Random fields only this component reads, as features named
+      by the keys.
+    shared_randomness: Names of random processes shared with other
+      components, read as features.
     input_clip: Normalized features are clipped smoothly to this magnitude.
   """
 

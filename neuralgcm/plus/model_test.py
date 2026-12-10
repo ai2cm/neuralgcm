@@ -1,5 +1,9 @@
 """Equivalence tests of `Model` against the reference hybrid model."""
 
+# Tests build models in steps, through private `ModelConfig` methods, to
+# assemble reference components or copy reference state into built ones.
+# pylint: disable=protected-access
+
 import copy
 import dataclasses
 import functools
@@ -264,7 +268,7 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
     precip_features = feature_transforms.DiagnosticValueFeatures(
         precip_and_evap
     )
-  return model_lib.ModelComponents(
+  return model_lib._ModelComponents(
       learned_physics=_LearnedPhysics(
           grids.model, dt, sim_units, nnx.Rngs(seed)
       ),
@@ -307,7 +311,7 @@ def _components(
         ),
         _timedelta_coord(correction_timedelta),
     )
-  return model_lib.ModelComponents(
+  return model_lib._ModelComponents(
       learned_physics=_LearnedPhysics(
           grids.model,
           model_timesteps.physics_timestep,
@@ -352,14 +356,14 @@ def _config(separate_dycore, remat='none', source=None):
 
 def _assemble(config, components, separate_dycore=False):
   """Builds a model of `config` with components built by `components`."""
-  parts = config.build_parts(
+  parts = config._build_parts(
       parallelism.Mesh(),
       test_utils.model_data(
           test_utils.small_grids(separate_dycore).model.lon_lat_grid
       ),
       nnx.Rngs(0),
   )
-  return config.assemble(
+  return config._assemble(
       parts, components(parts.grids, parts.timesteps, parts.sim_units)
   )
 
@@ -1118,10 +1122,10 @@ class ModelConfigTest(absltest.TestCase):
 
   def test_build_leaves_no_shared_values(self):
     config = _demo_config()
-    parts = config.build_parts(
+    parts = config._build_parts(
         parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0)
     )
-    config.build_components(parts)
+    config._build_components(parts)
     self.assertEqual(parts.context.shared_values.values.get_value(), {})
 
 _FEATURE_MODULES = ('transforms', 0, 'feature_modules')
@@ -1144,10 +1148,10 @@ def _land_sea_mask_alias(prefix):
 def _demo_model(reference):
   """The model of the demo config, with the state of `reference`."""
   config = _demo_config()
-  parts = config.build_parts(
+  parts = config._build_parts(
       parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0)
   )
-  components = config.build_components(parts)
+  components = config._build_components(parts)
   renames = demo_test_utils.FEATURE_RENAMES
   demo_test_utils.copy_state(
       reference.learned_physics,
@@ -1176,7 +1180,7 @@ def _demo_model(reference):
         aliases=_land_sea_mask_alias(prefix + ('inputs_transform',)),
         ignore=ignore,
     )
-  return config.assemble(parts, components)
+  return config._assemble(parts, components)
 
 
 class DemoConfigTest(absltest.TestCase):

@@ -32,8 +32,10 @@ class LearnedPhysicsConfig:
     tendency_scales: Name of the model data scale table giving the scale of
       each tendency: winds, temperature, tracers and log surface pressure.
     features: Names of model features read besides the prognostics.
-    randomness: Random fields of its own read as features, by feature name.
-    shared_randomness: Names of shared random processes read as features.
+    randomness: Random fields only this component reads, as features named
+      by the keys.
+    shared_randomness: Names of random processes shared with other
+      components, read as features.
     filter: Spectral filter of tendencies, if any.
     input_clip: Normalized features are clipped smoothly to this magnitude.
   """
