@@ -207,5 +207,23 @@ class SpectralDycoreTest(parameterized.TestCase):
       )
 
 
+class DycoreConfigTest(absltest.TestCase):
+
+  def test_filters_are_required(self):
+    with self.assertRaisesRegex(TypeError, 'filters'):
+      dycore.DycoreConfig()  # pytype: disable=missing-parameter
+
+  def test_filter_timescale_parsed_like_timesteps(self):
+    grids = test_utils.small_grids(separate_dycore=False)
+    dt = np.timedelta64(1200, 's')
+    built = dycore.ModalFilterConfig(timescale='40min', order=3).build(
+        grids.dycore, dt, test_utils.SIM_UNITS
+    )
+    expected = dycore.ModalFilterConfig(timescale='40 minutes', order=3).build(
+        grids.dycore, dt, test_utils.SIM_UNITS
+    )
+    self.assertEqual(built.attenuation, expected.attenuation)
+
+
 if __name__ == '__main__':
   absltest.main()
