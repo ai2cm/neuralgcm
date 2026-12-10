@@ -21,7 +21,7 @@ PYTHON ?= 3.12
 # checked against the current lockfile.
 IMAGE ?= neuralgcm-deps-only
 IMAGE_HASH = $(shell cat ai2/uv.lock ai2/docker/Dockerfile | sha256sum | cut -c1-12)
-BEAKER_WORKSPACE ?= ai2/climate-titan
+BEAKER_WORKSPACE ?= ai2/ngcm
 IMAGE_BUILD_DIR := build/deps-only-image
 
 # pre-commit hooks (see .pre-commit-config.yaml). Keep the version in step with
