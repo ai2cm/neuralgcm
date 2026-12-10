@@ -103,13 +103,13 @@ gantry run \
   --beaker-image "$(cat ai2/latest_deps_only_image.txt)" \
   --system-python \
   --install "uv pip install --system --no-deps -e external/coordax -e external/dinosaur -e external/terrax -e ." \
-  --workspace ai2/climate-titan --budget ai2/atec-climate --gpus 1 \
+  --workspace ai2/ngcm --budget ai2/atec-climate --gpus 1 \
   -- python -m <your.module> ...
 ```
 
 When `ai2/uv.lock` or the Dockerfile changes, CI fails until the image is
 rebuilt: run `make build_deps_only_image` (needs docker and the beaker CLI; set
-`BEAKER_WORKSPACE` to override `ai2/climate-titan`) and commit the updated
+`BEAKER_WORKSPACE` to override `ai2/ngcm`) and commit the updated
 `ai2/latest_deps_only_image.txt`. The image name ends in a hash of those two
 files, which is what CI checks.
 
