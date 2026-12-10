@@ -16,9 +16,10 @@ project: `export` turns them into the commits of an upstream PR.
                     with a 3-way merge, and the recorded commit becomes REV;
                     the first sync of a new entry imports REV unchanged. The
                     result is staged, not committed. A conflict is left marked
-                    in the files, as by `git merge`. The fork's branch is first
-                    fast-forwarded to REV, so the fork keeps every commit a
-                    copy has been based on, whatever happens upstream.
+                    in the files, as by `git merge`. Before the copy changes,
+                    the fork's branch is fast-forwarded to REV, so the fork
+                    keeps every commit a copy has been based on, whatever
+                    happens upstream.
   export NAME ...   Build a branch for an upstream PR from changes to the copy:
                     those in fork PRs (--pr, which works after the PR has been
                     squash-merged and its branch deleted), on branches
@@ -68,7 +69,7 @@ class SyncError(Exception):
   pass
 
 
-def _run(
+def run_git(
     args: Sequence[str], cwd: str | None = None, input: bytes | None = None
 ) -> subprocess.CompletedProcess[bytes]:
   return subprocess.run(
@@ -80,11 +81,11 @@ def git_bytes(
     *args: str, cwd: str | None = None, input: bytes | None = None
 ) -> bytes:
   """Runs git, raising SyncError on failure. Returns stdout unchanged."""
-  process = _run(args, cwd=cwd, input=input)
+  process = run_git(args, cwd=cwd, input=input)
   if process.returncode != 0:
     raise SyncError(
         f'git {" ".join(args)} failed ({process.returncode}):\n'
-        + _decode(process.stdout + process.stderr)
+        + decode(process.stdout + process.stderr)
     )
   return process.stdout
 
@@ -92,15 +93,15 @@ def git_bytes(
 def git(*args: str, cwd: str | None = None, check: bool = True) -> str:
   """Runs git and returns its stdout as text."""
   if check:
-    return _decode(git_bytes(*args, cwd=cwd))
-  return _decode(_run(args, cwd=cwd).stdout)
+    return decode(git_bytes(*args, cwd=cwd))
+  return decode(run_git(args, cwd=cwd).stdout)
 
 
 def git_succeeds(*args: str) -> bool:
-  return _run(args).returncode == 0
+  return run_git(args).returncode == 0
 
 
-def _decode(output: bytes) -> str:
+def decode(output: bytes) -> str:
   return output.decode('utf-8', errors='replace')
 
 
@@ -153,16 +154,16 @@ class SyncedDirectory:
       )
 
   @property
-  def _refs(self) -> str:
+  def refs_prefix(self) -> str:
     return f'refs/synced-directories/{self.name}'
 
   @property
   def upstream_heads(self) -> str:
-    return f'{self._refs}/upstream/heads'
+    return f'{self.refs_prefix}/upstream/heads'
 
   @property
   def upstream_tags(self) -> str:
-    return f'{self._refs}/upstream/tags'
+    return f'{self.refs_prefix}/upstream/tags'
 
   @property
   def upstream_branch(self) -> str:
@@ -172,7 +173,7 @@ class SyncedDirectory:
   @property
   def fork_branch(self) -> str:
     """Where the fork's branch is fetched to."""
-    return f'{self._refs}/fork/{self.branch}'
+    return f'{self.refs_prefix}/fork/{self.branch}'
 
 
 def load_config(path: str = CONFIG) -> dict[str, SyncedDirectory]:
@@ -350,20 +351,16 @@ def sync(entry: SyncedDirectory, rev: str) -> int:
   if entry.commit == new:
     print(f'{entry.name} is already based on {short(new)}.')
     return 0
-  if not entry.commit:
-    require_free_directory(entry)
-  fast_forward_fork(entry, new)
-
   if entry.commit:
-    conflicts = rebase_copy(entry, new)
+    result, conflicts = merge_onto(entry, new)
   else:
-    git(
-        'read-tree',
-        f'--prefix={entry.directory}/',
-        '-u',
-        f'{new}^{{tree}}',
-    )
-    conflicts = []
+    require_free_directory(entry)
+    result, conflicts = None, []
+  fast_forward_fork(entry, new)
+  if result is None:
+    git('read-tree', f'--prefix={entry.directory}/', '-u', f'{new}^{{tree}}')
+  else:
+    replace_copy(entry, result)
   set_commit(entry.name, new)
   git('add', CONFIG)
   report_sync(entry, new, conflicts)
@@ -409,14 +406,21 @@ def require_free_directory(entry: SyncedDirectory) -> None:
     )
 
 
-def rebase_copy(entry: SyncedDirectory, new: str) -> list[str]:
-  """Reapplies our changes to the copy onto NEW. Returns conflicted files."""
-  current = git('rev-parse', '--verify', f'HEAD:{entry.directory}').strip()
-  ours = tree_diff(f'{entry.commit}^{{tree}}', current)
+def current_copy(entry: SyncedDirectory) -> str:
+  """The tree object of the copy at HEAD."""
+  return git('rev-parse', '--verify', f'HEAD:{entry.directory}').strip()
+
+
+def merge_onto(entry: SyncedDirectory, new: str) -> tuple[str, list[str]]:
+  """Reapplies our changes to the copy onto NEW, without touching the copy.
+
+  Returns the resulting tree object and the files left with conflicts in it.
+  """
+  ours = tree_diff(f'{entry.commit}^{{tree}}', current_copy(entry))
   conflicts = []
   with temporary_worktree(new) as worktree:
     if ours.strip():
-      process = _run(
+      process = run_git(
           ['apply', '--3way', '--whitespace=nowarn'], cwd=worktree, input=ours
       )
       conflicts = git(
@@ -425,11 +429,20 @@ def rebase_copy(entry: SyncedDirectory, new: str) -> list[str]:
       if process.returncode != 0 and not conflicts:
         raise SyncError(
             f'Our changes to {entry.directory} could not be reapplied onto'
-            f' {short(new)}:\n{_decode(process.stdout + process.stderr)}'
+            f' {short(new)}; nothing was changed:\n'
+            f'{decode(process.stdout + process.stderr)}\n'
+            'This happens when upstream deleted a file we changed, or changed'
+            ' a file we deleted. Bring our side in line first, in a PR here:'
+            ' drop our change to that file, or restore the file. Then sync'
+            ' again.'
         )
       git('add', '--all', cwd=worktree)
-    result = git('write-tree', cwd=worktree).strip()
-  change = tree_diff(current, result)
+    return git('write-tree', cwd=worktree).strip(), conflicts
+
+
+def replace_copy(entry: SyncedDirectory, result: str) -> None:
+  """Makes the copy, in the index and working tree, the tree RESULT."""
+  change = tree_diff(current_copy(entry), result)
   if change.strip():
     git_bytes(
         'apply',
@@ -438,7 +451,6 @@ def rebase_copy(entry: SyncedDirectory, new: str) -> list[str]:
         '--whitespace=nowarn',
         input=change,
     )
-  return conflicts
 
 
 def staged_tree(entry: SyncedDirectory) -> str:
@@ -465,10 +477,12 @@ def report_sync(
   if conflicts:
     paths = '\n'.join(f'{entry.directory}/{conflict}' for conflict in conflicts)
     print(
-        f'\nConflicts, left marked in:\n{indent(paths)}\nResolve them and `git'
-        ' add` the files; `make check_directories` fails while markers'
-        ' remain.\nTo abandon this sync instead:\n  git restore --source=HEAD'
-        f' --staged --worktree -- {entry.directory} {CONFIG}'
+        f'\nConflicts, left marked in:\n{indent(paths)}\nIn each, the side'
+        " after `<<<<<<< ours` is upstream's new text and the side before"
+        ' `>>>>>>> theirs` is our change. Resolve them and `git add` the'
+        ' files; `make check_directories` fails while markers remain.\nTo'
+        ' abandon this sync instead:\n  git restore --source=HEAD --staged'
+        f' --worktree -- {entry.directory} {CONFIG}'
     )
   changed = git(
       'diff',
@@ -491,7 +505,7 @@ def report_sync(
 # export
 
 
-class _AppendSource(argparse.Action):
+class AppendSource(argparse.Action):
   """Collects --pr, --branch and --commit in the order they are given."""
 
   def __call__(self, parser, namespace, values, option_string=None):
@@ -536,7 +550,7 @@ def export(
       )
       patches.append(str(patch))
     with temporary_worktree(onto) as worktree:
-      process = _run(
+      process = run_git(
           ['am', '--3way', '--keep', '--quiet', *patches], cwd=worktree
       )
       if process.returncode != 0:
@@ -544,7 +558,7 @@ def export(
         raise SyncError(
             'The commits do not apply to'
             f' {entry.upstream} {entry.branch}; nothing was written'
-            f' or pushed:\n{_decode(process.stdout + process.stderr)}\nUpstream'
+            f' or pushed:\n{decode(process.stdout + process.stderr)}\nUpstream'
             ' has probably changed the same lines, or a commit depends on one'
             ' that is not exported with it.'
         )
@@ -670,16 +684,32 @@ def report_export(
 
 
 def push_export(entry: SyncedDirectory, head: str, remote_branch: str) -> None:
+  """Pushes HEAD to the fork, replacing only what this checkout last pushed."""
   ref = f'refs/heads/{remote_branch}'
-  existing = git('ls-remote', entry.fork_push, ref).split()
-  expected = existing[0] if existing else ''
-  git(
+  pushed = f'{entry.refs_prefix}/pushed/{remote_branch}'
+  on_fork = git('ls-remote', entry.fork_push, ref).strip()
+  expected = (
+      git('rev-parse', '--verify', '--quiet', pushed, check=False).strip()
+      if on_fork
+      else ''
+  )
+  process = run_git([
       'push',
       '--quiet',
       f'--force-with-lease={ref}:{expected}',
       entry.fork_push,
       f'{head}:{ref}',
-  )
+  ])
+  if process.returncode != 0:
+    raise SyncError(
+        f'Did not push: {remote_branch} on {entry.fork_push} is not what this'
+        ' checkout last pushed there (it was pushed by hand, or from another'
+        f' checkout). Look at it with `git fetch {entry.fork} {remote_branch}`'
+        ' and `git log FETCH_HEAD`, make any change it holds here, then delete'
+        ' the branch on the fork and export again.\n'
+        + decode(process.stdout + process.stderr)
+    )
+  git('update-ref', pushed, head)
   print(f'\nPushed {remote_branch} to {entry.fork_push}.')
 
 
@@ -727,7 +757,7 @@ def check_entry(entry: SyncedDirectory) -> list[str]:
   """Checks one entry, printing what it carries. Returns its problems."""
   if not entry.commit:
     return [
-        f'no recorded commit: run `make sync_directory NAME={entry.name} '
+        f'no recorded commit: run `make sync_directory SYNC_NAME={entry.name} '
         'REV=<upstream commit>`.'
     ]
   if not git('ls-files', '--', entry.directory).strip():
@@ -743,7 +773,7 @@ def check_entry(entry: SyncedDirectory) -> list[str]:
         f' {entry.fork} {entry.branch}. `make sync_directory`'
         ' fast-forwards the fork; otherwise push the commit there.'
     )
-  grep = _run([
+  grep = run_git([
       'grep',
       '--cached',
       '-l',
@@ -755,9 +785,9 @@ def check_entry(entry: SyncedDirectory) -> list[str]:
   if grep.returncode > 1:  # 1 means no match.
     raise SyncError(
         f'Searching {entry.directory} for conflict markers failed:\n'
-        + _decode(grep.stdout + grep.stderr)
+        + decode(grep.stdout + grep.stderr)
     )
-  markers = _decode(grep.stdout)
+  markers = decode(grep.stdout)
   if markers.strip():
     problems.append(f'conflict markers left in:\n{indent(markers)}')
   if git('ls-files', '--unmerged', '--', entry.directory).strip():
@@ -796,17 +826,17 @@ def main(argv: Sequence[str] | None = None) -> int:
   export_parser.add_argument(
       '--pr',
       type=int,
-      action=_AppendSource,
+      action=AppendSource,
       help='Export a PR of this repository (repeatable), merged or not.',
   )
   export_parser.add_argument(
       '--branch',
-      action=_AppendSource,
+      action=AppendSource,
       help='Export the commits on a branch of this repository (repeatable).',
   )
   export_parser.add_argument(
       '--commit',
-      action=_AppendSource,
+      action=AppendSource,
       help='Export one commit (repeatable).',
   )
   export_parser.add_argument(

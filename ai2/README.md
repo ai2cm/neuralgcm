@@ -162,33 +162,75 @@ exported and which are fork-only.
 
 ## Directories synced with other repositories
 
-For a dependency we change faster than its upstream can review,
-`external/<name>/` holds a copy of its files instead of a submodule. We change
-the copy here, in ordinary PRs to this repository, beside the code that uses it.
-Each change is later offered upstream from a branch on the repository's
-[ai2cm](https://github.com/ai2cm) fork, and drops out of our copy once upstream
-merges it. [`ai2/scripts/sync_directory.py`](scripts/sync_directory.py) keeps
-the copy and the upstream repository in step, in both directions.
+Some dependencies we change faster than their upstream can review. For those,
+`external/<name>/` holds a plain copy of the upstream repository's files
+instead of a submodule. We change the copy here, in ordinary PRs, beside the
+code that uses the changes, and later offer each change upstream from a branch
+on the repository's [ai2cm](https://github.com/ai2cm) fork. Once upstream
+merges a change, it drops out of our copy. The examples below use fesom-jax,
+copied into `external/fesom_jax/`.
 
+[`ai2/scripts/sync_directory.py`](scripts/sync_directory.py) keeps a copy and
+its upstream in step, in both directions.
 [`ai2/synced_directories.toml`](synced_directories.toml) records, for each
-synced directory, the directory, the upstream repository, its ai2cm fork and the
-upstream commit the copy is based on. The copy is always that commit plus our
-changes, so our changes are exactly the difference between the two. The fork's
-`main` mirrors upstream and keeps every commit a copy has been based on; nothing
-of ours is merged into it.
+copy, its directory, the upstream repository, the ai2cm fork, and the upstream
+commit the copy is based on. The copy is always that commit plus our changes,
+so our changes are exactly the difference between the two. The fork's `main`
+only mirrors upstream: it keeps every commit a copy has been based on, and
+nothing of ours is merged into it.
 
-**Making a change.** Edit `external/<name>/` on a branch and open a PR here as
-usual. Put changes to the copy in commits of their own, with messages written
-for the upstream project: those commits become the upstream PR's commits. A
-commit that also changes files outside the copy is exported with only its
-changes to the copy, but with its whole message.
+### Overview
 
-**Offering it upstream**, whenever the change is ready for that, before or after
-its PR here merges:
+1. **Copy a repository in once** with `make sync_directory`.
+2. **Change the copy** in PRs to this repository, like any other code.
+3. **Offer a change upstream** whenever it is ready, before or after its PR
+   here merges: `make export_directory` turns the PR's commits into a branch
+   on the fork, and you open the upstream PR from that branch.
+4. **Take upstream changes**, including ours once upstream has merged them, by
+   syncing the copy to a newer upstream commit with `make sync_directory`.
+
+`make check_directories` checks each copy and lists the changes it carries
+relative to upstream; CI runs it on every PR. `sync_directory` and
+`export_directory ... --push` push to the ai2cm fork, so they need push access
+to it.
+
+### Adding a repository
+
+Add a table to `ai2/synced_directories.toml` with an empty `commit`:
+
+```toml
+[fesom_jax]
+directory = "external/fesom_jax"
+upstream = "https://github.com/koldunovn/fesom_jax.git"
+fork = "https://github.com/ai2cm/fesom_jax.git"
+fork_push = "git@github.com:ai2cm/fesom_jax.git"
+branch = "main"
+commit = ""
+```
+
+Then import the copy at the upstream commit you want, which is staged, not
+committed:
 
 ```bash
-make export_directory NAME=fesom_jax EXPORT_ARGS="--pr 25"         # builds export-fesom_jax/pr-25
-make export_directory NAME=fesom_jax EXPORT_ARGS="--pr 25 --push"  # ...and pushes it to the fork
+make sync_directory SYNC_NAME=fesom_jax REV=d7e4e5d
+```
+
+To install it in the environment, add it to `ai2/pyproject.toml` as an
+editable path source, as the submodules are, and run `make lock`.
+
+### Changing the copy
+
+Edit `external/fesom_jax/` on a branch and open a PR here as usual. Put
+changes to the copy in commits of their own, with messages written for the
+upstream project: those commits become the upstream PR's commits. A commit
+that also changes files outside the copy is exported with only its changes to
+the copy, but with its whole message.
+
+### Offering a change upstream
+
+```bash
+make export_directory SYNC_NAME=fesom_jax EXPORT_ARGS="--pr 25"         # builds export-fesom_jax/pr-25
+make export_directory SYNC_NAME=fesom_jax EXPORT_ARGS="--pr 25 --push"  # ...and pushes it to the fork
 gh pr create --repo koldunovn/fesom_jax --base main --head ai2cm:export/pr-25
 ```
 
@@ -196,27 +238,36 @@ The script takes the commits of PR #25 that change the copy, from
 `refs/pull/25/head`, so this works after the PR has been squash-merged and its
 branch deleted. It turns them into patches with `git format-patch --relative`
 and applies them to upstream's `main` with `git am`, keeping each commit's
-author, date and message. `--branch` and `--commit` export a branch's commits or
-single commits instead, and several sources can be combined (with `--name`). If
-a commit doesn't apply, nothing is written or pushed. Running the export again
-rebuilds the branch, so change a commit message on our side rather than on the
-export branch. If the upstream review asks for changes, make them here and
-export again.
+author, date and message. `--branch` and `--commit` export a branch's commits
+or single commits instead, and several sources can be combined (with
+`--name`). If a commit doesn't apply, nothing is written or pushed.
 
-**Taking upstream changes**, including our own once upstream merges them:
+Running the export again rebuilds the branch, so make changes asked for in the
+upstream review here, and export again. The push replaces only what this
+checkout last pushed to that branch: if someone pushed to it by hand, it stops
+and says so.
+
+### Taking upstream changes
 
 ```bash
-make sync_directory NAME=fesom_jax REV=main   # an upstream commit, branch or tag
+make sync_directory SYNC_NAME=fesom_jax REV=main   # an upstream commit, branch or tag
 ```
 
-This first fast-forwards the fork's `main` to that commit (it refuses anything
-else), then reapplies our changes to the new upstream commit with a 3-way merge
-and records it in `ai2/synced_directories.toml`. Changes upstream has merged
-simply drop out. The result is staged, not committed: review it, run `make lock`
-if the dependency's `pyproject.toml` changed, test, and open a PR. A conflict is
-left marked in the files, as by `git merge`; resolve it in that PR.
+This reapplies our changes to the new upstream commit with a 3-way merge,
+fast-forwards the fork's `main` to that commit (it refuses anything else), and
+records the commit in `ai2/synced_directories.toml`. Changes upstream has
+merged drop out. The result is staged, not committed: review it, run
+`make lock` if the copy's `pyproject.toml` changed, test, and open a PR.
 
-**Checking.** `make check_directories` checks that each recorded commit is on
-its fork's `main` and that no conflict markers are left, and lists the changes
-each copy carries relative to upstream. CI runs it on every PR and puts that
-list in the PR's summary.
+A conflict is left marked in the files, as by `git merge`, and is resolved in
+that PR. As in `git rebase`, the side after `<<<<<<< ours` is upstream's new
+text and the side before `>>>>>>> theirs` is our change. If upstream deleted a
+file we changed, or changed a file we deleted, the sync stops without changing
+anything: bring our side in line first in a PR here, then sync again.
+
+### Checking
+
+`make check_directories` checks that each recorded commit is on its fork's
+`main` and that no conflict markers are left, and lists the changes each copy
+carries relative to upstream. CI runs it on every PR and adds that list to the
+PR's summary.

@@ -89,18 +89,6 @@ jobs:
       run: make venv
     - name: Test ai2/scripts
       run: make test_ai2
-    - name: Check synced directories
-      run: |
-        status=0
-        make -s check_directories > synced-directories.txt 2>&1 || status=$?
-        cat synced-directories.txt
-        {
-          echo "### Changes carried in synced directories (ai2/synced_directories.toml)"
-          echo '```'
-          cat synced-directories.txt
-          echo '```'
-        } >> "$GITHUB_STEP_SUMMARY"
-        exit $status
     - name: Summarize upstream-bound and fork-only changes
       if: github.event_name == 'pull_request'
       env:
@@ -119,3 +107,19 @@ jobs:
           git diff --name-status "$BASE_SHA...$HEAD_SHA" -- "${fork_only[@]}"
           echo '```'
         } >> "$GITHUB_STEP_SUMMARY"
+    - name: Check synced directories
+      run: |
+        status=0
+        make -s check_directories > synced-directories.txt 2>&1 || status=$?
+        cat synced-directories.txt
+        # Each table in the file is a synced directory; until there is one, the
+        # summary gets nothing.
+        if grep -q '^\[' ai2/synced_directories.toml; then
+          {
+            echo "### Changes carried in synced directories (ai2/synced_directories.toml)"
+            echo '```'
+            cat synced-directories.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit $status

@@ -150,22 +150,23 @@ def synced(repos):
 
 
 @pytest.mark.parametrize(
-    'rev',
+    'rev, expected',
     [
-        lambda upstream: 'main',
-        lambda upstream: 'v1',
-        lambda upstream: ref(upstream, 'main')[:7],
+        (lambda upstream: 'main', 'main'),
+        (lambda upstream: 'v1', 'v1'),
+        (lambda upstream: ref(upstream, 'v1')[:7], 'v1'),
     ],
     ids=['branch', 'tag', 'short-hash'],
 )
-def test_first_sync_imports_upstream_exactly(repos, rev):
+def test_first_sync_imports_upstream_exactly(repos, rev, expected):
   upstream, _, repo = repos
+  commit(upstream, {'pkg/core.py': core(l9='after v1')}, 'After v1')
 
   result = run_script(repo, 'sync', 'dep', rev(upstream))
 
   assert result.returncode == 0, result.stderr
-  assert copy_tree(repo) == ref(upstream, 'main^{tree}')
-  assert recorded_commit(repo) == ref(upstream, 'main')
+  assert copy_tree(repo) == ref(upstream, f'{expected}^{{tree}}')
+  assert recorded_commit(repo) == ref(upstream, f'{expected}^{{commit}}')
   config = read(repo, CONFIG)
   assert '# the test dependency' in config and '# set by sync' in config
   assert git(repo, 'diff', '--cached', '--name-only', CONFIG)
@@ -224,10 +225,10 @@ def test_sync_drops_a_change_upstream_has_merged(synced):
 
 def test_sync_conflict_is_left_marked_and_check_fails(synced):
   upstream, _, repo = synced
-  commit(repo, {CORE: core(l2='ours')}, 'Our change')
+  commit(repo, {CORE: core(l2='fork edit')}, 'Our change')
   new = commit(
       upstream,
-      {'pkg/core.py': core(l2='theirs'), 'pkg/new.py': 'new\n'},
+      {'pkg/core.py': core(l2='upstream edit'), 'pkg/new.py': 'new\n'},
       'Conflicting upstream change',
   )
 
@@ -236,7 +237,8 @@ def test_sync_conflict_is_left_marked_and_check_fails(synced):
   assert result.returncode == 1
   assert CORE in result.stdout
   text = read(repo, CORE)
-  assert '<<<<<<<' in text and 'ours' in text and 'theirs' in text
+  assert '<<<<<<<' in text
+  assert 'fork edit' in text and 'upstream edit' in text
   assert recorded_commit(repo) == new
   changed = git(repo, 'status', '--porcelain', '--untracked-files=all')
   assert changed and all(
@@ -249,13 +251,37 @@ def test_sync_conflict_is_left_marked_and_check_fails(synced):
 
 
 def test_sync_refuses_uncommitted_changes(synced):
-  _, _, repo = synced
+  upstream, fork, repo = synced
+  before = recorded_commit(repo)
+  fork_head = ref(fork, 'main')
+  commit(upstream, {'pkg/core.py': core(l9='new')}, 'Upstream change')
   pathlib.Path(repo, CORE).write_text(core(l2='uncommitted'))
 
   result = run_script(repo, 'sync', 'dep', 'main')
 
   assert result.returncode == 1
   assert 'pkg/core.py' in result.stderr
+  assert recorded_commit(repo) == before
+  assert ref(fork, 'main') == fork_head
+
+
+def test_sync_stops_before_anything_changes_when_upstream_deleted_our_file(
+    synced,
+):
+  upstream, fork, repo = synced
+  before = recorded_commit(repo)
+  fork_head = ref(fork, 'main')
+  commit(repo, {CORE: core(l2='ours')}, 'Our change')
+  git(upstream, 'rm', '-q', 'pkg/core.py')
+  git(upstream, 'commit', '-q', '-m', 'Delete core.py')
+
+  result = run_script(repo, 'sync', 'dep', 'main')
+
+  assert result.returncode == 1
+  assert 'pkg/core.py' in result.stderr
+  assert recorded_commit(repo) == before
+  assert ref(fork, 'main') == fork_head
+  assert git(repo, 'status', '--porcelain') == ''
 
 
 def test_sync_refuses_a_commit_not_on_upstream(synced):
@@ -380,6 +406,25 @@ def test_export_push_creates_and_updates_the_fork_branch(synced):
       'Alice|Change a',
       'Bob|Change b',
   ]
+
+
+def test_export_push_keeps_a_fork_branch_changed_by_hand(synced, tmp_path):
+  _, fork, repo = synced
+  git(repo, 'checkout', '-q', '-b', 'feature')
+  commit(repo, {CORE: core(l2='a')}, 'Change a', ALICE)
+  first = run_script(repo, 'export', 'dep', '--branch', 'feature', '--push')
+  assert first.returncode == 0, first.stderr
+  other = tmp_path / 'other'
+  git(tmp_path, 'clone', '-q', '-b', 'export/feature', str(fork), str(other))
+  by_hand = commit(other, {'pkg/review.py': 'review\n'}, 'Pushed by hand')
+  git(other, 'push', '-q', 'origin', 'export/feature')
+  commit(repo, {CORE: core(l2='a', l9='b')}, 'Change b', BOB)
+
+  result = run_script(repo, 'export', 'dep', '--branch', 'feature', '--push')
+
+  assert result.returncode == 1
+  assert 'export/feature' in result.stderr
+  assert ref(fork, 'export/feature') == by_hand
 
 
 def test_export_conflict_writes_and_pushes_nothing(synced):

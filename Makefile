@@ -80,18 +80,18 @@ export_upstream:
 # changes (staged, not committed). Fast-forwards the repository's ai2cm fork to
 # that commit.
 sync_directory:
-	@test -n "$(NAME)" -a -n "$(REV)" || { echo "usage: make sync_directory NAME=<name> REV=<upstream commit, branch or tag>"; exit 1; }
-	python3 ai2/scripts/sync_directory.py sync $(NAME) $(REV)
+	@test -n "$(SYNC_NAME)" -a -n "$(REV)" || { echo "usage: make sync_directory SYNC_NAME=<name> REV=<upstream commit, branch or tag>"; exit 1; }
+	python3 ai2/scripts/sync_directory.py sync $(SYNC_NAME) $(REV)
 
-# Build export-<NAME>/<name> for an upstream PR from PRs, branches or commits of
-# this repository, e.g. EXPORT_ARGS="--pr 25 --push".
+# Build export-<SYNC_NAME>/<name> for an upstream PR from PRs, branches or
+# commits of this repository, e.g. EXPORT_ARGS="--pr 25 --push".
 export_directory:
-	@test -n "$(NAME)" -a -n "$(EXPORT_ARGS)" || { echo 'usage: make export_directory NAME=<name> EXPORT_ARGS="--pr <n> [--push]"'; exit 1; }
-	python3 ai2/scripts/sync_directory.py export $(NAME) $(EXPORT_ARGS)
+	@test -n "$(SYNC_NAME)" -a -n "$(EXPORT_ARGS)" || { echo 'usage: make export_directory SYNC_NAME=<name> EXPORT_ARGS="--pr <n> [--push]"'; exit 1; }
+	python3 ai2/scripts/sync_directory.py export $(SYNC_NAME) $(EXPORT_ARGS)
 
-# Check every synced directory (or just NAME) and list the changes it carries.
+# Check every synced directory (or just SYNC_NAME) and list the changes it carries.
 check_directories:
-	python3 ai2/scripts/sync_directory.py check $(NAME)
+	python3 ai2/scripts/sync_directory.py check $(SYNC_NAME)
 
 # Build the deps-only image, upload it to Beaker, and record its name in
 # ai2/latest_deps_only_image.txt (commit that file). Needs docker and beaker.
