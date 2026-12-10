@@ -35,7 +35,7 @@ def _set(module, values):
   """Sets shared values as `NnxAdapter.apply` does when called by a model."""
   for _, m in nnx.iter_modules(module):
     if isinstance(m, shared_values.SharedValues):
-      m.update_dynamic_inputs({shared_values.SHARED_VALUES_KEY: values})
+      m.update_dynamic_inputs(shared_values.with_shared_values({}, values))
 
 
 class SharedValuesTest(parameterized.TestCase):

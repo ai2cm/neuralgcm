@@ -39,14 +39,6 @@ def check_coordinates(
       )
 
 
-def with_shared_values(forcings: nnx_adapter.Forcings, values: State):
-  """Returns `forcings` with `values` under the shared values key."""
-  key = shared_values_lib.SHARED_VALUES_KEY
-  if key in forcings:
-    raise ValueError(f'Forcings key {key!r} is reserved for shared values.')
-  return forcings | {key: values}
-
-
 def _publish(shared: State, values: State, source: str) -> State:
   if duplicate := set(shared) & set(values):
     raise ValueError(
@@ -152,7 +144,7 @@ class PhysicsStep(nnx.Module):
     shared = self._random_samples(context)
     tendencies, physics_context = self.learned_physics.apply(
         context.learned_physics,
-        with_shared_values(forcings, shared),
+        shared_values_lib.with_shared_values(forcings, shared),
         lambda m: m(prognostics),
     )
     expected_keys = set(prognostics) - {'time'}
@@ -170,7 +162,7 @@ class PhysicsStep(nnx.Module):
     for name, diagnostic in self.tendency_diagnostics.items():
       _, diagnostics_context[name] = diagnostic.apply(
           context.tendency_diagnostics[name],
-          with_shared_values(forcings, shared),
+          shared_values_lib.with_shared_values(forcings, shared),
           lambda m: m(tendencies, prognostics=prognostics),
       )
       values = diagnostic.diagnostic_values(diagnostics_context[name])

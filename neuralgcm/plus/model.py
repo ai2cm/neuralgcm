@@ -180,7 +180,7 @@ class Model(nnx.Module):
             for (k, op), key in zip(self.operators.items(), operator_rngs)
         },
     )
-    forcings = physics_step_lib.with_shared_values(
+    forcings = shared_values_lib.with_shared_values(
         forcings, self.physics_step.shared_values(context.physics_step)
     )
     prognostics = self.initializer(inputs, forcings, initializer_rng)
@@ -234,7 +234,7 @@ class Model(nnx.Module):
     prognostics = self.mesh.with_sharding_constraint(
         state.prognostics, 'vertical'
     )
-    forcings = physics_step_lib.with_shared_values(
+    forcings = shared_values_lib.with_shared_values(
         forcings, self.physics_step.shared_values(state.context.physics_step)
     )
     outputs = {}

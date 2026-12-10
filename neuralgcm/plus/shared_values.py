@@ -2,7 +2,7 @@
 
 Components wrapped by different `NnxAdapter`s cannot share mutable state, so
 values one component computes and others read are owned by the model and passed
-to every component alongside forcings, under `SHARED_VALUES_KEY`. Shared values
+to every component alongside forcings, see `with_shared_values`. Shared values
 are samples of the model's shared random processes and values of its tendency
 diagnostics. Components read them through a `SharedValues` submodule.
 """
@@ -22,29 +22,48 @@ from terrax.core import transforms
 from terrax.core import typing
 
 # Forcings key under which a model passes shared values to its components.
-SHARED_VALUES_KEY = 'model:shared'
+_SHARED_VALUES_KEY = 'model:shared'
+
+
+def with_shared_values(
+    forcings: nnx_adapter.Forcings, values: dict[str, cx.Field]
+) -> nnx_adapter.Forcings:
+  """Returns `forcings` with `values` added as shared values.
+
+  Args:
+    forcings: Forcings passed to the components of a model.
+    values: Shared values, read by `SharedValues` submodules of components.
+
+  Returns:
+    Forcings to pass to the components.
+  """
+  if _SHARED_VALUES_KEY in forcings:
+    raise ValueError(
+        f'Forcings key {_SHARED_VALUES_KEY!r} is reserved for shared values.'
+    )
+  return forcings | {_SHARED_VALUES_KEY: values}
 
 
 @final
 class SharedValues(dynamic_io.DynamicInputModule):
   """Exposes the shared values a model passes with forcings.
 
-  Values are set from `forcings[SHARED_VALUES_KEY]` like other dynamic inputs,
-  and are those of the current call rather than a time series. Several modules
-  may hold the same `SharedValues` instance.
+  Values are set from forcings like other dynamic inputs, see
+  `with_shared_values`, and are those of the current call rather than a time
+  series. Several modules may hold the same `SharedValues` instance.
   """
 
   def __init__(self):
     self.values = typing.DynamicInput({})
 
   def update_dynamic_inputs(self, dynamic_inputs) -> None:
-    if SHARED_VALUES_KEY not in dynamic_inputs:
+    if _SHARED_VALUES_KEY not in dynamic_inputs:
       raise ValueError(
-          f'Shared values {SHARED_VALUES_KEY!r} not found in dynamic inputs'
+          f'Shared values {_SHARED_VALUES_KEY!r} not found in dynamic inputs'
           f' with keys {sorted(dynamic_inputs)}, they are only set when called'
           ' by a model.'
       )
-    self.values.set_value(dict(dynamic_inputs[SHARED_VALUES_KEY]))
+    self.values.set_value(dict(dynamic_inputs[_SHARED_VALUES_KEY]))
 
   def __call__(self, time: cx.Field | None = None) -> dict[str, cx.Field]:
     """Returns all shared values, which do not depend on `time`."""

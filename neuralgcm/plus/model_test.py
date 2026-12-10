@@ -916,7 +916,7 @@ class CoupledTest(parameterized.TestCase):
     model = _build_coupled()
     grids = test_utils.small_grids(False)
     state = _initial_state(model, grids)
-    forcings = _forcings(grids) | {shared_values.SHARED_VALUES_KEY: {}}
+    forcings = shared_values.with_shared_values(_forcings(grids), {})
     with self.assertRaisesRegex(ValueError, 'reserved for shared values'):
       model.step(state, forcings)
 
