@@ -63,11 +63,16 @@ def state_shapes(
   }
 
 
-class FeatureContext:
-  """Built pieces that features of one model share.
+class FeatureParts:
+  """Parts that the features of one model are built from.
 
-  Pieces are built when first used, then shared by every feature that uses
-  them, so data-derived constants are held once.
+  A feature is a named input to learned components, such as latitude,
+  orography or random fields (see GLOSSARY.md). Each `FeatureConfig` builds
+  its feature from these parts: build inputs such as grids, model data and
+  units, and modules that several features share, such as the gradients
+  transform and the land/sea mask. A shared module is built when a feature
+  first uses it, and every feature of the model then uses that one module,
+  so data-derived constants are held once.
   """
 
   def __init__(
@@ -158,7 +163,7 @@ class FeatureConfig(abc.ABC):
   """Configuration of a feature."""
 
   @abc.abstractmethod
-  def build(self, name: str, context: FeatureContext) -> Feature:
+  def build(self, name: str, parts: FeatureParts) -> Feature:
     """Builds the feature; `name` names its outputs where it defines them."""
 
 
@@ -170,8 +175,8 @@ FEATURES: registry.Registry[FeatureConfig] = registry.Registry('Feature')
 class LatitudeConfig(FeatureConfig):
   """Cosine and sine of latitude."""
 
-  def build(self, name, context):
-    return Feature(feature_transforms.LatitudeFeatures(context.grid))
+  def build(self, name, parts):
+    return Feature(feature_transforms.LatitudeFeatures(parts.grid))
 
 
 @FEATURES.register('radiation')
@@ -179,8 +184,8 @@ class LatitudeConfig(FeatureConfig):
 class RadiationConfig(FeatureConfig):
   """Incoming top-of-atmosphere solar radiation at the input time."""
 
-  def build(self, name, context):
-    return Feature(feature_transforms.RadiationFeatures(grid=context.grid))
+  def build(self, name, parts):
+    return Feature(feature_transforms.RadiationFeatures(grid=parts.grid))
 
 
 @FEATURES.register('orography')
@@ -188,8 +193,8 @@ class RadiationConfig(FeatureConfig):
 class OrographyConfig(FeatureConfig):
   """Orography from data on the model's nodal grid."""
 
-  def build(self, name, context):
-    return Feature(feature_transforms.OrographyFeatures(context.nodal_orography))
+  def build(self, name, parts):
+    return Feature(feature_transforms.OrographyFeatures(parts.nodal_orography))
 
 
 @FEATURES.register('orography_gradients')
@@ -197,11 +202,11 @@ class OrographyConfig(FeatureConfig):
 class OrographyGradientsConfig(FeatureConfig):
   """Horizontal gradients and Laplacian of the model's orography."""
 
-  def build(self, name, context):
+  def build(self, name, parts):
     return Feature(
         feature_transforms.OrographyWithGradsFeatures(
-            context.orography.model,
-            compute_gradients_transform=context.gradients,
+            parts.orography.model,
+            compute_gradients_transform=parts.gradients,
             include_raw_orography=False,
         )
     )
@@ -212,8 +217,8 @@ class OrographyGradientsConfig(FeatureConfig):
 class LandSeaMaskConfig(FeatureConfig):
   """Land fraction from data."""
 
-  def build(self, name, context):
-    return Feature(context.land_sea_mask)
+  def build(self, name, parts):
+    return Feature(parts.land_sea_mask)
 
 
 @FEATURES.register('learned')
@@ -227,14 +232,14 @@ class LearnedFieldConfig(FeatureConfig):
 
   size: int
 
-  def build(self, name, context):
+  def build(self, name, parts):
     axis = cx.SizedAxis(f'{name}_axis', self.size)
     return Feature(
         feature_transforms.ParamFeatures(
-            coords={name: cx.coords.compose(axis, context.grid)},
+            coords={name: cx.coords.compose(axis, parts.grid)},
             param_type=nnx.Param,
             initializer=nnx.initializers.truncated_normal(stddev=1.0),
-            rngs=context.rngs,
+            rngs=parts.rngs,
         )
     )
 
@@ -254,34 +259,34 @@ class LevelCnnEmbeddingConfig(FeatureConfig):
   size: int
   network: networks.LevelCnnConfig
 
-  def build(self, name, context):
-    levels = context.grids.levels
+  def build(self, name, parts):
+    levels = parts.grids.levels
     raw_features = transforms.Sequential([
         transforms.Sequential([
             transforms.SelectKeys(
-                list(volume_variables(context.tracers)), strict=True
+                list(volume_variables(parts.tracers)), strict=True
             ),
             atm_transforms.PrognosticsWithVelocityAndGrads(
-                ylm_map=context.grids.model
+                ylm_map=parts.grids.model
             ),
         ]),
         transforms.MergeFromSource(
             atm_transforms.PressureFeatures(
-                ylm_map=context.grids.model,
+                ylm_map=parts.grids.model,
                 levels=levels,
-                sim_units=context.sim_units,
+                sim_units=parts.sim_units,
             )
         ),
         transforms.ExpandDims(axis=cx.DummyAxis('feature', 1), loc=levels),
     ])
     network = normalized_column_network(
-        input_shapes=context.state_shapes,
+        input_shapes=parts.state_shapes,
         raw_features=raw_features,
         target_split_axes={f'{name}_{i}': cx.Scalar() for i in range(self.size)},
         network_factory=self.network.column_network_factory(levels),
         levels=levels,
-        mesh=context.mesh,
-        rngs=context.rngs,
+        mesh=parts.mesh,
+        rngs=parts.rngs,
         # Embeddings are scaled to roughly unit size.
         out_transform=transforms.StandardizeFields(
             shifts=cx.field(0.0), scales=cx.field(5.0)
@@ -319,8 +324,8 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
   forcing_key: str
   input_clip: float = 15.0
 
-  def build(self, name, context):
-    grid = context.grid
+  def build(self, name, parts):
+    grid = parts.grid
     sst = feature_transforms.DynamicInputFeatures(
         (_SEA_SURFACE_TEMPERATURE,),
         dynamic_io.DynamicInputSlice(
@@ -338,9 +343,9 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
     lowest_level = transforms.Sequential([
         transforms.SelectKeys(['temperature', 'specific_humidity']),
         atm_transforms.PrognosticsWithVelocityAndGrads(
-            ylm_map=context.grids.model
+            ylm_map=parts.grids.model
         ),
-        transforms.Isel({context.grids.levels.dims[0]: -1}),
+        transforms.Isel({parts.grids.levels.dims[0]: -1}),
     ])
     expand = transforms.ExpandDims(
         axis=cx.DummyAxis('feature', 1), loc=grid
@@ -362,12 +367,12 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
 
     def column_network(raw_features):
       return normalized_column_network(
-          input_shapes=context.state_shapes,
+          input_shapes=parts.state_shapes,
           raw_features=raw_features,
           target_split_axes={name: axis},
           network_factory=self.network.column_network_factory(),
-          mesh=context.mesh,
-          rngs=context.rngs,
+          mesh=parts.mesh,
+          rngs=parts.rngs,
           post_norm_transforms=(clip,),
           result_sharding_schema='horizontal',
       )
@@ -379,9 +384,9 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
             land_transform=ice_network,
             sea_transform=sea_network,
             sea_ice_transform=ice_network,
-            land_sea_mask_transform=context.land_sea_mask,
+            land_sea_mask_transform=parts.land_sea_mask,
             sea_ice_value_transform=sea_ice,
-            mesh=context.mesh,
+            mesh=parts.mesh,
         ),
         reads_state=True,
     )
@@ -402,8 +407,8 @@ class FeatureSelector:
   def __post_init__(self):
     self._feature = FEATURES.from_dict(self.type, self.config)
 
-  def build(self, name: str, context: FeatureContext) -> Feature:
-    return self._feature.build(name, context)
+  def build(self, name: str, parts: FeatureParts) -> Feature:
+    return self._feature.build(name, parts)
 
 
 @dataclasses.dataclass
@@ -427,13 +432,13 @@ class RandomFieldConfig:
   power: float = 4.0
 
   def build(
-      self, context: FeatureContext
+      self, parts: FeatureParts
   ) -> random_processes.VectorizedGaussianRandomField:
     """Builds the random fields, advanced every physics timestep."""
     return random_processes.VectorizedGaussianRandomField.with_range_of_scales(
-        ylm_map=context.grids.model,
-        dt=context.physics_timestep,
-        sim_units=context.sim_units,
+        ylm_map=parts.grids.model,
+        dt=parts.physics_timestep,
+        sim_units=parts.sim_units,
         n_fields=self.n_fields,
         min_time_hrs=self.min_time_hours,
         max_time_hrs=self.max_time_hours,
@@ -442,15 +447,15 @@ class RandomFieldConfig:
         power=self.power,
         correlation_time_type=nnx.Param,
         correlation_length_type=nnx.Param,
-        rngs=context.rngs,
+        rngs=parts.rngs,
     )
 
-  def build_feature(self, name: str, context: FeatureContext) -> Feature:
+  def build_feature(self, name: str, parts: FeatureParts) -> Feature:
     """Builds random fields read as a feature named `name`."""
     return Feature(
         feature_transforms.RandomnessFeatures(
-            random_process=self.build(context),
-            coord=context.grid,
+            random_process=self.build(parts),
+            coord=parts.grid,
             feature_name=name,
         ),
         normalized=True,
@@ -458,10 +463,10 @@ class RandomFieldConfig:
 
 
 def build_features(
-    configs: Mapping[str, FeatureSelector], context: FeatureContext
+    configs: Mapping[str, FeatureSelector], parts: FeatureParts
 ) -> dict[str, Feature]:
   """Builds each named feature once."""
-  return {name: c.build(name, context) for name, c in configs.items()}
+  return {name: c.build(name, parts) for name, c in configs.items()}
 
 
 def select(

@@ -3,6 +3,9 @@
 A column network runs once per horizontal grid point, with the same weights
 at every point, and sees only that point's column. terrax builds them as
 `towers.ForwardTower`s.
+
+Networks are column-only by design: a learned component sees neighboring
+columns only through its features.
 """
 
 from __future__ import annotations

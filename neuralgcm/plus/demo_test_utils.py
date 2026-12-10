@@ -149,9 +149,9 @@ def orographies(data=None) -> orography_lib.Orographies:
   )
 
 
-def feature_context(seed: int = 0) -> features_lib.FeatureContext:
+def feature_parts(seed: int = 0) -> features_lib.FeatureParts:
   data = model_data()
-  return features_lib.FeatureContext(
+  return features_lib.FeatureParts(
       grids=grids(),
       orography=orographies(data),
       data=data,

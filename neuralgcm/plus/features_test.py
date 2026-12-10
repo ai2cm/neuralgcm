@@ -27,13 +27,13 @@ class FeaturesTest(absltest.TestCase):
   @classmethod
   def setUpClass(cls):
     super().setUpClass()
-    cls.context = demo_test_utils.feature_context()
+    cls.parts = demo_test_utils.feature_parts()
     cls.features = features.build_features(
-        demo_test_utils.feature_configs(), cls.context
+        demo_test_utils.feature_configs(), cls.parts
     )
 
   def test_output_keys_follow_names(self):
-    shapes = self.context.state_shapes
+    shapes = self.parts.state_shapes
     keys = {
         name: set(f.transform.output_shapes(shapes))
         for name, f in self.features.items()
@@ -47,8 +47,8 @@ class FeaturesTest(absltest.TestCase):
     )
 
   def test_normalized_keys(self):
-    shapes = self.context.state_shapes
-    grf = features.RandomFieldConfig().build_feature('grf', self.context)
+    shapes = self.parts.state_shapes
+    grf = features.RandomFieldConfig().build_feature('grf', self.parts)
     selected = {'grf': grf, 'cnn_embedding': self.features['cnn_embedding']}
     selected['lon_lat'] = self.features['lon_lat']
     keys = features.normalized_keys(selected, shapes)
@@ -84,7 +84,7 @@ class FeaturesTest(absltest.TestCase):
         ),
         sim_units=test_utils.SIM_UNITS,
     )
-    actual = self.context.nodal_orography.orography.get_value()
+    actual = self.parts.nodal_orography.orography.get_value()
     self.assertTrue(np.any(actual != 0))
     np.testing.assert_array_equal(actual, reference.orography.get_value())
 
