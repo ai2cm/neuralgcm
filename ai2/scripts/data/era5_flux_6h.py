@@ -18,7 +18,8 @@ ERA5 hourly accumulations ending at t-5h, ..., t, divided by 21600 s, in
 W m**-2. ERA5's sign convention is kept: positive downward (so the net
 thermal fluxes and the latent and sensible heat fluxes are mostly negative).
 Conservative regridding is linear, so the six hours are summed (in float64) on
-the source grid and regridded once.
+the source grid and regridded once. NaN source pixels (rare, isolated) are
+skipped in the regridding, as by ConservativeRegridder(skipna=True).
 
 The output store is created with the full time axis, then filled in blocks of
 `TIME_CHUNK` output times (one output chunk each). Blocks whose chunks all exist
@@ -80,6 +81,8 @@ CHECK_FIELDS = (
 HOURS_PER_STEP = 6
 SECONDS_PER_STEP = HOURS_PER_STEP * 3600
 TIME_CHUNK = 48  # as in the reference store
+# More NaN than this in a block's hourly source data is an error.
+MAX_SOURCE_NAN_FRACTION = 1e-5
 TIME_COORD_CHUNK = 34458  # as in the reference store
 TIME_UNITS = 'hours since 1979-01-01 00:00:00'
 COMPRESSOR = numcodecs.Blosc(
@@ -137,10 +140,18 @@ class Regrid:
     self.lon_weights = np.asarray(regridder.lon_weights, np.float64)
     self.lat_weights = np.asarray(regridder.lat_weights, np.float64)
 
-  def __call__(self, field: np.ndarray) -> np.ndarray:
-    field = np.asarray(field, np.float64)[:, ::-1, :]  # ascending latitude
+  def _mean(self, field: np.ndarray) -> np.ndarray:
     out = np.matmul(self.lat_weights, field)  # (time, lat_out, lon_in)
-    out = np.matmul(out, self.lon_weights.T)  # (time, lat_out, lon_out)
+    return np.matmul(out, self.lon_weights.T)  # (time, lat_out, lon_out)
+
+  def __call__(self, field: np.ndarray) -> np.ndarray:
+    """Regrids, skipping NaN like ConservativeRegridder(skipna=True)."""
+    field = np.asarray(field, np.float64)[:, ::-1, :]  # ascending latitude
+    valid = ~np.isnan(field)
+    if valid.all():
+      out = self._mean(field)
+    else:
+      out = self._mean(np.where(valid, field, 0)) / self._mean(valid)
     return out.transpose(0, 2, 1)
 
 
@@ -180,7 +191,7 @@ def global_attrs(source: xarray.Dataset, git_sha: str | None) -> dict[str, str]:
       'regridding': (
           'dinosaur.horizontal_interpolation.ConservativeRegridder (weights;'
           ' applied in float64), 0.25 deg equiangular with poles -> 128x64'
-          ' Gaussian (TL63)'
+          ' Gaussian (TL63); NaN source pixels skipped (skipna=True)'
       ),
       'grid_and_time_axis_from': REFERENCE,
       'code': 'ai2cm/neuralgcm ai2/scripts/data/era5_flux_6h.py',
@@ -302,10 +313,17 @@ def process_block(
 
   out = {}
   check_stats = {}
+  nan_counts = {}
   for name in FIELDS:
     hourly = source[name].isel(time=slice(h0, h1)).values  # (hours, lat, lon)
-    if np.isnan(hourly).any():
-      raise ValueError(f'NaN in source {name} for block {block}')
+    nan_count = int(np.isnan(hourly).sum())
+    if nan_count:
+      # ARCO-ERA5 has isolated NaN pixels in a few hours (e.g. 1 of 1038240
+      # in slhf at 2020-01-11T07). They are left out of the conservative mean
+      # of their target cell for that 6-hour window.
+      nan_counts[name] = nan_count
+      if nan_count > MAX_SOURCE_NAN_FRACTION * hourly.size:
+        raise ValueError(f'{nan_count} NaN in source {name}, block {block}')
     hourly = hourly.reshape(
         (len(block_times), HOURS_PER_STEP) + hourly.shape[1:]
     )
@@ -315,7 +333,10 @@ def process_block(
       # The reference stores the 1-hour accumulation ending at each time.
       mine = regrid(hourly[:, -1])
       ref = reference[name].isel(time=slice(i0, i1)).values.astype(np.float64)
-      check_stats[name] = float(np.abs(mine - ref).max() / np.abs(ref).max())
+      # nanmax: the reference is NaN wherever a source pixel is.
+      check_stats[name] = float(
+          np.nanmax(np.abs(mine - ref)) / np.nanmax(np.abs(ref))
+      )
     del hourly, summed
 
   ds = xarray.Dataset(
@@ -328,6 +349,7 @@ def process_block(
       'last_time': str(block_times[-1]),
       'seconds': round(time_lib.time() - start, 1),
       'check_max_rel_diff': check_stats,
+      'source_nan_pixels': nan_counts,
   }
 
 
@@ -429,6 +451,10 @@ def main() -> None:
           if checks
           else None
       ),
+      'source_nan_pixels': {
+          k: sum(r['source_nan_pixels'].get(k, 0) for r in results)
+          for k in FIELDS
+      },
   }
   logging.info('summary %s', json.dumps(summary))
 
