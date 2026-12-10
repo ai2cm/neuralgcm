@@ -11,7 +11,6 @@ import functools
 from absl.testing import absltest
 from absl.testing import parameterized
 import coordax as cx
-import dacite
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -38,7 +37,6 @@ from terrax.core import dynamic_io
 from terrax.core import feature_transforms
 from terrax.core import module_utils
 from terrax.core import observation_operators
-from terrax.core import orographies as terrax_orographies
 from terrax.core import parallelism
 from terrax.core import random_processes
 from terrax.core import time_integrators
@@ -130,9 +128,11 @@ class _Correction(nnx.Module):
     noise = self.grf.state_values(ylm_grid)
     noise = self.ylm_map.to_nodal(cx.field(noise.data.sum(axis=0), ylm_grid))
     sst = self.forcing(inputs['time'])['sea_surface_temperature']
-    base = self.scale.get_value() * (
-        column_mean - column_mean.mean()
-    ) + 1e-3 * noise.data + 1e-6 * (sst.data - 280.0)
+    base = (
+        self.scale.get_value() * (column_mean - column_mean.mean())
+        + 1e-3 * noise.data
+        + 1e-6 * (sst.data - 280.0)
+    )
     volume = cx.coords.compose(self.levels, grid)
     profile = jnp.linspace(0.5, 1.0, self.levels.shape[0])[:, None, None]
     as_volume = lambda c: cx.field(c * profile * base[None], volume)
@@ -223,9 +223,7 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
       moisture_species=test_utils.TRACER_NAMES,
       sim_units=sim_units,
   )
-  p_plus_e = diagnostics.InstantDiagnostic(
-      extract_p_plus_e, {_P_PLUS_E: grid}
-  )
+  p_plus_e = diagnostics.InstantDiagnostic(extract_p_plus_e, {_P_PLUS_E: grid})
   constraint_keys = dict(
       var_to_constrain='mean_evaporation_rate',
       precipitation_key='precipitation',
@@ -461,30 +459,6 @@ def _correction_timedelta(source):
   return _timedelta_coord(source.correction_timedelta)
 
 
-def _init_random_processes(module, rng):
-  """Samples random processes of `module` as `NnxAdapter.init_context` does."""
-  processes = module_utils.retrieve_subclass_modules(
-      module, random_processes.RandomProcessModule
-  )
-  keys = cx.cmap(lambda k: tuple(jax.random.split(k, len(processes))))(rng)
-  for process, key in zip(processes, keys):
-    process.unconditional_sample(key)
-
-
-@dataclasses.dataclass(frozen=True)
-class _Rngs:
-  physics: cx.Field
-  shared: cx.Field
-  initializer: cx.Field
-
-
-def _rngs(rng):
-  """Keys `Model.initial_state` derives from `rng`."""
-  split = lambda n: lambda k: tuple(jax.random.split(k, n))
-  physics, _, initializer, shared = cx.cmap(split(4))(rng)
-  return _Rngs(physics, shared, initializer)
-
-
 def _source_inputs(grids, source):
   time = cx.field(jdt.to_datetime(_START))
   dataset = test_utils.pressure_level_dataset(
@@ -592,7 +566,9 @@ class ModelTest(parameterized.TestCase):
 
     state = model.initial_state(inputs, forcings, rng)
     reference.assimilate(inputs)
-    _init_random_processes(reference.learned_physics, _rngs(rng).physics)
+    demo_test_utils.sample_random_processes(
+        reference.learned_physics, demo_test_utils.model_rngs(rng).physics
+    )
     reference.update_dynamic_inputs(forcings)
     _assert_fields_equal(
         self, state.prognostics, reference.prognostics.get_value()
@@ -650,7 +626,9 @@ class ModelTest(parameterized.TestCase):
     rng = cx.field(jax.random.key(0))
     state = model.initial_state(inputs, forcings, rng)
     reference.assimilate(inputs)
-    _init_random_processes(reference.learned_physics, _rngs(rng).physics)
+    demo_test_utils.sample_random_processes(
+        reference.learned_physics, demo_test_utils.model_rngs(rng).physics
+    )
     reference.update_dynamic_inputs(forcings)
 
     def loss(model, state):
@@ -660,7 +638,7 @@ class ModelTest(parameterized.TestCase):
     def reference_loss(reference):
       reference.advance()
       temperature = reference.prognostics.get_value()['temperature']
-      return jnp.mean(temperature.data ** 2)
+      return jnp.mean(temperature.data**2)
 
     grads = nnx.grad(loss)(model, state)
     reference_grads = nnx.grad(reference_loss)(reference)
@@ -809,9 +787,7 @@ class AssimilationTest(parameterized.TestCase):
           separate_dycore=True,
       ),
   )
-  def test_matches_reference_model(
-      self, correction_timedelta, separate_dycore
-  ):
+  def test_matches_reference_model(self, correction_timedelta, separate_dycore):
     source = _source(correction_timedelta)
     model = _build(separate_dycore, source=source)
     reference = _reference_model(model, source=source)
@@ -821,10 +797,12 @@ class AssimilationTest(parameterized.TestCase):
     rng = cx.field(jax.random.key(42))
 
     state = model.initial_state(inputs, forcings, rng)
-    _init_random_processes(reference.learned_physics, _rngs(rng).physics)
-    _init_random_processes(
+    demo_test_utils.sample_random_processes(
+        reference.learned_physics, demo_test_utils.model_rngs(rng).physics
+    )
+    demo_test_utils.sample_random_processes(
         reference.assimilation_sources[_SOURCE].correction,
-        _rngs(rng).initializer,
+        demo_test_utils.model_rngs(rng).initializer,
     )
     reference.update_dynamic_inputs(forcings)
     reference.assimilate(inputs)
@@ -912,7 +890,6 @@ class AssimilationTest(parameterized.TestCase):
       _build(False, source=_source(['-6h']))
 
 
-
 def _build_coupled(remat='none', components=None):
   if components is None:
     components = functools.partial(_coupled_components, shared=True)
@@ -946,12 +923,14 @@ class CoupledTest(parameterized.TestCase):
     rng = cx.field(jax.random.key(42))
 
     state = model.initial_state(inputs, forcings, rng)
-    _init_random_processes(reference.learned_physics, _rngs(rng).physics)
+    demo_test_utils.sample_random_processes(
+        reference.learned_physics, demo_test_utils.model_rngs(rng).physics
+    )
     grf = components.operators['surface'].transform.randomness.random_process
     [grf_rng] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(
-        _rngs(rng).shared
+        demo_test_utils.model_rngs(rng).shared
     )
-    _init_random_processes(grf, grf_rng)
+    demo_test_utils.sample_random_processes(grf, grf_rng)
     reference.update_dynamic_inputs(forcings)
     reference.assimilate(inputs)
 
@@ -981,9 +960,9 @@ class CoupledTest(parameterized.TestCase):
     surface = model.observe(state, _coupled_queries(grids), forcings)[
         'nondim_surface'
     ]
-    p_plus_e = model.physics_step.diagnostic_values(
-        state.context.physics_step
-    )[_P_PLUS_E].data
+    p_plus_e = model.physics_step.diagnostic_values(state.context.physics_step)[
+        _P_PLUS_E
+    ].data
     evaporation = surface['mean_evaporation_rate'].data
     np.testing.assert_allclose(
         evaporation + surface['precipitation'].data, p_plus_e, rtol=1e-6
@@ -1097,15 +1076,6 @@ class CoupledTest(parameterized.TestCase):
       )
 
 
-
-def _demo_config(**overrides) -> model_lib.ModelConfig:
-  return dacite.from_dict(
-      model_lib.ModelConfig,
-      demo_test_utils.MODEL_CONFIG | overrides,
-      config=dacite.Config(strict=True),
-  )
-
-
 class ModelConfigTest(absltest.TestCase):
 
   def test_diagnostic_observed_as_operator_key_raises(self):
@@ -1114,92 +1084,27 @@ class ModelConfigTest(absltest.TestCase):
     )
     diagnostics_config['precip_and_evap']['observed_as'] = 'era5:surface'
     with self.assertRaisesRegex(ValueError, r"\['era5:surface'\] are used"):
-      _demo_config(tendency_diagnostics=diagnostics_config)
+      demo_test_utils.model_config(tendency_diagnostics=diagnostics_config)
 
   def test_operator_at_prognostics_key_raises(self):
     with self.assertRaisesRegex(ValueError, r"\['era5:pressure'\] are used"):
-      _demo_config(prognostics_data_key='era5:pressure')
+      demo_test_utils.model_config(prognostics_data_key='era5:pressure')
 
   def test_build_leaves_no_shared_values(self):
-    config = _demo_config()
+    config = demo_test_utils.model_config()
     parts = config._build_parts(
         parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0)
     )
     config._build_components(parts)
     self.assertEqual(parts.feature_parts.shared_values.values.get_value(), {})
 
-_FEATURE_MODULES = ('transforms', 0, 'feature_modules')
-
-
-def _land_sea_mask_alias(prefix):
-  """Alias of the demo's land/sea mask, shared by two of its features."""
-  features = prefix + _FEATURE_MODULES
-  return {
-      features
-      + (
-          'surface_embedding',
-          'land_sea_mask_transform',
-          'features',
-          'land_sea_mask',
-      ): features + ('surface_covariates', 'features', 'land_sea_mask')
-  }
-
-
-def _demo_model(reference):
-  """The model of the demo config, with the state of `reference`."""
-  config = _demo_config()
-  parts = config._build_parts(
-      parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0)
-  )
-  components = config._build_components(parts)
-  renames = demo_test_utils.FEATURE_RENAMES
-  demo_test_utils.copy_state(
-      reference.learned_physics,
-      components.learned_physics,
-      renames | {'randomness': 'advance_grf'},
-      aliases=_land_sea_mask_alias(('features_transform',)),
-  )
-  demo_test_utils.copy_state(
-      reference.assimilation_sources['pressure'].correction,
-      components.assimilation_corrections['pressure'].module,
-      renames | {'randomness': 'assimilate_grf'},
-  )
-  # The demo's operators read their own instance of a random process and the
-  # diagnostic they are constrained by, which are shared values here.
-  observation_renames = renames | {'sea_ice_embedding': 'surface_embedding'}
-  ignore = ('randomness', 'observe_grf', 'p_plus_e_diagnostic')
-  operator_features = {
-      'era5:pressure': ('observation_correction', 'transforms', 0),
-      'era5:surface': ('transform',) + ('transforms', 0) * 2,
-  }
-  for key, prefix in operator_features.items():
-    demo_test_utils.copy_state(
-        reference.operators[key],
-        components.operators[key],
-        observation_renames,
-        aliases=_land_sea_mask_alias(prefix + ('inputs_transform',)),
-        ignore=ignore,
-    )
-  return config._assemble(parts, components)
-
 
 class DemoConfigTest(absltest.TestCase):
   """Tests that the demo config builds the demo model."""
 
   def test_matches_demo_model(self):
-    reference = demo_test_utils.reference_model()
-    data = demo_test_utils.model_data()
-    for module in module_utils.retrieve_subclass_modules(
-        reference,
-        (terrax_orographies.Orography, terrax_orographies.ModalOrography),
-    ):
-      module.update_from_xarray(
-          data.surface,
-          sim_units=test_utils.SIM_UNITS,
-          data_ylm_map=demo_test_utils.grids().model,
-      )
-    demo_test_utils.randomize_statistics(reference)
-    model = _demo_model(reference)
+    reference = demo_test_utils.calibrated_reference_model()
+    model = demo_test_utils.plus_model(reference)
 
     grids = demo_test_utils.grids()
     time = cx.field(jdt.to_datetime(demo_test_utils.START))
@@ -1214,16 +1119,7 @@ class DemoConfigTest(absltest.TestCase):
     rng = cx.field(jax.random.key(42))
 
     state = model.initial_state(inputs, forcings, rng)
-    rngs = _rngs(rng)
-    _init_random_processes(reference.learned_physics, rngs.physics)
-    _init_random_processes(
-        reference.assimilation_sources['pressure'].correction,
-        rngs.initializer,
-    )
-    [observe_rng] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(
-        rngs.shared
-    )
-    _init_random_processes(reference.operators['era5:pressure'], observe_rng)
+    demo_test_utils.init_reference_random_processes(reference, rng)
     reference.update_dynamic_inputs(forcings)
     reference.assimilate(inputs)
     _assert_fields_equal(

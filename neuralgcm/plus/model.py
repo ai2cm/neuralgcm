@@ -25,7 +25,9 @@ from neuralgcm.plus import shared_values as shared_values_lib
 from neuralgcm.plus import tendency_diagnostics as tendency_diagnostics_lib
 from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
+from terrax.core import data_specs
 from terrax.core import diagnostics
+from terrax.core import dynamic_io
 from terrax.core import module_utils
 from terrax.core import observation_operators
 from terrax.core import parallelism
@@ -74,9 +76,7 @@ def _repeat(fn: StepFn, n: int) -> StepFn:
   """Returns `fn` applied `n` times, broadcasting the (unmutated) model."""
   if n == 1:
     return fn
-  return nnx.scan(
-      fn, length=n, in_axes=(None, nnx.Carry), out_axes=nnx.Carry
-  )
+  return nnx.scan(fn, length=n, in_axes=(None, nnx.Carry), out_axes=nnx.Carry)
 
 
 def _split(rng: cx.Field, n: int) -> tuple[cx.Field, ...]:
@@ -183,6 +183,31 @@ class Model(nnx.Module):
   def timestep(self) -> np.timedelta64:
     return self.timesteps.timestep
 
+  @property
+  def inputs_spec(
+      self,
+  ) -> dict[str, dict[str, data_specs.OptionalSpec[data_specs.CoordSpec]]]:
+    """Specs of the inputs that `initial_state` reads.
+
+    Every variable is optional, since only the datasets that select the
+    initializer are read, see `initializers.FirstSelectedInitializer`.
+    """
+    return jax.tree.map(
+        data_specs.OptionalSpec,
+        self.initializer.inputs_spec,
+        is_leaf=lambda x: isinstance(x, data_specs.CoordSpec),
+    )
+
+  @property
+  def forcings_spec(self) -> dict[str, dict[str, data_specs.CoordLikeSpec]]:
+    """Specs of the forcings that the model's components read."""
+    return operator_utils.merge_inputs_specs(*(
+        module.inputs_spec
+        for module in module_utils.retrieve_subclass_modules(
+            self, dynamic_io.DynamicInputModule
+        )
+    ))
+
   def initial_state(
       self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
   ) -> ModelState:
@@ -271,6 +296,7 @@ class Model(nnx.Module):
     Returns:
       The advanced state.
     """
+
     # The model is passed through nnx transforms rather than closed over,
     # because nnx transforms inside it refuse modules from outer traces.
     def physics_step(model: Model, state: ModelState) -> ModelState:
@@ -308,9 +334,7 @@ class Model(nnx.Module):
             lambda m, q=query: m.observe(prognostics, q),
         )
       elif k == DIAGNOSTICS_KEY:
-        values = self.physics_step.diagnostic_values(
-            state.context.physics_step
-        )
+        values = self.physics_step.diagnostic_values(state.context.physics_step)
         operator = observation_operators.DataObservationOperator(values)
         outputs[k] = operator.observe({}, query)
       else:
@@ -587,10 +611,8 @@ class ModelConfig:
       tendency_diagnostics[name] = diagnostic
       if selector.observed_as is not None:
         names = nnx_adapter.NnxAdapter(diagnostic).diagnostic_value_names()
-        operators[selector.observed_as] = (
-            operators_lib.shared_values_operator(
-                feature_parts.shared_values, names
-            )
+        operators[selector.observed_as] = operators_lib.shared_values_operator(
+            feature_parts.shared_values, names
         )
     return _ModelComponents(
         learned_physics=self.learned_physics.build(features, feature_parts),

@@ -9,6 +9,7 @@ from typing import final
 
 import coordax as cx
 from flax import nnx
+from neuralgcm.base import operator_utils
 from neuralgcm.base import time_utils
 from neuralgcm.plus import assimilation as assimilation_lib
 from neuralgcm.plus import features as features_lib
@@ -20,12 +21,20 @@ import numpy as np
 from terrax.atmosphere import state_conversion
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
+from terrax.core import data_specs
 from terrax.core import orographies
 from terrax.core import parallelism
 from terrax.core import transforms
 
 State = dict[str, cx.Field]
 Forcings = nnx_adapter.Forcings
+InputsSpec = dict[str, dict[str, data_specs.CoordSpec]]
+
+
+def _time_spec() -> data_specs.CoordSpec:
+  return data_specs.CoordSpec.with_any_timedelta(
+      cx.Scalar(), optional_timedelta=True
+  )
 
 
 class Initializer(nnx.Module, abc.ABC):
@@ -35,6 +44,11 @@ class Initializer(nnx.Module, abc.ABC):
   @abc.abstractmethod
   def selected_by(self) -> tuple[str, ...]:
     """Keys of datasets whose presence in inputs selects this initializer."""
+
+  @property
+  @abc.abstractmethod
+  def inputs_spec(self) -> InputsSpec:
+    """Specs of the variables read from each dataset in `selected_by`."""
 
   @abc.abstractmethod
   def __call__(
@@ -82,6 +96,14 @@ class PrognosticsInitializer(Initializer):
   @property
   def selected_by(self) -> tuple[str, ...]:
     return (self.data_key, model_units.NONDIM_PREFIX + self.data_key)
+
+  @property
+  def inputs_spec(self) -> InputsSpec:
+    spec = {
+        k: data_specs.CoordSpec.with_any_timedelta(c, optional_timedelta=True)
+        for k, c in self.template.items()
+    }
+    return {k: spec | {'time': _time_spec()} for k in self.selected_by}
 
   def __call__(
       self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
@@ -172,9 +194,7 @@ class AssimilationInitializer(Initializer):
     self.units = units
     self.correction = correction
     self.correction_timedelta = correction_timedelta
-    self.to_modal_with_div_curl = atm_transforms.ToModalWithDivCurl(
-        grids.model
-    )
+    self.to_modal_with_div_curl = atm_transforms.ToModalWithDivCurl(grids.model)
     self.clip = transforms.ClipWavenumbers.for_grids(
         grids.model.ylm_grid, wavenumbers_to_clip=1, skip_missing=True
     )
@@ -184,19 +204,40 @@ class AssimilationInitializer(Initializer):
     return (self.data_key,)
 
   @property
-  def _mesh(self):
-    return self.grids.model.mesh
-
-  def _read(self, inputs: dict[str, State]) -> State:
-    dataset = inputs[self.data_key]
-    names = [
+  def _variables(self) -> tuple[str, ...]:
+    """Names of the variables read on pressure levels."""
+    return (
         'geopotential',
         'temperature',
         'u_component_of_wind',
         'v_component_of_wind',
         *self.tracers,
-        'time',
-    ]
+    )
+
+  @property
+  def inputs_spec(self) -> InputsSpec:
+    [level_dim] = self.levels.dims
+    # The data may hold more pressure levels than the source selects.
+    rules = {level_dim: data_specs.AxisMatchRules.SUPERSET}
+    volume = cx.coords.compose(self.levels, self.grids.model.lon_lat_grid)
+    if self.correction_timedelta is None:
+      spec = data_specs.CoordSpec.with_any_timedelta(
+          volume, rules, optional_timedelta=True
+      )
+    else:
+      spec = data_specs.CoordSpec.with_given_timedelta(
+          volume, self.correction_timedelta.deltas, rules
+      )
+    specs = {k: spec for k in self._variables}
+    return {self.data_key: specs | {'time': _time_spec()}}
+
+  @property
+  def _mesh(self):
+    return self.grids.model.mesh
+
+  def _read(self, inputs: dict[str, State]) -> State:
+    dataset = inputs[self.data_key]
+    names = [*self._variables, 'time']
     if missing := [k for k in names if k not in dataset]:
       raise ValueError(
           f'Assimilation variables {missing} not found in {self.data_key!r}'
@@ -231,9 +272,7 @@ class AssimilationInitializer(Initializer):
         orography=self.orography,
         sim_units=self.units.sim_units,
     )
-    nodal_state = self._mesh.with_sharding_constraint(
-        nodal_state, 'horizontal'
-    )
+    nodal_state = self._mesh.with_sharding_constraint(nodal_state, 'horizontal')
     state = self.to_modal_with_div_curl(nodal_state)
     if self.correction is not None:
       if self.correction_timedelta is None:
@@ -309,7 +348,7 @@ class FirstSelectedInitializer(Initializer):
     selected_by = [k for init in initializers for k in init.selected_by]
     if len(set(selected_by)) != len(selected_by):
       raise ValueError(
-          f'Initializers must be selected by distinct datasets, got'
+          'Initializers must be selected by distinct datasets, got'
           f' {selected_by}.'
       )
     self.initializers = nnx.List(initializers)
@@ -317,6 +356,12 @@ class FirstSelectedInitializer(Initializer):
   @property
   def selected_by(self) -> tuple[str, ...]:
     return tuple(k for init in self.initializers for k in init.selected_by)
+
+  @property
+  def inputs_spec(self) -> InputsSpec:
+    return operator_utils.merge_inputs_specs(
+        *(init.inputs_spec for init in self.initializers)
+    )
 
   def __call__(
       self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
