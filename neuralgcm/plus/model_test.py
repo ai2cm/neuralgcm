@@ -196,7 +196,7 @@ def _build(separate_dycore, remat='none', source=None, with_correction=None):
   )
 
 
-def _reference_model(model, remat_advance, source=None):
+def _reference_model(model, remat='none', source=None):
   """The reference model with the same components and settings as `model`."""
   dycore = model.physics_step.dycore
   model_timesteps = model.timesteps
@@ -238,7 +238,9 @@ def _reference_model(model, remat_advance, source=None):
       time_integrator_cls=time_integrators.ImexRk3Sil,
       step_filter=dycore.step_filter,
       tendency_diagnostics=components.tendency_diagnostics,
-      remat_advance=remat_advance,
+      remat_substep=(remat == 'physics_step'),
+      remat_to_aggregate=(remat == 'aggregation'),
+      remat_advance=(remat == 'timestep'),
       mesh=grids.model.mesh,
       sim_units=test_utils.SIM_UNITS,
       assimilation_sources=sources,
@@ -344,6 +346,16 @@ class ModelTest(parameterized.TestCase):
           remat='none',
       ),
       dict(
+          testcase_name='remat_physics_step',
+          separate_dycore=False,
+          remat='physics_step',
+      ),
+      dict(
+          testcase_name='remat_aggregation',
+          separate_dycore=False,
+          remat='aggregation',
+      ),
+      dict(
           testcase_name='remat_timestep',
           separate_dycore=False,
           remat='timestep',
@@ -351,7 +363,7 @@ class ModelTest(parameterized.TestCase):
   )
   def test_matches_reference_model(self, separate_dycore, remat):
     model = _build(separate_dycore, remat)
-    reference = _reference_model(model, remat_advance=(remat == 'timestep'))
+    reference = _reference_model(model, remat)
     grids = test_utils.small_grids(separate_dycore)
     inputs = _inputs(grids)
     forcings = _forcings(grids)
@@ -409,25 +421,62 @@ class ModelTest(parameterized.TestCase):
     values = model.physics_step.diagnostic_values(state.context.physics_step)
     self.assertGreater(np.abs(values['temperature_tendency'].data).max(), 0)
 
-  def test_gradient_reaches_learned_physics(self):
+  def test_gradient_matches_reference_model(self):
     model = _build(separate_dycore=False)
+    reference = _reference_model(model)
     grids = test_utils.small_grids(False)
+    inputs = _inputs(grids)
     forcings = _forcings(grids)
-    state = _initial_state(model, grids)
+    rng = cx.field(jax.random.key(0))
+    state = model.initial_state(inputs, forcings, rng)
+    reference.assimilate(inputs)
+    physics_rng, _, _ = cx.cmap(lambda k: tuple(jax.random.split(k, 3)))(rng)
+    reference.initialize_random_processes(physics_rng)
+    reference.update_dynamic_inputs(forcings)
 
-    @nnx.jit
     def loss(model, state):
       state = model.step(state, forcings)
       return jnp.mean(state.prognostics['temperature'].data ** 2)
 
+    def reference_loss(reference):
+      reference.advance()
+      temperature = reference.prognostics.get_value()['temperature']
+      return jnp.mean(temperature.data ** 2)
+
     grads = nnx.grad(loss)(model, state)
+    reference_grads = nnx.grad(reference_loss)(reference)
     scale_grad = grads['physics_step']['learned_physics']['module']['scale']
     self.assertNotEqual(float(scale_grad.get_value()), 0.0)
+    np.testing.assert_array_equal(
+        scale_grad.get_value(),
+        reference_grads['learned_physics']['scale'].get_value(),
+    )
     # Gradients do not mutate the model, whose context is explicit.
     np.testing.assert_array_equal(
         model.physics_step.learned_physics.module.scale.get_value(),
         np.float32(-1e-6),
     )
+
+  def test_jitted_step_matches_eager(self):
+    model = _build(separate_dycore=False)
+    grids = test_utils.small_grids(False)
+    forcings = _forcings(grids)
+    state = _initial_state(model, grids)
+    eager = model.step(state, forcings)
+    jitted = nnx.jit(lambda m, s: m.step(s, forcings))(model, state)
+    # Compilation reorders floating point operations, so results agree only to
+    # round-off.
+    for k, expected in eager.prognostics.items():
+      if k == 'time':
+        self.assertEqual(jitted.prognostics[k], expected)
+        continue
+      np.testing.assert_allclose(
+          jitted.prognostics[k].data,
+          expected.data,
+          rtol=1e-5,
+          atol=1e-5,
+          err_msg=k,
+      )
 
   def test_step_is_pure(self):
     model = _build(separate_dycore=False)
@@ -472,6 +521,10 @@ class ModelTest(parameterized.TestCase):
           components,
           nnx.Rngs(0),
       )
+
+  def test_invalid_remat_raises_at_config(self):
+    with self.assertRaisesRegex(ValueError, 'remat'):
+      _config(separate_dycore=False, remat='bogus')
 
   def test_reserved_operator_key_raises(self):
     grids = test_utils.small_grids(False)
@@ -534,7 +587,7 @@ class AssimilationTest(parameterized.TestCase):
   ):
     source = _source(correction_timedelta)
     model = _build(separate_dycore, source=source)
-    reference = _reference_model(model, remat_advance=False, source=source)
+    reference = _reference_model(model, source=source)
     grids = test_utils.small_grids(separate_dycore)
     inputs = _source_inputs(grids, source)
     forcings = _forcings(grids)

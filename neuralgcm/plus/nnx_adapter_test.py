@@ -75,7 +75,9 @@ class NnxAdapterTest(absltest.TestCase):
 
   def test_shared_context_state_raises(self):
     pair = _Pair(_Stateful())
-    with self.assertRaisesRegex(ValueError, 'shares mutable state'):
+    with self.assertRaisesRegex(
+        ValueError, "_User shares mutable state at 'shared/count' with _User"
+    ):
       nnx_adapter.check_no_shared_state([pair.a, pair.b])
 
   def test_shared_parameter_gradient_sums_uses(self):
