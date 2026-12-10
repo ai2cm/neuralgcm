@@ -49,10 +49,8 @@ wrapped by separate NNX adapters cannot share state, so the model passes
 these values to them with the forcings.
 
 **Model data** (`ModelData`): values read from data files that a model is
-built from: orography, the land/sea mask and scale tables. They are read and
-checked before the model is built, and can be saved with a checkpoint so that
-loading the model needs no data files.
+built from: orography, the land/sea mask and scale tables. They can be saved
+with a checkpoint so that loading the model needs no data files.
 
 **Scale table**: the physical scale of each output variable, a scalar or a
 vertical profile, which maps network outputs of unit scale to physical values.
-It is read from netCDF or given in YAML.
