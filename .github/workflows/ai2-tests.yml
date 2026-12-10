@@ -89,6 +89,18 @@ jobs:
       run: make venv
     - name: Test ai2/scripts
       run: make test_ai2
+    - name: Check vendored dependencies
+      run: |
+        status=0
+        make -s check_vendored > vendored.txt 2>&1 || status=$?
+        cat vendored.txt
+        {
+          echo "### Changes carried in vendored dependencies (ai2/vendored.toml)"
+          echo '```'
+          cat vendored.txt
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit $status
     - name: Summarize upstream-bound and fork-only changes
       if: github.event_name == 'pull_request'
       env:
