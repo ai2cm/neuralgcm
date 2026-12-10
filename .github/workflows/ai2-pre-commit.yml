@@ -1,7 +1,6 @@
 # Ai2 fork-only CI (never exported upstream). Runs the pre-commit hooks in
-# .pre-commit-config.yaml on all files. That config excludes the upstream files
-# that don't pass; an upstream sync PR that fails here needs its new failing
-# files added to that list.
+# .pre-commit-config.yaml on all files. An upstream sync PR that fails here
+# needs `make lint` run and the fixes committed to it.
 name: ai2-pre-commit
 
 on:
