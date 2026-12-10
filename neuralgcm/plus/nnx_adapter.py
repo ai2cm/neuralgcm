@@ -133,13 +133,26 @@ class NnxAdapter(nnx.Module):
     return output, self._context_after_call(module)
 
   def _context_after_call(self, module: nnx.Module) -> NnxContext:
-    """Returns the context of a copy, raising if it changed a constant."""
+    """Returns the context of a copy, raising if it changed a constant.
+
+    Changes to constants are dropped, since constants are read from the
+    wrapped module, so they raise rather than being lost silently. Only
+    concrete values are checked: nnx transforms such as `nnx.remat` write
+    every variable they are passed back as a new tracer when traced, so a
+    traced value that is a new object need not have changed.
+
+    Args:
+      module: Copy of the wrapped module after a call.
+
+    Returns:
+      The context of `module`.
+    """
     expected = jax.tree_util.tree_leaves_with_path(
         nnx.state(self.module, _CONSTANT)
     )
     actual = jax.tree.leaves(nnx.state(module, _CONSTANT))
     for (path, b), a in zip(expected, actual, strict=True):
-      if a is not b:
+      if a is not b and not isinstance(a, jax.core.Tracer):
         raise ValueError(
             f'{type(self.module).__name__} changed {_format_path(path)!r}'
             ' during a call. Only simulation state'

@@ -43,7 +43,8 @@ class SharedValuesTest(parameterized.TestCase):
   @parameterized.parameters('precipitation', 'evaporation')
   def test_constrain_water_budget_matches_terrax(self, var_to_constrain):
     p_plus_e = _field(0)
-    inputs = {var_to_constrain: _field(1)}
+    # Other inputs pass through unchanged.
+    inputs = {var_to_constrain: _field(1), 'other': _field(2)}
     keys = dict(
         var_to_constrain=var_to_constrain,
         precipitation_key='precipitation',
@@ -70,6 +71,13 @@ class SharedValuesTest(parameterized.TestCase):
             actual[var_to_constrain].data, inputs[var_to_constrain].data
         )
     )
+
+  def test_placeholders_are_restored(self):
+    shared = shared_values.SharedValues()
+    _set(shared, {'a': _field(0)})
+    with shared.placeholders({'b': _field(1)}):
+      self.assertEqual(set(shared.get(['b'])), {'b'})
+    self.assertEqual(set(shared()), {'a'})
 
   def test_invalid_var_to_constrain_raises(self):
     with self.assertRaisesRegex(ValueError, 'should be either'):

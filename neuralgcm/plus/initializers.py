@@ -10,11 +10,12 @@ from typing import final
 import coordax as cx
 from flax import nnx
 from neuralgcm.base import time_utils
+from neuralgcm.plus import assimilation as assimilation_lib
+from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import model_units
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import physics_step as physics_step_lib
-from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
 from terrax.atmosphere import state_conversion
 from terrax.atmosphere import transforms as atm_transforms
@@ -330,6 +331,19 @@ class FirstSelectedInitializer(Initializer):
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class AssimilationCorrection:
+  """A built learned correction of an assimilation source.
+
+  Attributes:
+    module: Correction, see `AssimilationInitializer`.
+    timedelta: Timedeltas of the inputs passed to `module`, if any.
+  """
+
+  module: nnx.Module
+  timedelta: coordinates.TimeDelta | None = None
+
+
 @dataclasses.dataclass
 class AssimilationSourceConfig:
   """Configuration of initialization from data on pressure levels.
@@ -338,27 +352,32 @@ class AssimilationSourceConfig:
     data_key: Key of the dataset holding the source data.
     pressure_levels: Pressure levels in hPa to use from the data. If None,
       the 37 ERA5 pressure levels.
-    correction_timedelta: Timedeltas of inputs passed to the learned
-      correction, such as `['-6h', '0h']`. Must include zero. If None, the
-      correction receives inputs at zero timedelta only.
+    correction: Learned correction of the state derived from the data, if
+      any.
   """
 
   data_key: str = 'era5:pressure'
   pressure_levels: list[float] | None = None
-  correction_timedelta: list[str] | None = None
+  correction: assimilation_lib.AssimilationCorrectionConfig | None = None
 
-  def _levels(self) -> coordinates.PressureLevels:
+  def levels(self) -> coordinates.PressureLevels:
+    """Pressure levels of the source."""
     if self.pressure_levels is None:
       return coordinates.PressureLevels.with_era5_levels()
     return coordinates.PressureLevels(self.pressure_levels)
 
-  def _timedelta(self) -> coordinates.TimeDelta | None:
-    if self.correction_timedelta is None:
+  def build_correction(
+      self,
+      features: dict[str, features_lib.Feature],
+      context: features_lib.FeatureContext,
+  ) -> AssimilationCorrection | None:
+    """Builds the configured correction, if any."""
+    if self.correction is None:
       return None
-    deltas = [
-        timesteps_lib.parse_timedelta(t) for t in self.correction_timedelta
-    ]
-    return coordinates.TimeDelta(np.array(deltas))
+    return AssimilationCorrection(
+        self.correction.build(features, context, self.levels()),
+        self.correction.timedelta_coord(),
+    )
 
   def build(
       self,
@@ -367,7 +386,7 @@ class AssimilationSourceConfig:
       grids: grids_lib.ModelGrids,
       orography: orographies.ModalOrography,
       units: model_units.ModelUnits,
-      correction: nnx.Module | None,
+      correction: AssimilationCorrection | None,
   ) -> AssimilationInitializer:
     """Builds the initializer.
 
@@ -376,20 +395,24 @@ class AssimilationSourceConfig:
       grids: Grids of the model.
       orography: Orography of the model grid.
       units: Units of the model.
-      correction: Learned correction, see `AssimilationInitializer`.
+      correction: Learned correction, see `build_correction`.
 
     Returns:
       The initializer.
     """
     return AssimilationInitializer(
         data_key=self.data_key,
-        levels=self._levels(),
+        levels=self.levels(),
         tracers=tracers,
         grids=grids,
         orography=orography,
         units=units,
         correction=(
-            None if correction is None else nnx_adapter.NnxAdapter(correction)
+            None
+            if correction is None
+            else nnx_adapter.NnxAdapter(correction.module)
         ),
-        correction_timedelta=self._timedelta(),
+        correction_timedelta=(
+            None if correction is None else correction.timedelta
+        ),
     )

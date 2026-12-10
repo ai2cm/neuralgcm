@@ -13,6 +13,7 @@ from neuralgcm.plus import networks
 from terrax.core import learned_transforms
 from terrax.core import transforms
 
+_COMPONENT = 'Learned physics'
 _PROGNOSTICS = 'prognostics'
 _SURFACE_PRESSURE = 'log_surface_pressure'
 
@@ -31,7 +32,8 @@ class LearnedPhysicsConfig:
     tendency_scales: Name of the model data scale table giving the scale of
       each tendency: winds, temperature, tracers and log surface pressure.
     features: Names of model features read besides the prognostics.
-    randomness: Random fields read as features, by feature name.
+    randomness: Random fields of its own read as features, by feature name.
+    shared_randomness: Names of shared random processes read as features.
     filter: Spectral filter of tendencies, if any.
     input_clip: Normalized features are clipped smoothly to this magnitude.
   """
@@ -42,17 +44,18 @@ class LearnedPhysicsConfig:
   randomness: dict[str, features_lib.RandomFieldConfig] = dataclasses.field(
       default_factory=dict
   )
+  shared_randomness: list[str] = dataclasses.field(default_factory=list)
   filter: dycore_lib.ModalFilterConfig | None = None
   input_clip: float = 15.0
 
   def __post_init__(self):
-    names = [*self.features, *self.randomness]
-    if duplicates := sorted({n for n in names if names.count(n) > 1}):
-      raise ValueError(f'Learned physics reads features {duplicates} twice.')
-    if _PROGNOSTICS in names:
-      raise ValueError(
-          f'Feature name {_PROGNOSTICS!r} is reserved for the prognostics.'
-      )
+    features_lib.check_input_names(
+        _COMPONENT,
+        self.features,
+        self.randomness,
+        self.shared_randomness,
+        reserved=(_PROGNOSTICS,),
+    )
 
   def build(
       self,
@@ -68,11 +71,14 @@ class LearnedPhysicsConfig:
     Returns:
       Learned physics mapping prognostics to their tendencies.
     """
-    selected = features_lib.select(features, self.features, 'Learned physics')
-    selected |= {
-        name: c.build_feature(name, context)
-        for name, c in self.randomness.items()
-    }
+    selected = features_lib.component_features(
+        component=_COMPONENT,
+        features=features,
+        names=self.features,
+        randomness=self.randomness,
+        shared_randomness=self.shared_randomness,
+        context=context,
+    )
     state_shapes = context.state_shapes
     raw_features = transforms.Merge(
         {k: f.transform for k, f in selected.items()}

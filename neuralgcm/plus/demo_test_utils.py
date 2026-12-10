@@ -5,9 +5,10 @@
 `test_utils.small_grids(separate_dycore=True)` and fewer pressure levels.
 Configurations in this module build the same components from `neuralgcm.plus`
 configs, with feature names chosen so features have the demo's output keys.
+`MODEL_CONFIG` configures the whole demo model.
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 import contextlib
 import functools
 from typing import Any
@@ -77,6 +78,88 @@ DEFAULT_FEATURES = [
 EPD_384 = {
     'type': 'epd',
     'config': {'hidden_size': 384, 'num_process_blocks': 5},
+}
+_OBSERVATION_FEATURES = DEFAULT_FEATURES + ['surface_embedding']
+
+# The demo model as a `ModelConfig` dict, as read from YAML.
+MODEL_CONFIG = {
+    'timesteps': {'timestep': '1h', 'dycore_substeps': 3},
+    'grids': {
+        'truncation': 31,
+        'levels': {'n_levels': 8},
+        'dycore': {
+            'longitude_nodes': 96,
+            'latitude_nodes': 48,
+            'truncation': 30,
+        },
+    },
+    'dycore': {
+        'filters': [
+            {'timescale': '1.33333 minutes', 'order': 10, 'cutoff': 0.4},
+            {'timescale': '40 minutes', 'order': 3, 'cutoff': 0.0},
+        ],
+        'conserve_global_mean': ['log_surface_pressure'],
+    },
+    'orography': {'correction_scale': 63.71},
+    'features': FEATURES,
+    'learned_physics': {
+        'network': EPD_384,
+        'tendency_scales': 'physics_tendency',
+        'features': DEFAULT_FEATURES + ['cnn_embedding', 'surface_embedding'],
+        'randomness': {'advance_grf': {}},
+        'filter': {'timescale': '4 minutes', 'order': 10, 'cutoff': 0.4},
+    },
+    'shared_randomness': {'observe_grf': {}},
+    'operators': {
+        'era5:pressure': {
+            'type': 'pressure_levels',
+            'config': {
+                'network': EPD_384,
+                'variables': list(demo.CORE_PRESSURE_VARS),
+                'correction_scales': 'pressure_correction',
+                'pressure_levels': list(PRESSURE_LEVELS),
+                'features': _OBSERVATION_FEATURES,
+                'shared_randomness': ['observe_grf'],
+            },
+        },
+        'era5:surface': {
+            'type': 'surface',
+            'config': {
+                'network': EPD_384,
+                'variables': list(demo.CORE_SURFACE_VARS),
+                'means': 'surface_means',
+                'stds': 'surface_stds',
+                'water_budget': {'constrain': 'mean_evaporation_rate'},
+                'features': _OBSERVATION_FEATURES,
+                'shared_randomness': ['observe_grf'],
+            },
+        },
+    },
+    'tendency_diagnostics': {
+        'p_plus_e': {'type': 'precipitation_plus_evaporation'},
+        'precip_and_evap': {
+            'type': 'precipitation_and_evaporation',
+            'config': {
+                'operator': 'era5:surface',
+                'intervals': {'6hr': '6h'},
+                'resolution': '1h',
+            },
+            'observed_as': 'era5:precip',
+        },
+    },
+    'assimilation_sources': {
+        'pressure': {
+            'data_key': 'era5:pressure',
+            'pressure_levels': list(PRESSURE_LEVELS),
+            'correction': {
+                'network': EPD_384,
+                'correction_scales': 'assimilation_correction',
+                'features': DEFAULT_FEATURES,
+                'randomness': {'assimilate_grf': {}},
+            },
+        },
+    },
+    'remat': 'timestep',
 }
 
 
@@ -185,6 +268,7 @@ def copy_state(
     target,
     renames: Mapping[str, str] = FEATURE_RENAMES,
     aliases: Mapping[tuple[Any, ...], tuple[Any, ...]] | None = None,
+    ignore: Collection[str] = (),
 ):
   """Sets every variable of `target` to the value of `source`'s.
 
@@ -198,13 +282,21 @@ def copy_state(
     aliases: Paths of `target` by renamed path of `source`, for variables
       shared by several submodules, which nnx lists only under the path that
       sorts first.
+    ignore: Path keys of variables of either module left uncompared, such as
+      those of submodules one module replaces by shared values.
   """
   aliases = aliases or {}
+  kept = lambda path: not set(path) & set(ignore)
   expected = {
       aliases.get(path, path): value
       for path, value in flat_state(source, renames).items()
+      if kept(path)
   }
-  actual = dict(nnx.to_flat_state(nnx.state(target)))
+  actual = {
+      path: value
+      for path, value in nnx.to_flat_state(nnx.state(target))
+      if kept(path)
+  }
   if set(expected) != set(actual):
     raise AssertionError(
         f'Only in source: {sorted(set(expected) - set(actual))}; only in'

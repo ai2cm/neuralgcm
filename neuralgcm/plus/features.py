@@ -25,6 +25,7 @@ from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
 from neuralgcm.plus import orography as orography_lib
 from neuralgcm.plus import registry
+from neuralgcm.plus import shared_values as shared_values_lib
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import dynamic_io
 from terrax.core import feature_transforms
@@ -99,6 +100,11 @@ class FeatureContext:
   @property
   def state_shapes(self) -> dict[str, cx.Field]:
     return state_shapes(self.grids, self.tracers)
+
+  @functools.cached_property
+  def shared_values(self) -> shared_values_lib.SharedValues:
+    """The shared values of the model, see `shared_values`."""
+    return shared_values_lib.SharedValues()
 
   @functools.cached_property
   def gradients(self) -> transforms.ToModalWithDerivatives:
@@ -453,6 +459,74 @@ class RandomFieldConfig:
         ),
         normalized=True,
     )
+
+
+def shared_randomness_feature(name: str, context: FeatureContext) -> Feature:
+  """The sample of the model's shared random process `name`, as a feature."""
+  return Feature(
+      shared_values_lib.SharedValueFeatures(context.shared_values, [name]),
+      normalized=True,
+  )
+
+
+def check_input_names(
+    component: str,
+    features: Sequence[str],
+    randomness: Collection[str],
+    shared_randomness: Sequence[str],
+    reserved: Collection[str],
+) -> None:
+  """Raises if a component reads a feature name twice or a reserved name.
+
+  Args:
+    component: Name of the component, for error messages.
+    features: Names of model features read.
+    randomness: Names of the component's own random fields.
+    shared_randomness: Names of shared random processes read.
+    reserved: Names of the component's implicit features.
+  """
+  names = [*features, *randomness, *shared_randomness]
+  if duplicates := sorted({n for n in names if names.count(n) > 1}):
+    raise ValueError(f'{component} reads features {duplicates} twice.')
+  if used := sorted(set(names) & set(reserved)):
+    raise ValueError(
+        f'{component} feature names {used} are reserved for its own inputs.'
+    )
+
+
+def component_features(
+    *,
+    component: str,
+    features: Mapping[str, Feature],
+    names: Sequence[str],
+    randomness: Mapping[str, RandomFieldConfig],
+    shared_randomness: Sequence[str],
+    context: FeatureContext,
+    reads_state: bool = True,
+) -> dict[str, Feature]:
+  """The features a component reads besides those of its own inputs.
+
+  Args:
+    component: Name of the component, for error messages.
+    features: Features of the model, by name.
+    names: Names of the model features the component reads.
+    randomness: The component's own random fields, by feature name.
+    shared_randomness: Names of the shared random processes it reads.
+    context: Pieces shared by features of the model.
+    reads_state: Whether the component's inputs are model states.
+
+  Returns:
+    The features, by name.
+  """
+  selected = select(features, names, component, reads_state)
+  selected |= {
+      name: c.build_feature(name, context) for name, c in randomness.items()
+  }
+  selected |= {
+      name: shared_randomness_feature(name, context)
+      for name in shared_randomness
+  }
+  return selected
 
 
 def build_features(
