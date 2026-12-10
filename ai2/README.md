@@ -19,6 +19,7 @@ review), not as our original commit. We therefore merge upstream into our
 | `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
 | `Makefile` | Fork-only entry point for common tasks. |
 | `.pre-commit-config.yaml` | Fork-only formatting and lint hooks (see [Linting](#linting)). |
+| `ai2/vendored.toml` | Dependencies copied into `external/` rather than added as submodules (see [Vendored dependencies](#vendored-dependencies)). |
 | `ai2/docker/`, `ai2/latest_deps_only_image.txt` | The deps-only Beaker image and the name of its current build. |
 | `.github/fork-only-paths` | Paths never exported upstream (see below). |
 
@@ -158,3 +159,62 @@ feature's commits, then replays the hand-made commits on top. Pushes use
 
 Each PR's CI summary (the "fork tooling" job) lists which changed files would be
 exported and which are fork-only.
+
+## Vendored dependencies
+
+A dependency we change faster than its upstream can review is *vendored*: its
+files are copied into `external/<name>/` and changed here, in ordinary PRs to
+this repository, beside the code that uses them. Each change is later offered
+upstream from a branch on the dependency's [ai2cm](https://github.com/ai2cm)
+fork, and drops out of our copy once upstream merges it.
+
+[`ai2/vendored.toml`](vendored.toml) records, for each vendored dependency, its
+directory, its upstream repository, its ai2cm fork and the upstream commit the
+copy is based on. The copy is always that commit plus our changes, so our
+changes are exactly the difference between the two. The fork's `main` mirrors
+upstream and keeps every commit a copy has been based on; nothing of ours is
+merged into it.
+
+**Making a change.** Edit `external/<name>/` on a branch and open a PR here as
+usual. Put changes to the copy in commits of their own, with messages written
+for the upstream project: those commits become the upstream PR's commits. A
+commit that also changes files outside the copy is exported with only its
+changes to the copy, but with its whole message.
+
+**Offering it upstream**, whenever the change is ready for that, before or
+after its PR here merges:
+
+```bash
+make export_vendored NAME=fesom_jax EXPORT_ARGS="--pr 25"         # builds export-fesom_jax/pr-25
+make export_vendored NAME=fesom_jax EXPORT_ARGS="--pr 25 --push"  # ...and pushes it to the fork
+gh pr create --repo koldunovn/fesom_jax --base main --head ai2cm:export/pr-25
+```
+
+[`ai2/scripts/vendor.py`](scripts/vendor.py) takes the commits of PR #25 that
+change the copy, from `refs/pull/25/head`, so this works after the PR has been
+squash-merged and its branch deleted. It turns them into patches with
+`git format-patch --relative` and applies them to upstream's `main` with
+`git am`, keeping each commit's author, date and message. `--branch` and
+`--commit` export a branch's commits or single commits instead, and several
+sources can be combined (with `--name`). If a commit doesn't apply, nothing is
+written or pushed. Running the export again rebuilds the branch, so change a
+commit message on our side rather than on the export branch. If the upstream
+review asks for changes, make them here and export again.
+
+**Taking upstream changes**, including our own once upstream merges them:
+
+```bash
+make sync_vendored NAME=fesom_jax REV=main   # an upstream commit, branch or tag
+```
+
+This first fast-forwards the fork's `main` to that commit (it refuses anything
+else), then reapplies our changes to the new upstream commit with a 3-way merge
+and records it in `ai2/vendored.toml`. Changes upstream has merged simply drop
+out. The result is staged, not committed: review it, run `make lock` if the
+dependency's `pyproject.toml` changed, test, and open a PR. A conflict is left
+marked in the files, as by `git merge`; resolve it in that PR.
+
+**Checking.** `make check_vendored` checks that each recorded commit is on its
+fork's `main` and that no conflict markers are left, and lists the changes each
+copy carries relative to upstream. CI runs it on every PR and puts that list in
+the PR's summary.

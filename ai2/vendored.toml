@@ -1,0 +1,18 @@
+# Dependencies copied into this repository rather than added as submodules, so
+# that our changes to them are made and reviewed here, beside the code that
+# uses them. See "Vendored dependencies" in ai2/README.md and
+# ai2/scripts/vendor.py.
+#
+# One table per dependency, with exactly these keys:
+#
+# [name]
+# directory = "external/name"   # the copy, relative to the repository root
+# upstream = "https://github.com/owner/name.git"
+# fork = "https://github.com/ai2cm/name.git"     # fetched by every command
+# fork_push = "git@github.com:ai2cm/name.git"    # pushed to by sync and export
+# branch = "main"               # upstream's branch, mirrored by the fork's
+# commit = ""                   # the upstream commit the copy is based on
+#
+# Add a table with commit = "", then import the copy with
+# `make sync_vendored NAME=<name> REV=<upstream commit>`. After that, change
+# `commit` only through `make sync_vendored`.
