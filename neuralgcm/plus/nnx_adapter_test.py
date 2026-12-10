@@ -70,5 +70,5 @@ class NnxAdapterTest(absltest.TestCase):
     np.testing.assert_allclose(grad, 3.0 + 5.0)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
   absltest.main()

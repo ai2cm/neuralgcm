@@ -135,7 +135,5 @@ class PhysicsStep(nnx.Module):
     """Returns nondimensional values of the tendency diagnostics."""
     values = {}
     for name, diagnostic in self.tendency_diagnostics.items():
-      values |= diagnostic.diagnostic_values(
-          context.tendency_diagnostics[name]
-      )
+      values |= diagnostic.diagnostic_values(context.tendency_diagnostics[name])
     return values
