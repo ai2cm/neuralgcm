@@ -24,8 +24,9 @@ divide the one containing it exactly.
 the prognostics and the model context.
 
 **Model context** (`ModelContext`): the part of the model state besides the
-prognostics, such as random process samples and diagnostic accumulators. It
-is opaque outside the model, which takes it back unchanged.
+prognostics, such as random process samples and diagnostic accumulators.
+Code outside the model passes it from one step to the next without reading
+it.
 
 **NNX adapter** (`NnxAdapter`): a wrapper that moves a stateful nnx module's
 simulation variables into an explicit context, passed in and returned by each
@@ -35,6 +36,5 @@ call, so a model step is a function of its state.
 dynamical core integrating over one physics timestep with those tendencies
 held fixed, then the tendency diagnostics.
 
-**Tendency diagnostic**: a diagnostic computed from the tendencies of each
-physics step, such as precipitation plus evaporation from the tendency of
-water.
+**Tendency diagnostic**: a diagnostic computed from the tendencies of a
+physics step rather than from the state.
