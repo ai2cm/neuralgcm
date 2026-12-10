@@ -6,6 +6,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from neuralgcm.plus import nnx_adapter
+from terrax.core import orographies
+from terrax.core import transforms
 from terrax.core import typing
 
 
@@ -15,6 +17,15 @@ class _Embedding(nnx.Module):
   def __init__(self):
     self.weight = nnx.Param(jnp.array(2.0))
     self.dynamic = typing.DynamicInput(jnp.zeros(()))
+
+
+class _Constants(nnx.Module):
+  """Shared module with values set once when built."""
+
+  def __init__(self):
+    self.weight = nnx.Param(jnp.array(2.0))
+    self.orography = orographies.OrographyVariable(jnp.ones(()))
+    self.mask = transforms.TransformParams(jnp.ones(()))
 
 
 class _Stateful(nnx.Module):
@@ -46,6 +57,21 @@ class NnxAdapterTest(absltest.TestCase):
   def test_shared_parameters_and_dynamic_inputs_are_allowed(self):
     pair = _Pair(_Embedding())
     nnx_adapter.check_no_shared_state([pair.a, pair.b])
+
+  def test_shared_constants_are_allowed(self):
+    pair = _Pair(_Constants())
+    nnx_adapter.check_no_shared_state([pair.a, pair.b])
+
+  def test_changing_constants_raises(self):
+    for name in ('weight', 'orography', 'mask'):
+      with self.subTest(name):
+        adapter = nnx_adapter.NnxAdapter(_Constants())
+
+        def change(m, name=name):
+          getattr(m, name).set_value(jnp.zeros(()))
+
+        with self.assertRaisesRegex(ValueError, 'changed a constant'):
+          adapter.apply(adapter.init_context(None), {}, change)
 
   def test_shared_context_state_raises(self):
     pair = _Pair(_Stateful())

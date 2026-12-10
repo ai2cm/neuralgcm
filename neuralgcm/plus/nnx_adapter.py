@@ -13,21 +13,27 @@ import numpy as np
 from terrax.core import diagnostics
 from terrax.core import dynamic_io
 from terrax.core import module_utils
+from terrax.core import orographies
 from terrax.core import random_processes
+from terrax.core import transforms
 from terrax.core import typing
 
 
 T = TypeVar('T')
 
-# Pure (array-valued) nnx state of a wrapped module, excluding parameters and
+# Pure (array-valued) nnx state of a wrapped module, excluding constants and
 # dynamic inputs. Opaque to everything but the adapter that created it.
 NnxContext = nnx.State
 Forcings = dict[str, dict[str, cx.Field]]
 
+# Variables that no call may change: parameters, and values set once when the
+# module is built, such as orography and land-sea masks.
+_CONSTANT = nnx.Any(
+    nnx.Param, orographies.OrographyVariable, transforms.TransformParams
+)
 # Variables held by the wrapped module rather than carried in its context:
-# parameters are constant within a step, and dynamic inputs are set from
-# forcings on every call.
-_HELD = nnx.Any(nnx.Param, typing.DynamicInput)
+# constants, and dynamic inputs, which are set from forcings on every call.
+_HELD = nnx.Any(_CONSTANT, typing.DynamicInput)
 
 
 @final
@@ -36,15 +42,18 @@ class NnxAdapter(nnx.Module):
 
   terrax modules keep auxiliary state (random process samples, diagnostic
   accumulators, dynamic inputs) in nnx variables that they mutate in place. The
-  adapter moves everything except parameters and dynamic inputs into an
-  explicit context. Every call merges the context into a fresh copy of the
+  adapter moves everything except constants and dynamic inputs into an
+  explicit context. Constants are parameters, orography variables and
+  transform parameters, which are set when the module is built; a call that
+  changes one raises. Every call merges the context into a fresh copy of the
   module, sets dynamic inputs on the copy from forcings, runs the call, and
   reads the context back from the copy, so the wrapped module itself is never
   mutated.
 
   Modules wrapped by different adapters must not share state carried in
   contexts: each adapter carries its own copy, so updates through one would not
-  be seen by another. Shared parameters and dynamic inputs are fine. Use `check_no_shared_state` on a group of adapters to enforce this.
+  be seen by another. Shared constants and dynamic inputs are fine. Use
+  `check_no_shared_state` on a group of adapters to enforce this.
   """
 
   def __init__(self, module: nnx.Module):
@@ -119,7 +128,17 @@ class NnxAdapter(nnx.Module):
     ):
       dynamic_input.update_dynamic_inputs(forcings)
     output = fn(module)
+    self._check_constants_unchanged(module)
     return output, self._context_of(module)
+
+  def _check_constants_unchanged(self, module: nnx.Module) -> None:
+    expected = jax.tree.leaves(nnx.state(self.module, _CONSTANT))
+    actual = jax.tree.leaves(nnx.state(module, _CONSTANT))
+    if any(a is not b for a, b in zip(actual, expected, strict=True)):
+      raise ValueError(
+          f'{type(self.module).__name__} changed a constant variable, such as a'
+          ' parameter, orography or transform parameter, during a call.'
+      )
 
   def advance(self, context: NnxContext) -> NnxContext:
     """Returns the context with every random process advanced once."""
@@ -163,8 +182,8 @@ class NnxAdapter(nnx.Module):
 def check_no_shared_state(adapters: Iterable[NnxAdapter]) -> None:
   """Raises if modules wrapped by different adapters share context state.
 
-  Parameters and dynamic inputs may be shared: parameters are not updated
-  within a step, and every adapter sets dynamic inputs from the same forcings.
+  Constants and dynamic inputs may be shared: constants are never updated by
+  calls, and every adapter sets dynamic inputs from the same forcings.
 
   Args:
     adapters: Adapters to check.

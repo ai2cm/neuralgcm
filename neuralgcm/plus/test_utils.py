@@ -2,6 +2,7 @@
 
 import coordax as cx
 import jax
+import jax_datetime as jdt
 import numpy as np
 from neuralgcm.plus import grids as grids_lib
 from terrax.atmosphere import idealized_states
@@ -93,3 +94,55 @@ def tendencies(grids: grids_lib.ModelGrids) -> dict[str, cx.Field]:
   result = {k: 1e-5 * (shifted[k] - base[k]) for k in _DYNAMICS_KEYS}
   result['specific_humidity'] = 1e-9 * base['temperature']
   return result
+
+
+def pressure_level_dataset(
+    lon_lat_grid: coordinates.LonLatGrid,
+    pressure_levels: coordinates.PressureLevels,
+    time: cx.Field,
+    timedelta: coordinates.TimeDelta | None = None,
+) -> dict[str, cx.Field]:
+  """Smooth atmosphere on pressure levels in physical units, ERA5-like.
+
+  Geopotential is hydrostatic for a 260 K column with 1013 hPa at zero height,
+  so surface pressure derived over `orography_dataset` is well defined.
+
+  Args:
+    lon_lat_grid: Horizontal grid.
+    pressure_levels: Pressure levels in hPa.
+    time: Scalar time at zero timedelta.
+    timedelta: Optional leading timedelta axis; values vary along it.
+
+  Returns:
+    Fields keyed by ERA5 variable name, including `time`.
+  """
+  lon = np.deg2rad(lon_lat_grid.fields['longitude'].data)[None, :, None]
+  lat = np.deg2rad(lon_lat_grid.fields['latitude'].data)[None, None, :]
+  p = np.asarray(pressure_levels.centers, np.float64)[:, None, None]
+  ones = np.ones((p.shape[0],) + lon_lat_grid.shape)
+  values = {
+      'geopotential': 287.0 * 260.0 * np.log(1013.0 / p) * ones,
+      'temperature': (
+          288.0 * (p / 1000.0) ** 0.19 - 30.0 * np.sin(lat) ** 2
+      ) * ones,
+      'u_component_of_wind': 20.0 * np.cos(lat) * (p / 1000.0) * ones,
+      'v_component_of_wind': 3.0 * np.sin(2 * lon) * np.cos(lat) * ones,
+      'specific_humidity': 0.01 * (p / 1000.0) ** 3 * np.cos(lat) ** 2 * ones,
+  }
+  volume = cx.coords.compose(pressure_levels, lon_lat_grid)
+  if timedelta is None:
+    fields = {
+        k: cx.field(v.astype(np.float32), volume) for k, v in values.items()
+    }
+    return fields | {'time': time}
+  hours = timedelta.deltas / np.timedelta64(1, 'h')
+  shift = hours[:, None, None, None]
+  fields = {
+      k: cx.field(
+          (v[None] * (1.0 + 1e-3 * shift)).astype(np.float32),
+          cx.coords.compose(timedelta, volume),
+      )
+      for k, v in values.items()
+  }
+  times = cx.field(time.data + jdt.to_timedelta(timedelta.deltas), timedelta)
+  return fields | {'time': times}
