@@ -29,7 +29,7 @@ IMAGE_BUILD_DIR := build/deps-only-image
 PRE_COMMIT ?= uvx pre-commit@4.7.0
 LINT_ARGS ?=
 
-.PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_deps test_all export_upstream lint \
+.PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_fesom_jax test_deps test_all export_upstream lint \
 	sync_directory export_directory check_directories build_deps_only_image check_deps_only_image
 
 submodules:
@@ -50,8 +50,8 @@ test:
 test_ai2:
 	uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) ai2/scripts
 
-# Run the dependency submodules' own test suites against this environment. We cd
-# into each submodule so pytest uses that package's own rootdir and conftest.py.
+# Run the dependencies' own test suites against this environment. We cd into
+# each one so pytest uses that package's own rootdir and conftest.py.
 test_coordax:
 	cd external/coordax && uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) coordax
 
@@ -61,7 +61,28 @@ test_dinosaur:
 test_terrax:
 	cd external/terrax && uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) terrax
 
-test_deps: test_coordax test_dinosaur test_terrax
+# fesom-jax's `ci` group: the pi-mesh tests its own CI runs, selected as that CI
+# selects them from its scripts/runs/suite_groups.txt. Left out, because they
+# cannot pass in this environment:
+# - the tke tests that compare against programs traced with jax 0.10.1, the
+#   version fesom-jax's CI pins (they assert that version; ai2/uv.lock has a
+#   newer jax);
+# - the restart and snapshot tests, which write through zarr 2's API (see the
+#   zarr override in ai2/pyproject.toml).
+FESOM_JAX_DESELECT := \
+	fesom_jax/tests/test_tke_cuts.py::test_no_cuts_traces_the_pinned_core_program \
+	fesom_jax/tests/test_tke_cuts_pi.py::test_no_cuts_traces_the_pinned_mixing_tke_program \
+	fesom_jax/tests/test_tke_candidates.py::test_off_is_none_and_the_pinned_core_program \
+	fesom_jax/tests/test_tke_candidates_pi.py::test_mixing_state_off_is_the_pinned_mixing_tke_program \
+	fesom_jax/tests/test_restart.py::test_full_state_roundtrip_same_P \
+	fesom_jax/tests/test_restart.py::test_no_leaf_dropped \
+	fesom_jax/tests/test_restart.py::test_restart_folded_layout_roundtrip \
+	fesom_jax/tests/test_stream_output.py::test_write_snapshot_writes_when_due
+test_fesom_jax:
+	cd external/fesom_jax && FILES=$$(awk 'NF && $$1 !~ /^#/ && $$1=="ci" {print $$2}' scripts/runs/suite_groups.txt) && \
+		uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) $(addprefix --deselect ,$(FESOM_JAX_DESELECT)) $$FILES
+
+test_deps: test_coordax test_dinosaur test_terrax test_fesom_jax
 
 test_all: test test_ai2 test_deps
 

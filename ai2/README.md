@@ -16,6 +16,7 @@ review), not as our original commit. We therefore merge upstream into our
 | --- | --- |
 | `neuralgcm/`, `docs/`, ... | Upstream code. Changes here are exported upstream. |
 | `external/{coordax,dinosaur,terrax}` | Submodules of the [ai2cm](https://github.com/ai2cm) forks of NeuralGCM's dependencies. |
+| `external/fesom_jax` | A copy of [fesom-jax](https://github.com/koldunovn/fesom_jax), synced with it (see [Directories synced with other repositories](#directories-synced-with-other-repositories)). |
 | `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
 | `Makefile` | Fork-only entry point for common tasks. |
 | `.pre-commit-config.yaml` | Fork-only formatting and lint hooks (see [Linting](#linting)). |
@@ -45,8 +46,8 @@ The last line matters once an `upstream` remote exists (the export script adds
 one): without it, `gh pr create` and similar commands may target
 `neuralgcm/neuralgcm` instead of this fork.
 
-`.venv` contains neuralgcm and the three submodules as editable installs, so
-edits under `external/` take effect immediately.
+`.venv` contains neuralgcm and the packages in `external/` as editable
+installs, so edits under `external/` take effect immediately.
 
 After pulling, run `make venv` again (it also updates submodules). After
 bumping a submodule or changing any `pyproject.toml`, run `make lock` and
@@ -56,7 +57,7 @@ commit the updated `ai2/uv.lock`.
 
 ```bash
 make test        # neuralgcm tests (pytest -n auto)
-make test_deps   # coordax, dinosaur and terrax test suites
+make test_deps   # coordax, dinosaur, terrax and fesom-jax test suites
 make test_all    # both
 ```
 
@@ -103,7 +104,7 @@ submodules), from a pushed commit:
 gantry run \
   --beaker-image "$(cat ai2/latest_deps_only_image.txt)" \
   --system-python \
-  --install "uv pip install --system --no-deps -e external/coordax -e external/dinosaur -e external/terrax -e ." \
+  --install "uv pip install --system --no-deps -e external/coordax -e external/dinosaur -e external/terrax -e external/fesom_jax -e ." \
   --workspace ai2/ngcm --budget ai2/atec-climate --gpus 1 \
   -- python -m <your.module> ...
 ```
