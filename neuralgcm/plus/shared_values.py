@@ -240,8 +240,6 @@ class SharedRandomProcess(nnx.Module):
     )
     return value
 
-  def advance(
-      self, context: nnx_adapter.NnxContext
-  ) -> nnx_adapter.NnxContext:
+  def advance(self, context: nnx_adapter.NnxContext) -> nnx_adapter.NnxContext:
     """Returns the context advanced by one step of the process."""
     return self.process.advance(context)
