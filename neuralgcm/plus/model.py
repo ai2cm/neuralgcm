@@ -217,7 +217,9 @@ class Model(nnx.Module):
         prognostics, keyed by dataset name.
       timesteps: Model timesteps.
       units: Units of the model.
-      mesh: Mesh constraining the sharding of prognostics.
+      mesh: Mesh constraining the sharding of prognostics passed to
+        operators. Other arrays are sharded by the meshes of the components
+        that compute them, such as the grids' spherical harmonic transforms.
       remat: Granularity of rematerialization in `step`.
     """
     if remat not in get_args(Remat):
