@@ -124,9 +124,7 @@ class DerivedSettingsTest(absltest.TestCase):
 
   def test_stream_norm_skips_exact_keys(self):
     grid = demo_test_utils.grids().model.lon_lat_grid
-    shapes = {
-        k: cx.shape_struct_field(grid) for k in ('grf', 'grf_extra', 'x')
-    }
+    shapes = {k: cx.shape_struct_field(grid) for k in ('grf', 'grf_extra', 'x')}
     norm = features.stream_norm(shapes, (), skip={'grf'})
     self.assertIsInstance(norm, transforms.StreamNorm)
     self.assertEqual(
