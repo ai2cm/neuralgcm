@@ -88,8 +88,11 @@ holds terrax's features.
 **Embedding**: a feature computed by a network of its own, such as a CNN over
 each column's prognostics, trained with the component that reads it.
 
-**Tower** (`terrax.core.towers`): the network of a learned component, mapping
-stacked input features to outputs at each point or column.
+**Column network**: the network of a learned component. It maps the stacked
+features of one grid column to outputs, and is applied with the same weights
+at every horizontal grid point, so grid points are coupled only through the
+features it reads. terrax builds these as towers
+(`terrax.core.towers.ForwardTower`).
 
 **Normalization** (`terrax.core.normalizations.StreamNorm`): scaling of
 features to zero mean and unit variance by statistics accumulated by streaming
