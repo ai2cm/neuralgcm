@@ -45,9 +45,9 @@ class ModelGrids:
 
   The learned physics, observation operators and prognostic state live on
   `model`. The dynamical core integrates on `dycore`, which may be a different
-  (typically unaliased, i.e. finer nodal) grid; when it is the same grid,
-  `dycore is model`. Both share `levels`, mesh, radius and spherical harmonics
-  method, which `create` guarantees by construction.
+  (typically unaliased, i.e. finer nodal) grid. `create` makes `dycore is
+  model` when the grids are equal. Both share `levels`, mesh, radius and
+  spherical harmonics method, which construction checks.
 
   Attributes:
     model: Spherical harmonic mapping of the model grid.
@@ -119,7 +119,7 @@ class ModelGrids:
 
   @property
   def has_separate_dycore_grid(self) -> bool:
-    return self.dycore is not self.model
+    return self.dycore != self.model
 
   def to_dycore_regridder(self) -> interpolators.SpectralRegridder | None:
     """Model-to-dycore spectral regridder, or None if grids are shared."""
@@ -155,13 +155,12 @@ class DycoreGridConfig:
   Parameters:
     longitude_nodes: Number of longitude nodes.
     latitude_nodes: Number of Gaussian latitude nodes.
-    longitude_wavenumbers: Number of longitude wavenumbers, i.e. one more
-      than the maximum resolved wavenumber.
+    truncation: Maximum resolved wavenumber, as in `GridsConfig.truncation`.
   """
 
   longitude_nodes: int
   latitude_nodes: int
-  longitude_wavenumbers: int
+  truncation: int
 
   def build_lon_lat_grid(self) -> coordinates.LonLatGrid:
     return coordinates.LonLatGrid.construct(
@@ -173,7 +172,7 @@ class DycoreGridConfig:
 
   def build_ylm_grid(self) -> coordinates.SphericalHarmonicGrid:
     return coordinates.SphericalHarmonicGrid.with_wavenumbers(
-        longitude_wavenumbers=self.longitude_wavenumbers
+        longitude_wavenumbers=self.truncation + 1
     )
 
 

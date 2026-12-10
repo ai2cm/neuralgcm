@@ -18,16 +18,26 @@ def _exact_ratio(
   return int(ratio)
 
 
+def parse_duration(value: str) -> np.timedelta64:
+  """Parses a duration string such as '1h' or '40 minutes', to nanoseconds.
+
+  All durations in configs are parsed by `pandas.Timedelta`, so they share one
+  syntax.
+  """
+  return pd.Timedelta(value).to_timedelta64()
+
+
 def parse_timedelta(value: str) -> np.timedelta64:
   """Parses a duration string such as '1h' or '20min' to whole seconds.
 
   Raises if the duration is not a whole number of seconds, rather than
   silently truncating it.
   """
-  timedelta = pd.Timedelta(value)
-  if timedelta % pd.Timedelta(seconds=1) != pd.Timedelta(0):
+  duration = parse_duration(value)
+  seconds, remainder = divmod(duration, np.timedelta64(1, 's'))
+  if remainder != np.timedelta64(0, 's'):
     raise ValueError(f'Duration {value!r} is not a whole number of seconds.')
-  return np.timedelta64(int(timedelta.total_seconds()), 's')
+  return np.timedelta64(int(seconds), 's')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -41,8 +51,9 @@ class ModelTimesteps:
   enclosing one exactly.
 
   Attributes:
-    timestep: Interval advanced by one call to the model's `advance`.
-    aggregate_every: Interval at which aggregation diagnostics are collected.
+    timestep: Interval advanced by one model step (`Model.step`).
+    aggregate_every: Interval of the model's aggregation loop, at which
+      aggregation diagnostics will be collected once they are supported.
     physics_timestep: Interval between learned physics evaluations, over which
       tendencies are held fixed.
     dycore_substeps: Number of dynamical core steps per physics timestep.
@@ -107,11 +118,20 @@ class ModelTimesteps:
 class TimestepsConfig:
   """Configuration of model timesteps.
 
-  Durations are strings parsed by `pandas.Timedelta`, e.g. '1h' or '20min'.
+  Durations are strings parsed by `pandas.Timedelta`, e.g. '1h' or '20min',
+  and must be whole numbers of seconds.
+
+  Unlike `LearnedParameterizationSpectralDycore`, `dycore_substeps` must divide
+  `physics_timestep` into whole seconds (so a '1h' physics timestep cannot have
+  7 substeps). The dynamical core step is an exact duration so that the
+  spectral filters are built from it exactly as configs written by hand build
+  them, e.g. from `np.timedelta64(1200, 's')`; deriving it as a fraction of
+  the physics timestep instead can change the filter in its last bit.
 
   Parameters:
-    timestep: Interval advanced by one model step.
-    aggregate_every: Interval at which aggregation diagnostics are collected.
+    timestep: Interval advanced by one model step (`Model.step`).
+    aggregate_every: Interval of the model's aggregation loop, at which
+      aggregation diagnostics will be collected once they are supported.
       Defaults to `timestep`.
     physics_timestep: Interval between learned physics evaluations. Defaults
       to `aggregate_every`.

@@ -329,8 +329,8 @@ class ModelConfig:
   Parameters:
     timesteps: Model timesteps.
     grids: Model and dynamical core grids.
-    orography: Orography.
     dycore: Dynamical core.
+    orography: Orography.
     tracers: Names of tracers in the prognostic state.
     prognostics_data_key: Key of the prognostics dataset read at
       initialization and of the operator observing prognostics.
@@ -342,11 +342,9 @@ class ModelConfig:
 
   timesteps: timesteps_lib.TimestepsConfig
   grids: grids_lib.GridsConfig
+  dycore: dycore_lib.DycoreConfig
   orography: orography_lib.OrographyConfig = dataclasses.field(
       default_factory=orography_lib.OrographyConfig
-  )
-  dycore: dycore_lib.DycoreConfig = dataclasses.field(
-      default_factory=dycore_lib.DycoreConfig
   )
   tracers: list[str] = dataclasses.field(
       default_factory=lambda: ['specific_humidity']
