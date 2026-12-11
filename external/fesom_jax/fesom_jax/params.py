@@ -71,6 +71,15 @@ The sea-ice adjoint track adds two ice parameters (optional, ``None`` ⇒ nothin
 * ``ice_pstar`` — the ice strength P* [N/m²] (``IceConfig.pstar``);
 * ``ice_cd`` — the ice-ocean drag coefficient C_d (``IceConfig.cd_oce_ice``), ice path only.
 
+A momentum seam takes an extra term next to the model's own (not in place of one):
+
+* ``uv_tendency`` — an optional horizontal momentum tendency, ``uv_tendency(mesh, state) ->
+  [elem2D, nl, 2]`` in m/s² (model frame), e.g. a learned closure. It is a pytree whose array
+  leaves are its parameters (a flax ``nnx.Module`` qualifies), so ``grad(loss)(params)``
+  reaches them. :func:`fesom_jax.step.step` adds it to the explicit momentum RHS after the
+  horizontal viscosity, before the implicit vertical viscosity and the SSH solve. ``None``
+  (default) ⇒ nothing is traced.
+
 :meth:`Params.defaults` reproduces the config constants exactly (so passing
 ``Params.defaults()`` is numerically identical to the un-parameterised path).
 """
@@ -156,6 +165,12 @@ class Params:
     # ``IceConfig.adjoint_mode="exact"`` for a gradient: "dynamics"/"prescribed" cut the
     # ice-state tangents.
     ice_ctrl: object = None
+    # Extra horizontal momentum tendency (e.g. a learned closure): a callable pytree,
+    # ``uv_tendency(mesh, state) -> [elem2D, nl, 2]`` in m/s², whose array leaves are its
+    # parameters; applied in step() after the horizontal viscosity. ``None`` (default) ⇒ no
+    # leaves, nothing traced, byte-identical. Dense runs only. See
+    # ``step._uv_tendency_increment``.
+    uv_tendency: object = None
 
     @staticmethod
     def defaults(gm_cfg=None) -> "Params":
@@ -183,6 +198,6 @@ tree_util.register_dataclass(
     Params,
     data_fields=["k_ver", "a_ver", "k_gm", "redi_kmax",
                  "tke_c_k", "tke_c_eps", "tke_cd", "tke_alpha", "tke_nn", "gm_nn",
-                 "surface_adj", "forcing_adj", "ice_pstar", "ice_cd", "recom", "ice_ctrl"],
+                 "surface_adj", "forcing_adj", "ice_pstar", "ice_cd", "recom", "ice_ctrl", "uv_tendency"],
     meta_fields=[],
 )
