@@ -66,13 +66,9 @@ def _at_test_resolution(model: dict[str, Any]) -> dict[str, Any]:
   """`model` on the grids of `grids()` and on `PRESSURE_LEVELS`."""
   model = copy.deepcopy(model)
   model['grids'] = {
-      'truncation': 31,
+      'model': {'truncation': 31},
       'levels': {'n_levels': 8},
-      'dycore': {
-          'longitude_nodes': 96,
-          'latitude_nodes': 48,
-          'truncation': 30,
-      },
+      'dycore': {'truncation': 30},
   }
   levels = list(PRESSURE_LEVELS)
   model['operators']['era5:pressure']['config']['pressure_levels'] = levels
