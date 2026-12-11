@@ -2,7 +2,10 @@
 
 Usage::
 
-  python -m neuralgcm.plus.train config.yaml
+  python -m neuralgcm.plus.train config.yaml [--override KEY=VALUE ...]
+
+Each override sets the entry of the configuration at dotted path KEY, such as
+``experiment_dir`` or ``stages.0.steps``, to VALUE parsed as YAML.
 
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
@@ -14,12 +17,14 @@ from the start of its sample order, as terrax's `RolloutTrainer` does.
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
+import copy
 import dataclasses
 import os
 import time
 from typing import Literal
 
 from absl import app
+from absl import flags
 from absl import logging
 import coordax as cx
 import dacite
@@ -51,6 +56,13 @@ from terrax.training import model_calibrators
 from terrax.training import trainer as terrax_trainer
 import xarray
 import yaml
+
+_OVERRIDES = flags.DEFINE_multi_string(
+    'override',
+    [],
+    'KEY=VALUE setting the configuration entry at dotted path KEY, such as'
+    ' stages.0.steps, to VALUE parsed as YAML. May be repeated.',
+)
 
 Specs = dict[str, dict[str, cx.Coordinate]]
 # Variables of normalization statistics, which are not trained parameters.
@@ -704,11 +716,41 @@ class _Run:
     return state
 
 
+def apply_overrides(config: dict, overrides: Sequence[str]) -> dict:
+  """Returns a copy of `config` with `overrides` applied in order.
+
+  Args:
+    config: Configuration as nested dicts and lists, as read from YAML.
+    overrides: Overrides of the form KEY=VALUE, setting the entry at dotted path
+      KEY to VALUE parsed as YAML. Integer parts of KEY index lists. Every part
+      of KEY but the last must name an existing entry.
+  """
+  config = copy.deepcopy(config)
+  for override in overrides:
+    key, sep, value = override.partition('=')
+    if not sep:
+      raise ValueError(f'Override {override!r} is not of the form KEY=VALUE.')
+    *parents, last = key.split('.')
+    entry = config
+    for part in parents:
+      entry = entry[int(part) if isinstance(entry, list) else part]
+    # Lists are indexed by integer parts, dicts by string parts.
+    if isinstance(entry, list):
+      entry[int(last)] = yaml.safe_load(value)
+    else:
+      entry[last] = yaml.safe_load(value)
+  return config
+
+
 def main(argv: Sequence[str]) -> None:
   if len(argv) != 2:
-    raise app.UsageError('Usage: python -m neuralgcm.plus.train config.yaml')
+    raise app.UsageError(
+        'Usage: python -m neuralgcm.plus.train config.yaml'
+        ' [--override KEY=VALUE ...]'
+    )
   with open(argv[1]) as f:
-    config = TrainConfig.from_dict(yaml.safe_load(f))
+    config = yaml.safe_load(f)
+  config = TrainConfig.from_dict(apply_overrides(config, _OVERRIDES.value))
   config.run()
 
 

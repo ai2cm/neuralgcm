@@ -14,6 +14,7 @@ import dataclasses
 from typing import Literal
 
 import coordax as cx
+import fsspec
 from terrax.core import coordinates
 from terrax.core import field_utils
 from terrax.core import transforms
@@ -98,9 +99,11 @@ class ModelData:
 class ModelDataConfig:
   """Paths of the data a model is built from.
 
+  Paths are local paths or URLs fsspec opens, such as `gs://` paths.
+
   Parameters:
-    surface_path: Path of a dataset with surface fields on the model's nodal
-      grid; see `ModelData.surface`.
+    surface_path: Path of a netCDF dataset with surface fields on the model's
+      nodal grid; see `ModelData.surface`.
     scales: Paths of netCDF scale tables, keyed by the names model
       configurations refer to them by.
   """
@@ -111,9 +114,15 @@ class ModelDataConfig:
   def load(self) -> ModelData:
     """Reads the data files."""
     return ModelData.from_datasets(
-        xarray.open_dataset(self.surface_path),
-        {k: xarray.open_dataset(p) for k, p in self.scales.items()},
+        _open_netcdf(self.surface_path),
+        {k: _open_netcdf(p) for k, p in self.scales.items()},
     )
+
+
+def _open_netcdf(path: str) -> xarray.Dataset:
+  """Reads the netCDF file at local path or fsspec URL `path` into memory."""
+  with fsspec.open(path, 'rb') as f:
+    return xarray.open_dataset(f).load()
 
 
 def scale_table(

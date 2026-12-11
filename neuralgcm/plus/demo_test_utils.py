@@ -3,16 +3,18 @@
 `reference_model` builds the model of
 `neuralgcm.training.ngcm_2_0.demo_hybrid_atmosphere_config` with the grids of
 `test_utils.small_grids(separate_dycore=True)` and fewer pressure levels.
-Configurations in this module build the same components from `neuralgcm.plus`
-configs, with feature names chosen so features have the demo's output keys.
-`MODEL_CONFIG` configures the whole demo model, and `plus_model` builds it
-with the state of a reference model.
+`MODEL_CONFIG` is the model of `configs/demo.yaml` on the same grids and
+levels, whose feature names give features the demo's output keys, and
+`plus_model` builds it with the state of a reference model. Tests of the two
+models' equivalence therefore check `configs/demo.yaml` at test resolution.
 """
 
 from collections.abc import Collection, Mapping
 import contextlib
+import copy
 import dataclasses
 import functools
+import os
 from typing import Any
 from unittest import mock
 
@@ -27,6 +29,7 @@ from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import orography as orography_lib
 from neuralgcm.plus import test_utils
+from neuralgcm.plus.scripts import make_demo_model_data
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 from terrax.core import coordinates
 from terrax.core import dynamic_io
@@ -35,10 +38,15 @@ from terrax.core import normalizations
 from terrax.core import orographies as terrax_orographies
 from terrax.core import parallelism
 from terrax.core import random_processes
+from terrax.core import typing as terrax_typing
+import yaml
 
 PRESSURE_LEVELS = (50.0, 200.0, 500.0, 850.0, 1000.0)
 OCEAN_KEY = 'era5:ocean_surface'
 START = '2020-01-01T00:00'
+DEMO_CONFIG_PATH = os.path.join(
+    os.path.dirname(__file__), 'configs', 'demo.yaml'
+)
 
 # Reference feature keys of the demo's merged features, by plus feature name.
 FEATURE_RENAMES = {
@@ -47,126 +55,38 @@ FEATURE_RENAMES = {
     'land_sea_ice_embedding': 'surface_embedding',
 }
 
-FEATURES = {
-    'lon_lat': {'type': 'latitude'},
-    'radiation': {'type': 'radiation'},
-    'orography': {'type': 'orography'},
-    'orography_grad': {'type': 'orography_gradients'},
-    'surface_covariates': {'type': 'land_sea_mask'},
-    'learned_surface_features': {'type': 'learned', 'config': {'size': 8}},
-    'cnn_embedding': {
-        'type': 'level_cnn_embedding',
-        'config': {
-            'size': 32,
-            'network': {'channels': [64, 64, 64, 64], 'kernel_size': 5},
-        },
-    },
-    'surface_embedding': {
-        'type': 'land_sea_ice_embedding',
-        'config': {
-            'size': 8,
-            'network': {
-                'type': 'epd',
-                'config': {'hidden_size': 8, 'num_process_blocks': 1},
-            },
-            'forcing_key': OCEAN_KEY,
-        },
-    },
-}
-DEFAULT_FEATURES = [
-    'lon_lat',
-    'radiation',
-    'orography',
-    'orography_grad',
-    'surface_covariates',
-    'learned_surface_features',
-]
-EPD_384 = {
-    'type': 'epd',
-    'config': {'hidden_size': 384, 'num_process_blocks': 5},
-}
-_OBSERVATION_FEATURES = DEFAULT_FEATURES + ['surface_embedding']
 
-# The demo model as a `ModelConfig` dict, as read from YAML.
-MODEL_CONFIG = {
-    'timesteps': {'timestep': '1h', 'dycore_substeps': 3},
-    'grids': {
-        'truncation': 31,
-        'levels': {'n_levels': 8},
-        'dycore': {
-            'longitude_nodes': 96,
-            'latitude_nodes': 48,
-            'truncation': 30,
-        },
-    },
-    'dycore': {
-        'filters': [
-            {'timescale': '1.33333 minutes', 'order': 10, 'cutoff': 0.4},
-            {'timescale': '40 minutes', 'order': 3, 'cutoff': 0.0},
-        ],
-        'conserve_global_mean': ['log_surface_pressure'],
-    },
-    'orography': {'correction_scale': 63.71},
-    'features': FEATURES,
-    'learned_physics': {
-        'network': EPD_384,
-        'tendency_scales': 'physics_tendency',
-        'features': DEFAULT_FEATURES + ['cnn_embedding', 'surface_embedding'],
-        'randomness': {'advance_grf': {}},
-        'filter': {'timescale': '4 minutes', 'order': 10, 'cutoff': 0.4},
-    },
-    'shared_randomness': {'observe_grf': {}},
-    'operators': {
-        'era5:pressure': {
-            'type': 'pressure_levels',
-            'config': {
-                'network': EPD_384,
-                'variables': list(demo.CORE_PRESSURE_VARS),
-                'correction_scales': 'pressure_correction',
-                'pressure_levels': list(PRESSURE_LEVELS),
-                'features': _OBSERVATION_FEATURES,
-                'shared_randomness': ['observe_grf'],
-            },
-        },
-        'era5:surface': {
-            'type': 'surface',
-            'config': {
-                'network': EPD_384,
-                'variables': list(demo.CORE_SURFACE_VARS),
-                'means': 'surface_means',
-                'stds': 'surface_stds',
-                'water_budget': {'constrain': 'mean_evaporation_rate'},
-                'features': _OBSERVATION_FEATURES,
-                'shared_randomness': ['observe_grf'],
-            },
-        },
-    },
-    'tendency_diagnostics': {
-        'p_plus_e': {'type': 'precipitation_plus_evaporation'},
-        'precip_and_evap': {
-            'type': 'precipitation_and_evaporation',
-            'config': {
-                'operator': 'era5:surface',
-                'intervals': {'6hr': '6h'},
-                'resolution': '1h',
-            },
-            'observed_as': 'era5:precip',
-        },
-    },
-    'assimilation_sources': {
-        'pressure': {
-            'data_key': 'era5:pressure',
-            'pressure_levels': list(PRESSURE_LEVELS),
-            'correction': {
-                'network': EPD_384,
-                'correction_scales': 'assimilation_correction',
-                'features': DEFAULT_FEATURES,
-                'randomness': {'assimilate_grf': {}},
-            },
-        },
-    },
-    'remat': 'timestep',
-}
+def demo_training() -> dict[str, Any]:
+  """A fresh copy of `configs/demo.yaml`, as read from YAML."""
+  with open(DEMO_CONFIG_PATH) as f:
+    return yaml.safe_load(f)
+
+
+def _at_test_resolution(model: dict[str, Any]) -> dict[str, Any]:
+  """`model` on the grids of `grids()` and on `PRESSURE_LEVELS`."""
+  model = copy.deepcopy(model)
+  model['grids'] = {
+      'truncation': 31,
+      'levels': {'n_levels': 8},
+      'dycore': {
+          'longitude_nodes': 96,
+          'latitude_nodes': 48,
+          'truncation': 30,
+      },
+  }
+  levels = list(PRESSURE_LEVELS)
+  model['operators']['era5:pressure']['config']['pressure_levels'] = levels
+  model['assimilation_sources']['pressure']['pressure_levels'] = levels
+  return model
+
+
+# The demo model of `configs/demo.yaml` at test resolution, as read from YAML.
+MODEL_CONFIG = _at_test_resolution(demo_training()['model'])
+FEATURES = MODEL_CONFIG['features']
+DEFAULT_FEATURES = MODEL_CONFIG['assimilation_sources']['pressure'][
+    'correction'
+]['features']
+EPD_384 = MODEL_CONFIG['learned_physics']['network']
 
 
 def grids():
@@ -211,32 +131,10 @@ def reference_model():
     return demo.construct_model()
 
 
-def scale_tables() -> dict[str, model_data_lib.xarray.Dataset]:
-  """The demo's output scales as scale tables."""
-  table = model_data_lib.scale_table
-  return {
-      'physics_tendency': table(
-          demo._SIGMA_TENDENCY_SCALAR_STDS,
-          demo._SIGMA_TENDENCY_VERTICAL_STDS,
-          'sigma',
-      ),
-      'assimilation_correction': table(
-          demo._SIGMA_CORRECTION_SCALAR_STDS,
-          demo._SIGMA_CORRECTION_VERTICAL_STDS,
-          'sigma',
-      ),
-      'pressure_correction': table(
-          demo._PRESSURE_CORRECTION_SCALAR_STDS,
-          demo._PRESSURE_CORRECTION_VERTICAL_STDS,
-          'pressure',
-      ),
-      'surface_means': table(demo._SURFACE_STATE_MEANS, {}, 'sigma'),
-      'surface_stds': table(demo._SURFACE_STATE_STDS, {}, 'sigma'),
-  }
-
-
 def model_data() -> model_data_lib.ModelData:
-  return test_utils.model_data(grids().model.lon_lat_grid, scale_tables())
+  return test_utils.model_data(
+      grids().model.lon_lat_grid, make_demo_model_data.scale_tables()
+  )
 
 
 def orographies(data=None) -> orography_lib.Orographies:
@@ -285,8 +183,8 @@ def copy_state(
 ):
   """Sets every variable of `target` to the value of `source`'s.
 
-  Raises if the two modules' variables differ in paths, after renaming, or in
-  types.
+  Raises if the two modules' variables differ in paths, after renaming, in
+  types or, except for dynamic inputs, in the shapes of their values.
 
   Args:
     source: Module whose values to copy.
@@ -321,6 +219,16 @@ def copy_state(
           f'{path}: {type(variable).__name__} !='
           f' {type(expected[path]).__name__}'
       )
+    # Dynamic inputs hold the last data loaded, whose times vary.
+    if isinstance(variable, terrax_typing.DynamicInput):
+      variable.set_value(expected[path].get_value())
+      continue
+    shapes = [np.shape(x) for x in jax.tree.leaves(variable.get_value())]
+    expected_shapes = [
+        np.shape(x) for x in jax.tree.leaves(expected[path].get_value())
+    ]
+    if shapes != expected_shapes:
+      raise AssertionError(f'{path}: shapes {shapes} != {expected_shapes}')
     variable.set_value(expected[path].get_value())
 
 
@@ -438,10 +346,21 @@ def _land_sea_mask_alias(prefix):
   }
 
 
-def plus_model(reference) -> model_lib.Model:
-  """The model of `MODEL_CONFIG`, with the state of `reference`."""
-  config = model_config()
-  parts = config._build_parts(parallelism.Mesh(), model_data(), nnx.Rngs(0))
+def plus_model(
+    reference,
+    config: model_lib.ModelConfig | None = None,
+    data: model_data_lib.ModelData | None = None,
+) -> model_lib.Model:
+  """The model of `config` with the state of `reference`.
+
+  Args:
+    reference: Demo model to copy the state of.
+    config: Configuration of the model, by default `model_config()`.
+    data: Model data to build the model from, by default `model_data()`.
+  """
+  config = config or model_config()
+  data = data or model_data()
+  parts = config._build_parts(parallelism.Mesh(), data, nnx.Rngs(0))
   components = config._build_components(parts)
   renames = FEATURE_RENAMES
   copy_state(
