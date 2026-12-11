@@ -395,6 +395,10 @@ class IceConfig(NamedTuple):
     pnd_aspect: float = 0.80
     pnd_albpnd: float = 0.20
     pnd_albpnd_frz: float = 0.36
+    # step's held ice tendency (step(ice_tendency=), not FESOM2): False ⇒ it acts only where there is ice after the
+    # advection (where the cut-off keeps it); True ⇒ also, where there is none, a positive ice-volume tendency makes
+    # new ice of that volume, its cover by lead closing (ice_step._add_ice_tendency). True needs an "m_ice" entry.
+    tendency_creates_ice: bool = False
 
     # ---- derived (fesom_ice.c:85-86, 233, 84) ----
     @property

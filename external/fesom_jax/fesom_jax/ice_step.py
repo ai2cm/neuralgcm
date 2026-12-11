@@ -257,11 +257,34 @@ def init_ice_avg(state: State, cfg, *, xp=None) -> State:
     return dataclasses.replace(state, **new)
 
 
+def _add_ice_tendency(cfg: IceConfig, tendency, a_ice, m_ice, m_snow, lid_clo):
+    """``step``'s held ice tendency added to the advected ice tracers. Where there is ice (where the cut-off keeps
+    it), each tracer with an entry gains ``ice_dt·tendency``, floored at zero. Where there is none, nothing changes
+    (the cut-off then clears what is left), unless ``cfg.tendency_creates_ice``: then the ice starts from none, and a
+    positive ice-volume tendency makes new ice of volume ``ice_dt·tendency`` and cover ``volume/lid_clo``, as the
+    thermodynamics closes leads with open-water growth (:func:`ice_thermo.lead_closing`), with no snow; the cut-off
+    clamps that cover to 1."""
+    holds = ~ice_thermo.cut_by_cut_off(a_ice, m_ice)
+
+    def added(key, x):
+        if key not in tendency:
+            return x
+        return jnp.where(holds, jnp.maximum(x + cfg.ice_dt * tendency[key].astype(x.dtype), 0.0), x)
+
+    a, m, ms = added("a_ice", a_ice), added("m_ice", m_ice), added("m_snow", m_snow)
+    if cfg.tendency_creates_ice:
+        new = cfg.ice_dt * jnp.maximum(tendency["m_ice"].astype(m_ice.dtype), 0.0)
+        m = jnp.where(holds, m, new)
+        a = jnp.where(holds, a, new / lid_clo)
+        ms = jnp.where(holds, ms, 0.0)
+    return a, m, ms
+
+
 def ice_surface_step(cfg: IceConfig, mesh: Mesh, state: State, sf, fs, *,
                      dt: float, boundary_node=None, use_virt_salt: bool = True,
                      owned_mask=None, axis_name=None, exch=None, zbar3=None,
                      params=None, mevp_wide=None, ice_update=None,
-                     legacy_sw_depth: bool = False, cavity_cfg=None) -> IceStepOut:
+                     legacy_sw_depth: bool = False, cavity_cfg=None, ice_tendency=None) -> IceStepOut:
     """One assembled ice step → the surface fluxes + the new ice state. ``sf`` is this step's
     :class:`surface_forcing.StepForcing` (atmosphere + month SSS/chl); ``fs`` the
     :class:`surface_forcing.ForcingStatic` (runoff/areas/open_water). ``boundary_node`` (the
@@ -280,6 +303,9 @@ def ice_surface_step(cfg: IceConfig, mesh: Mesh, state: State, sf, fs, *,
 
     ``mevp_wide`` (a :class:`fesom_jax.ice_wide.MevpWide`, sharded mEVP only; ``None`` ⇒
     unchanged): the mEVP subcycles run on K-ring ice lanes with one exchange every K subcycles.
+
+    ``ice_tendency`` (``step``'s, checked there; ``None`` ⇒ unchanged): a held tendency of the ice tracers, added
+    after the FCT advection, before the cut-off and the thermodynamics, on update steps (:func:`_add_ice_tendency`).
 
     **Sea ice every N ocean steps** (``cfg.ice_ave_steps = N > 1``, opt-in; plan Task 12),
     FESOM2's scheme (``fesom_module.F90:1100-1166``, e96a2b13; the same in 4ccdd35a, the R2
@@ -463,6 +489,9 @@ def ice_surface_step(cfg: IceConfig, mesh: Mesh, state: State, sf, fs, *,
             freeze_bounds_at=(None if "fct_bound_coast" not in _cuts
                               else ice_adv.coast_ring(mesh, _bn)))
         _th_u, _th_v = _cut(("advect",), u_ice, v_ice)
+        if ice_tendency is not None:            # step's held ice tendency, bounded by the cut-off below
+            a_adv, m_adv, ms_adv = _add_ice_tendency(cfg, ice_tendency, a_adv, m_adv, ms_adv,
+                                                     ice_thermo.lead_closing(cfg, geo_lat))
         a_co, m_co, ms_co = ice_thermo.cut_off(a_adv, m_adv, ms_adv)
         _oc_t, _oc_s = _cut(("ocean_ts",), srf.temp, srf.salt)
         _warm = (float(getattr(cfg, "adjoint_warm_ts", 0.0))
