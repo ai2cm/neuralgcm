@@ -25,7 +25,9 @@ from neuralgcm.plus import shared_values as shared_values_lib
 from neuralgcm.plus import tendency_diagnostics as tendency_diagnostics_lib
 from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
+from terrax.core import data_specs
 from terrax.core import diagnostics
+from terrax.core import dynamic_io
 from terrax.core import module_utils
 from terrax.core import observation_operators
 from terrax.core import parallelism
@@ -183,6 +185,31 @@ class Model(nnx.Module):
   @property
   def timestep(self) -> np.timedelta64:
     return self.timesteps.timestep
+
+  @property
+  def inputs_spec(
+      self,
+  ) -> dict[str, dict[str, data_specs.OptionalSpec[data_specs.CoordSpec]]]:
+    """Specs of the inputs that `initial_state` reads.
+
+    Every variable is optional, since only the datasets that select the
+    initializer are read, see `initializers.FirstSelectedInitializer`.
+    """
+    return jax.tree.map(
+        data_specs.OptionalSpec,
+        self.initializer.inputs_spec,
+        is_leaf=lambda x: isinstance(x, data_specs.CoordSpec),
+    )
+
+  @property
+  def forcings_spec(self) -> dict[str, dict[str, data_specs.CoordLikeSpec]]:
+    """Specs of the forcings that the model's components read."""
+    return operator_utils.merge_inputs_specs(*(
+        module.inputs_spec
+        for module in module_utils.retrieve_subclass_modules(
+            self, dynamic_io.DynamicInputModule
+        )
+    ))
 
   def initial_state(
       self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field

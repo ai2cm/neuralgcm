@@ -5,21 +5,25 @@
 `test_utils.small_grids(separate_dycore=True)` and fewer pressure levels.
 Configurations in this module build the same components from `neuralgcm.plus`
 configs, with feature names chosen so features have the demo's output keys.
-`MODEL_CONFIG` configures the whole demo model.
+`MODEL_CONFIG` configures the whole demo model, and `plus_model` builds it
+with the state of a reference model.
 """
 
 from collections.abc import Collection, Mapping
 import contextlib
+import dataclasses
 import functools
 from typing import Any
 from unittest import mock
 
 import coordax as cx
+import dacite
 from flax import nnx
 import jax
 import jax_datetime as jdt
 import numpy as np
 from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import orography as orography_lib
 from neuralgcm.plus import test_utils
@@ -28,6 +32,8 @@ from terrax.core import coordinates
 from terrax.core import dynamic_io
 from terrax.core import module_utils
 from terrax.core import normalizations
+from terrax.core import orographies as terrax_orographies
+from terrax.core import parallelism
 from terrax.core import random_processes
 
 PRESSURE_LEVELS = (50.0, 200.0, 500.0, 850.0, 1000.0)
@@ -330,27 +336,143 @@ def randomize_statistics(module, seed: int = 0):
 
 def init_random_processes(module, seed: int = 0):
   """Samples every random process of `module`."""
+  sample_random_processes(module, cx.field(jax.random.key(seed)))
+
+
+def sample_random_processes(module, rng: cx.Field):
+  """Samples random processes of `module` as `NnxAdapter.init_context` does.
+
+  The reference model's `initialize_random_processes` samples all of its
+  processes from one key, while the plus model gives learned physics and each
+  initializer its own key, so the reference must be sampled per module.
+  """
   processes = module_utils.retrieve_subclass_modules(
       module, random_processes.RandomProcessModule
   )
-  keys = jax.random.split(jax.random.key(seed), len(processes))
+  keys = cx.cmap(lambda k: tuple(jax.random.split(k, len(processes))))(rng)
   for process, key in zip(processes, keys):
-    process.unconditional_sample(cx.field(key))
+    process.unconditional_sample(key)
 
 
-def forcings() -> dict[str, dict[str, cx.Field]]:
+@dataclasses.dataclass(frozen=True)
+class ModelRngs:
+  physics: cx.Field
+  shared: cx.Field
+  initializer: cx.Field
+
+
+def model_rngs(rng: cx.Field) -> ModelRngs:
+  """Keys `Model.initial_state` derives from `rng`."""
+  split = lambda n: lambda k: tuple(jax.random.split(k, n))
+  physics, _, initializer, shared = cx.cmap(split(4))(rng)
+  return ModelRngs(physics, shared, initializer)
+
+
+def init_reference_random_processes(reference, rng: cx.Field):
+  """Samples random processes of the reference as `plus_model` would."""
+  rngs = model_rngs(rng)
+  sample_random_processes(reference.learned_physics, rngs.physics)
+  sample_random_processes(
+      reference.assimilation_sources['pressure'].correction, rngs.initializer
+  )
+  [observe_rng] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(rngs.shared)
+  sample_random_processes(reference.operators['era5:pressure'], observe_rng)
+
+
+def calibrated_reference_model():
+  """A copy of the reference with orographies of `model_data`.
+
+  Normalization statistics are random, so that they are not all equal.
+  """
+  reference = nnx.clone(reference_model())
+  data = model_data()
+  for module in module_utils.retrieve_subclass_modules(
+      reference,
+      (terrax_orographies.Orography, terrax_orographies.ModalOrography),
+  ):
+    module.update_from_xarray(
+        data.surface,
+        sim_units=test_utils.SIM_UNITS,
+        data_ylm_map=grids().model,
+    )
+  randomize_statistics(reference)
+  return reference
+
+
+def model_config(**overrides) -> model_lib.ModelConfig:
+  return dacite.from_dict(
+      model_lib.ModelConfig,
+      MODEL_CONFIG | overrides,
+      config=dacite.Config(strict=True),
+  )
+
+
+_FEATURE_MODULES = ('transforms', 0, 'feature_modules')
+
+
+def _land_sea_mask_alias(prefix):
+  """Alias of the demo's land/sea mask, shared by two of its features."""
+  features = prefix + _FEATURE_MODULES
+  return {
+      features
+      + (
+          'surface_embedding',
+          'land_sea_mask_transform',
+          'features',
+          'land_sea_mask',
+      ): features + ('surface_covariates', 'features', 'land_sea_mask')
+  }
+
+
+def plus_model(reference) -> model_lib.Model:
+  """The model of `MODEL_CONFIG`, with the state of `reference`."""
+  config = model_config()
+  parts = config._build_parts(parallelism.Mesh(), model_data(), nnx.Rngs(0))
+  components = config._build_components(parts)
+  renames = FEATURE_RENAMES
+  copy_state(
+      reference.learned_physics,
+      components.learned_physics,
+      renames | {'randomness': 'advance_grf'},
+      aliases=_land_sea_mask_alias(('features_transform',)),
+  )
+  copy_state(
+      reference.assimilation_sources['pressure'].correction,
+      components.assimilation_corrections['pressure'].module,
+      renames | {'randomness': 'assimilate_grf'},
+  )
+  # The demo's operators read their own instance of a random process and the
+  # diagnostic they are constrained by, which are shared values here.
+  observation_renames = renames | {'sea_ice_embedding': 'surface_embedding'}
+  ignore = ('randomness', 'observe_grf', 'p_plus_e_diagnostic')
+  operator_features = {
+      'era5:pressure': ('observation_correction', 'transforms', 0),
+      'era5:surface': ('transform',) + ('transforms', 0) * 2,
+  }
+  for key, prefix in operator_features.items():
+    copy_state(
+        reference.operators[key],
+        components.operators[key],
+        observation_renames,
+        aliases=_land_sea_mask_alias(prefix + ('inputs_transform',)),
+        ignore=ignore,
+    )
+  return config._assemble(parts, components)
+
+
+def forcings(hours: int = 8) -> dict[str, dict[str, cx.Field]]:
   """Sea surface temperature and sea ice cover, NaN over land, hourly."""
   grid = grids().model.lon_lat_grid
-  timedelta = coordinates.TimeDelta(np.arange(8, dtype='timedelta64[h]'))
-  time = jdt.to_datetime(START) + jdt.to_timedelta(1, 'h') * np.arange(8)
+  timedelta = coordinates.TimeDelta(np.arange(hours, dtype='timedelta64[h]'))
+  time = jdt.to_datetime(START) + jdt.to_timedelta(1, 'h') * np.arange(hours)
   lat = np.deg2rad(grid.fields['latitude'].data)
   lon = np.deg2rad(grid.fields['longitude'].data)
-  hours = np.arange(8)[:, None, None]
+  offsets = np.arange(hours)[:, None, None]
   land = (np.sin(lon)[:, None] * np.cos(2 * lat)[None, :] > 0.3)[None]
-  sst = 280.0 + 15 * np.cos(lat)[None, None, :] + 0.1 * hours
+  sst = 280.0 + 15 * np.cos(lat)[None, None, :] + 0.1 * offsets
   sst = np.where(land, np.nan, sst * np.ones((1,) + grid.shape))
   ice = np.clip(np.abs(np.sin(lat))[None, None, :] - 0.6, 0, 1) * np.ones(
-      (8,) + grid.shape
+      (hours,) + grid.shape
   )
   ice = np.where(land, np.nan, ice)
   volume = cx.coords.compose(timedelta, grid)
