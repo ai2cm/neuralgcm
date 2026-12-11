@@ -257,7 +257,7 @@ class RunConfig:
     duration: Optional[str] = None
     params_file: Optional[str] = None   # .npz of trained gm_nn weights; None ⇒ default GM
     # working precision: "double" (default, every program unchanged) or "single" — FESOM2's single-precision build
-    # (#1207 policy, fesom_jax.precision; CORE2 production physics only)
+    # (#1207 policy, fesom_jax.precision; PP or classical TKE, mEVP sea ice or none, the forced path)
     precision: str = "double"
     # partial bottom cells (FESOM2 &ale_def use_partial_cell / partial_cell_thresh; fesom_jax.partial_cells). The driver
     # applies them to the mesh right after loading it; false = full cells, every program unchanged
@@ -465,15 +465,14 @@ class RunConfig:
             bad = []
             if self.ale is not None and self.ale.use_wsplit:
                 bad.append("zstar without w_split (or linfs)")
-            if self.tke is None or self.kpp is not None:
-                bad.append("classical TKE")
-            if self.ice is None or self.ice.whichEVP != 1:
-                bad.append("mEVP sea ice")
+            if self.kpp is not None:
+                bad.append("PP or classical TKE mixing")
+            if self.ice is not None and self.ice.whichEVP != 1:
+                bad.append("mEVP sea ice or none")
             if self.forcing is None:
                 bad.append("forcing")
             if bad:
-                raise NotImplementedError("precision: single supports the CORE2 production physics only; "
-                                          "missing: " + ", ".join(bad))
+                raise NotImplementedError("precision: single needs " + ", ".join(bad))
         if self.forcing is not None:
             if not isinstance(self.forcing, dict):
                 raise TypeError(f"forcing must be a mapping or null, "

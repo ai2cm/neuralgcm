@@ -552,7 +552,8 @@ def output_fields(s, rcfg) -> dict:
 def check_step_inputs(sf, fs, ale_cfg, sp: bool, bgc_every: int = 1, rcfg=None) -> None:
     """The step's trace-time guards for full REcoM (raise with the reason). Single precision is an opt-in deviation
     (FESOM2 refuses USE_SINGLE_PRECISION with RECOM_COUPLED; plan 20261026-recom-lane-sp) for ``bgc_every = 1``
-    only; the step has already refused SP outside the CORE2 production physics."""
+    only; the step has already refused SP outside the physics it supports (PP or classical TKE, mEVP sea ice or
+    none)."""
     if sp and int(bgc_every) != 1:
         raise NotImplementedError("single precision + full REcoM needs recom.bgc_every: 1 (the BGC-every-k interval "
                                   "sums and the k-step stage have no single-precision scheme)")
