@@ -14,6 +14,51 @@ import numpy as np
 from jax._src import dtypes as D
 
 from fesom_jax import precision as PR
+from fesom_jax.tests._identity_gates import FWD_FRACTION_OF_PROBE, GRAD_FRACTION_OF_SIGNAL, on_cpu
+
+# Two routes to the same change agree to this fraction of it: rounding is ~1e-13 of a change, a misplaced term O(1).
+FRACTION_OF_CHANGE = GRAD_FRACTION_OF_SIGNAL
+
+def assert_state_unchanged(ref, alt, what, *, probe):
+    """``alt`` is the State ``ref``: every field bit for bit on CPU. On GPU, whose scatter-adds are unordered, each
+    float field may move by at most ``FWD_FRACTION_OF_PROBE`` of what ``probe()``, a run with a negligible change,
+    moves it."""
+    probed = None if on_cpu() else probe()
+    for field in dataclasses.fields(ref):
+        x, y = getattr(alt, field.name), getattr(ref, field.name)
+        if y is None:
+            continue
+        x, y = np.asarray(x), np.asarray(y)
+        if probed is None or y.dtype.kind != "f":
+            np.testing.assert_array_equal(x, y, err_msg=f"{what}: State.{field.name}")
+            continue
+        moved = float(np.abs(x - y).max())
+        if moved > 0.0:
+            response = float(np.abs(np.asarray(getattr(probed, field.name)) - y).max())
+            assert moved <= FWD_FRACTION_OF_PROBE * response, (
+                f"{what}: State.{field.name} moved {moved:.2e}, against {response:.2e} under the probe")
+
+
+def assert_same_change(got, want, base, names, what):
+    """``got`` and ``want``, two routes to the same change from ``base``, agree on each field in ``names`` to
+    ``FRACTION_OF_CHANGE`` of that change, which must be nonzero."""
+    for name in names:
+        change = float(jnp.abs(getattr(want, name) - getattr(base, name)).max())
+        gap = float(jnp.abs(getattr(got, name) - getattr(want, name)).max())
+        assert change > 0.0, f"{what}: {name} did not change, so the comparison has no power"
+        assert gap <= FRACTION_OF_CHANGE * change, f"{what}: {name} differs by {gap:.2e}; the change is {change:.2e}"
+
+
+def assert_matches_central_differences(gradient, loss, x, h):
+    """``gradient``, d loss/dx at ``x``, agrees with the central difference of step ``h/2`` to within the gap between it
+    and the step-``h`` one: by Richardson, the step-``h/2`` difference's truncation error is a third of that gap. This
+    holds only where truncation, set by the loss's third derivative, stands far above the rounding of the loss values;
+    for a loss nearly linear in ``x`` the gap is rounding, which can cancel, so cube it (the cube's third derivative
+    is known and large)."""
+    f = {step: float(loss(jnp.asarray(x + step))) for step in (-h, -h / 2, h / 2, h)}
+    coarse, fine = (f[h] - f[-h]) / (2 * h), (f[h / 2] - f[-h / 2]) / h
+    gap = abs(coarse - fine)
+    assert abs(gradient - fine) <= gap, f"gradient {gradient!r}, central difference {fine!r}, gap {gap:.2e}"
 
 
 def implicit_promotions(trace):

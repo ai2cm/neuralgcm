@@ -97,7 +97,7 @@ _PARAM_FIELDS = frozenset(f.name for f in dataclasses.fields(Params))
 # Leaves that are themselves PYTREES (NN weight bundles), not scalars/fields: they pass through
 # `build_params` untouched, because `jnp.asarray` on a dataclass of weight tuples raises. A SET,
 # not a chain of special cases — the next network only adds its name here.
-_NN_LEAVES = frozenset({"tke_nn", "gm_nn"})
+_NN_LEAVES = frozenset({"tke_nn", "gm_nn", "uv_tendency"})
 
 
 def build_params(tun: dict) -> Params:

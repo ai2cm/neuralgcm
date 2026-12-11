@@ -142,7 +142,12 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     physics reads them. ``recom_cfg=None`` ⇒ **byte-identical** (a dead branch — no trace). Full REcoM
     (``recom_cfg.mode == "full"``) adds stage 1 (FESOM2's ``recom()``) and REcoM's own tracer-loop terms
     (:func:`fesom_jax.recom.wiring.full_bgc_step`); it needs zstar, the forced path with ``press_air`` and REcoM's
-    per-step inputs, and ``forcing_static`` from :func:`fesom_jax.recom.wiring.with_recom_static`."""
+    per-step inputs, and ``forcing_static`` from :func:`fesom_jax.recom.wiring.with_recom_static`.
+
+    **Extra momentum tendency.** ``params.uv_tendency`` (see :class:`~fesom_jax.params.Params`)
+    adds ``dt·uv_tendency(mesh, state)`` to the explicit momentum RHS after the horizontal
+    viscosity (substep 6a), so the implicit vertical viscosity, the SSH solve and the velocity
+    update treat it like the other horizontal terms. ``None`` ⇒ a dead branch (byte-identical)."""
     st = state
     if params is None:
         params = PR.wp_tree(Params.defaults(gm_cfg))       # WP leaves in single precision (identity in double)
@@ -498,6 +503,14 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     uv_rhs = _ckpt(lambda: momentum.horizontal_viscosity(mesh, st.uv, uv_rhs, dt=dt, exch=_exch,
                                                          visc_cfg=visc_cfg))()
     uv_rhs = _exch(uv_rhs, "elem")
+
+    # 6a — extra momentum tendency (Params.uv_tendency, e.g. a learned closure), explicit like
+    #      the viscosity above; the implicit vertical viscosity, the SSH solve and the velocity
+    #      update below treat it like every other horizontal term. None ⇒ a dead branch.
+    _uvt = getattr(params, "uv_tendency", None)
+    if _uvt is not None:
+        uv_rhs = uv_rhs + _ckpt(lambda: _uv_tendency_increment(
+            mesh, _uvt, st, uv_rhs, dt=dt, halo_ctx=halo_ctx))()
 
     # w_split config (static; ale_cfg=None ⇒ off ⇒ byte-identical). Used at substeps 7 + 13.
     _use_wsplit = ale_cfg.use_wsplit if ale_cfg is not None else False
@@ -924,6 +937,24 @@ def _apply_surface_adj(mesh, adj, *, bc_T, heat_flux, stress_surf, stress_node_s
         ev = mesh.elem_nodes
         stress_surf = stress_surf + (dsn[ev[:, 0]] + dsn[ev[:, 1]] + dsn[ev[:, 2]]) / 3.0
     return bc_T, heat_flux, stress_surf, stress_node_surf
+
+
+def _uv_tendency_increment(mesh, tendency, state, like, *, dt, halo_ctx):
+    """The velocity increment ``dt·tendency(mesh, state)`` that ``Params.uv_tendency`` adds to
+    the explicit momentum RHS ``like``, zeroed outside each element's wet layers (``elem_layer_mask``)
+    and cast to ``like``'s dtype, so that a single-precision step stays single.
+
+    ``tendency`` maps the start-of-step ``state`` to an acceleration ``[elem2D, nl, 2]`` in m/s²
+    (model frame). Dense only (raises under a halo context, where an element's neighbours can
+    lie in the halo); an output of the wrong shape raises rather than broadcasting."""
+    if halo_ctx is not None:
+        raise NotImplementedError("Params.uv_tendency is supported on the dense (single-"
+                                  "device) path only; halo_ctx is set")
+    acceleration = tendency(mesh, state)
+    if acceleration.shape != like.shape:
+        raise ValueError(f"Params.uv_tendency returned shape {acceleration.shape}; expected "
+                         f"{like.shape} = (elem2D, nl, 2)")
+    return dt * jnp.where(mesh.elem_layer_mask[..., None], acceleration.astype(like.dtype), 0.0)
 
 
 # ``mesh``/``op``/``state``/``stress_surf`` are pytree args; ``dt``/``is_first_step``

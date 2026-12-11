@@ -155,6 +155,8 @@ def test_unknown_or_invalid_controls_raise():
         LogNormalControl("tke_ck", 0.1, 0.5)
     with pytest.raises(ValueError, match="not a scalar Params field"):
         LogNormalControl("tke_nn", 1.0, 0.5)
+    with pytest.raises(ValueError, match="not a scalar Params field"):
+        LogNormalControl("uv_tendency", 1.0, 0.5)
     with pytest.raises(ValueError):
         LogNormalControl("tke_c_k", 0.0, 0.5)
     with pytest.raises(ValueError):
