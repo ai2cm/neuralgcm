@@ -77,7 +77,15 @@ class SharedValuesTest(parameterized.TestCase):
     _set(shared, {'a': _field(0)})
     with shared.placeholders({'b': _field(1)}):
       self.assertEqual(set(shared.get(['b'])), {'b'})
-    self.assertEqual(set(shared()), {'a'})
+    self.assertEqual(set(shared.values.get_value()), {'a'})
+
+  def test_placeholders_are_restored_on_error(self):
+    shared = shared_values.SharedValues()
+    _set(shared, {'a': _field(0)})
+    with self.assertRaisesRegex(RuntimeError, 'inside'):
+      with shared.placeholders({'b': _field(1)}):
+        raise RuntimeError('inside')
+    self.assertEqual(set(shared.values.get_value()), {'a'})
 
   def test_invalid_var_to_constrain_raises(self):
     with self.assertRaisesRegex(ValueError, 'should be either'):

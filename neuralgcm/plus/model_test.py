@@ -1200,6 +1200,16 @@ class ModelConfigTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, r"\['era5:surface'\] are used"):
       _demo_config(tendency_diagnostics=diagnostics_config)
 
+  def test_reserved_operator_key_raises_at_config(self):
+    for key in ('diagnostics', 'nondim_precip'):
+      with self.subTest(key):
+        diagnostics_config = copy.deepcopy(
+            demo_test_utils.MODEL_CONFIG['tendency_diagnostics']
+        )
+        diagnostics_config['precip_and_evap']['observed_as'] = key
+        with self.assertRaisesRegex(ValueError, 'must not start with'):
+          _demo_config(tendency_diagnostics=diagnostics_config)
+
   def test_operator_at_prognostics_key_raises(self):
     with self.assertRaisesRegex(ValueError, r"\['era5:pressure'\] are used"):
       _demo_config(prognostics_data_key='era5:pressure')
