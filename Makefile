@@ -72,7 +72,10 @@ FESOM_JAX_ADDED_TESTS := \
 	fesom_jax/tests/test_precision.py::test_accepted_single_step_has_no_implicit_promotion \
 	fesom_jax/tests/test_precision.py::test_accepted_single_step_dtypes_and_finite \
 	fesom_jax/tests/test_precision.py::test_single_step_refuses_kpp \
-	fesom_jax/tests/test_iteration_barriers.py
+	fesom_jax/tests/test_iteration_barriers.py \
+	fesom_jax/tests/test_uv_tendency.py \
+	fesom_jax/tests/test_ts_tendency.py \
+	fesom_jax/tests/test_ice_tendency.py
 FESOM_JAX_DESELECT := \
 	fesom_jax/tests/test_tke_cuts.py::test_no_cuts_traces_the_pinned_core_program \
 	fesom_jax/tests/test_tke_cuts_pi.py::test_no_cuts_traces_the_pinned_mixing_tke_program \
