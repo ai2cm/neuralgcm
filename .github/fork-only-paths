@@ -11,8 +11,10 @@
 # Fork infrastructure
 .github/fork-only-paths
 .github/workflows/ai2-*
+.github/pull_request_template.md
 .gitmodules
 .pre-commit-config.yaml
+pyrefly.toml
 external/
 ai2/
 Makefile
@@ -27,3 +29,4 @@ GLOSSARY.md
 
 # Upstream files we edit locally
 README.md
+.gitignore
