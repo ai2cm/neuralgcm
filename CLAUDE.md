@@ -17,7 +17,7 @@ When committing to a branch that has an open PR, check whether the PR descriptio
 
 When making PRs, use the template in .github/pull_request_template.md.
 
-The PR description becomes the squash-and-merge commit message, so keep it self-contained and describe the final state of the change from main. PR-process information belongs in PR comments, not the description.
+The PR description becomes the squash-and-merge commit message, so keep it self-contained and describe the final state of the change from main. PR-process information, such as stacking/rebase notes, review responses and commit-by-commit narratives, belongs in PR comments, not the description.
 
 ### Code style
 
