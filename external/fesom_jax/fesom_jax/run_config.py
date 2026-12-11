@@ -179,7 +179,11 @@ _GPU_ENV = {"halo_compact": "FESOM_HALO_COMPACT", "column_unroll": "FESOM_COLUMN
             "visc_upd_barrier": "FESOM_VISC_UPD_BARRIER", "fct_aux_barrier": "FESOM_FCT_AUX_BARRIER",
             "fct_flux_barrier": "FESOM_FCT_FLUX_BARRIER", "o2a_surface": "FESOM_O2A_SURFACE",
             "o2a_lanes_surface": "FESOM_O2A_LANES_SURFACE",
-            "mevp_wide_barrier": "FESOM_MEVP_WIDE_BARRIER", "cpl_forcing_lean": "FESOM_CPL_FORCING_LEAN"}
+            "mevp_wide_barrier": "FESOM_MEVP_WIDE_BARRIER", "cpl_forcing_lean": "FESOM_CPL_FORCING_LEAN",
+            "bulk_iter_barrier": "FESOM_BULK_ITER_BARRIER", "ice_newton_barrier": "FESOM_ICE_NEWTON_BARRIER"}
+# `bulk_iter_barrier`, `ice_newton_barrier`: an optimization barrier between the iterations of the NCAR bulk
+# formulae's Monin-Obukhov loop and of the sea ice's skin-temperature Newton loop, both unrolled in Python, so XLA
+# cannot fuse each loop into one kernel (ops.iteration_barrier; the values unchanged, the bulk derivatives by round-off).
 # Lane ocean_speed2 (performance only, off when absent; configs/core3_cpl.yaml has the measurements):
 # `ice_mm_sum3` (an integer 1-4: the association; 4 = the Triton order behind a barrier) the ice FCT mass-matrix
 # element sum (ice_adv._mm_times); `ice_fct_extreme` the ice FCT cluster bounds as ordered gathers
@@ -257,7 +261,7 @@ class RunConfig:
     duration: Optional[str] = None
     params_file: Optional[str] = None   # .npz of trained gm_nn weights; None ⇒ default GM
     # working precision: "double" (default, every program unchanged) or "single" — FESOM2's single-precision build
-    # (#1207 policy, fesom_jax.precision; CORE2 production physics only)
+    # (#1207 policy, fesom_jax.precision; PP or classical TKE, mEVP sea ice or none, the forced path)
     precision: str = "double"
     # partial bottom cells (FESOM2 &ale_def use_partial_cell / partial_cell_thresh; fesom_jax.partial_cells). The driver
     # applies them to the mesh right after loading it; false = full cells, every program unchanged
@@ -465,15 +469,14 @@ class RunConfig:
             bad = []
             if self.ale is not None and self.ale.use_wsplit:
                 bad.append("zstar without w_split (or linfs)")
-            if self.tke is None or self.kpp is not None:
-                bad.append("classical TKE")
-            if self.ice is None or self.ice.whichEVP != 1:
-                bad.append("mEVP sea ice")
+            if self.kpp is not None:
+                bad.append("PP or classical TKE mixing")
+            if self.ice is not None and self.ice.whichEVP != 1:
+                bad.append("mEVP sea ice or none")
             if self.forcing is None:
                 bad.append("forcing")
             if bad:
-                raise NotImplementedError("precision: single supports the CORE2 production physics only; "
-                                          "missing: " + ", ".join(bad))
+                raise NotImplementedError("precision: single needs " + ", ".join(bad))
         if self.forcing is not None:
             if not isinstance(self.forcing, dict):
                 raise TypeError(f"forcing must be a mapping or null, "

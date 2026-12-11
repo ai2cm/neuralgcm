@@ -1,8 +1,8 @@
 """Single precision (``precision: single``, FESOM2 #1207 policy; docs/plans/20261020-core2-single-precision.md).
 
 CPU tests on the packaged pi mesh and synthetic columns: the precision helpers, the host casts, the config switch, the
-upstream float64 sites (CG rule, SP preconditioner, point-slope forcing, the rounding carry) and a production-physics
-single-precision step whose every float64 use is explicit (no implicit float32/float64 promotion anywhere).
+upstream float64 sites (CG rule, SP preconditioner, point-slope forcing, the rounding carry), and single-precision
+steps of every accepted physics whose every float64 use is explicit (no implicit float32/float64 promotion anywhere).
 """
 from __future__ import annotations
 
@@ -84,6 +84,11 @@ def test_run_config_precision():
     with pytest.raises(ValueError):
         dataclasses.replace(cfg, precision="float").validate()
     dataclasses.replace(cfg, precision="single", ale=None).validate()           # linfs: allowed since d94fd35
+    dataclasses.replace(cfg, precision="single", tke=None).validate()           # PP
+    dataclasses.replace(cfg, precision="single", ice=None).validate()           # no sea ice
+    from fesom_jax.kpp import KppConfig
+    with pytest.raises(NotImplementedError, match="PP or classical TKE"):       # KPP: not single precision yet
+        dataclasses.replace(cfg, precision="single", tke=None, kpp=KppConfig()).validate()
     with pytest.raises(NotImplementedError):
         dataclasses.replace(cfg, precision="single", ale=cfg.ale._replace(use_wsplit=True)).validate()
     with pytest.raises(NotImplementedError):
@@ -253,17 +258,23 @@ def pi_prod():
     return mesh, s0, cf, sfs, op
 
 
-def _sp_two_steps(pi_prod, check_mixing=False):
-    from fesom_jax import step as stepmod
+def _production_physics():
     from fesom_jax.ale import AleConfig
     from fesom_jax.gm import GMConfig
     from fesom_jax.ice import IceConfig
-    from fesom_jax.params import Params
     from fesom_jax.tke import TkeConfig
+    return dict(ale_cfg=AleConfig(), gm_cfg=GMConfig(), tke_cfg=TkeConfig(), ice_cfg=IceConfig(whichEVP=1))
+
+
+def _sp_two_steps(pi_prod, check_mixing=False, physics=None):
+    """Two single-precision steps of ``pi_prod`` (or ``pi_air``) with ``physics`` (step keywords; None = the CORE2
+    production physics)."""
+    from fesom_jax import step as stepmod
+    from fesom_jax.params import Params
     mesh, s0, cf, sfs, op = pi_prod
     m32, fs, p = PR.cast_tree(mesh), PR.cast_tree(cf.static), PR.cast_tree(Params.defaults())
     st = jax.device_put(PR.cast_state(s0))
-    kw = dict(ale_cfg=AleConfig(), gm_cfg=GMConfig(), tke_cfg=TkeConfig(), ice_cfg=IceConfig(whichEVP=1))
+    kw = _production_physics() if physics is None else physics
 
     def go(st, sfs):
         for i, sf in enumerate(sfs):
@@ -310,7 +321,11 @@ def test_single_step_has_no_implicit_promotion(pi_prod):
 
 
 def test_single_step_dtypes_and_finite(pi_prod):
-    out = _sp_two_steps(pi_prod)
+    _assert_single_state(_sp_two_steps(pi_prod))
+
+
+def _assert_single_state(out):
+    """Every State field float32 but the WP_full ones (float64), and finite."""
     for f in dataclasses.fields(out):
         a = getattr(out, f.name)
         if a is None:                             # the ICE_AVG_FIELDS of an ice_ave_steps 1 State
@@ -318,3 +333,63 @@ def test_single_step_dtypes_and_finite(pi_prod):
         want = jnp.float64 if f.name in PR.STATE_F64 else jnp.float32
         assert a.dtype == want, f.name
         assert bool(jnp.all(jnp.isfinite(a))), f.name
+
+
+# ---- every physics single precision accepts, on pi without forcing files ---------------------------------------------
+# PP mixing and no sea ice are accepted as linfs is (d94fd35): the limit to the CORE2 production physics was a scope
+# decision, and neither adds a float64 site. KPP and EVP sea ice are refused.
+ACCEPTED = [(mixing, ice, ale) for mixing in ("pp", "tke") for ice in ("none", "mevp") for ale in ("linfs", "zstar")]
+
+
+def _accepted_physics(mixing, ice, ale):
+    from fesom_jax.ale import AleConfig
+    from fesom_jax.gm import GMConfig
+    from fesom_jax.ice import IceConfig
+    from fesom_jax.tke import TkeConfig
+    physics = dict(gm_cfg=GMConfig())
+    if mixing == "tke":
+        physics["tke_cfg"] = TkeConfig()
+    if ice == "mevp":
+        physics["ice_cfg"] = IceConfig(whichEVP=1)
+    if ale == "zstar":
+        physics["ale_cfg"] = AleConfig()
+    return physics
+
+
+@pytest.fixture(scope="module")
+def pi_air():
+    """``pi_prod`` without the JRA55-do files: a constant air state over the PHC cold start (wind 6 m/s, air 1.5 K
+    below the SST at 80 % of saturation, 180 W/m² shortwave, 330 W/m² longwave, light rain), no runoff, no ice."""
+    from types import SimpleNamespace
+    from fesom_jax import ssh
+    from fesom_jax.mesh import load_mesh
+    from fesom_jax.phc_ic import cold_start_state, PACKAGED_PI_IC_DIR
+    from fesom_jax.surface_forcing import StepForcing, _static_from_mesh
+    mesh = load_mesh()
+    s0 = cold_start_state(mesh, PACKAGED_PI_IC_DIR, xp=np)
+    sst = np.asarray(s0.T[:, 0], np.float64)
+    tair = sst - 1.5
+    full = lambda value: np.full_like(sst, value)                                  # noqa: E731
+    sf = StepForcing(u_air=full(6.0), v_air=full(-2.0), shum=0.8 * 3.8e-3 * np.exp(17.27 * tair / (tair + 237.3)),
+                     shortwave=full(180.0), longwave=full(330.0), Tair=tair, prec_rain=full(3e-8),
+                     prec_snow=full(0.0), Ssurf_month=np.asarray(s0.S[:, 0], np.float64), chl=full(0.1))
+    static = _static_from_mesh(mesh, runoff_node=np.zeros_like(sst), a_ice=np.zeros_like(sst))
+    op = PR.cast_tree(ssh.build_ssh_operator(mesh, dt=1800.0, precond_variant=1))
+    return mesh, s0, SimpleNamespace(static=static), [PR.cast_tree(sf)] * 2, op
+
+
+@pytest.mark.parametrize("mixing,ice,ale", ACCEPTED)
+def test_accepted_single_step_has_no_implicit_promotion(pi_air, mixing, ice, ale):
+    mixed = _sp_two_steps(pi_air, check_mixing=True, physics=_accepted_physics(mixing, ice, ale))
+    assert not mixed, sorted(set(mixed))
+
+
+@pytest.mark.parametrize("mixing,ice,ale", ACCEPTED)
+def test_accepted_single_step_dtypes_and_finite(pi_air, mixing, ice, ale):
+    _assert_single_state(_sp_two_steps(pi_air, physics=_accepted_physics(mixing, ice, ale)))
+
+
+def test_single_step_refuses_kpp(pi_air):
+    from fesom_jax.kpp import KppConfig
+    with pytest.raises(NotImplementedError, match="PP or classical TKE"):
+        _sp_two_steps(pi_air, physics=dict(kpp_cfg=KppConfig()))
