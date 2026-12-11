@@ -19,6 +19,10 @@ external/
 ai2/
 Makefile
 
+# Fork-only model code: the FESOM ocean, which needs fesom-jax, a dependency
+# of the fork only (see ai2/README.md)
+neuralgcm/ocean/
+
 # Agent configuration
 .claude/
 CLAUDE.md
