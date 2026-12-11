@@ -14,9 +14,12 @@ experiment_dir: experiments/demo
 model:
   timesteps: {timestep: 1h, dycore_substeps: 3}
   grids:
-    truncation: 63  # TL63, a 128x64 Gaussian grid.
+    model: {truncation: 63}  # TL63, a 128x64 Gaussian grid.
     levels: {n_levels: 32}
-    dycore: {longitude_nodes: 190, latitude_nodes: 95, truncation: 62}
+    # A 190x95 Gaussian grid without aliasing of quadratic terms. Truncation one
+    # below the model grid's matches the demo; state passes through the dycore
+    # without the model grid's top wavenumber.
+    dycore: {truncation: 62, dealiasing: quadratic}
   dycore:
     filters:
       - {timescale: 1.33333 minutes, order: 10, cutoff: 0.4}
