@@ -2,6 +2,10 @@
 # .pre-commit-config.yaml on all files. That config excludes the upstream files
 # that don't pass; an upstream sync PR that fails here needs its new failing
 # files added to that list.
+#
+# Also fails on pyrefly type errors the PR introduces. Upstream code is not
+# pyrefly-clean, so that check ignores pre-existing errors, and skips upstream
+# sync PRs, whose changes are upstream's own.
 name: ai2-pre-commit
 
 on:
@@ -29,3 +33,24 @@ jobs:
         key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
     - name: Run pre-commit on all files
       run: make lint LINT_ARGS="--show-diff-on-failure --color=always"
+
+  pyrefly:
+    name: "pyrefly (new errors)"
+    if: github.head_ref != 'automation/upstream-sync'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        submodules: true
+        fetch-depth: 0
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        enable-cache: true
+        cache-dependency-glob: ai2/uv.lock
+    - name: Install environment
+      run: make venv
+    - name: Check for new pyrefly errors
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: make typecheck TYPECHECK_BASE="$BASE_SHA"

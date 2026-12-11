@@ -19,7 +19,7 @@ review), not as our original commit. We therefore merge upstream into our
 | `external/fesom_jax` | A copy of [fesom-jax](https://github.com/koldunovn/fesom_jax), synced with it (see [Directories synced with other repositories](#directories-synced-with-other-repositories)). |
 | `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
 | `Makefile` | Fork-only entry point for common tasks. |
-| `.pre-commit-config.yaml` | Fork-only formatting and lint hooks (see [Linting](#linting)). |
+| `.pre-commit-config.yaml`, `pyrefly.toml` | Fork-only formatting, lint and type-checking configuration (see [Linting](#linting)). |
 | `ai2/synced_directories.toml` | Directories in `external/` that hold a copy of another repository rather than a submodule (see [Directories synced with other repositories](#directories-synced-with-other-repositories)). |
 | `ai2/docker/`, `ai2/latest_deps_only_image.txt` | The deps-only Beaker image and the name of its current build. |
 | `.github/fork-only-paths` | Paths never exported upstream (see below). |
@@ -86,6 +86,26 @@ upstream files that fail. Excluded files are never reformatted, including when
 you edit them. If an upstream sync PR fails the check, add the new failing
 files to that list in the sync PR rather than reformatting them; if upstream
 later fixes a file, remove it from the list.
+
+### Type checking
+
+Upstream annotates code for [pyrefly](https://pyrefly.org/), but in our
+environment `neuralgcm/` (excluding `legacy/`) still has a couple of hundred
+pyrefly errors. So we only fail on new ones:
+
+```bash
+make typecheck   # pyrefly errors not present at the merge base with origin/main
+```
+
+[`ai2/scripts/typecheck.sh`](scripts/typecheck.sh) checks out the merge base
+in a temporary worktree, records its errors as a baseline (using the current
+[`pyrefly.toml`](../pyrefly.toml)), and checks your working tree against it.
+Baseline matching ignores line numbers, so moving code doesn't count as a new
+error; but nor does a copy of an existing error (same file, column, code and
+message), e.g. a duplicated block of code. It needs `.venv` (`make venv`). Set
+`TYPECHECK_BASE` to compare against another ref.
+
+CI (`ai2-pre-commit`) runs it on each PR, except on upstream sync PRs.
 
 ## Running on Beaker
 

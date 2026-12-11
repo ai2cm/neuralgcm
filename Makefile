@@ -29,7 +29,11 @@ IMAGE_BUILD_DIR := build/deps-only-image
 PRE_COMMIT ?= uvx pre-commit@4.7.0
 LINT_ARGS ?=
 
-.PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_fesom_jax test_deps test_all export_upstream lint \
+# `make typecheck` reports pyrefly errors that are new since the merge base
+# with TYPECHECK_BASE.
+TYPECHECK_BASE ?= origin/main
+
+.PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_fesom_jax test_deps test_all export_upstream lint typecheck \
 	sync_directory export_directory check_directories build_deps_only_image check_deps_only_image
 
 submodules:
@@ -84,6 +88,11 @@ test_all: test test_ai2 test_deps
 # Run the pre-commit hooks on all files, fixing what they can.
 lint:
 	$(PRE_COMMIT) run --all-files $(LINT_ARGS)
+
+# Fail on pyrefly type errors that aren't present at the merge base with
+# TYPECHECK_BASE (see ai2/scripts/typecheck.sh). Needs .venv.
+typecheck:
+	ai2/scripts/typecheck.sh $(TYPECHECK_BASE)
 
 # Build export/<BRANCH> for an upstream PR from fork branch BRANCH.
 # See ai2/README.md. Add EXPORT_ARGS=--push to push it to origin.
