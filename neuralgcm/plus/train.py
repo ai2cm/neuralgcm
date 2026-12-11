@@ -16,7 +16,7 @@ from the start of its sample order, as terrax's `RolloutTrainer` does.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import copy
 import dataclasses
 import os
@@ -30,9 +30,10 @@ import coordax as cx
 import dacite
 from flax import nnx
 import jax
-from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import metrics as metrics_lib
+from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
+from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus import training
@@ -41,7 +42,7 @@ import optax
 import orbax.checkpoint as ocp
 from terrax.core import coordinates
 from terrax.core import field_utils
-from terrax.core import normalizations
+from terrax.core import module_utils
 from terrax.core import parallelism
 from terrax.core import scales
 from terrax.core import spherical_harmonics
@@ -70,8 +71,6 @@ _OVERRIDES = flags.DEFINE_multi_string(
 )
 
 Specs = dict[str, dict[str, cx.Coordinate]]
-# Variables of normalization statistics, which are not trained parameters.
-_STATISTICS = (normalizations.StreamingCounter, normalizations.StreamingValue)
 
 _LOSS_DIMS = (
     'ensemble',
@@ -98,9 +97,22 @@ def _coordinate(dataset: xarray.Dataset, name: str) -> cx.Coordinate:
   return xarray_utils.from_xarray(values).coordinate
 
 
+def _target_coords(
+    datasets: Mapping[str, xarray.Dataset], targets: Mapping[str, Sequence[str]]
+) -> Specs:
+  """Returns the coordinates of target variables in `datasets`."""
+  return {
+      key: {name: _coordinate(datasets[key], name) for name in names}
+      for key, names in targets.items()
+  }
+
+
 def _levels(
     coord: cx.Coordinate,
 ) -> coordinates.PressureLevels | coordinates.SigmaLevels | None:
+  """Returns the vertical levels of `coord`, or None if it has none."""
+  # Targets are data on pressure or sigma levels, not on the model's
+  # coordinates, so they have no shared vertical axis type to extract.
   levels = [
       ax
       for ax in coord.axes
@@ -137,9 +149,30 @@ class DataConfig:
       raise ValueError(
           f'time_slice must be [start, end], got {self.time_slice}.'
       )
+    if self.batch_size < 1:
+      raise ValueError(f'batch_size must be positive, got {self.batch_size}.')
 
   def open(self) -> dict[str, xarray.Dataset]:
     return {k: _open(path) for k, path in self.datasets.items()}
+
+  def batches(
+      self,
+      loader: data_loading.DataLoader,
+      inputs_spec: Specs,
+      forcings_spec: Specs,
+  ) -> Iterator[tuple[training.Datasets, training.Datasets]]:
+    """Returns batches of inputs and forcings of `loader`'s datasets."""
+    return loader.build_train_inputs(
+        inputs_spec,
+        forcings_spec,
+        batch_size_per_device=self.batch_size,
+        shuffle_buffer_size_in_bytes=self.shuffle_buffer_size,
+        dataset_rng_seed=self.seed,
+        time_sample_offset=timesteps_lib.parse_timedelta(
+            self.time_sample_offset
+        ),
+        dataset_time_slice=tuple(self.time_slice) if self.time_slice else None,
+    )
 
 
 @dataclasses.dataclass
@@ -149,12 +182,13 @@ class TargetsConfig:
   Parameters:
     variables: Weight of the CRPS of each target variable, by name.
     weight: Weight of the dataset's loss in the total loss.
-    scales: Name of a scale table of the model data. Targets and predictions
+    scales: Name of a loss scale table of the model data. Targets and predictions
       are multiplied by their variable's scale before their CRPS is taken, so
       scales are about the inverse of a typical CRPS. Every target needs one.
     scale_interpolation: Space vertical profiles of scales are interpolated in.
+      Linear by default, as the demo interpolates its loss scales.
     min_level: Level below which scales are zero, leaving those levels out of
-      the loss.
+      the loss. Only for targets on vertical levels.
     skip_nan: Whether NaN values are left out of the loss. Their weights still
       count in its mean, so they count as zero loss.
   """
@@ -186,7 +220,11 @@ class TargetsConfig:
       scale = model_data_lib.scale_field(
           table[name], levels, self.scale_interpolation
       )
-      if self.min_level is not None and levels is not None:
+      if self.min_level is not None:
+        if levels is None:
+          raise ValueError(
+              f'min_level is set, but target {name!r} has no vertical levels.'
+          )
         scale = field_utils.zero_mask_axis_outliers(
             scale, levels, self.min_level
         )
@@ -385,6 +423,15 @@ class LearningRateDecayConfig:
   transition_steps: int
   decay_rate: float
 
+  def build(self, learning_rate: float) -> optax.Schedule:
+    """Returns the learning rate by step, starting at `learning_rate`."""
+    return optax.exponential_decay(
+        init_value=learning_rate,
+        transition_steps=self.transition_steps,
+        transition_begin=self.transition_begin,
+        decay_rate=self.decay_rate,
+    )
+
 
 @dataclasses.dataclass
 class OptimizerConfig:
@@ -407,16 +454,24 @@ class OptimizerConfig:
   def build(self) -> optax.GradientTransformation:
     learning_rate = self.learning_rate
     if self.decay is not None:
-      learning_rate = optax.exponential_decay(
-          init_value=self.learning_rate,
-          transition_steps=self.decay.transition_steps,
-          transition_begin=self.decay.transition_begin,
-          decay_rate=self.decay.decay_rate,
-      )
+      learning_rate = self.decay.build(self.learning_rate)
     return optax.chain(
         optax.scale_by_adam(b1=self.b1, b2=self.b2, eps=self.eps),
         optax.scale_by_learning_rate(learning_rate),
     )
+
+
+@dataclasses.dataclass(frozen=True)
+class Stage:
+  """A stage of training: `steps` optimizer steps on rollouts over `timedelta`.
+
+  Attributes:
+    steps: Number of optimizer steps.
+    timedelta: Initial time and target times of rollouts.
+  """
+
+  steps: int
+  timedelta: coordinates.TimeDelta
 
 
 @dataclasses.dataclass
@@ -434,19 +489,28 @@ class StageConfig:
   rollout: str
   target_interval: str | None = None
 
-  def timedelta(self) -> coordinates.TimeDelta:
+  def __post_init__(self):
+    if self.steps < 1:
+      raise ValueError(f'A stage needs at least one step, got {self.steps}.')
+    self._timedelta()
+
+  def _timedelta(self) -> coordinates.TimeDelta:
     """Returns the initial time and target times of rollouts."""
     rollout = timesteps_lib.parse_timedelta(self.rollout)
-    interval = timesteps_lib.parse_timedelta(
-        self.target_interval or self.rollout
-    )
+    interval_str = self.target_interval or self.rollout
+    interval = timesteps_lib.parse_timedelta(interval_str)
+    if interval <= np.timedelta64(0, 's'):
+      raise ValueError(f'target_interval must be positive, got {interval_str}.')
     count, remainder = divmod(rollout, interval)
     if remainder or count < 1:
       raise ValueError(
-          f'rollout {self.rollout} is not a multiple of target_interval'
-          f' {self.target_interval}.'
+          f'rollout {self.rollout} is not a positive multiple of'
+          f' target_interval {interval_str}.'
       )
     return coordinates.TimeDelta(interval * np.arange(int(count) + 1))
+
+  def build(self) -> Stage:
+    return Stage(self.steps, self._timedelta())
 
 
 @dataclasses.dataclass
@@ -473,31 +537,37 @@ class CalibrationConfig:
       raise ValueError(
           f'time_slice must be [start, end], got {self.time_slice}'
       )
+    if self.batch_count < 1:
+      raise ValueError(f'batch_count must be positive, got {self.batch_count}.')
 
   def calibrate(
       self,
       model: model_lib.Model,
       loader: data_loading.DataLoader,
-      inputs_spec: Specs,
-      forcings_spec: Specs,
-      queries_spec: Specs,
+      datasets: Mapping[str, xarray.Dataset],
+      targets: Mapping[str, Sequence[str]],
+      timedelta: coordinates.TimeDelta,
       time_sample_offset: np.timedelta64,
   ) -> None:
     """Sets the statistics of `model` from samples of `loader`.
 
     Args:
       model: The model, whose statistics are set in place.
-      loader: Loader of the samples.
-      inputs_spec: Inputs of the first stage's rollouts, see `rollout_specs`.
-      forcings_spec: Forcings of the first stage's rollouts.
-      queries_spec: Queries of the targets, observed after the step.
+      loader: Loader of `datasets`.
+      datasets: Datasets by data key.
+      targets: Names of target variables, by data key, observed after the
+        step.
+      timedelta: Initial time and target times of the first stage's rollouts.
       time_sample_offset: Interval between the initial times of samples.
     """
+    inputs_spec, forcings_spec = rollout_specs(
+        timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
+    )
     stage = terrax_trainer.TrainStage(
         duration=0,
         inputs_spec=inputs_spec,
         dynamic_inputs_spec=forcings_spec,
-        queries_spec=queries_spec,
+        queries_spec=_target_coords(datasets, targets),
         loss=None,
         time_sample_offset=time_sample_offset,
         train_time_slice=None,
@@ -698,7 +768,7 @@ class EvalConfig:
 
   def timedelta(self) -> coordinates.TimeDelta:
     """Returns the initial time and target times of rollouts."""
-    return StageConfig(0, self.rollout, self.target_interval).timedelta()
+    return StageConfig(1, self.rollout, self.target_interval).build().timedelta
 
   def build(self) -> evaluators.NestedEvaluators:
     """Returns the evaluator of the metrics."""
@@ -735,7 +805,8 @@ class TrainConfig:
     loss: Loss of rollouts.
     stages: Stages of training, run in order.
     optimizer: Optimizer of the model's parameters.
-    calibration: Collection of the model's normalization statistics, if any.
+    calibration: Collection of the model's normalization statistics. Needed
+      for a model with `StreamNorm` modules, unless resuming.
     parallelism: Sharding of training over devices.
     remat: Rematerialization of rollouts in the backward pass.
     evals: Evaluations during training. Their metrics are saved as JSON in
@@ -774,6 +845,18 @@ class TrainConfig:
   checkpoint_every: int = 1000
 
   def __post_init__(self):
+    if not self.stages:
+      raise ValueError('Training needs at least one stage.')
+    # CRPS estimates the spread of the ensemble from pairs of its members.
+    if self.ensemble_size < 2:
+      raise ValueError(
+          f'ensemble_size must be at least 2, got {self.ensemble_size}.'
+      )
+    for name in ('ema_num_steps', 'log_every', 'checkpoint_every'):
+      if getattr(self, name) < 1:
+        raise ValueError(f'{name} must be positive, got {getattr(self, name)}.')
+    if missing := sorted(set(self.loss.targets) - set(self.data.datasets)):
+      raise ValueError(f'Loss targets {missing} have no dataset in data.')
     names = [e.name for e in self.evals]
     if len(set(names)) != len(names):
       raise ValueError(f'Evaluations must have unique names, got {names}.')
@@ -782,9 +865,178 @@ class TrainConfig:
   def from_dict(cls, config: dict) -> TrainConfig:
     return dacite.from_dict(cls, config, config=dacite.Config(strict=True))
 
+  def build(self) -> Training:
+    """Returns the training this config describes."""
+    mesh = self.parallelism.build()
+    model_data = self.model_data.load()
+    model = self.model.build(mesh, model_data, nnx.Rngs(self.seed))
+    datasets = self.data.open()
+    targets = {
+        key: list(targets.variables)
+        for key, targets in self.loss.targets.items()
+    }
+    coords = _target_coords(datasets, targets)
+    trainer = training.Trainer(
+        optimizer=self.optimizer.build(),
+        loss=self.loss.build(coords, model_data),
+        queries_spec=coords,
+        ensemble_axis=cx.SizedAxis('ensemble', self.ensemble_size),
+        ema_num_steps=self.ema_num_steps,
+        random_process_rng_seed=self.seed,
+        process_observations=self.loss.process_observations(mesh),
+        mesh=mesh,
+        remat=self.remat,
+    )
+    loader = data_loading.DataLoader(
+        datasets, parallelism_mesh=mesh, loading_partition_schema='horizontal'
+    )
+    stages = [stage.build() for stage in self.stages]
+    time_sample_offset = timesteps_lib.parse_timedelta(
+        self.data.time_sample_offset
+    )
+
+    def batches(timedelta):
+      inputs_spec, forcings_spec = rollout_specs(
+          timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
+      )
+      return self.data.batches(loader, inputs_spec, forcings_spec)
+
+    def evaluation(
+        name: str,
+        cadence: int,
+        timedelta: coordinates.TimeDelta,
+        targets: Mapping[str, Sequence[str]],
+        samples: EvalConfig,
+        metrics: evaluators.NestedEvaluators | None,
+        loss: training.LossEvaluator | None,
+    ) -> _Evaluation:
+      """Returns an evaluation of rollouts over `timedelta`.
+
+      Args:
+        name: Name of the evaluation.
+        cadence: Interval in steps between evaluations.
+        timedelta: Initial time and target times of rollouts.
+        targets: Names of target variables, by data key.
+        samples: Evaluation whose batches of samples are evaluated.
+        metrics: Evaluator of metrics, if any.
+        loss: Evaluator of a loss, if any.
+      """
+      inputs_spec, forcings_spec = rollout_specs(
+          timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
+      )
+      evaluated = [e for e in (metrics, loss) if e is not None]
+
+      def data(time_slice):
+        return loader.build_eval_inputs(
+            inputs_spec,
+            forcings_spec,
+            dataset_time_slice=tuple(time_slice) if time_slice else None,
+            batch_size_per_device=samples.batch_size,
+            time_sample_offset=time_sample_offset,
+            batch_count=samples.batches,
+            balance_diurnal_cycle=True,
+        )
+
+      return _Evaluation(
+          name=name,
+          cadence=cadence,
+          metrics=metrics,
+          loss=loss,
+          step_fn=trainer.eval_step_fn(
+              model, evaluated, _target_coords(datasets, targets)
+          ),
+          train_data=data(self.data.time_slice),
+          eval_data=data(samples.time_slice),
+      )
+
+    evaluations = [
+        evaluation(
+            e.name,
+            e.cadence,
+            e.timedelta(),
+            {key: m.variables for key, m in e.metrics.items()},
+            e,
+            metrics=e.build(),
+            loss=None,
+        )
+        for e in self.evals
+    ]
+    loss_evaluation = None
+    if self.evals:
+      # As in terrax's `RolloutTrainer`, the loss is evaluated on the batches
+      # of the most frequent evaluation, at its cadence.
+      frequent = min(self.evals, key=lambda e: e.cadence)
+
+      def loss_evaluation(timedelta):
+        return evaluation(
+            'loss',
+            frequent.cadence,
+            timedelta,
+            targets,
+            frequent,
+            metrics=None,
+            loss=trainer.loss,
+        )
+
+    calibrate = None
+    if (calibration := self.calibration) is not None:
+
+      def calibrate():
+        calibration.calibrate(
+            model,
+            loader,
+            datasets,
+            targets,
+            stages[0].timedelta,
+            time_sample_offset,
+        )
+
+    return Training(
+        model=model,
+        trainer=trainer,
+        stages=stages,
+        batches=batches,
+        calibrate=calibrate,
+        checkpoint_dir=os.path.join(self.experiment_dir, 'checkpoints'),
+        log_every=self.log_every,
+        checkpoint_every=self.checkpoint_every,
+        evaluations=evaluations,
+        loss_evaluation=loss_evaluation,
+        savers=self._savers,
+    )
+
+  def _savers(self) -> _Savers:
+    """Returns savers of metrics, and the saver logging to wandb if any."""
+    # Only the first process saves metrics, as terrax's `RolloutTrainer` does.
+    if jax.process_index() != 0:
+      return [], None
+    savers = [
+        metrics_lib.JsonMetricsSaver(
+            os.path.join(self.experiment_dir, 'metrics')
+        )
+    ]
+    wandb_saver = None
+    if self.wandb is not None:
+      run = wandb.init(
+          project=self.wandb.project,
+          entity=self.wandb.entity,
+          name=self.wandb.name,
+          config=dataclasses.asdict(self),
+      )
+      wandb_saver = metrics_lib.WandbMetricsSaver(run)
+      savers.append(wandb_saver)
+    return savers, wandb_saver
+
   def run(self) -> training.TrainState:
-    """Trains the model, returning the training state after the last step."""
-    return _Run(self).run()
+    """Trains the model, returning the training state after the last step.
+
+    Writes this config to `config.yaml` in the experiment directory, replacing
+    the config of an earlier run there.
+    """
+    os.makedirs(self.experiment_dir, exist_ok=True)
+    with open(os.path.join(self.experiment_dir, 'config.yaml'), 'w') as f:
+      yaml.safe_dump(dataclasses.asdict(self), f, sort_keys=False)
+    return self.build().run()
 
 
 def rollout_specs(
@@ -833,6 +1085,21 @@ def rollout_specs(
     return specs
 
   return timed(inputs), timed(forcings)
+
+
+Batches = Callable[
+    [coordinates.TimeDelta],
+    Iterator[tuple[training.Datasets, training.Datasets]],
+]
+
+_Savers = tuple[
+    Sequence[metrics_lib.OnlineMetricsSaver],
+    metrics_lib.WandbMetricsSaver | None,
+]
+
+
+def _no_savers() -> _Savers:
+  return [], None
 
 
 @dataclasses.dataclass
@@ -889,211 +1156,72 @@ class _Evaluation:
     )
 
 
-class _Run:
-  """State of a run of training, shared by its stages."""
+@dataclasses.dataclass(frozen=True)
+class Training:
+  """A run of training, through stages and resuming from a checkpoint if any.
 
-  def __init__(self, config: TrainConfig):
-    self.config = config
-    self.mesh = config.parallelism.build()
-    self.model_data = config.model_data.load()
-    self.model = config.model.build(
-        self.mesh, self.model_data, nnx.Rngs(config.seed)
-    )
-    self.datasets = config.data.open()
-    self.loader = data_loading.DataLoader(
-        self.datasets,
-        parallelism_mesh=self.mesh,
-        loading_partition_schema='horizontal',
-    )
-    self.targets = {
-        key: list(targets.variables)
-        for key, targets in config.loss.targets.items()
-    }
-    self.coords = {
-        key: {name: _coordinate(self.datasets[key], name) for name in names}
-        for key, names in self.targets.items()
-    }
-    self.trainer = training.Trainer(
-        optimizer=config.optimizer.build(),
-        loss=config.loss.build(self.coords, self.model_data),
-        queries_spec=self.coords,
-        ensemble_axis=cx.SizedAxis('ensemble', config.ensemble_size),
-        ema_num_steps=config.ema_num_steps,
-        random_process_rng_seed=config.seed,
-        process_observations=config.loss.process_observations(self.mesh),
-        mesh=self.mesh,
-        remat=config.remat,
-    )
-    self.evaluations = [self._evaluation(e) for e in config.evals]
+  A stage resumed partway draws batches from the start of its sample order,
+  as terrax's `RolloutTrainer` does.
 
-  def _specs(
-      self,
-      timedelta: coordinates.TimeDelta,
-      targets: Mapping[str, Sequence[str]],
-  ) -> tuple[Specs, Specs]:
-    return rollout_specs(
-        timedelta,
-        self.model.inputs_spec,
-        self.model.forcings_spec,
-        targets,
-        self.datasets,
-    )
+  Attributes:
+    model: The model, whose parameters are the initial ones. Its
+      normalization statistics are set by calibration or from a checkpoint.
+    trainer: Trainer of the model's parameters.
+    stages: Stages of training, run in order.
+    batches: Returns batches of inputs and forcings of rollouts over a stage's
+      timedelta.
+    calibrate: Sets the model's normalization statistics before the first
+      step, unless resuming. Needed if the model has `StreamNorm` modules.
+    checkpoint_dir: Directory of checkpoints of the training state and the
+      normalization statistics.
+    log_every: Interval in steps between logs of the loss.
+    checkpoint_every: Interval in steps between checkpoints. A checkpoint is
+      also saved after the last step.
+    evaluations: Evaluations of the training state during every stage.
+    loss_evaluation: Returns the evaluation of the loss of rollouts over a
+      stage's timedelta, run alongside `evaluations`, if any.
+    savers: Returns savers of the metrics of evaluations, and the saver
+      logging losses to wandb if any. Called once at the start of the run.
+  """
 
-  def _time_sample_offset(self) -> np.timedelta64:
-    return timesteps_lib.parse_timedelta(self.config.data.time_sample_offset)
+  model: model_lib.Model
+  trainer: training.Trainer
+  stages: Sequence[Stage]
+  batches: Batches
+  calibrate: Callable[[], None] | None
+  checkpoint_dir: str
+  log_every: int
+  checkpoint_every: int
+  evaluations: Sequence[_Evaluation] = ()
+  loss_evaluation: Callable[[coordinates.TimeDelta], _Evaluation] | None = None
+  savers: Callable[[], _Savers] = _no_savers
 
-  def _batches(
-      self, stage: StageConfig
-  ) -> Iterator[tuple[training.Datasets, training.Datasets]]:
-    inputs_spec, forcings_spec = self._specs(stage.timedelta(), self.targets)
-    data = self.config.data
-    return self.loader.build_train_inputs(
-        inputs_spec,
-        forcings_spec,
-        batch_size_per_device=data.batch_size,
-        shuffle_buffer_size_in_bytes=data.shuffle_buffer_size,
-        dataset_rng_seed=data.seed,
-        time_sample_offset=self._time_sample_offset(),
-        dataset_time_slice=tuple(data.time_slice) if data.time_slice else None,
-    )
+  def statistics(self) -> nnx.State:
+    """Returns the normalization statistics of the model."""
+    return nnx.state(self.model, nnx_adapter.NORMALIZATION_STATISTICS)
 
-  def _new_evaluation(
-      self,
-      name: str,
-      cadence: int,
-      timedelta: coordinates.TimeDelta,
-      targets: Mapping[str, Sequence[str]],
-      samples: EvalConfig,
-      metrics: evaluators.NestedEvaluators | None,
-      loss: training.LossEvaluator | None,
-  ) -> _Evaluation:
-    """Returns an evaluation of rollouts to the times of `timedelta`.
-
-    Args:
-      name: Name of the evaluation.
-      cadence: Interval in steps between evaluations.
-      timedelta: Initial time and target times of rollouts.
-      targets: Names of target variables, by data key.
-      samples: Evaluation whose batches of samples are evaluated.
-      metrics: Evaluator of metrics, if any.
-      loss: Evaluator of a loss, if any.
-    """
-    inputs_spec, forcings_spec = self._specs(timedelta, targets)
-    queries_spec = {
-        key: {name: _coordinate(self.datasets[key], name) for name in names}
-        for key, names in targets.items()
-    }
-    evaluated = [e for e in (metrics, loss) if e is not None]
-
-    def data(time_slice):
-      return self.loader.build_eval_inputs(
-          inputs_spec,
-          forcings_spec,
-          dataset_time_slice=tuple(time_slice) if time_slice else None,
-          batch_size_per_device=samples.batch_size,
-          time_sample_offset=self._time_sample_offset(),
-          batch_count=samples.batches,
-          balance_diurnal_cycle=True,
+  def _start(self) -> None:
+    """Prepares the model for a run that does not resume."""
+    if self.calibrate is not None:
+      logging.info('Collecting normalization statistics.')
+      self.calibrate()
+    elif module_utils.retrieve_subclass_modules(
+        self.model, transforms.StreamNorm
+    ):
+      raise ValueError(
+          'The model has StreamNorm modules, whose statistics need a'
+          ' calibration config.'
       )
-
-    return _Evaluation(
-        name=name,
-        cadence=cadence,
-        metrics=metrics,
-        loss=loss,
-        step_fn=self.trainer.eval_step_fn(self.model, evaluated, queries_spec),
-        train_data=data(self.config.data.time_slice),
-        eval_data=data(samples.time_slice),
-    )
-
-  def _evaluation(self, config: EvalConfig) -> _Evaluation:
-    targets = {key: m.variables for key, m in config.metrics.items()}
-    return self._new_evaluation(
-        config.name,
-        config.cadence,
-        config.timedelta(),
-        targets,
-        config,
-        metrics=config.build(),
-        loss=None,
-    )
-
-  def _loss_evaluation(self, stage: StageConfig) -> _Evaluation | None:
-    """Returns the evaluation of the loss of `stage`, if there are evals.
-
-    As in terrax's `RolloutTrainer`, it evaluates the batches of the most
-    frequent evaluation, at its cadence.
-    """
-    if not self.config.evals:
-      return None
-    frequent = min(self.config.evals, key=lambda e: e.cadence)
-    return self._new_evaluation(
-        'loss',
-        frequent.cadence,
-        stage.timedelta(),
-        self.targets,
-        frequent,
-        metrics=None,
-        loss=self.trainer.loss,
-    )
-
-  def _calibrate(self, calibration: CalibrationConfig) -> None:
-    logging.info('Collecting normalization statistics.')
-    inputs_spec, forcings_spec = self._specs(
-        self.config.stages[0].timedelta(), self.targets
-    )
-    calibration.calibrate(
-        self.model,
-        self.loader,
-        inputs_spec,
-        forcings_spec,
-        self.coords,
-        self._time_sample_offset(),
-    )
-
-  def _statistics(self) -> nnx.State:
-    return nnx.state(self.model, _STATISTICS)
-
-  def _savers(
-      self,
-  ) -> tuple[
-      list[metrics_lib.OnlineMetricsSaver],
-      metrics_lib.WandbMetricsSaver | None,
-  ]:
-    """Returns savers of metrics, and the saver logging to wandb if any."""
-    config = self.config
-    # Only the first process saves metrics, as terrax's `RolloutTrainer` does.
-    if jax.process_index() != 0:
-      return [], None
-    savers = [
-        metrics_lib.JsonMetricsSaver(
-            os.path.join(config.experiment_dir, 'metrics')
-        )
-    ]
-    wandb_saver = None
-    if config.wandb is not None:
-      run = wandb.init(
-          project=config.wandb.project,
-          entity=config.wandb.entity,
-          name=config.wandb.name,
-          config=dataclasses.asdict(config),
-      )
-      wandb_saver = metrics_lib.WandbMetricsSaver(run)
-      savers.append(wandb_saver)
-    return savers, wandb_saver
 
   def run(self) -> training.TrainState:
-    config = self.config
-    os.makedirs(config.experiment_dir, exist_ok=True)
-    with open(os.path.join(config.experiment_dir, 'config.yaml'), 'w') as f:
-      yaml.safe_dump(dataclasses.asdict(config), f, sort_keys=False)
-    savers, wandb_saver = self._savers()
+    """Returns the training state after the last step."""
+    savers, wandb_saver = self.savers()
     state = self.trainer.init(self.model)
     # Checkpoints hold the training state and the normalization statistics.
-    treedef = jax.tree.structure((state, self._statistics()))
-    total_steps = sum(stage.steps for stage in config.stages)
+    treedef = jax.tree.structure((state, self.statistics()))
+    total_steps = sum(stage.steps for stage in self.stages)
     with ocp.CheckpointManager(
-        os.path.join(config.experiment_dir, 'checkpoints'),
+        self.checkpoint_dir,
         options=ocp.CheckpointManagerOptions(max_to_keep=2),
     ) as checkpoints:
       start = checkpoints.latest_step() or 0
@@ -1102,26 +1230,25 @@ class _Run:
         leaves = checkpoints.restore(
             start,
             args=ocp.args.StandardRestore(
-                jax.tree.leaves((state, self._statistics()))
+                jax.tree.leaves((state, self.statistics()))
             ),
         )
         state, statistics = jax.tree.unflatten(treedef, leaves)
         nnx.update(self.model, statistics)
-      elif config.calibration is not None:
-        self._calibrate(config.calibration)
+      else:
+        self._start()
       train_step = self.trainer.train_step_fn(self.model)
       stage_start = 0
-      for stage in config.stages:
+      for stage in self.stages:
         stage_end = stage_start + stage.steps
         if start < stage_end:
-          batches = self._batches(stage)
-          evaluations = self.evaluations
-          if (loss_evaluation := self._loss_evaluation(stage)) is not None:
-            evaluations = [loss_evaluation, *evaluations]
+          evaluations = list(self.evaluations)
+          if self.loss_evaluation is not None:
+            evaluations.insert(0, self.loss_evaluation(stage.timedelta))
           state = self._run_stage(
               state,
               train_step,
-              batches,
+              self.batches(stage.timedelta),
               range(max(start, stage_start), stage_end),
               evaluations,
               savers,
@@ -1152,18 +1279,22 @@ class _Run:
     number, with the mean duration of the training steps since the last
     evaluation, including loading batches and saving checkpoints.
     """
-    config = self.config
     since, since_step = time.time(), steps.start
     for step in steps:
       inputs, forcings = next(batches)
+      begin = time.time()
       state, loss = train_step(state, step, inputs, forcings)
       taken = step + 1
-      if taken % config.log_every == 0 or taken == total_steps:
-        logging.info('step %d loss %.6g', step, loss)
+      if taken % self.log_every == 0 or taken == total_steps:
+        # Converting the loss waits for the step to finish.
+        loss = float(loss)
+        logging.info(
+            'step %d loss %.6g (%.2fs)', step, loss, time.time() - begin
+        )
         if wandb_saver is not None:
-          wandb_saver.log_loss(taken, float(loss))
-      if taken % config.checkpoint_every == 0 or taken == total_steps:
-        leaves = jax.tree.leaves((state, self._statistics()))
+          wandb_saver.log_loss(taken, loss)
+      if taken % self.checkpoint_every == 0 or taken == total_steps:
+        leaves = jax.tree.leaves((state, self.statistics()))
         checkpoints.save(taken, args=ocp.args.StandardSave(leaves))
       if due := [e for e in evaluations if taken % e.cadence == 0]:
         state = jax.block_until_ready(state)

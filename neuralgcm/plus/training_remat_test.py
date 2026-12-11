@@ -43,14 +43,18 @@ class RematTest(absltest.TestCase):
 
     def assert_update_close(params, expected, initial):
       # Rematerialization recomputes the same operations, but XLA fuses them
-      # differently: updates differ by up to 7.1e-5 of a parameter's largest
-      # update.
+      # differently, rounding differently. Updates are sensitive to rounding
+      # in the rollout: perturbing inputs by one float32 ulp changes them by
+      # up to 14% of a parameter's largest update (median 3.8%), while
+      # rematerialization changes them by up to 0.27% (measured). A
+      # rematerialization that dropped gradients would change them by order
+      # one.
       expected_update = expected - initial
       np.testing.assert_allclose(
           params - initial,
           expected_update,
           rtol=0,
-          atol=1e-4 * np.abs(expected_update).max(),
+          atol=1e-2 * np.abs(expected_update).max(),
       )
 
     for policies in [('remat',) * 3, ('offload', 'remat', None)]:

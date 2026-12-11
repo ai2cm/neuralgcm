@@ -43,7 +43,7 @@ LossEvaluator = (
     | evaluators.FlattenedEvaluator
     | evaluators.NestedEvaluators
 )
-ProcessObservations = transforms.TransformABC
+ProcessObservations = Callable[[Datasets], Datasets] | transforms.TransformABC
 AggregationStates = dict[str, object]
 # Policies of rematerialization, see `RematConfig`.
 RematPolicy = Literal['remat', 'offload']
@@ -76,6 +76,19 @@ class RematConfig:
             f'{field.name} must be one of {get_args(RematPolicy)} or unset,'
             f' got {policy!r}.'
         )
+
+
+def _as_transform(
+    process_observations: ProcessObservations | None,
+) -> transforms.TransformABC:
+  """Returns `process_observations` as a transform, the identity if None."""
+  if process_observations is None:
+    return transforms.Identity()
+  # Transforms are modules, whose state nnx transforms split and merge; other
+  # functions are wrapped in one, which holds them as static data.
+  if isinstance(process_observations, transforms.TransformABC):
+    return process_observations
+  return transforms.WrapFn(process_observations)
 
 
 def _rematerialized(
@@ -147,18 +160,25 @@ def _target_timedelta(
     The shared `TimeDelta` axis and the number of model steps between targets.
 
   Raises:
-    ValueError: If targets do not share one `TimeDelta` axis, or targets are
+    ValueError: If there are no targets, targets do not share one `TimeDelta`
+      axis, or targets are
       not evenly spaced by a multiple of `timestep` starting one spacing after
       the initial time.
   """
+  fields = jax.tree.leaves(targets, is_leaf=cx.is_field)
+  if not fields:
+    raise ValueError(
+        'There are no targets: the queries select no variables of the inputs.'
+    )
   axes = {
-      cx.coords.extract(f.coordinate, coordinates.TimeDelta)
-      for f in jax.tree.leaves(targets, is_leaf=cx.is_field)
+      cx.coords.extract(f.coordinate, coordinates.TimeDelta) for f in fields
   }
   if len(axes) != 1:
     raise ValueError(f'Targets must share one TimeDelta axis, got {axes}.')
   (timedelta,) = axes
   deltas = timedelta.deltas
+  if not deltas.size:
+    raise ValueError('There are no targets: the inputs end at timedelta 0.')
   spacing = deltas[0]
   steps, remainder = divmod(spacing, timestep)
   expected = spacing * np.arange(1, deltas.size + 1)
@@ -227,7 +247,7 @@ def rollout_aggregations(
   Returns:
     The aggregations of each evaluator.
   """
-  process_observations = process_observations or transforms.Identity()
+  process_observations = _as_transform(process_observations)
   mesh = mesh or parallelism.Mesh()
   remat = remat or RematConfig()
   axes = rng.coordinate
@@ -340,6 +360,11 @@ def rollout_loss(
   return loss.evaluate_total({}, {}, agg_states).data
 
 
+# Merges parameters and other states into copies of a model and a processing
+# of observations, see `Trainer._split`.
+_Merge = Callable[
+    [nnx.State, object], tuple[model_lib.Model, transforms.TransformABC]
+]
 EvalStepFn = Callable[
     [nnx.State, int | jax.Array, Datasets, Datasets],
     tuple[AggregationStates, ...],
@@ -379,32 +404,44 @@ class Trainer:
   mesh: parallelism.Mesh = dataclasses.field(default_factory=parallelism.Mesh)
   remat: RematConfig = dataclasses.field(default_factory=RematConfig)
 
+  def __post_init__(self):
+    if self.ema_num_steps < 1:
+      raise ValueError(
+          f'ema_num_steps must be at least 1, got {self.ema_num_steps}.'
+      )
+
   def _replicated(self, tree):
     return train_utils.ensure_replicated(tree, mesh=self.mesh.spmd_mesh)
 
-  def _split(
-      self, model: model_lib.Model
-  ) -> Callable[[nnx.State], tuple[model_lib.Model, ProcessObservations]]:
+  def _split(self, model: model_lib.Model) -> tuple[_Merge, nnx.State]:
     """Returns a function merging parameters into copies of modules.
 
     nnx transforms refuse modules from outer traces, so jitted functions take
     the model and the processing of observations as split states and merge
-    them back.
+    them back. Their states other than parameters are returned to be passed
+    to jitted functions as arguments, so that their arrays are not compiled
+    into the functions as constants.
 
     Args:
       model: Model whose parameters are replaced by those given.
+
+    Returns:
+      A function taking parameters and the states returned here, and returning
+      copies of the model and the processing of observations, and the states.
     """
     graphdef, _, non_params = nnx.split(model, nnx.Param, ...)
-    non_params = self._replicated(non_params)
-    process_def, process_state = nnx.split(self.process_observations)
+    process_def, process_state = nnx.split(
+        _as_transform(self.process_observations)
+    )
 
-    def merge(params):
+    def merge(params, states):
+      non_params, process_state = states
       return (
           nnx.merge(graphdef, params, non_params, copy=True),
           nnx.merge(process_def, process_state, copy=True),
       )
 
-    return merge
+    return merge, self._replicated((non_params, process_state))
 
   def init(self, model: model_lib.Model) -> TrainState:
     """Returns the state of training starting from the parameters of `model`."""
@@ -434,18 +471,19 @@ class Trainer:
 
     Args:
       model: Model whose parameters are trained. Its parameters are replaced by
-        those of the training state, and its other variables held fixed.
+        those of the training state, and its other variables are held at their
+        values when this is called.
     """
-    merge = self._split(model)
+    merge, states = self._split(model)
     decay = 1 - 2 / (self.ema_num_steps + 1)
 
     @jax.jit
-    def train_step(state, step, inputs, forcings):
+    def jitted_step(state, step, inputs, forcings, states):
       field = jax.tree.leaves(inputs, is_leaf=cx.is_field)[0]
       rng = self._rng(field.axes['batch'], self.random_process_rng_seed, step)
 
       def loss_fn(params):
-        model, process_observations = merge(params)
+        model, process_observations = merge(params, states)
         return rollout_loss(
             model,
             inputs,
@@ -469,6 +507,9 @@ class Trainer:
       state = TrainState(params, opt_state, ema_params)
       return self._replicated(state), loss
 
+    def train_step(state, step, inputs, forcings):
+      return jitted_step(state, step, inputs, forcings, states)
+
     return train_step
 
   def eval_step_fn(
@@ -489,13 +530,13 @@ class Trainer:
       evaluations: Evaluators of each observation.
       queries_spec: Queries of the targets.
     """
-    merge = self._split(model)
+    merge, states = self._split(model)
 
     @jax.jit
-    def eval_step(params, batch, inputs, forcings):
+    def jitted_step(params, batch, inputs, forcings, states):
       field = jax.tree.leaves(inputs, is_leaf=cx.is_field)[0]
       rng = self._rng(field.axes['batch'], 0, batch)
-      model, process_observations = merge(params)
+      model, process_observations = merge(params, states)
       return rollout_aggregations(
           model,
           inputs,
@@ -506,5 +547,8 @@ class Trainer:
           process_observations,
           self.mesh,
       )
+
+    def eval_step(params, batch, inputs, forcings):
+      return jitted_step(params, batch, inputs, forcings, states)
 
     return eval_step

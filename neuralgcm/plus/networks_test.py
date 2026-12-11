@@ -49,6 +49,23 @@ class NetworkSelectorTest(absltest.TestCase):
     with self.assertRaises(dacite.MissingValueError):
       networks.NetworkSelector('epd', {'hidden_size': 8})
 
+  def test_non_positive_size_raises(self):
+    with self.assertRaisesRegex(ValueError, r"'hidden_size': 0"):
+      networks.NetworkSelector(
+          'epd', {'hidden_size': 0, 'num_process_blocks': 2}
+      )
+
+
+class LevelCnnConfigTest(absltest.TestCase):
+
+  def test_empty_channels_raises(self):
+    with self.assertRaisesRegex(ValueError, 'at least one'):
+      networks.LevelCnnConfig(channels=[], kernel_size=3)
+
+  def test_non_positive_kernel_raises(self):
+    with self.assertRaisesRegex(ValueError, r"'kernel_size': 0"):
+      networks.LevelCnnConfig(channels=[4], kernel_size=0)
+
 
 if __name__ == '__main__':
   absltest.main()
