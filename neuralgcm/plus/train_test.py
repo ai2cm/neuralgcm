@@ -326,7 +326,7 @@ class TrainTest(absltest.TestCase):
     path = _write_config(self.create_tempdir().full_path)
     with open(path) as f:
       config = train.TrainConfig.from_dict(yaml.safe_load(f))
-    config = dataclasses.replace(config, calibration=None)
+    config = dataclasses.replace(config, calibration=None, wandb=None)
     with self.assertRaisesRegex(ValueError, 'calibration'):
       config.run()
 
