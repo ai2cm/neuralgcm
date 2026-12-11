@@ -711,6 +711,24 @@ class AssimilationTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'no assimilation source'):
       _build(False, with_correction=True)
 
+  def test_correction_sharing_state_with_physics_raises(self):
+    grids = test_utils.small_grids(False)
+
+    def components(grids, model_timesteps, sim_units):
+      built = _components(
+          grids, model_timesteps, sim_units, with_correction=True
+      )
+      built.assimilation_corrections[_SOURCE].grf = built.learned_physics.grf
+      return built
+
+    with self.assertRaisesRegex(ValueError, 'shares mutable state'):
+      _config(False, source=_source()).build(
+          parallelism.Mesh(),
+          test_utils.orography_dataset(grids.model.lon_lat_grid),
+          components,
+          nnx.Rngs(0),
+      )
+
   def test_correction_timedelta_without_correction_raises(self):
     with self.assertRaisesRegex(ValueError, 'requires a correction'):
       _build(False, source=_source(['-6h', '0h']), with_correction=False)
