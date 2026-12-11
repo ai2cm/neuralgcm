@@ -26,13 +26,19 @@ import optax
 from terrax.core import coordinates
 from terrax.core import data_specs
 from terrax.core import module_utils
+from terrax.core import transforms
 from terrax.metrics import aggregation
 from terrax.metrics import evaluators
 from terrax.training import data_loading
 from terrax.training import train_utils
 
 Datasets = dict[str, dict[str, cx.Field]]
-LossEvaluator = evaluators.Evaluator | evaluators.FlattenedEvaluator
+LossEvaluator = (
+    evaluators.Evaluator
+    | evaluators.FlattenedEvaluator
+    | evaluators.NestedEvaluators
+)
+ProcessObservations = Callable[[Datasets], Datasets] | transforms.TransformABC
 
 
 @jax.tree_util.register_dataclass
@@ -126,6 +132,7 @@ def rollout_loss(
     rng: cx.Field,
     loss: LossEvaluator,
     queries_spec: data_specs.QueriesSpec,
+    process_observations: ProcessObservations = transforms.Identity(),
 ) -> jax.Array:
   """Returns the loss of an ensemble rollout of `model` against targets.
 
@@ -144,6 +151,8 @@ def rollout_loss(
       context of the observation's timedelta and a `times` context of all
       target timedeltas.
     queries_spec: Queries of the targets.
+    process_observations: Transform of predictions and targets before the
+      loss evaluates them, e.g. adding spectral copies of datasets.
 
   Returns:
     The total loss.
@@ -170,7 +179,7 @@ def rollout_loss(
     queries = data_specs.construct_query(targets_slice, queries_spec)
     prediction = observe(model, state, queries, forcings)
     target = data_loading.select_targets(targets_slice, queries_spec)
-    return state, prediction, target
+    return state, process_observations(prediction), process_observations(target)
 
   def scan_body(model, carry, xs):
     state, agg_states = carry
@@ -216,6 +225,8 @@ class Trainer:
     ema_num_steps: Number of training steps the moving average of parameters
       is averaged over, as the span of an exponential moving average.
     random_process_rng_seed: Seed of the keys of the ensemble members.
+    process_observations: Transform of predictions and targets before the
+      loss evaluates them, see `rollout_loss`.
   """
 
   optimizer: optax.GradientTransformation
@@ -224,6 +235,9 @@ class Trainer:
   ensemble_axis: cx.SizedAxis
   ema_num_steps: int
   random_process_rng_seed: int = 0
+  process_observations: ProcessObservations = dataclasses.field(
+      default_factory=transforms.Identity
+  )
 
   def __post_init__(self):
     if self.ema_num_steps < 1:
@@ -271,7 +285,13 @@ class Trainer:
       def loss_fn(params):
         model = nnx.merge(graphdef, params, non_params, copy=True)
         return rollout_loss(
-            model, inputs, forcings, rng, self.loss, self.queries_spec
+            model,
+            inputs,
+            forcings,
+            rng,
+            self.loss,
+            self.queries_spec,
+            self.process_observations,
         )
 
       loss, grads = jax.value_and_grad(loss_fn)(state.params)
