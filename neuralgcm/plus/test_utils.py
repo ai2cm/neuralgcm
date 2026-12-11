@@ -1,10 +1,13 @@
 """Small grids, data and states shared by `neuralgcm.plus` tests."""
 
+from collections.abc import Mapping
+
 import coordax as cx
 import jax
 import jax_datetime as jdt
 import numpy as np
 from neuralgcm.plus import grids as grids_lib
+from neuralgcm.plus import model_data as model_data_lib
 from terrax.atmosphere import idealized_states
 from terrax.core import coordinates
 from terrax.core import parallelism
@@ -57,6 +60,27 @@ def orography_dataset(lon_lat_grid: coordinates.LonLatGrid) -> xarray.Dataset:
   orography = cx.field(values, lon_lat_grid).to_xarray()
   orography.attrs['units'] = 'meter'
   return orography.to_dataset(name='orography')
+
+
+def land_sea_mask(lon_lat_grid: coordinates.LonLatGrid) -> xarray.DataArray:
+  """Smooth land fraction between 0 and 1 on `lon_lat_grid`."""
+  lon = np.deg2rad(lon_lat_grid.fields['longitude'].data)
+  lat = np.deg2rad(lon_lat_grid.fields['latitude'].data)
+  lon, lat = np.meshgrid(lon, lat, indexing='ij')
+  values = 0.5 + 0.5 * np.sin(lon) * np.cos(2 * lat)
+  mask = cx.field(values, lon_lat_grid).to_xarray()
+  mask.attrs['units'] = 'dimensionless'
+  return mask
+
+
+def model_data(
+    lon_lat_grid: coordinates.LonLatGrid,
+    scales: Mapping[str, xarray.Dataset] | None = None,
+) -> model_data_lib.ModelData:
+  """Synthetic orography and land/sea mask on `lon_lat_grid`."""
+  surface = orography_dataset(lon_lat_grid)
+  surface['land_sea_mask'] = land_sea_mask(lon_lat_grid)
+  return model_data_lib.ModelData.from_datasets(surface, scales)
 
 
 def _jw_dynamics(grids: grids_lib.ModelGrids, **kwargs) -> dict[str, cx.Field]:

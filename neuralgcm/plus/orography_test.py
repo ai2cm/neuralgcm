@@ -20,7 +20,7 @@ class OrographyConfigTest(parameterized.TestCase):
     # The reference builds orography modules with placeholder values, then a
     # calibrator calls `update_from_xarray` with the model grid as data grid.
     grids = test_utils.small_grids(separate_dycore)
-    data = test_utils.orography_dataset(grids.model.lon_lat_grid)
+    data = test_utils.model_data(grids.model.lon_lat_grid)
     built = orography.OrographyConfig(correction_scale=correction_scale).build(
         grids, data, test_utils.SIM_UNITS, nnx.Rngs(0)
     )
@@ -44,7 +44,9 @@ class OrographyConfigTest(parameterized.TestCase):
         )
         self.assertIsInstance(module, orographies.ModalOrographyWithCorrection)
       expected.update_from_xarray(
-          data, sim_units=test_utils.SIM_UNITS, data_ylm_map=grids.model
+          test_utils.orography_dataset(grids.model.lon_lat_grid),
+          sim_units=test_utils.SIM_UNITS,
+          data_ylm_map=grids.model,
       )
       actual_values = np.asarray(module.modal_orography.data)
       self.assertGreater(np.abs(actual_values).max(), 0.0)
@@ -56,7 +58,7 @@ class OrographyConfigTest(parameterized.TestCase):
     grids = test_utils.small_grids(separate_dycore=False)
     built = orography.OrographyConfig().build(
         grids,
-        test_utils.orography_dataset(grids.model.lon_lat_grid),
+        test_utils.model_data(grids.model.lon_lat_grid),
         test_utils.SIM_UNITS,
         nnx.Rngs(0),
     )
@@ -66,7 +68,7 @@ class OrographyConfigTest(parameterized.TestCase):
     grids = test_utils.small_grids(separate_dycore=True)
     built = orography.OrographyConfig().build(
         grids,
-        test_utils.orography_dataset(grids.model.lon_lat_grid),
+        test_utils.model_data(grids.model.lon_lat_grid),
         test_utils.SIM_UNITS,
         nnx.Rngs(0),
     )
@@ -76,7 +78,7 @@ class OrographyConfigTest(parameterized.TestCase):
 
   def test_data_on_wrong_grid_raises(self):
     grids = test_utils.small_grids(separate_dycore=True)
-    data = test_utils.orography_dataset(grids.dycore.lon_lat_grid)
+    data = test_utils.model_data(grids.dycore.lon_lat_grid)
     with self.assertRaisesRegex(ValueError, 'does not match'):
       orography.OrographyConfig().build(
           grids, data, test_utils.SIM_UNITS, nnx.Rngs(0)

@@ -71,7 +71,7 @@ def _reference_modal_filter(ylm_map):
 def _build_orographies(grids):
   built = orography.OrographyConfig(correction_scale=63.71).build(
       grids,
-      test_utils.orography_dataset(grids.model.lon_lat_grid),
+      test_utils.model_data(grids.model.lon_lat_grid),
       test_utils.SIM_UNITS,
       nnx.Rngs(0),
   )
