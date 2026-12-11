@@ -26,6 +26,7 @@ import optax
 from terrax.core import coordinates
 from terrax.core import data_specs
 from terrax.core import module_utils
+from terrax.core import transforms
 from terrax.metrics import aggregation
 from terrax.metrics import evaluators
 from terrax.training import data_loading
@@ -37,11 +38,7 @@ LossEvaluator = (
     | evaluators.FlattenedEvaluator
     | evaluators.NestedEvaluators
 )
-ProcessObservations = Callable[[Datasets], Datasets]
-
-
-def _identity(datasets: Datasets) -> Datasets:
-  return datasets
+ProcessObservations = Callable[[Datasets], Datasets] | transforms.TransformABC
 
 
 @jax.tree_util.register_dataclass
@@ -88,18 +85,25 @@ def _target_timedelta(
     The shared `TimeDelta` axis and the number of model steps between targets.
 
   Raises:
-    ValueError: If targets do not share one `TimeDelta` axis, or targets are
+    ValueError: If there are no targets, targets do not share one `TimeDelta`
+      axis, or targets are
       not evenly spaced by a multiple of `timestep` starting one spacing after
       the initial time.
   """
+  fields = jax.tree.leaves(targets, is_leaf=cx.is_field)
+  if not fields:
+    raise ValueError(
+        'There are no targets: the queries select no variables of the inputs.'
+    )
   axes = {
-      cx.coords.extract(f.coordinate, coordinates.TimeDelta)
-      for f in jax.tree.leaves(targets, is_leaf=cx.is_field)
+      cx.coords.extract(f.coordinate, coordinates.TimeDelta) for f in fields
   }
   if len(axes) != 1:
     raise ValueError(f'Targets must share one TimeDelta axis, got {axes}.')
   (timedelta,) = axes
   deltas = timedelta.deltas
+  if not deltas.size:
+    raise ValueError('There are no targets: the inputs end at timedelta 0.')
   spacing = deltas[0]
   steps, remainder = divmod(spacing, timestep)
   expected = spacing * np.arange(1, deltas.size + 1)
@@ -128,7 +132,7 @@ def rollout_loss(
     rng: cx.Field,
     loss: LossEvaluator,
     queries_spec: data_specs.QueriesSpec,
-    process_observations: ProcessObservations = _identity,
+    process_observations: ProcessObservations = transforms.Identity(),
 ) -> jax.Array:
   """Returns the loss of an ensemble rollout of `model` against targets.
 
@@ -231,7 +235,15 @@ class Trainer:
   ensemble_axis: cx.SizedAxis
   ema_num_steps: int
   random_process_rng_seed: int = 0
-  process_observations: ProcessObservations = _identity
+  process_observations: ProcessObservations = dataclasses.field(
+      default_factory=transforms.Identity
+  )
+
+  def __post_init__(self):
+    if self.ema_num_steps < 1:
+      raise ValueError(
+          f'ema_num_steps must be at least 1, got {self.ema_num_steps}.'
+      )
 
   def init(self, model: model_lib.Model) -> TrainState:
     """Returns the state of training starting from the parameters of `model`."""
@@ -257,13 +269,16 @@ class Trainer:
 
     Args:
       model: Model whose parameters are trained. Its parameters are replaced by
-        those of the training state, and its other variables held fixed.
+        those of the training state, and its other variables are held at their
+        values when this is called.
     """
     graphdef, _, non_params = nnx.split(model, nnx.Param, ...)
     decay = 1 - 2 / (self.ema_num_steps + 1)
 
+    # `non_params` is an argument rather than a closure, so that its arrays
+    # are not compiled into the function as constants.
     @jax.jit
-    def train_step(state, step, inputs, forcings):
+    def jitted_step(state, step, inputs, forcings, non_params):
       field = jax.tree.leaves(inputs, is_leaf=cx.is_field)[0]
       rng = self._rng(field.axes['batch'], step)
 
@@ -288,5 +303,8 @@ class Trainer:
           lambda e, p: decay * e + (1 - decay) * p, state.ema_params, params
       )
       return TrainState(params, opt_state, ema_params), loss
+
+    def train_step(state, step, inputs, forcings):
+      return jitted_step(state, step, inputs, forcings, non_params)
 
     return train_step

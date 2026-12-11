@@ -35,12 +35,16 @@ _HELD = nnx.Not(_CONTEXT)
 # Held variables that no call may change: everything but dynamic inputs, which
 # are set from forcings on every call. This includes parameters, orography,
 # transform parameters, normalization statistics and random process parameters,
-# and any variable type terrax adds later, so that a call changing a variable
-# that is not simulation state raises rather than the change being dropped.
+# and any variable type terrax adds later. A call changing one raises when run
+# eagerly; under jit, such changes are dropped without an error (see
+# `NnxAdapter._context_after_call`).
 _CONSTANT = nnx.All(_HELD, nnx.Not(typing.DynamicInput))
 # Normalization statistics, constants except while `StreamNorm` modules with
 # `update_stats` set collect them.
-_STATISTICS = (normalizations.StreamingCounter, normalizations.StreamingValue)
+NORMALIZATION_STATISTICS = (
+    normalizations.StreamingCounter,
+    normalizations.StreamingValue,
+)
 
 
 @final
@@ -52,7 +56,8 @@ class NnxAdapter(nnx.Module):
   adapter moves simulation state (`terrax.core.typing.SimulationVariable`)
   into an explicit context. Every other variable other than dynamic inputs is a
   constant, such as a parameter, orography or a normalization statistic, set
-  when the module is built or calibrated; a call that changes one raises. Every
+  when the module is built or calibrated. A call that changes one raises when
+  run eagerly, but under jit the change is dropped without an error. Every
   call merges the context into a fresh copy of the module, sets dynamic inputs
   on the copy from forcings, runs the call, and reads the context back from the
   copy, so the wrapped module itself is not mutated. The exception is
@@ -127,7 +132,8 @@ class NnxAdapter(nnx.Module):
     Args:
       context: Context of the wrapped module.
       forcings: Dynamic inputs passed to every dynamic input submodule.
-      fn: Function of a copy of the wrapped module holding `context`.
+      fn: Function of a copy of the wrapped module holding `context`. Typed
+        `Any`, since it calls methods of the wrapped module's own class.
 
     Returns:
       The result of `fn` and the context after the call.
@@ -139,7 +145,10 @@ class NnxAdapter(nnx.Module):
       dynamic_input.update_dynamic_inputs(forcings)
     output = fn(module)
     if self._collects_statistics():
-      nnx.update(self.module, nnx.state(module, _STATISTICS))
+      # Before `_context_after_call`, which raises if the copy's constants,
+      # statistics among them, differ from the wrapped module's: writing them
+      # back first is what lets calibration change them.
+      nnx.update(self.module, nnx.state(module, NORMALIZATION_STATISTICS))
     return output, self._context_after_call(module)
 
   def _collects_statistics(self) -> bool:
@@ -155,10 +164,12 @@ class NnxAdapter(nnx.Module):
     """Returns the context of a copy, raising if it changed a constant.
 
     Changes to constants are dropped, since constants are read from the
-    wrapped module, so they raise rather than being lost silently. Only
-    concrete values are checked: nnx transforms such as `nnx.remat` write
-    every variable they are passed back as a new tracer when traced, so a
-    traced value that is a new object need not have changed.
+    wrapped module, so they raise, when checkable, rather than being lost
+    silently. Only concrete (eager) values are checked: nnx transforms such as
+    `nnx.remat` write every variable they are passed back as a new tracer when
+    traced, so a traced value that is a new object need not have changed.
+    Under jit, every value is a tracer, so changes to constants are dropped
+    without an error.
 
     Args:
       module: Copy of the wrapped module after a call.

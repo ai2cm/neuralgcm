@@ -347,16 +347,16 @@ def randomize_statistics(module, seed: int = 0):
 
 def init_random_processes(module, seed: int = 0):
   """Samples every random process of `module`."""
-  processes = module_utils.retrieve_subclass_modules(
-      module, random_processes.RandomProcessModule
-  )
-  keys = jax.random.split(jax.random.key(seed), len(processes))
-  for process, key in zip(processes, keys):
-    process.unconditional_sample(cx.field(key))
+  sample_random_processes(module, cx.field(jax.random.key(seed)))
 
 
 def sample_random_processes(module, rng: cx.Field):
-  """Samples random processes of `module` as `NnxAdapter.init_context` does."""
+  """Samples random processes of `module` as `NnxAdapter.init_context` does.
+
+  The reference model's `initialize_random_processes` samples all of its
+  processes from one key, while the plus model gives learned physics and each
+  initializer its own key, so the reference must be sampled per module.
+  """
   processes = module_utils.retrieve_subclass_modules(
       module, random_processes.RandomProcessModule
   )

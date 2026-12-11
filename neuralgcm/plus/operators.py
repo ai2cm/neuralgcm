@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import dataclasses
 from typing import Any
 
@@ -38,30 +38,25 @@ class OperatorConfig(abc.ABC):
 OPERATORS: registry.Registry[OperatorConfig] = registry.Registry('Operator')
 
 
-def _check_inputs(config, component: str) -> None:
-  features_lib.check_input_names(
-      component,
-      config.features,
-      config.randomness,
-      config.shared_randomness,
-      reserved=(_PROGNOSTICS,),
-  )
-
-
 def _column_network(
-    config,
+    *,
     component: str,
+    network: networks.NetworkSelector,
+    feature_names: Sequence[str],
+    randomness: Mapping[str, features_lib.RandomFieldConfig],
+    shared_randomness: Sequence[str],
+    input_clip: float,
     features: dict[str, features_lib.Feature],
     parts: features_lib.FeatureParts,
     target_split_axes: dict[str, cx.Coordinate],
-):
+) -> typing.Transform:
   """Column network from normalized prognostics and features to unit outputs."""
   selected = features_lib.component_features(
       component=component,
       features=features,
-      names=config.features,
-      randomness=config.randomness,
-      shared_randomness=config.shared_randomness,
+      names=feature_names,
+      randomness=randomness,
+      shared_randomness=shared_randomness,
       parts=parts,
   )
   state_shapes = parts.state_shapes
@@ -72,12 +67,12 @@ def _column_network(
           | {_PROGNOSTICS: parts.prognostics}
       ),
       target_split_axes=target_split_axes,
-      network_factory=config.network.column_network_factory(),
+      network_factory=network.column_network_factory(),
       mesh=parts.mesh,
       rngs=parts.rngs,
       skip_normalization=features_lib.normalized_keys(selected, state_shapes),
       independent_axes=(parts.grids.levels,),
-      post_norm_transforms=(transforms.TanhClip(config.input_clip),),
+      post_norm_transforms=(transforms.TanhClip(input_clip),),
       result_sharding_schema='horizontal',
   )
 
@@ -120,7 +115,13 @@ class PressureLevelsOperatorConfig(OperatorConfig):
   input_clip: float = 15.0
 
   def __post_init__(self):
-    _check_inputs(self, 'Pressure levels operator')
+    features_lib.check_input_names(
+        'Pressure levels operator',
+        self.features,
+        self.randomness,
+        self.shared_randomness,
+        reserved=(_PROGNOSTICS,),
+    )
 
   def _levels(self) -> coordinates.PressureLevels:
     if self.pressure_levels is None:
@@ -128,13 +129,16 @@ class PressureLevelsOperatorConfig(OperatorConfig):
     return coordinates.PressureLevels(self.pressure_levels)
 
   def build(self, name, features, parts):
-    component = f'Operator {name!r}'
     levels = self._levels()
     network = _column_network(
-        self,
-        component,
-        features,
-        parts,
+        component=f'Operator {name!r}',
+        network=self.network,
+        feature_names=self.features,
+        randomness=self.randomness,
+        shared_randomness=self.shared_randomness,
+        input_clip=self.input_clip,
+        features=features,
+        parts=parts,
         target_split_axes={k: levels for k in self.variables},
     )
     correction = transforms.Sequential([
@@ -231,7 +235,13 @@ class SurfaceOperatorConfig(OperatorConfig):
   input_clip: float = 15.0
 
   def __post_init__(self):
-    _check_inputs(self, 'Surface operator')
+    features_lib.check_input_names(
+        'Surface operator',
+        self.features,
+        self.randomness,
+        self.shared_randomness,
+        reserved=(_PROGNOSTICS,),
+    )
     if self.water_budget is not None and (
         self.water_budget.constrain not in self.variables
     ):
@@ -241,12 +251,15 @@ class SurfaceOperatorConfig(OperatorConfig):
       )
 
   def build(self, name, features, parts):
-    component = f'Operator {name!r}'
     network = _column_network(
-        self,
-        component,
-        features,
-        parts,
+        component=f'Operator {name!r}',
+        network=self.network,
+        feature_names=self.features,
+        randomness=self.randomness,
+        shared_randomness=self.shared_randomness,
+        input_clip=self.input_clip,
+        features=features,
+        parts=parts,
         target_split_axes={k: cx.Scalar() for k in self.variables},
     )
     predict = [
@@ -288,7 +301,12 @@ class OperatorSelector:
     """The configuration of the selected operator type."""
     return self._operator
 
-  def build(self, name, features, parts) -> typing.ObservationOperator:
+  def build(
+      self,
+      name: str,
+      features: dict[str, features_lib.Feature],
+      parts: features_lib.FeatureParts,
+  ) -> typing.ObservationOperator:
     return self._operator.build(name, features, parts)
 
 
