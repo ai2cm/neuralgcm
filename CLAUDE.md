@@ -39,6 +39,9 @@ These rules apply to new code. Existing code, including upstream NeuralGCM code 
 - Prefer explicit helpers over pytest fixtures or `setUp`/`setUpClass` state; use those only when sharing scope across tests is valuable.
 - When fixing a bug, add a failing test first.
 - Prefer tests that cover user-story-level behavior over tests that lock down subjective API details.
+- Test expected behavior, not the current state of the code. Derive expected values independently of the code under test (by hand, from a known property or invariant, or from a reference implementation), rather than copying whatever the code outputs today.
+- Only use numeric thresholds and tolerances you can defend independently of the current implementation, e.g. from floating-point precision or a known error bound. A threshold that a correct change in behavior could break should not be used.
+- Don't rewrite or copy production classes or functions in test code; use the real ones. A copy can drift from the code it mirrors, and the test then checks the copy instead of the code.
 
 ### Pre-review
 

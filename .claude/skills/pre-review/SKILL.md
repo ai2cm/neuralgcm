@@ -56,6 +56,11 @@ Keep an eye out also for unintended effects of intended behavior changes, especi
 
 For every test added or modified to cover new behavior, confirm the assertion would actually fail if the new code path were no-oped out. Flag any test whose inputs make masked/unmasked, weighted/unweighted, filtered/unfiltered, or seeded/unseeded outputs numerically identical (e.g., all-ones inputs for a masking test, identical values across channels for a per-channel test, single-element collections for a multi-element behavior). Strengthen inputs in place where the fix is small.
 
+Also flag any added or modified test that:
+ - Pins the current output of the code rather than expected behavior, e.g. expected values that look copied from a run of the code under test with no independent derivation.
+ - Uses a numeric threshold or tolerance that isn't defensible independently of the current implementation, i.e. one that a correct change in behavior could break.
+ - Rewrites or copies a production class or function in test code instead of using the real one.
+
 ### 4. Sibling / mirror coverage pass
 
 When the PR adds an option, field, or behavior to one builder, config, or registry entry, list the siblings in the same registry or module and decide explicitly for each whether it applies. Typical sibling sets are variants of the same model or module, parallel modules that mirror each other, and entries in the same registry. If a sibling is intentionally skipped, that decision belongs in the PR description.
