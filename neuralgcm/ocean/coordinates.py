@@ -22,6 +22,10 @@ LEVELS = 'ocean_level'
 # the boundaries of the layers, as terrax pairs sigma with sigma_boundaries
 INTERFACES = 'ocean_interface'
 ROTATED_UV_COMPONENTS = 'rotated_uv_component'
+# The nodes' positions, named apart from a longitude-latitude grid's
+# `longitude` and `latitude`, which would replace them in a shared dataset.
+NODE_LONGITUDE = 'node_longitude'
+NODE_LATITUDE = 'node_latitude'
 
 
 @jax.tree_util.register_static
@@ -30,7 +34,8 @@ class MeshNodes(cx.Coordinate):
   """The surface nodes of an unstructured mesh, at their geographic positions.
 
   Coordinates are static pytree nodes compared by value, hence the
-  ArrayKey-based `__eq__` and `__hash__` (coordax.LabeledAxis's recipe).
+  ArrayKey-based `__eq__` and `__hash__` (coordax.LabeledAxis's recipe). In
+  xarray the positions are `node_longitude` and `node_latitude`.
 
   Attributes:
     longitude: [nodes] degrees east.
@@ -41,13 +46,13 @@ class MeshNodes(cx.Coordinate):
   latitude: np.ndarray
 
   def __post_init__(self):
-    if np.ndim(self.longitude) != 1 or np.shape(self.longitude) != np.shape(
-        self.latitude
-    ):
+    # Any array-like is accepted and held as numpy, as coordax.LabeledAxis does.
+    object.__setattr__(self, 'longitude', np.asarray(self.longitude))
+    object.__setattr__(self, 'latitude', np.asarray(self.latitude))
+    if self.longitude.ndim != 1 or self.longitude.shape != self.latitude.shape:
       raise ValueError(
           'longitude and latitude must be one-dimensional and of one length,'
-          f' not of shapes {np.shape(self.longitude)} and'
-          f' {np.shape(self.latitude)}'
+          f' not of shapes {self.longitude.shape} and {self.latitude.shape}'
       )
 
   @property
@@ -61,8 +66,8 @@ class MeshNodes(cx.Coordinate):
   @property
   def fields(self) -> dict[str, cx.Field]:
     return {
-        'longitude': cx.field(self.longitude, self),
-        'latitude': cx.field(self.latitude, self),
+        NODE_LONGITUDE: cx.field(self.longitude, self),
+        NODE_LATITUDE: cx.field(self.latitude, self),
     }
 
   def _components(self):
@@ -88,14 +93,11 @@ class MeshNodes(cx.Coordinate):
     """The nodes from xarray's dimensions and coordinates (coordax's hook)."""
     if dims[0] != NODES:
       return cx.coords.NoCoordinateMatch(f'dimension {dims[0]!r} != {NODES!r}')
-    if 'longitude' not in coords or 'latitude' not in coords:
+    if NODE_LONGITUDE not in coords or NODE_LATITUDE not in coords:
       return cx.coords.NoCoordinateMatch(
-          f'{NODES} has no longitude/latitude coordinates'
+          f'{NODES} has no {NODE_LONGITUDE}/{NODE_LATITUDE} coordinates'
       )
-    return cls(
-        np.asarray(coords['longitude'].data),
-        np.asarray(coords['latitude'].data),
-    )
+    return cls(coords[NODE_LONGITUDE].data, coords[NODE_LATITUDE].data)
 
 
 def elements(count: int) -> cx.Coordinate:

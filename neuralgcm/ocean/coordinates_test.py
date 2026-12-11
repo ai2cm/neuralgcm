@@ -55,6 +55,18 @@ class MeshNodesTest(parameterized.TestCase):
         coordinates.MeshNodes(nodes.longitude, nodes.latitude + 1e-6), nodes
     )
 
+  def test_nodes_are_not_equal_to_another_coordinate_of_their_size(self):
+    nodes = some_nodes(size=5)
+    self.assertNotEqual(nodes, cx.SizedAxis(coordinates.NODES, 5))
+
+  def test_nodes_accept_positions_as_lists(self):
+    nodes = some_nodes()
+    from_lists = coordinates.MeshNodes(
+        nodes.longitude.tolist(), nodes.latitude.tolist()
+    )
+    self.assertEqual(from_lists, nodes)
+    self.assertEqual(hash(from_lists), hash(nodes))
+
   @parameterized.named_parameters(
       dict(testcase_name='lengths_differ', lon_shape=(4,), lat_shape=(5,)),
       dict(testcase_name='two_dimensional', lon_shape=(4, 2), lat_shape=(4, 2)),
@@ -84,6 +96,24 @@ class MeshNodesTest(parameterized.TestCase):
     self.assertEqual(cx.get_coordinate(read), nodes)
     np.testing.assert_array_equal(read.data, values)
 
+  def test_nodes_survive_a_dataset_shared_with_a_longitude_latitude_grid(self):
+    # An atmosphere's grid names its dimensions longitude and latitude, which
+    # must not replace the nodes' positions when both are in one dataset.
+    nodes = some_nodes()
+    values = np.arange(nodes.shape[0], dtype=np.float32)
+    ocean = cx.field(values, nodes).to_xarray().rename('ocean')
+    grid = cx.coords.compose(
+        cx.LabeledAxis('longitude', np.linspace(0.0, 270.0, 4)),
+        cx.LabeledAxis('latitude', np.linspace(-45.0, 45.0, 3)),
+    )
+    atmosphere = cx.field(np.zeros(grid.shape), grid).to_xarray()
+    dataset = xarray.merge([atmosphere.rename('atmosphere'), ocean])
+    read = cx.from_xarray(
+        dataset['ocean'], coord_types=(coordinates.MeshNodes, cx.DummyAxis)
+    )
+    self.assertEqual(cx.get_coordinate(read), nodes)
+    np.testing.assert_array_equal(read.data, values)
+
   def test_xarray_without_node_positions_is_not_read_as_nodes(self):
     data = xarray.DataArray(np.zeros(4), dims=(coordinates.NODES,))
     read = cx.from_xarray(
@@ -98,7 +128,10 @@ class MeshNodesTest(parameterized.TestCase):
     data = xarray.DataArray(
         positions,
         dims=('x',),
-        coords={'longitude': ('x', positions), 'latitude': ('x', positions)},
+        coords={
+            coordinates.NODE_LONGITUDE: ('x', positions),
+            coordinates.NODE_LATITUDE: ('x', positions),
+        },
     )
     with self.assertRaisesRegex(
         ValueError, f'dimension .x. != .{coordinates.NODES}.'
