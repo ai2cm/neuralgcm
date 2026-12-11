@@ -1,5 +1,6 @@
 """Tests of training a model from a YAML configuration."""
 
+import copy
 import dataclasses
 import inspect
 import json
@@ -97,6 +98,11 @@ def _canonical(spec):
   )
 
 
+def _demo_mesh() -> parallelism.Mesh:
+  """Returns the mesh train.py derives for the demo on the test's devices."""
+  return train.Parallelism().build(DEMO_TRAINING['ensemble_size'])
+
+
 def _parse(cls, key: str):
   value = DEMO_TRAINING[key]
   config = dacite.Config(strict=True)
@@ -168,10 +174,13 @@ def _write_config(root: str) -> str:
       'model': training_test_utils.tiny_model_config(),
       'model_data': {'surface_path': surface_path, 'scales': scales},
       # The data is too small to shuffle over the test's devices, whose
-      # shards of the batch would get no samples.
+      # shards of the batch would get no samples. Batches have a sample on
+      # each device of the batch axis of the test's 8 devices, the others
+      # sharding ensembles of 2.
       'data': {
           'datasets': datasets,
           'time_sample_offset': '1h',
+          'batch_size': 4,
           'shuffle_buffer_size': 0,
       },
       'loss': {
@@ -198,6 +207,7 @@ def _write_config(root: str) -> str:
           'rollout': '2h',
           'target_interval': '1h',
           'time_slice': ['2020-01-01T00', '2020-01-01T11'],
+          'batch_size': 4,
           'metrics': {
               'era5:pressure': {
                   'variables': ['temperature'],
@@ -223,8 +233,26 @@ class TrainTest(absltest.TestCase):
     with open(path) as f:
       config = train.TrainConfig.from_dict(yaml.safe_load(f))
     run = config.build()
+    calls = []
+
+    def recorded(name, fn):
+      def wrapped():
+        calls.append(name)
+        return fn()
+
+      return wrapped
+
+    # Evaluations capture the normalization statistics when they are built,
+    # so they must be built after calibration sets them.
+    run = dataclasses.replace(
+        run,
+        calibrate=recorded('calibrate', run.calibrate),
+        evaluations=recorded('evaluations', run.evaluations),
+    )
     with mock.patch.object(train.wandb, 'init') as wandb_init:
       trained = run.run()
+    with self.subTest('builds_evaluations_after_calibration'):
+      self.assertEqual(calls, ['calibrate', 'evaluations'])
     params = jax.tree.leaves(trained.params)
     self.assertTrue(all(np.isfinite(x).all() for x in params))
     # The moving average starts at the initial parameters and lags them, so
@@ -240,8 +268,14 @@ class TrainTest(absltest.TestCase):
       metrics_dir = os.path.join(config.experiment_dir, 'metrics')
       self.assertCountEqual(
           os.listdir(metrics_dir),
-          ['metrics_000001.json', 'metrics_000002.json'],
+          [
+              'metrics_000000.json',
+              'metrics_000001.json',
+              'metrics_000002.json',
+          ],
       )
+      with open(os.path.join(metrics_dir, 'metrics_000001.json')) as f:
+        self.assertGreater(json.load(f)['seconds_per_train_step'], 0)
       with open(os.path.join(metrics_dir, 'metrics_000002.json')) as f:
         metrics = json.load(f)
       keys = [
@@ -253,11 +287,12 @@ class TrainTest(absltest.TestCase):
         for key in keys:
           self.assertIn(key, metrics[split])
           self.assertTrue(np.isfinite(metrics[split][key]), (split, key))
-      self.assertGreater(metrics['seconds_per_train_step'], 0)
     with self.subTest('logs_to_wandb'):
       wandb_init.assert_called_once()
       logged = [c.args[0] for c in wandb_init.return_value.log.call_args_list]
-      self.assertIn('loss', logged[0])
+      # The evaluation before the first step is logged before any loss.
+      self.assertIn('eval/loss.total', logged[0])
+      self.assertTrue(any('loss' in values for values in logged))
       self.assertEqual(
           logged[-1]['eval/loss.total'], metrics['eval']['loss.total']
       )
@@ -322,6 +357,18 @@ class ConfigTest(absltest.TestCase):
   def test_targets_without_dataset_raise(self):
     data = dict(self.config['data'], datasets={})
     self._assert_raises('no dataset', data=data)
+
+  def test_eval_metrics_without_dataset_raise(self):
+    evals = copy.deepcopy(self.config['evals'])
+    evals[0]['metrics']['era5:surface'] = evals[0]['metrics'].pop(
+        'era5:pressure'
+    )
+    data = dict(self.config['data'])
+    data['datasets'] = dict(data['datasets'])
+    data['datasets'].pop('era5:surface', None)
+    self._assert_raises(
+        r"Metrics \['era5:surface'\] of evaluation eval", evals=evals, data=data
+    )
 
   def test_invalid_stages_raise(self):
     for stage, regex in [
@@ -521,35 +568,26 @@ class DemoParityTest(absltest.TestCase):
             timesteps.parse_timedelta(data.time_sample_offset),
             demo_stage.time_sample_offset,
         )
-        self.assertEqual(data.batch_size, demo_stage.batch_size_per_device)
+        self.assertEqual(
+            train.batch_size_per_device(data.batch_size, _demo_mesh()),
+            demo_stage.batch_size_per_device,
+        )
         self.assertEqual(
             data.shuffle_buffer_size, demo_stage.shuffle_buffer_size
         )
         self.assertEqual(tuple(data.time_slice), demo_stage.train_time_slice)
 
   def test_parallelism(self):
-    parallelism_config = _parse(train.ParallelismConfig, 'parallelism')
-    # The demo's mesh above has one ensemble shard, so that it fits on any
-    # number of devices.
-    self.assertEqual(
-        parallelism_config.ensemble_shards,
-        inspect.signature(demo.get_config)
-        .parameters['ensemble_shards']
-        .default,
+    # The demo shards ensembles over 2 devices by default, as train.py does on
+    # an even number of devices such as the test's 8. The demo's mesh above
+    # has one ensemble shard, so that it fits on any number of devices.
+    mesh = _demo_mesh()
+    demo_shards = (
+        inspect.signature(demo.get_config).parameters['ensemble_shards'].default
     )
-    mesh = dataclasses.replace(parallelism_config, ensemble_shards=1).build()
+    self.assertEqual(mesh.spmd_mesh.shape['ensemble'], demo_shards)
     demo_mesh = self.demo['data_loader'].parallelism_mesh
     self.assertEqual(mesh.field_partitions, demo_mesh.field_partitions)
-    self.assertEqual(mesh.spmd_mesh.shape, demo_mesh.spmd_mesh.shape)
-
-  def test_remat(self):
-    remat = _parse(train.training.RematConfig, 'remat')
-    demo_remat = self.demo['remat_config']
-    self.assertFalse(demo_remat.remat_collect_statistics)
-    for field in dataclasses.fields(remat):
-      self.assertEqual(
-          getattr(remat, field.name), getattr(demo_remat, field.name)
-      )
 
   def test_eval(self):
     (eval_config,) = _parse(train.EvalConfig, 'evals')
@@ -585,7 +623,10 @@ class DemoParityTest(absltest.TestCase):
     self.assertEqual(eval_config.name, demo_eval.name)
     self.assertEqual(eval_config.cadence, demo_eval.cadence)
     self.assertEqual(eval_config.batches, demo_eval.num_batches)
-    self.assertEqual(eval_config.batch_size, demo_eval.batch_size_per_device)
+    self.assertEqual(
+        train.batch_size_per_device(eval_config.batch_size, _demo_mesh()),
+        demo_eval.batch_size_per_device,
+    )
     self.assertEqual(tuple(eval_config.time_slice), demo_eval.eval_time_slice)
     self.assertEqual(tuple(data.time_slice), demo_eval.train_time_slice)
     self.assertEqual(
@@ -714,28 +755,31 @@ class DemoCalibrationTest(absltest.TestCase):
           self.assertTrue((expected_field.data > 0).all(), msg=f'{path} {k}')
 
 
-class ParallelismConfigTest(absltest.TestCase):
+class ParallelismTest(absltest.TestCase):
 
-  def test_builds_mesh_of_all_devices(self):
-    mesh = train.ParallelismConfig(ensemble_shards=2).build()
-    self.assertEqual(
-        dict(mesh.spmd_mesh.shape),
-        {
-            'batch': jax.device_count() // 2,
-            'ensemble': 2,
-            'z': 1,
-            'x': 1,
-            'y': 1,
-        },
-    )
-    self.assertEqual(
-        mesh.field_partitions['horizontal'],
-        {'batch': 'batch', 'ensemble': 'ensemble'},
-    )
-
-  def test_invalid_configs_raise(self):
+  def test_shards_ensembles_over_devices_they_divide(self):
+    # The test's 8 devices.
     cases = {
-        'positive': dict(ensemble_shards=0),
+        (2, 1): {'batch': 4, 'ensemble': 2, 'z': 1, 'x': 1, 'y': 1},
+        (3, 1): {'batch': 8, 'ensemble': 1, 'z': 1, 'x': 1, 'y': 1},
+        (4, 2): {'batch': 1, 'ensemble': 4, 'z': 1, 'x': 2, 'y': 1},
+    }
+    for (ensemble_size, x_shards), shape in cases.items():
+      with self.subTest(ensemble_size=ensemble_size, x_shards=x_shards):
+        mesh = train.Parallelism(x_shards=x_shards).build(ensemble_size)
+        self.assertEqual(dict(mesh.spmd_mesh.shape), shape)
+        self.assertEqual(
+            mesh.field_partitions['horizontal'],
+            {'batch': 'batch', 'ensemble': 'ensemble'},
+        )
+
+  def test_too_many_spatial_shards_raises(self):
+    with self.assertRaisesRegex(ValueError, 'cannot be divided'):
+      train.Parallelism(x_shards=3).build(2)
+
+  def test_invalid_options_raise(self):
+    cases = {
+        'positive': dict(z_shards=0),
         'needs schemas': dict(field_partitions={'horizontal': {}}),
         'cannot partition': dict(
             field_partitions={'horizontal': {'batch': 'x'}, 'vertical': {}}
@@ -750,7 +794,20 @@ class ParallelismConfigTest(absltest.TestCase):
     for message, kwargs in cases.items():
       with self.subTest(message):
         with self.assertRaisesRegex(ValueError, message):
-          train.ParallelismConfig(**kwargs)
+          train.Parallelism(**kwargs)
+
+  def test_batch_size_per_device(self):
+    mesh = train.Parallelism().build(2)
+    self.assertEqual(train.batch_size_per_device(8, mesh), 2)
+    with self.assertRaisesRegex(ValueError, 'not a multiple'):
+      train.batch_size_per_device(6, mesh)
+
+  def test_batch_size_must_divide_over_devices(self):
+    with open(_write_config(self.create_tempdir().full_path)) as f:
+      config = yaml.safe_load(f)
+    config['data']['batch_size'] = 6
+    with self.assertRaisesRegex(ValueError, 'not a multiple'):
+      train.TrainConfig.from_dict(config).build()
 
 
 class EvalConfigTest(absltest.TestCase):
@@ -779,15 +836,25 @@ class EvalConfigTest(absltest.TestCase):
     )
 
   def test_invalid_configs_raise(self):
-    long_lead = train.EvalMetricsConfig(
-        variables=['temperature'], levels=[500], lead_times_in_hours=[48]
-    )
+    def leads(*hours):
+      return {
+          'era5:pressure': train.EvalMetricsConfig(
+              variables=['temperature'],
+              levels=[500],
+              lead_times_in_hours=list(hours),
+          )
+      }
+
     cases = {
         'is the loss evaluation': dict(name='loss'),
         'must be positive': dict(batches=0),
         'start, end': dict(time_slice=['2024']),
         'at least one dataset': dict(metrics={}),
-        'exceed the rollout': dict(metrics={'era5:pressure': long_lead}),
+        r'\[48\] of era5:pressure are not target times': dict(
+            metrics=leads(12, 48)
+        ),
+        r'\[9\] of era5:pressure are not target times': dict(metrics=leads(9)),
+        r'\[0\] of era5:pressure are not target times': dict(metrics=leads(0)),
     }
     for message, overrides in cases.items():
       with self.subTest(message):

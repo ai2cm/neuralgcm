@@ -36,6 +36,7 @@ from terrax.metrics import aggregation
 from terrax.metrics import evaluators
 from terrax.training import data_loading
 from terrax.training import train_utils
+from terrax.training import trainer as terrax_trainer
 
 Datasets = dict[str, dict[str, cx.Field]]
 LossEvaluator = (
@@ -200,15 +201,6 @@ def _leading(
   )
 
 
-def _sum_aggregations(a: AggregationStates, b: AggregationStates):
-  return jax.tree.map(
-      lambda x, y: x + y,
-      a,
-      b,
-      is_leaf=lambda x: isinstance(x, aggregation.AggregationState),
-  )
-
-
 def rollout_aggregations(
     model: model_lib.Model,
     inputs: Datasets,
@@ -227,8 +219,9 @@ def rollout_aggregations(
   timedelta 0 described by `queries_spec`. Each evaluator evaluates each
   observation, and its aggregations of all observations are summed.
 
-  Model states, predictions and targets are sharded by the 'horizontal'
-  schema of `mesh`, as in terrax's `RolloutTrainer`.
+  Prognostics, predictions and targets are sharded by the 'horizontal'
+  schema of `mesh`. Terrax's `RolloutTrainer` also constrains the sharding of
+  the model context, which here is left to XLA.
 
   Args:
     model: The model to roll out.
@@ -302,7 +295,7 @@ def rollout_aggregations(
     )
     step_context = context | {'timedelta': timedelta_slice}
     agg_states = tuple(
-        _sum_aggregations(
+        terrax_trainer._combine_agg_states(  # pylint: disable=protected-access
             agg, e.with_context(step_context).evaluate(prediction, target)
         )
         for agg, e in zip(agg_states, evaluations, strict=True)

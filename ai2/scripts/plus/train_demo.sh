@@ -6,11 +6,11 @@
 #   ai2/scripts/plus/train_demo.sh N_GPUS [--timing] [--dry-run]
 #   MEM_FRACTION=0.95 ai2/scripts/plus/train_demo.sh ...   (jax's GPU memory share; jax's default if unset)
 #
-# --timing runs 100 steps of each stage, with a 4 GiB shuffle buffer and an evaluation every 50 steps, to time the
-# stages and evaluations.
+# --timing runs 100 steps of each stage, with a 4 GiB shuffle buffer, an evaluation every 50 steps and batches of 1
+# sample per GPU of the batch axis, to time the stages and evaluations.
 #
-# The demo shards ensemble members over 2 devices, and batches over the rest. With N_GPUS=1 the ensemble isn't
-# sharded, and with an odd N_GPUS above 1 the mesh can't be built.
+# train.py shards the demo's ensembles of 2 over 2 GPUs if N_GPUS is even, and batches over the rest of the GPUs, so
+# the config's batches of 4 samples need N_GPUS of 1, 2, 4 or 8. Rollouts are rematerialized, as in the demo.
 #
 # Losses and evaluations are logged to the wandb project ai2cm/ngcm-plus, in a run named like the job.
 #
@@ -29,9 +29,6 @@ for arg in "$@"; do
     *) echo "ERROR: unknown argument $arg" >&2; exit 1 ;;
   esac
 done
-if [[ "$N_GPUS" != 1 && $((N_GPUS % 2)) != 0 ]]; then
-  echo "ERROR: the demo shards ensembles over 2 GPUs, so N_GPUS must be 1 or even" >&2; exit 1
-fi
 source "$(dirname "${BASH_SOURCE[0]}")/gantry_common.sh"
 MEM_FRACTION="${MEM_FRACTION:-}"
 
@@ -39,13 +36,13 @@ NAME="ngcm-plus-demo${TIMING:+-timing}-${N_GPUS}gpu${MEM_FRACTION:+-mem$MEM_FRAC
 OUT="gs://ngcm-intermediate/plus/runs/$NAME"
 
 OVERRIDES=(experiment_dir=/tmp/run "wandb={entity: ai2cm, project: ngcm-plus, name: $NAME}")
-if [[ "$N_GPUS" == 1 ]]; then
-  OVERRIDES+=(parallelism.ensemble_shards=1)
-fi
 if [[ -n "$TIMING" ]]; then
-  OVERRIDES+=(stages.{0,1,2,3}.steps=100 data.shuffle_buffer_size=4294967296 evals.0.cadence=50)
+  # The batch axis has the GPUs not sharding ensembles of 2.
+  BATCH_GPUS=$((N_GPUS % 2 ? N_GPUS : N_GPUS / 2))
+  OVERRIDES+=(stages.{0,1,2,3}.steps=100 data.shuffle_buffer_size=4294967296 evals.0.cadence=50
+    data.batch_size=$BATCH_GPUS evals.0.batch_size=$BATCH_GPUS)
 fi
-OVERRIDE_FLAGS=()
+OVERRIDE_FLAGS=(--remat "{step_policy: remat, observe_policy: remat, process_policy: remat}")
 for override in "${OVERRIDES[@]}"; do
   OVERRIDE_FLAGS+=(--override "$override")
 done

@@ -1,7 +1,11 @@
 # Training of the model of neuralgcm/training/ngcm_2_0/demo_hybrid_atmosphere_config.py:
 # a TL63 hybrid atmosphere with 32 sigma levels, trained on ERA5.
 #
-#   python -m neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml
+#   python -m neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml \
+#     --remat '{step_policy: remat, observe_policy: remat, process_policy: remat}'
+#
+# The --remat flag rematerializes rollouts as the demo does. The demo's other parallelism, ensembles sharded over 2
+# devices, is what train.py derives on an even number of devices.
 #
 # Model data is written by `python -m neuralgcm.plus.scripts.make_demo_model_data`.
 # demo_test_utils.py checks this model against the demo's at test resolution,
@@ -101,7 +105,9 @@ data:
     era5:ocean_surface: *surface
   time_slice: ['1979', '2023']
   time_sample_offset: 6h
-  batch_size: 1
+  # The demo's batches of 1 sample on each device of the batch axis, on 8 devices: its ensembles of 2 are sharded over 2
+  # devices, leaving a batch axis of 4.
+  batch_size: 4
   shuffle_buffer_size: 21474836480
 loss:
   targets:
@@ -159,13 +165,6 @@ stages:
 calibration:
   time_slice: ['2005-01-01', '2005-01-30']
   batch_count: 10
-parallelism:
-  ensemble_shards: 2
-  field_partitions: {horizontal: {}, vertical: {}}
-remat:
-  step_policy: remat
-  observe_policy: remat
-  process_policy: remat
 evals:
   - name: eval
     cadence: 500
@@ -173,7 +172,7 @@ evals:
     target_interval: 6h
     time_slice: ['2024', '2025']
     batches: 1
-    batch_size: 1
+    batch_size: 4
     metrics:
       era5:pressure:
         variables:

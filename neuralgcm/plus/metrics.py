@@ -4,19 +4,19 @@ An evaluation rolls out the model on batches of samples, aggregating metrics
 and losses of each batch with terrax evaluators, see
 `training.Trainer.eval_step_fn`. `metric_values` and `loss_values` turn the
 summed aggregations of all batches into named values, with the names terrax's
-`RolloutTrainer` records them under. Savers record them, as `OnlineEvalMetrics`
+`RolloutTrainer` records them under. They follow
+`RolloutTrainer._compute_metrics_from_stats`, a method of a trainer with
+terrax's training schedules, which training here does not build. Savers record them, as `OnlineEvalMetrics`
 of the training data, the evaluation data and the evaluation data with the
 moving average of the parameters.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 import dataclasses
 from typing import Any
 
-import jax
-from terrax.metrics import aggregation
 from terrax.metrics import base as metrics_base
 from terrax.metrics import evaluators
 from terrax.training import trainer as terrax_trainer
@@ -30,27 +30,6 @@ EvaluatorLike = (
 OnlineEvalMetrics = terrax_trainer.OnlineEvalMetrics
 OnlineMetricsSaver = terrax_trainer.OnlineMetricsSaver
 JsonMetricsSaver = terrax_trainer.JsonMetricsSaver
-
-
-def summed(aggregations: Iterable[AggregationStates]) -> AggregationStates:
-  """Returns the sum of aggregation states of the same structure."""
-
-  def add(a, b):
-    return jax.tree.map(
-        lambda x, y: x + y,
-        a,
-        b,
-        is_leaf=lambda x: isinstance(x, aggregation.AggregationState),
-    )
-
-  aggregations = iter(aggregations)
-  try:
-    total = next(aggregations)
-  except StopIteration:
-    raise ValueError('There are no aggregations to sum.') from None
-  for agg in aggregations:
-    total = add(total, agg)
-  return total
 
 
 def metric_values(
@@ -119,6 +98,7 @@ def loss_values(
     term_weights = evaluator.term_weights or {}
     for term in sorted(evaluator.metrics):
       metric = evaluator.metrics[term]
+      # Only losses have the totals and debug terms recorded here.
       if not isinstance(metric, metrics_base.Loss):
         raise TypeError(f'Loss term {term!r} is not a loss, got {metric}.')
       term_values = agg[term].metric_values(metric)
@@ -136,25 +116,6 @@ def loss_values(
 
   collect(evaluator, agg, [], 1.0)
   return values
-
-
-def merged(metrics: Iterable[OnlineEvalMetrics]) -> OnlineEvalMetrics:
-  """Returns metrics of several evaluations as one, summing their durations.
-
-  Raises:
-    ValueError: If evaluations record values of the same key.
-  """
-  result = OnlineEvalMetrics(seconds_per_evaluation=0.0)
-  for m in metrics:
-    for split in ('train', 'eval', 'eval_ema'):
-      values = getattr(result, split)
-      if collisions := values.keys() & getattr(m, split).keys():
-        raise ValueError(f'Evaluations both record {sorted(collisions)}.')
-      values.update(getattr(m, split))
-    result.seconds_per_evaluation += m.seconds_per_evaluation or 0.0
-    if m.seconds_per_train_step is not None:
-      result.seconds_per_train_step = m.seconds_per_train_step
-  return result
 
 
 def _flat(online_metrics: OnlineEvalMetrics) -> dict[str, float]:
@@ -189,3 +150,7 @@ class WandbMetricsSaver(OnlineMetricsSaver):
   def log_loss(self, step: int, loss: float) -> None:
     """Logs the loss of the training step that ends at `step`."""
     self.run.log({'loss': loss}, step=step)
+
+  def finish(self) -> None:
+    """Marks the wandb run as finished."""
+    self.run.finish()
