@@ -1,5 +1,7 @@
 """Small grids, data and states shared by `neuralgcm.plus` tests."""
 
+from collections.abc import Mapping
+
 import coordax as cx
 import jax
 import jax_datetime as jdt
@@ -74,7 +76,8 @@ def land_sea_mask(lon_lat_grid: coordinates.LonLatGrid) -> xarray.DataArray:
 
 
 def model_data(
-    lon_lat_grid: coordinates.LonLatGrid, scales=None
+    lon_lat_grid: coordinates.LonLatGrid,
+    scales: Mapping[str, xarray.Dataset] | None = None,
 ) -> model_data_lib.ModelData:
   """Synthetic orography and land/sea mask on `lon_lat_grid`."""
   surface = orography_dataset(lon_lat_grid)

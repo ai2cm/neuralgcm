@@ -14,6 +14,7 @@ import dataclasses
 from typing import Literal
 
 import coordax as cx
+import numpy as np
 from terrax.core import coordinates
 from terrax.core import field_utils
 from terrax.core import transforms
@@ -24,7 +25,9 @@ _OROGRAPHY_KEYS = ('orography', 'geopotential_at_surface')
 LAND_SEA_MASK_KEY = 'land_sea_mask'
 
 
-@dataclasses.dataclass(frozen=True)
+# eq=False: the generated __eq__ would compare datasets with `==`, which is
+# elementwise, and `bool` of the result is true whenever it has variables.
+@dataclasses.dataclass(frozen=True, eq=False)
 class ModelData:
   """Values derived from data that a model is built from.
 
@@ -39,10 +42,10 @@ class ModelData:
   scales: Mapping[str, xarray.Dataset] = dataclasses.field(default_factory=dict)
 
   def __post_init__(self):
-    if not any(k in self.surface for k in _OROGRAPHY_KEYS):
+    if not any(k in self.surface.data_vars for k in _OROGRAPHY_KEYS):
       raise ValueError(
           f'Surface data needs one of {list(_OROGRAPHY_KEYS)}, found'
-          f' {sorted(self.surface.data_vars)}.'
+          f' {sorted(map(str, self.surface.data_vars))}.'
       )
     for name, table in self.scales.items():
       for key, values in table.data_vars.items():
@@ -58,12 +61,16 @@ class ModelData:
       surface: xarray.Dataset,
       scales: Mapping[str, xarray.Dataset] | None = None,
   ) -> ModelData:
-    """Selects the variables a model uses from `surface` and loads them."""
-    keys = [k for k in _OROGRAPHY_KEYS if k in surface][:1]
-    if LAND_SEA_MASK_KEY in surface:
+    """Selects the variables a model uses from `surface` and loads them.
+
+    Surface variables are transposed to `(longitude, latitude)`, the order of
+    the model's grid, so data in `(latitude, longitude)` order is accepted.
+    """
+    keys = [k for k in _OROGRAPHY_KEYS if k in surface.data_vars][:1]
+    if LAND_SEA_MASK_KEY in surface.data_vars:
       keys.append(LAND_SEA_MASK_KEY)
     return cls(
-        surface=surface[keys].load(),
+        surface=surface[keys].transpose('longitude', 'latitude').load(),
         scales={k: v.load() for k, v in (scales or {}).items()},
     )
 
@@ -79,13 +86,14 @@ class ModelData:
 
   def land_sea_mask(self) -> xarray.Dataset:
     """Dataset holding only the land/sea mask, for `update_from_xarray`."""
-    if LAND_SEA_MASK_KEY not in self.surface:
+    if LAND_SEA_MASK_KEY not in self.surface.data_vars:
       raise ValueError(
           f'Surface data has no {LAND_SEA_MASK_KEY!r}, which the model reads.'
       )
     return self.surface[[LAND_SEA_MASK_KEY]]
 
   def scale_table(self, name: str) -> xarray.Dataset:
+    """Returns the scale table `name`, raising if there is none."""
     if name not in self.scales:
       raise ValueError(
           f'Scale table {name!r} is not in the model data, available:'
@@ -145,7 +153,7 @@ def scale_table(
 def scale_field(
     values: xarray.DataArray,
     levels: coordinates.SigmaLevels | coordinates.PressureLevels | None,
-    interpolation_space: Literal['linear', 'log'] = 'log',
+    interpolation_space: Literal['linear', 'log'],
 ) -> cx.Field:
   """Returns a scale of a scale table, interpolated to `levels`.
 
@@ -160,9 +168,23 @@ def scale_field(
   if levels is None:
     raise ValueError(f'Scale {values.name!r} is a profile, but has no levels.')
   (dim,) = values.dims
+  # Profiles carry their kind of level in their dimension name, see
+  # `scale_table`, since sigma and pressure ticks are not comparable.
+  kind = 'sigma' if isinstance(levels, coordinates.SigmaLevels) else 'pressure'
+  if not str(dim).startswith(f'{kind}_'):
+    raise ValueError(
+        f'Profile {values.name!r} is along {dim!r}, but is used on {kind}'
+        f' levels, which need a {kind}_ dimension.'
+    )
+  ticks = values[dim].values
+  if not np.all(np.diff(ticks) > 0):
+    raise ValueError(
+        f'Profile {values.name!r} reference levels must be increasing, got'
+        f' {list(ticks)}.'
+    )
   return field_utils.reconstruct_1d_field_from_ref_values(
       levels,
-      list(values[dim].values),
+      list(ticks),
       list(values.values),
       interpolation_space=interpolation_space,
   )
@@ -181,7 +203,8 @@ def standardize_from_normalized(
       reference levels are interpolated in log space onto `levels`.
     variables: Variables to scale; each must be in `table`.
     levels: Vertical levels of profiled variables.
-    shifts: Optional table of each variable's mean, by default zero.
+    shifts: Optional table of each variable's mean, by default zero. Profiles
+      are interpolated linearly, since means may be zero or negative.
 
   Returns:
     A transform from unit-scale to physical values.
@@ -189,16 +212,18 @@ def standardize_from_normalized(
   if missing := [v for v in variables if v not in table]:
     raise ValueError(
         f'Scale table has no scales for {missing}, available:'
-        f' {sorted(table.data_vars)}.'
+        f' {sorted(map(str, table.data_vars))}.'
     )
   if shifts is None:
     shift_fields = {v: cx.field(0.0) for v in variables}
   else:
     if missing := [v for v in variables if v not in shifts]:
       raise ValueError(f'Shift table has no shifts for {missing}.')
-    shift_fields = {v: scale_field(shifts[v], levels) for v in variables}
+    shift_fields = {
+        v: scale_field(shifts[v], levels, 'linear') for v in variables
+    }
   return transforms.StandardizeFields(
       shifts=shift_fields,
-      scales={v: scale_field(table[v], levels) for v in variables},
+      scales={v: scale_field(table[v], levels, 'log') for v in variables},
       from_normalized=True,
   )

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import math
+from typing import final
 
 import coordax as cx
 from flax import nnx
@@ -23,11 +24,14 @@ from terrax.core import data_specs
 from terrax.core import typing
 
 Specs = Mapping[str, Mapping[str, data_specs.CoordLikeSpec]]
+# The spec type of terrax's `api.Model`.
+_ApiSpecs = dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]
 
 
 def _placeholder(name: str, spec: data_specs.CoordLikeSpec) -> cx.Field:
   """Returns a field of the coordinate of `spec`, NaN or a fixed time."""
   spec, _ = data_specs.unwrap_optional(spec)
+  # A spec is either a `CoordSpec` or a bare coordinate.
   coord = spec.coord if isinstance(spec, data_specs.CoordSpec) else spec
   if name == 'time':
     zero = jdt.to_timedelta(np.zeros(coord.shape, np.int64), 's')
@@ -66,6 +70,7 @@ def _select(
   return selected
 
 
+@final
 @nnx.dataclass
 class TerraxModel(api.Model):
   """A `Model` with the stateful interface of terrax models.
@@ -76,7 +81,9 @@ class TerraxModel(api.Model):
   `observe` with the stored state and forcings.
 
   Before `assimilate`, the state holds zeros of the structure of the model's
-  states, since terrax vectorizes models before assimilating.
+  states, since terrax vectorizes models before assimilating. Call
+  `initialize_random_processes` before `assimilate`: until then the stored
+  key is a fixed placeholder.
 
   Attributes:
     model: The wrapped model.
@@ -105,12 +112,19 @@ class TerraxModel(api.Model):
     return self.model.timestep
 
   @property
+  # Specs here are `OptionalSpec[CoordSpec]`, which the invariant generic
+  # does not let match terrax's wider annotation.
   def inputs_spec(self) -> Specs:  # pyrefly: ignore[bad-override]
     return self.model.inputs_spec
 
   @property
-  def dynamic_inputs_spec(self) -> Specs:  # pyrefly: ignore[bad-override]
-    return self.model.forcings_spec
+  def dynamic_inputs_spec(self) -> _ApiSpecs:
+    # terrax's default collects specs of `DynamicInputModule`s, but the
+    # model's forcings are read by modules hidden in its adapters.
+    return {
+        k: {n: s for n, s in v.items()}
+        for k, v in self.model.forcings_spec.items()
+    }
 
   @property
   def state(self) -> model_lib.ModelState:

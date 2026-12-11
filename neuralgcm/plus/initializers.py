@@ -232,7 +232,7 @@ class AssimilationInitializer(Initializer):
     return {self.data_key: specs | {'time': _time_spec()}}
 
   @property
-  def _mesh(self):
+  def _mesh(self) -> parallelism.Mesh:
     return self.grids.model.mesh
 
   def _read(self, inputs: dict[str, State]) -> State:
@@ -404,6 +404,15 @@ class AssimilationSourceConfig:
   data_key: str = 'era5:pressure'
   pressure_levels: list[float] | None = None
   correction: assimilation_lib.AssimilationCorrectionConfig | None = None
+
+  def __post_init__(self):
+    if self.data_key.startswith(model_units.NONDIM_PREFIX):
+      raise ValueError(
+          f'data_key must not start with {model_units.NONDIM_PREFIX!r}, since'
+          f' source data is in physical units, got {self.data_key!r}.'
+      )
+    if self.pressure_levels is not None and not self.pressure_levels:
+      raise ValueError('pressure_levels must not be empty; use None for all.')
 
   def levels(self) -> coordinates.PressureLevels:
     """Pressure levels of the source."""

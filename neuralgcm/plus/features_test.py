@@ -1,7 +1,9 @@
 """Tests for feature configuration."""
 
 from absl.testing import absltest
+import dacite
 import coordax as cx
+from flax import nnx
 import numpy as np
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import features
@@ -18,8 +20,27 @@ class FeatureSelectorTest(absltest.TestCase):
       features.FeatureSelector('nope', {})
 
   def test_unknown_option_raises(self):
-    with self.assertRaisesRegex(Exception, 'sizee'):
+    with self.assertRaisesRegex(dacite.UnexpectedDataError, 'sizee'):
       features.FeatureSelector('learned', {'sizee': 3})
+
+  def test_non_positive_size_raises(self):
+    with self.assertRaisesRegex(ValueError, r"'size': 0"):
+      features.FeatureSelector('learned', {'size': 0})
+
+
+class RandomFieldConfigTest(absltest.TestCase):
+
+  def test_reversed_time_range_raises(self):
+    with self.assertRaisesRegex(ValueError, 'exceeds max_time_hours'):
+      features.RandomFieldConfig(min_time_hours=10, max_time_hours=1)
+
+  def test_reversed_length_range_raises(self):
+    with self.assertRaisesRegex(ValueError, 'exceeds max_length_km'):
+      features.RandomFieldConfig(min_length_km=10, max_length_km=1)
+
+  def test_no_fields_raises(self):
+    with self.assertRaisesRegex(ValueError, r"'n_fields': 0"):
+      features.RandomFieldConfig(n_fields=0)
 
 
 class FeaturesTest(absltest.TestCase):
@@ -87,6 +108,40 @@ class FeaturesTest(absltest.TestCase):
     actual = self.parts.nodal_orography.orography.get_value()
     self.assertTrue(np.any(actual != 0))
     np.testing.assert_array_equal(actual, reference.orography.get_value())
+
+  def test_features_match_demo(self):
+    reference = demo_test_utils.reference_model().learned_physics
+    reference = reference.features_transform.transforms[0].feature_modules
+    demo_names = {v: k for k, v in demo_test_utils.FEATURE_RENAMES.items()}
+    built = features.build_features(
+        demo_test_utils.feature_configs(), demo_test_utils.feature_parts(seed=1)
+    )
+    inputs = demo_test_utils.prognostics()
+    for name, feature in built.items():
+      with self.subTest(name):
+        expected_module = nnx.clone(reference[demo_names.get(name, name)])
+        demo_test_utils.randomize_statistics(expected_module)
+        demo_test_utils.copy_state(expected_module, feature.transform)
+        demo_test_utils.set_forcings(expected_module)
+        demo_test_utils.set_forcings(feature.transform)
+        expected = expected_module(inputs)
+        actual = feature.transform(inputs)
+        self.assertEqual(set(actual), set(expected))
+        for k in expected:
+          np.testing.assert_array_equal(
+              actual[k].data, expected[k].data, err_msg=k
+          )
+
+  def test_select_duplicate_raises(self):
+    with self.assertRaisesRegex(ValueError, r"lists features \['lon_lat'\]"):
+      features.select(self.features, ['lon_lat', 'lon_lat'], 'Physics')
+
+  def test_shared_module_is_built_once(self):
+    surface_embedding = self.features['surface_embedding'].transform
+    self.assertIs(
+        surface_embedding.land_sea_mask_transform,
+        self.features['surface_covariates'].transform,
+    )
 
   def test_select_unknown_raises(self):
     with self.assertRaisesRegex(ValueError, r"Physics reads features \['x'\]"):

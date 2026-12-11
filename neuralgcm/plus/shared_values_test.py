@@ -77,7 +77,15 @@ class SharedValuesTest(parameterized.TestCase):
     _set(shared, {'a': _field(0)})
     with shared.placeholders({'b': _field(1)}):
       self.assertEqual(set(shared.get(['b'])), {'b'})
-    self.assertEqual(set(shared()), {'a'})
+    self.assertEqual(set(shared.values.get_value()), {'a'})
+
+  def test_placeholders_are_restored_on_error(self):
+    shared = shared_values.SharedValues()
+    _set(shared, {'a': _field(0)})
+    with self.assertRaisesRegex(RuntimeError, 'inside'):
+      with shared.placeholders({'b': _field(1)}):
+        raise RuntimeError('inside')
+    self.assertEqual(set(shared.values.get_value()), {'a'})
 
   def test_invalid_var_to_constrain_raises(self):
     with self.assertRaisesRegex(ValueError, 'should be either'):
@@ -110,6 +118,15 @@ class SharedValuesTest(parameterized.TestCase):
   def test_missing_shared_values_raise(self):
     with self.assertRaisesRegex(ValueError, 'only set when called by a model'):
       shared_values.SharedValues().update_dynamic_inputs({'ocean': {}})
+
+  def test_shared_values_are_read_only_by_key(self):
+    shared = shared_values.SharedValues()
+    shared.update_dynamic_inputs(
+        shared_values.with_shared_values({}, {'a': cx.field(1.0)})
+    )
+    self.assertEqual(list(shared.get(['a'])), ['a'])
+    with self.assertRaisesRegex(TypeError, 'SharedValues.get'):
+      shared()
 
   def test_shared_values_are_not_context(self):
     features = shared_values.SharedValueFeatures(

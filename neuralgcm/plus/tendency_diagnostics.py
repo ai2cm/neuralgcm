@@ -8,8 +8,12 @@ import dataclasses
 from typing import Any
 
 from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import nnx_adapter
+from neuralgcm.plus import operators as operators_lib
 from neuralgcm.plus import registry
+from neuralgcm.plus import shared_values as shared_values_lib
 from neuralgcm.plus import timesteps as timesteps_lib
+import numpy as np
 from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.core import diagnostics
 from terrax.core import typing
@@ -86,6 +90,27 @@ class PrecipitationAndEvaporationConfig(TendencyDiagnosticConfig):
   resolution: str
   evaporation_key: str = 'mean_evaporation_rate'
 
+  def __post_init__(self):
+    if not self.intervals:
+      raise ValueError('Precipitation and evaporation needs an interval.')
+    resolution = self._resolution()
+    if resolution <= np.timedelta64(0, 's'):
+      raise ValueError(f'resolution must be positive, got {self.resolution!r}.')
+    for name, interval in self._intervals().items():
+      if interval <= np.timedelta64(0, 's') or interval % resolution:
+        raise ValueError(
+            f'Interval {name!r} of {self.intervals[name]!r} must be a positive'
+            f' multiple of the resolution {self.resolution!r}.'
+        )
+
+  def _intervals(self) -> dict[str, np.timedelta64]:
+    return {
+        k: timesteps_lib.parse_timedelta(v) for k, v in self.intervals.items()
+    }
+
+  def _resolution(self) -> np.timedelta64:
+    return timesteps_lib.parse_timedelta(self.resolution)
+
   def build(self, parts, operators):
     if self.operator not in operators:
       raise ValueError(
@@ -109,11 +134,8 @@ class PrecipitationAndEvaporationConfig(TendencyDiagnosticConfig):
     return diagnostics.IntervalDiagnostic(
         extract,
         {'total_precipitation': grid, 'total_evaporation': grid},
-        interval={
-            k: timesteps_lib.parse_timedelta(v)
-            for k, v in self.intervals.items()
-        },
-        resolution=timesteps_lib.parse_timedelta(self.resolution),
+        interval=self._intervals(),
+        resolution=self._resolution(),
     )
 
 
@@ -137,3 +159,20 @@ class TendencyDiagnosticSelector:
 
   def build(self, parts, operators) -> diagnostics.DiagnosticModule:
     return self._diagnostic.build(parts, operators)
+
+  @property
+  def operator_keys(self) -> tuple[str, ...]:
+    """Keys of the operators observing the diagnostic's values."""
+    return () if self.observed_as is None else (self.observed_as,)
+
+  def build_observers(
+      self,
+      diagnostic: diagnostics.DiagnosticModule,
+      shared: shared_values_lib.SharedValues,
+  ) -> dict[str, typing.ObservationOperator]:
+    """Operators observing the values of `diagnostic`, by `operator_keys`."""
+    names = nnx_adapter.NnxAdapter(diagnostic).diagnostic_value_names()
+    return {
+        k: operators_lib.shared_values_operator(shared, names)
+        for k in self.operator_keys
+    }
