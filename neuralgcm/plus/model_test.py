@@ -1,5 +1,8 @@
 """Equivalence tests of `Model` against the reference hybrid model."""
 
+import dataclasses
+import functools
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import coordax as cx
@@ -11,6 +14,7 @@ import numpy as np
 from neuralgcm.base import operator_utils
 from neuralgcm.hybrid import atmosphere as hybrid_atmosphere
 from neuralgcm.plus import dycore as dycore_lib
+from neuralgcm.plus import initializers
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import orography
@@ -19,6 +23,7 @@ from neuralgcm.plus import timesteps
 from terrax.core import coordinates
 from terrax.core import diagnostics
 from terrax.core import dynamic_io
+from terrax.core import module_utils
 from terrax.core import parallelism
 from terrax.core import random_processes
 from terrax.core import time_integrators
@@ -27,6 +32,9 @@ from terrax.core import typing
 _FORCING_KEY = 'ocean'
 _CONTEXT_FILTER = typing.SimulationVariable
 _START = '2020-01-01T00:00'
+_SOURCE = 'pressure'
+_DATA_PRESSURE_LEVELS = (200, 300, 500, 700, 850, 1000)
+_SOURCE_PRESSURE_LEVELS = [300.0, 500.0, 850.0, 1000.0]
 
 
 class _LearnedPhysics(nnx.Module):
@@ -65,6 +73,55 @@ class _LearnedPhysics(nnx.Module):
     return tendencies
 
 
+class _Correction(nnx.Module):
+  """Assimilation correction with a parameter, a random process and a forcing.
+
+  Corrects temperature and winds by a field built from the column-mean input
+  temperature, noise and sea surface temperature.
+  """
+
+  def __init__(self, ylm_map, levels, dt, sim_units, rngs):
+    self.ylm_map = ylm_map
+    self.levels = levels
+    self.scale = nnx.Param(jnp.array(1e-2))
+    grf_cls = random_processes.VectorizedGaussianRandomField
+    self.grf = grf_cls.with_range_of_scales(
+        ylm_map=ylm_map,
+        dt=dt,
+        sim_units=sim_units,
+        n_fields=1,
+        correlation_time_type=nnx.Param,
+        correlation_length_type=nnx.Param,
+        rngs=rngs,
+    )
+    self.forcing = dynamic_io.DynamicInputSlice(
+        keys_to_coords={'sea_surface_temperature': ylm_map.lon_lat_grid},
+        observation_key=_FORCING_KEY,
+    )
+
+  def __call__(self, inputs):
+    grid = self.ylm_map.lon_lat_grid
+    temperature = inputs['temperature'].data
+    column_mean = temperature.mean(axis=tuple(range(temperature.ndim - 2)))
+    ylm_grid = self.ylm_map.ylm_grid
+    noise = self.grf.state_values(ylm_grid)
+    noise = self.ylm_map.to_nodal(cx.field(noise.data.sum(axis=0), ylm_grid))
+    sst = self.forcing(inputs['time'])['sea_surface_temperature']
+    base = (
+        self.scale.get_value() * (column_mean - column_mean.mean())
+        + 1e-3 * noise.data
+        + 1e-6 * (sst.data - 280.0)
+    )
+    volume = cx.coords.compose(self.levels, grid)
+    profile = jnp.linspace(0.5, 1.0, self.levels.shape[0])[:, None, None]
+    as_volume = lambda c: cx.field(c * profile * base[None], volume)
+    return {
+        'temperature': as_volume(1.0),
+        'u_component_of_wind': as_volume(10.0),
+        'v_component_of_wind': as_volume(-10.0),
+    }
+
+
 class _Extract(nnx.Module):
 
   def __init__(self, key, name):
@@ -75,8 +132,24 @@ class _Extract(nnx.Module):
     return {self.name: inputs[self.key]}
 
 
-def _components(grids, model_timesteps, sim_units, seed=0):
+def _components(
+    grids,
+    model_timesteps,
+    sim_units,
+    seed=0,
+    with_correction=False,
+    correction_cls=None,
+):
   ylm_grid = grids.model.ylm_grid
+  corrections = {}
+  if with_correction:
+    corrections[_SOURCE] = (correction_cls or _Correction)(
+        grids.model,
+        grids.levels,
+        model_timesteps.physics_timestep,
+        sim_units,
+        nnx.Rngs(seed + 1),
+    )
   return model_lib.ModelComponents(
       learned_physics=_LearnedPhysics(
           grids.model,
@@ -100,10 +173,11 @@ def _components(grids, model_timesteps, sim_units, seed=0):
               resolution=np.timedelta64(1, 'h'),
           ),
       },
+      assimilation_corrections=corrections,
   )
 
 
-def _config(separate_dycore, remat='none'):
+def _config(separate_dycore, remat='none', source=None):
   return model_lib.ModelConfig(
       timesteps=timesteps.TimestepsConfig(
           timestep='2h',
@@ -113,22 +187,35 @@ def _config(separate_dycore, remat='none'):
       ),
       grids=test_utils.small_grids_config(separate_dycore),
       dycore=dycore_lib.DycoreConfig(filters=[]),
+      assimilation_sources={} if source is None else {_SOURCE: source},
       remat=remat,
   )
 
 
-def _build(separate_dycore, remat='none'):
-  return _config(separate_dycore, remat).build(
+def _build(
+    separate_dycore,
+    remat='none',
+    source=None,
+    with_correction=None,
+    correction_cls=None,
+):
+  if with_correction is None:
+    with_correction = source is not None
+  return _config(separate_dycore, remat, source).build(
       parallelism.Mesh(),
       test_utils.orography_dataset(
           test_utils.small_grids(separate_dycore).model.lon_lat_grid
       ),
-      _components,
+      functools.partial(
+          _components,
+          with_correction=with_correction,
+          correction_cls=correction_cls,
+      ),
       nnx.Rngs(0),
   )
 
 
-def _reference_model(model, remat='none'):
+def _reference_model(model, remat='none', source=None):
   """The reference model with the same components and settings as `model`."""
   dycore = model.physics_step.dycore
   model_timesteps = model.timesteps
@@ -140,7 +227,20 @@ def _reference_model(model, remat='none'):
       test_utils.SIM_UNITS,
       nnx.Rngs(0),
   )
-  components = _components(grids, model_timesteps, test_utils.SIM_UNITS)
+  components = _components(
+      grids,
+      model_timesteps,
+      test_utils.SIM_UNITS,
+      with_correction=source is not None,
+  )
+  sources = {}
+  if source is not None:
+    sources[_SOURCE] = hybrid_atmosphere.AssimilationSource(
+        levels=coordinates.PressureLevels(source.pressure_levels),
+        correction=components.assimilation_corrections[_SOURCE],
+        correction_timedelta=_correction_timedelta(source),
+        data_key=source.data_key,
+    )
   return hybrid_atmosphere.LearnedParameterizationSpectralDycore(
       model_ylm_map=grids.model,
       model_levels=grids.levels,
@@ -162,7 +262,41 @@ def _reference_model(model, remat='none'):
       remat_advance=(remat == 'timestep'),
       mesh=grids.model.mesh,
       sim_units=test_utils.SIM_UNITS,
+      assimilation_sources=sources,
   )
+
+
+def _correction_timedelta(source):
+  if source.correction_timedelta is None:
+    return None
+  deltas = [timesteps.parse_timedelta(t) for t in source.correction_timedelta]
+  return coordinates.TimeDelta(np.array(deltas))
+
+
+def _init_random_processes(module, rng):
+  """Samples random processes of `module` as `NnxAdapter.init_context` does.
+
+  The reference model's `initialize_random_processes` samples all of its
+  processes from one key, while the plus model gives learned physics and each
+  initializer its own key, so the reference must be sampled per module.
+  """
+  processes = module_utils.retrieve_subclass_modules(
+      module, random_processes.RandomProcessModule
+  )
+  keys = cx.cmap(lambda k: tuple(jax.random.split(k, len(processes))))(rng)
+  for process, key in zip(processes, keys):
+    process.unconditional_sample(key)
+
+
+def _source_inputs(grids, source):
+  time = cx.field(jdt.to_datetime(_START))
+  dataset = test_utils.pressure_level_dataset(
+      grids.model.lon_lat_grid,
+      coordinates.PressureLevels(_DATA_PRESSURE_LEVELS),
+      time,
+      _correction_timedelta(source),
+  )
+  return {source.data_key: dataset}
 
 
 def _forcings(grids):
@@ -186,6 +320,12 @@ def _inputs(grids):
   time = cx.field(jdt.to_datetime(_START))
   state = test_utils.initial_state(grids) | {'time': time}
   return {'nondim_atmosphere_prognostics': state}
+
+
+def _initial_state(model, grids):
+  return model.initial_state(
+      _inputs(grids), _forcings(grids), cx.field(jax.random.key(0))
+  )
 
 
 def _unwrap_keys(x):
@@ -253,9 +393,9 @@ class ModelTest(parameterized.TestCase):
     forcings = _forcings(grids)
     rng = cx.field(jax.random.key(42))
 
-    state = model.initial_state(inputs, rng)
+    state = model.initial_state(inputs, forcings, rng)
     reference.assimilate(inputs)
-    physics_rng, _ = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rng)
+    physics_rng, _, _ = cx.cmap(lambda k: tuple(jax.random.split(k, 3)))(rng)
     reference.initialize_random_processes(physics_rng)
     reference.update_dynamic_inputs(forcings)
     _assert_fields_equal(
@@ -300,7 +440,7 @@ class ModelTest(parameterized.TestCase):
   def test_interval_diagnostic_accumulates(self):
     model = _build(separate_dycore=False)
     grids = test_utils.small_grids(False)
-    state = model.initial_state(_inputs(grids), cx.field(jax.random.key(0)))
+    state = _initial_state(model, grids)
     state = model.step(state, _forcings(grids))
     values = model.physics_step.diagnostic_values(state.context.physics_step)
     self.assertGreater(np.abs(values['temperature_tendency'].data).max(), 0)
@@ -312,9 +452,9 @@ class ModelTest(parameterized.TestCase):
     inputs = _inputs(grids)
     forcings = _forcings(grids)
     rng = cx.field(jax.random.key(0))
-    state = model.initial_state(inputs, rng)
+    state = model.initial_state(inputs, forcings, rng)
     reference.assimilate(inputs)
-    physics_rng, _ = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rng)
+    physics_rng, _, _ = cx.cmap(lambda k: tuple(jax.random.split(k, 3)))(rng)
     reference.initialize_random_processes(physics_rng)
     reference.update_dynamic_inputs(forcings)
 
@@ -345,7 +485,7 @@ class ModelTest(parameterized.TestCase):
     model = _build(separate_dycore=False)
     grids = test_utils.small_grids(False)
     forcings = _forcings(grids)
-    state = model.initial_state(_inputs(grids), cx.field(jax.random.key(0)))
+    state = _initial_state(model, grids)
     eager = model.step(state, forcings)
     jitted = nnx.jit(lambda m, s: m.step(s, forcings))(model, state)
     # Compilation reorders floating point operations, so results agree only to
@@ -367,7 +507,7 @@ class ModelTest(parameterized.TestCase):
     model = _build(separate_dycore=False)
     grids = test_utils.small_grids(False)
     forcings = _forcings(grids)
-    state = model.initial_state(_inputs(grids), cx.field(jax.random.key(0)))
+    state = _initial_state(model, grids)
     first = model.step(state, forcings)
     second = model.step(state, forcings)
     _assert_trees_equal(first, second)
@@ -375,7 +515,7 @@ class ModelTest(parameterized.TestCase):
   def test_missing_forcings_raises(self):
     model = _build(separate_dycore=False)
     grids = test_utils.small_grids(False)
-    state = model.initial_state(_inputs(grids), cx.field(jax.random.key(0)))
+    state = _initial_state(model, grids)
     with self.assertRaisesRegex(ValueError, _FORCING_KEY):
       model.step(state, {})
 
@@ -385,7 +525,7 @@ class ModelTest(parameterized.TestCase):
     inputs = _inputs(grids)
     inputs['atmosphere_prognostics'] = inputs['nondim_atmosphere_prognostics']
     with self.assertRaisesRegex(ValueError, 'exactly one'):
-      model.initial_state(inputs, cx.field(jax.random.key(0)))
+      model.initial_state(inputs, _forcings(grids), cx.field(jax.random.key(0)))
 
   def test_shared_state_raises(self):
     grids = test_utils.small_grids(False)
@@ -446,6 +586,214 @@ class ModelTest(parameterized.TestCase):
     after = nnx.as_pure(nnx.state(built.learned_physics, _CONTEXT_FILTER))
     _assert_trees_equal(before, after)
     self.assertFalse(_trees_equal(before, context))
+
+
+def _source(correction_timedelta=None):
+  return initializers.AssimilationSourceConfig(
+      pressure_levels=_SOURCE_PRESSURE_LEVELS,
+      correction_timedelta=correction_timedelta,
+  )
+
+
+class AssimilationTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='current_inputs',
+          correction_timedelta=None,
+          separate_dycore=False,
+      ),
+      dict(
+          testcase_name='correction_timedelta',
+          correction_timedelta=['-6h', '0h'],
+          separate_dycore=False,
+      ),
+      dict(
+          testcase_name='separate_dycore_grid',
+          correction_timedelta=None,
+          separate_dycore=True,
+      ),
+  )
+  def test_matches_reference_model(self, correction_timedelta, separate_dycore):
+    source = _source(correction_timedelta)
+    model = _build(separate_dycore, source=source)
+    reference = _reference_model(model, source=source)
+    grids = test_utils.small_grids(separate_dycore)
+    inputs = _source_inputs(grids, source)
+    forcings = _forcings(grids)
+    rng = cx.field(jax.random.key(42))
+
+    state = model.initial_state(inputs, forcings, rng)
+    split_three = lambda k: tuple(jax.random.split(k, 3))
+    physics_rng, _, initializer_rng = cx.cmap(split_three)(rng)
+    _init_random_processes(reference.learned_physics, physics_rng)
+    _init_random_processes(
+        reference.assimilation_sources[_SOURCE].correction, initializer_rng
+    )
+    reference.update_dynamic_inputs(forcings)
+    reference.assimilate(inputs)
+    _assert_fields_equal(
+        self, state.prognostics, reference.prognostics.get_value()
+    )
+
+    state = model.step(state, forcings)
+    reference.advance()
+    _assert_fields_equal(
+        self, state.prognostics, reference.prognostics.get_value()
+    )
+
+  def test_correction_changes_state(self):
+    source = _source()
+    grids = test_utils.small_grids(False)
+    inputs = _source_inputs(grids, source)
+    forcings = _forcings(grids)
+    rng = cx.field(jax.random.key(0))
+    corrected = _build(False, source=source).initial_state(
+        inputs, forcings, rng
+    )
+    uncorrected = _build(
+        False, source=source, with_correction=False
+    ).initial_state(inputs, forcings, rng)
+    for k in ('temperature', 'divergence', 'vorticity'):
+      with self.subTest(k):
+        self.assertTrue(np.isfinite(corrected.prognostics[k].data).all())
+        self.assertFalse(
+            np.array_equal(
+                corrected.prognostics[k].data, uncorrected.prognostics[k].data
+            )
+        )
+
+  def test_prognostics_take_precedence(self):
+    source = _source()
+    model = _build(False, source=source)
+    grids = test_utils.small_grids(False)
+    forcings = _forcings(grids)
+    rng = cx.field(jax.random.key(0))
+    both = _inputs(grids) | _source_inputs(grids, source)
+    expected = model.initial_state(_inputs(grids), forcings, rng)
+    actual = model.initial_state(both, forcings, rng)
+    _assert_fields_equal(self, actual.prognostics, expected.prognostics)
+
+  def test_gradient_reaches_correction(self):
+    source = _source()
+    model = _build(False, source=source)
+    grids = test_utils.small_grids(False)
+    inputs = _source_inputs(grids, source)
+    forcings = _forcings(grids)
+
+    def loss(model):
+      state = model.initial_state(inputs, forcings, cx.field(jax.random.key(0)))
+      return (state.prognostics['temperature'].data ** 2).mean()
+
+    grads = nnx.grad(loss)(model)
+    source_grads = grads['initializer']['initializers'][1]
+    grad = source_grads['correction']['module']['scale']
+    self.assertNotEqual(float(grad.get_value()), 0.0)
+
+  def test_missing_dataset_raises(self):
+    model = _build(False, source=_source())
+    grids = test_utils.small_grids(False)
+    with self.assertRaisesRegex(ValueError, 'No initialization dataset'):
+      model.initial_state(
+          {'other': {}}, _forcings(grids), cx.field(jax.random.key(0))
+      )
+
+  def test_missing_variable_raises(self):
+    source = _source()
+    model = _build(False, source=source)
+    grids = test_utils.small_grids(False)
+    inputs = _source_inputs(grids, source)
+    del inputs[source.data_key]['geopotential']
+    with self.assertRaisesRegex(ValueError, 'geopotential'):
+      model.initial_state(inputs, _forcings(grids), cx.field(jax.random.key(0)))
+
+  def test_correction_without_source_raises(self):
+    with self.assertRaisesRegex(ValueError, 'no assimilation source'):
+      _build(False, with_correction=True)
+
+  def test_correction_sharing_state_with_physics_raises(self):
+    grids = test_utils.small_grids(False)
+
+    def components(grids, model_timesteps, sim_units):
+      built = _components(
+          grids, model_timesteps, sim_units, with_correction=True
+      )
+      built.assimilation_corrections[_SOURCE].grf = built.learned_physics.grf
+      return built
+
+    with self.assertRaisesRegex(ValueError, 'shares mutable state'):
+      _config(False, source=_source()).build(
+          parallelism.Mesh(),
+          test_utils.orography_dataset(grids.model.lon_lat_grid),
+          components,
+          nnx.Rngs(0),
+      )
+
+  def test_correction_timedelta_without_correction_raises(self):
+    with self.assertRaisesRegex(ValueError, 'requires a correction'):
+      _build(False, source=_source(['-6h', '0h']), with_correction=False)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='one_wind_component',
+          drop='v_component_of_wind',
+          extra=None,
+          regex='must include both',
+      ),
+      dict(
+          testcase_name='unknown_key',
+          drop=None,
+          extra='not_a_state_variable',
+          regex='not in the model state',
+      ),
+  )
+  def test_invalid_correction_keys_raise(self, drop, extra, regex):
+
+    class Correction(_Correction):
+
+      def __call__(self, inputs):
+        outputs = super().__call__(inputs)
+        if drop is not None:
+          del outputs[drop]
+        if extra is not None:
+          outputs[extra] = outputs['temperature']
+        return outputs
+
+    source = _source()
+    model = _build(False, source=source, correction_cls=Correction)
+    grids = test_utils.small_grids(False)
+    with self.assertRaisesRegex(ValueError, regex):
+      model.initial_state(
+          _source_inputs(grids, source),
+          _forcings(grids),
+          cx.field(jax.random.key(0)),
+      )
+
+  def test_sources_with_same_data_key_raise(self):
+    config = dataclasses.replace(
+        _config(False),
+        assimilation_sources={'a': _source(), 'b': _source()},
+    )
+    grids = test_utils.small_grids(False)
+    with self.assertRaisesRegex(ValueError, 'distinct datasets'):
+      config.build(
+          parallelism.Mesh(),
+          test_utils.orography_dataset(grids.model.lon_lat_grid),
+          functools.partial(_components, with_correction=False),
+          nnx.Rngs(0),
+      )
+
+  def test_correction_timedelta_must_include_zero(self):
+    with self.assertRaisesRegex(ValueError, 'must include 0'):
+      _source(['-6h'])
+
+  def test_nondim_data_key_raises(self):
+    with self.assertRaisesRegex(ValueError, 'physical units'):
+      initializers.AssimilationSourceConfig(data_key='nondim_era5')
+
+  def test_empty_pressure_levels_raises(self):
+    with self.assertRaisesRegex(ValueError, 'must not be empty'):
+      initializers.AssimilationSourceConfig(pressure_levels=[])
 
 
 if __name__ == '__main__':
