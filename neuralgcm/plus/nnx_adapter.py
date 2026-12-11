@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from typing import TypeVar, final
+from typing import Any, TypeVar, final
 
 import coordax as cx
 from flax import nnx
@@ -112,14 +112,15 @@ class NnxAdapter(nnx.Module):
       self,
       context: NnxContext,
       forcings: Forcings,
-      fn: Callable[[nnx.Module], T],
+      fn: Callable[[Any], T],
   ) -> tuple[T, NnxContext]:
     """Returns `fn(module)` and the updated context.
 
     Args:
       context: Context of the wrapped module.
       forcings: Dynamic inputs passed to every dynamic input submodule.
-      fn: Function of a copy of the wrapped module holding `context`.
+      fn: Function of a copy of the wrapped module holding `context`. Typed
+        `Any`, since it calls methods of the wrapped module's own class.
 
     Returns:
       The result of `fn` and the context after the call.
