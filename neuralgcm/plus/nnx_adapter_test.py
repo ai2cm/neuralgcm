@@ -135,12 +135,31 @@ class NnxAdapterTest(absltest.TestCase):
     pair = _Pair(transforms.StreamNorm({'x': cx.Scalar()}))
     nnx_adapter.check_no_shared_state([pair.a, pair.b])
 
-  def test_updating_normalization_statistics_raises(self):
-    norm = transforms.StreamNorm({'x': cx.Scalar()}, update_stats=True)
-    adapter = nnx_adapter.NnxAdapter(norm)
-    inputs = {'x': cx.field(jnp.ones(()))}
-    with self.assertRaisesRegex(ValueError, 'changed'):
+  def test_collecting_normalization_statistics_updates_module(self):
+    inputs = {'x': cx.field(jnp.array(3.0))}
+
+    def call(adapter):
       adapter.apply(adapter.init_context(None), {}, lambda m: m(inputs))
+
+    for name, run in (('eager', call), ('jit', nnx.jit(call))):
+      with self.subTest(name):
+        norm = transforms.StreamNorm({'x': cx.Scalar()}, update_stats=True)
+        adapter = nnx_adapter.NnxAdapter(norm)
+        run(adapter)
+        run(adapter)
+        stats = norm.stream_norm
+        self.assertEqual(stats.counters.get_value()['x'].data, 2)
+        self.assertEqual(stats.means.get_value()['x'].data, 3.0)
+
+  def test_changing_normalization_statistics_raises(self):
+    norm = transforms.StreamNorm({'x': cx.Scalar()})
+    adapter = nnx_adapter.NnxAdapter(norm)
+
+    def change(m):
+      m.stream_norm.means.set_value({'x': cx.field(jnp.ones(()))})
+
+    with self.assertRaisesRegex(ValueError, 'changed'):
+      adapter.apply(adapter.init_context(None), {}, change)
 
   def test_shared_context_state_raises(self):
     pair = _Pair(_Stateful())
