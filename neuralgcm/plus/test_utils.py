@@ -21,7 +21,7 @@ _DYNAMICS_KEYS = (
 )
 
 
-def small_grids(separate_dycore: bool) -> grids_lib.ModelGrids:
+def small_grids_config(separate_dycore: bool) -> grids_lib.GridsConfig:
   """TL31 model grid with 8 levels, optionally with an unaliased dycore grid.
 
   The dycore grid mirrors the demo configuration at lower resolution: a
@@ -31,16 +31,20 @@ def small_grids(separate_dycore: bool) -> grids_lib.ModelGrids:
     separate_dycore: Whether the dynamical core uses its own grid.
 
   Returns:
-    The grids.
+    The grids configuration.
   """
-  config = grids_lib.GridsConfig(
+  return grids_lib.GridsConfig(
       model=grids_lib.ModelGridConfig(truncation=31),
       levels=grids_lib.SigmaLevelsConfig(n_levels=8),
       dycore=grids_lib.DycoreGridConfig(truncation=30)
       if separate_dycore
       else None,
   )
-  return config.build(parallelism.Mesh())
+
+
+def small_grids(separate_dycore: bool) -> grids_lib.ModelGrids:
+  """Grids of `small_grids_config`."""
+  return small_grids_config(separate_dycore).build(parallelism.Mesh())
 
 
 def orography_dataset(lon_lat_grid: coordinates.LonLatGrid) -> xarray.Dataset:
