@@ -28,7 +28,12 @@ and, for the temperature tracer, a shortwave-penetration flux divergence per lay
   valid layer's RHS. ``None`` ⇒ skip (the pi path: ``USE_SW_PENE`` is gated on
   ``use_jra``, off under analytical forcing ⇒ ``sw_3d=0``).
 
-With ``bc_surf=None`` and ``sw_3d=None`` the result is **bit-identical** to the
+* ``tendency`` — a held tracer tendency ``[nod2D, nl]`` per second (``step``'s
+  ``ts_tendency``, e.g. a learned correction evaluated once per interval), added to
+  every valid layer's RHS as its content increment ``dt·tendency·hnode_new``, so it is
+  integrated as the surface flux and the shortwave are. ``None`` ⇒ skip.
+
+With ``bc_surf=None``, ``sw_3d=None`` and ``tendency=None`` the result is **bit-identical** to the
 Phase-2 path (the 313 pi gates must not move). ``sw_3d`` is a per-step forcing
 *constant* (it depends only on the JRA shortwave + chl climatology + geometry, not on
 the model state), so it introduces no new AD path; ``bc_surf`` carries the
@@ -67,14 +72,16 @@ def _shift_up(x):
 
 
 def impl_vert_diff_one(mesh: Mesh, T, Kv, hnode_new, *, dt: float = DT_DEFAULT,
-                       bc_surf=None, sw_3d=None, Z3d=None, carry=None):
+                       bc_surf=None, sw_3d=None, Z3d=None, carry=None, tendency=None):
     """Per-node implicit vertical diffusion of one tracer. Returns the updated
     tracer ``[nod2D, nl]`` (``diff_ver_part_impl_ale``, ``fesom_tracer_diff.c:85``).
 
     ``bc_surf`` (``[nod2D]`` or ``None``) is the surface forcing increment added to the
     surface layer's RHS (``bc_surface``, ``:290``). ``sw_3d`` (``[nod2D, nl]`` or
     ``None``) is the shortwave flux whose per-layer divergence is added to every valid
-    layer's RHS (T tracer only, ``:298-308``). Both ``None`` ⇒ the Phase-2 path.
+    layer's RHS (T tracer only, ``:298-308``). ``tendency`` (``[nod2D, nl]`` per second or ``None``) is a
+    held tendency whose content increment ``dt·tendency·hnode_new`` is added to every valid layer's RHS.
+    All ``None`` ⇒ the Phase-2 path.
 
     ``carry`` (single precision, FESOM2 #1206): the column — coefficients, rhs and the Thomas sweep — runs in
     float64 (``oce_ale_tracer.F90:1074-1082``; ``Z3d`` and ``hnode_new`` are float64 here), the tracer is rounded
@@ -86,6 +93,7 @@ def impl_vert_diff_one(mesh: Mesh, T, Kv, hnode_new, *, dt: float = DT_DEFAULT,
         T, Kv = PR.full(T), PR.full(Kv)
         bc_surf = None if bc_surf is None else PR.full(bc_surf)
         sw_3d = None if sw_3d is None else PR.full(sw_3d)
+        tendency = None if tendency is None else PR.full(tendency)
     # Layer-center spacings dZ. Static column-uniform ``mesh.Z`` or — under zstar (JZ.6) —
     # the per-node live mid-depths ``Z3d`` (the C builds zbar_n/Z_n from hnode_new,
     # ``tracer_diff.c:148-158``). ``Z3d=None`` ⇒ static, byte-identical.
@@ -137,6 +145,10 @@ def impl_vert_diff_one(mesh: Mesh, T, Kv, hnode_new, *, dt: float = DT_DEFAULT,
         sw_div = (sw_3d - _shift_up(sw_3d) * (_shift_up(area) / safe_av)) * dt
         rhs = rhs + jnp.where(valid, sw_div, 0.0)
 
+    # Held tendency (step's ts_tendency): its content increment over the step on every valid layer.
+    if tendency is not None:
+        rhs = rhs + jnp.where(valid, dt * tendency * hnode_new, 0.0)
+
     dT = ops.tdma(a, b, c, rhs)
     if carry is not None:
         acc = T + ops.mask_below_bottom(dT, valid)
@@ -147,18 +159,22 @@ def impl_vert_diff_one(mesh: Mesh, T, Kv, hnode_new, *, dt: float = DT_DEFAULT,
 
 
 def impl_vert_diff(mesh: Mesh, T, S, Kv, hnode_new, *, dt: float = DT_DEFAULT,
-                   bc_T=None, bc_S=None, sw_3d=None, Z3d=None, carry_T=None, carry_S=None):
+                   bc_T=None, bc_S=None, sw_3d=None, Z3d=None, carry_T=None, carry_S=None,
+                   tendency_T=None, tendency_S=None):
     """Diffuse both tracers with the same ``Kv`` (``fesom_impl_vert_diff_tracers``,
     ``fesom_tracer_diff.c:338``). Returns ``(T_new, S_new)``.
 
     ``bc_T``/``bc_S`` are the per-tracer surface BC increments (``None`` ⇒ 0); ``sw_3d``
     is the shortwave flux applied to **T only** (``None`` ⇒ off). All ``None`` ⇒ the
     Phase-2 pi path (bit-identical). ``Z3d`` (zstar live mid-depths from ``hnode_new``;
-    ``None`` ⇒ static, byte-identical) re-points the layer-center spacings (JZ.6)."""
+    ``None`` ⇒ static, byte-identical) re-points the layer-center spacings (JZ.6). ``tendency_T`` /
+    ``tendency_S`` are the held tendencies of each tracer (``None`` ⇒ none)."""
     if carry_T is not None:        # single precision: ((T', carry_T), (S', carry_S))
         return (impl_vert_diff_one(mesh, T, Kv, hnode_new, dt=dt, bc_surf=bc_T, sw_3d=sw_3d, Z3d=Z3d,
-                                   carry=carry_T),
+                                   carry=carry_T, tendency=tendency_T),
                 impl_vert_diff_one(mesh, S, Kv, hnode_new, dt=dt, bc_surf=bc_S, sw_3d=None, Z3d=Z3d,
-                                   carry=carry_S))
-    return (impl_vert_diff_one(mesh, T, Kv, hnode_new, dt=dt, bc_surf=bc_T, sw_3d=sw_3d, Z3d=Z3d),
-            impl_vert_diff_one(mesh, S, Kv, hnode_new, dt=dt, bc_surf=bc_S, sw_3d=None, Z3d=Z3d))
+                                   carry=carry_S, tendency=tendency_S))
+    return (impl_vert_diff_one(mesh, T, Kv, hnode_new, dt=dt, bc_surf=bc_T, sw_3d=sw_3d, Z3d=Z3d,
+                               tendency=tendency_T),
+            impl_vert_diff_one(mesh, S, Kv, hnode_new, dt=dt, bc_surf=bc_S, sw_3d=None, Z3d=Z3d,
+                               tendency=tendency_S))
