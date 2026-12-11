@@ -16,6 +16,7 @@ review), not as our original commit. We therefore merge upstream into our
 | --- | --- |
 | `neuralgcm/`, `docs/`, ... | Upstream code. Changes here are exported upstream. |
 | `external/{coordax,dinosaur,terrax}` | Submodules of the [ai2cm](https://github.com/ai2cm) forks of NeuralGCM's dependencies. |
+| `external/fesom_jax` | A copy of [fesom-jax](https://github.com/koldunovn/fesom_jax), synced with it (see [Directories synced with other repositories](#directories-synced-with-other-repositories)). |
 | `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
 | `Makefile` | Fork-only entry point for common tasks. |
 | `.pre-commit-config.yaml` | Fork-only formatting and lint hooks (see [Linting](#linting)). |
@@ -45,8 +46,8 @@ The last line matters once an `upstream` remote exists (the export script adds
 one): without it, `gh pr create` and similar commands may target
 `neuralgcm/neuralgcm` instead of this fork.
 
-`.venv` contains neuralgcm and the three submodules as editable installs, so
-edits under `external/` take effect immediately.
+`.venv` contains neuralgcm and the packages in `external/` as editable
+installs, so edits under `external/` take effect immediately.
 
 After pulling, run `make venv` again (it also updates submodules). After
 bumping a submodule or changing any `pyproject.toml`, run `make lock` and
@@ -56,7 +57,7 @@ commit the updated `ai2/uv.lock`.
 
 ```bash
 make test        # neuralgcm tests (pytest -n auto)
-make test_deps   # coordax, dinosaur and terrax test suites
+make test_deps   # coordax, dinosaur, terrax and fesom-jax test suites
 make test_all    # both
 ```
 
@@ -90,10 +91,10 @@ later fixes a file, remove it from the list.
 
 [`ai2/docker/Dockerfile`](docker/Dockerfile) builds a *deps-only* image (as in
 [ai2cm/ace](https://github.com/ai2cm/ace)): every third-party dependency pinned
-by `ai2/uv.lock`, with CUDA 12 jax, but not neuralgcm or the submodules. Jobs
-install those from their git checkout, so the image only changes when
-third-party dependencies do, and a job is fully pinned by one commit of this
-repository. The current image is named in
+by `ai2/uv.lock`, with CUDA 12 jax, but not neuralgcm or the packages in
+`external/`. Jobs install those from their git checkout, so the image only
+changes when third-party dependencies do, and a job is fully pinned by one
+commit of this repository. The current image is named in
 [`ai2/latest_deps_only_image.txt`](latest_deps_only_image.txt).
 
 With [gantry](https://github.com/allenai/beaker-gantry) (which checks out
@@ -103,7 +104,7 @@ submodules), from a pushed commit:
 gantry run \
   --beaker-image "$(cat ai2/latest_deps_only_image.txt)" \
   --system-python \
-  --install "uv pip install --system --no-deps -e external/coordax -e external/dinosaur -e external/terrax -e ." \
+  --install "uv pip install --system --no-deps -e external/coordax -e external/dinosaur -e external/terrax -e external/fesom_jax -e ." \
   --workspace ai2/ngcm --budget ai2/atec-climate --gpus 1 \
   -- python -m <your.module> ...
 ```
@@ -178,8 +179,11 @@ make check_directories                                 # the changes each copy c
 ```
 
 - To add a repository, add a table to `synced_directories.toml` with
-  `commit = ""` (its comments list the keys), sync it, and add it to
-  `ai2/pyproject.toml` as an editable source.
+  `commit = ""` (its comments list the keys) and sync it. To install and test
+  it like the others, also add it to `ai2/pyproject.toml` as an editable
+  source, add a `make test_<name>` target to `test_deps` and the CI
+  `dependencies` matrix, and add `-e external/<name>` to the gantry
+  `--install` lines here and in `ai2/docker/Dockerfile`.
 - Put changes to a copy in commits of their own, with messages written for
   upstream. `export_directory` replays them onto upstream's `main` with
   `git format-patch --relative` and `git am`, keeping authors and messages,

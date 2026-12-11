@@ -17,3 +17,11 @@
 # Add a table with commit = "", then import the copy with
 # `make sync_directory SYNC_NAME=<name> REV=<upstream commit>`. After that,
 # change `commit` only through `make sync_directory`.
+
+[fesom_jax]
+directory = "external/fesom_jax"
+upstream = "https://github.com/koldunovn/fesom_jax.git"
+fork = "https://github.com/ai2cm/fesom_jax.git"
+fork_push = "git@github.com:ai2cm/fesom_jax.git"
+branch = "main"
+commit = "24d17b7d66b8489543d6cb081f441244fbdfdc08"
