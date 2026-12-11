@@ -26,6 +26,7 @@ import optax
 from terrax.core import coordinates
 from terrax.core import data_specs
 from terrax.core import module_utils
+from terrax.core import transforms
 from terrax.metrics import aggregation
 from terrax.metrics import evaluators
 from terrax.training import data_loading
@@ -37,11 +38,7 @@ LossEvaluator = (
     | evaluators.FlattenedEvaluator
     | evaluators.NestedEvaluators
 )
-ProcessObservations = Callable[[Datasets], Datasets]
-
-
-def _identity(datasets: Datasets) -> Datasets:
-  return datasets
+ProcessObservations = Callable[[Datasets], Datasets] | transforms.TransformABC
 
 
 @jax.tree_util.register_dataclass
@@ -135,7 +132,7 @@ def rollout_loss(
     rng: cx.Field,
     loss: LossEvaluator,
     queries_spec: data_specs.QueriesSpec,
-    process_observations: ProcessObservations = _identity,
+    process_observations: ProcessObservations = transforms.Identity(),
 ) -> jax.Array:
   """Returns the loss of an ensemble rollout of `model` against targets.
 
@@ -238,7 +235,9 @@ class Trainer:
   ensemble_axis: cx.SizedAxis
   ema_num_steps: int
   random_process_rng_seed: int = 0
-  process_observations: ProcessObservations = _identity
+  process_observations: ProcessObservations = dataclasses.field(
+      default_factory=transforms.Identity
+  )
 
   def __post_init__(self):
     if self.ema_num_steps < 1:

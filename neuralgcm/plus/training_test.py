@@ -85,6 +85,44 @@ class TrainerTest(absltest.TestCase):
         ratio = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
         self.assertLess(ratio, 0.15)
 
+  def test_processes_predictions_and_targets(self):
+    model = training_test_utils.tiny_model()
+    reference = training_test_utils.rollout_trainer(
+        terrax_model.TerraxModel(nnx.clone(model)),
+        self.create_tempdir().full_path,
+    )
+    reference.initialize_experiment()
+    train_iter, _, _ = reference.build_train_and_eval_iterators(0)
+    inputs, forcings = next(train_iter)
+    stage = reference.train_schedule.stages[0]
+    processed = []
+
+    def process(datasets):
+      processed.append(datasets)
+      return datasets
+
+    trainer = training.Trainer(
+        optimizer=optax.sgd(1.0),
+        loss=stage.loss,
+        queries_spec=stage.queries_spec,
+        ensemble_axis=training_test_utils.ENSEMBLE,
+        ema_num_steps=1,
+        process_observations=process,
+    )
+    # Tracing the step, without compiling it, calls `process` on what is
+    # scored: predictions, with an ensemble axis, and targets, without one.
+    jax.eval_shape(
+        trainer.train_step_fn(model), trainer.init(model), 0, inputs, forcings
+    )
+    has_ensemble = {
+        all(
+            'ensemble' in f.dims
+            for f in jax.tree.leaves(datasets, is_leaf=cx.is_field)
+        )
+        for datasets in processed
+    }
+    self.assertEqual(has_ensemble, {True, False})
+
 
 class TargetTimedeltaTest(absltest.TestCase):
 

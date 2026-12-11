@@ -2,6 +2,7 @@
 
 import dataclasses
 import os
+import shutil
 from unittest import mock
 
 from absl.testing import absltest
@@ -13,6 +14,7 @@ import jax.numpy as jnp
 import jax_datetime as jdt
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import model_data as model_data_lib
+from neuralgcm.plus import timesteps
 from neuralgcm.plus import train
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
@@ -206,7 +208,8 @@ def _write_config(root: str) -> str:
           'wavenumber_scaling_power': 0.5,
           'lead_time_scaling': {'base_squared_error_in_hours': 18.0},
       },
-      'stages': [{'steps': 2, 'rollout': '2h'}],
+      # Two stages, so that a run can resume between them.
+      'stages': [{'steps': 1, 'rollout': '2h'}, {'steps': 1, 'rollout': '2h'}],
       'log_every': 1,
       'checkpoint_every': 1,
   }
@@ -234,6 +237,57 @@ class TrainTest(absltest.TestCase):
     with self.subTest('resumes_without_training'):
       resumed = config.run()
       jax.tree.map(np.testing.assert_array_equal, resumed, trained)
+    with self.subTest('resumes_at_a_stage'):
+      # A run stopped after the first stage continues to the same state.
+      shutil.rmtree(os.path.join(checkpoints, '2'))
+      resumed = config.run()
+      jax.tree.map(np.testing.assert_array_equal, resumed, trained)
+      self.assertCountEqual(os.listdir(checkpoints), ['1', '2'])
+
+
+class ConfigTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    with open(_write_config(self.create_tempdir().full_path)) as f:
+      self.config = yaml.safe_load(f)
+
+  def _assert_raises(self, regex, **changes):
+    config = self.config | changes
+    with self.assertRaisesRegex(ValueError, regex):
+      train.TrainConfig.from_dict(config)
+
+  def test_valid_config(self):
+    train.TrainConfig.from_dict(self.config)
+
+  def test_invalid_training_raises(self):
+    self._assert_raises('at least one stage', stages=[])
+    self._assert_raises('ensemble_size', ensemble_size=1)
+    self._assert_raises('log_every', log_every=0)
+    self._assert_raises('checkpoint_every', checkpoint_every=0)
+
+  def test_targets_without_dataset_raise(self):
+    data = dict(self.config['data'], datasets={})
+    self._assert_raises('no dataset', data=data)
+
+  def test_invalid_stages_raise(self):
+    for stage, regex in [
+        ({'steps': 0, 'rollout': '2h'}, 'at least one step'),
+        ({'steps': 1, 'rollout': '3h', 'target_interval': '2h'}, 'multiple'),
+        ({'steps': 1, 'rollout': '2h', 'target_interval': '0h'}, 'positive'),
+    ]:
+      with self.subTest(stage=stage):
+        self._assert_raises(regex, stages=[stage])
+
+  def test_min_level_without_levels_raises(self):
+    model_data = demo_test_utils.model_data()
+    targets = train.TargetsConfig(
+        variables={'temperature': 1.0},
+        scales='pressure_correction',
+        min_level=10.0,
+    )
+    with self.assertRaisesRegex(ValueError, 'no vertical levels'):
+      targets.build({'temperature': _GRID}, model_data, [], [])
 
 
 class DemoParityTest(absltest.TestCase):
@@ -360,7 +414,7 @@ class DemoParityTest(absltest.TestCase):
     for i, (stage, demo_stage) in enumerate(zip(stages, demo_stages)):
       with self.subTest(stage=i):
         inputs_spec, forcings_spec = train.rollout_specs(
-            stage.timedelta(),
+            stage.build().timedelta,
             model.inputs_spec,
             model.forcings_spec,
             variables,
@@ -372,7 +426,7 @@ class DemoParityTest(absltest.TestCase):
         )
         self.assertEqual(stage.steps, demo_stage.duration)
         self.assertEqual(
-            train.timesteps_lib.parse_timedelta(data.time_sample_offset),
+            timesteps.parse_timedelta(data.time_sample_offset),
             demo_stage.time_sample_offset,
         )
         self.assertEqual(data.batch_size, demo_stage.batch_size_per_device)
