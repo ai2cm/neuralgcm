@@ -15,7 +15,7 @@ review), not as our original commit. We therefore merge upstream into our
 | Path | What |
 | --- | --- |
 | `neuralgcm/`, `docs/`, ... | Upstream code. Changes here are exported upstream. |
-| `neuralgcm/ocean/` | Fork-only: the FESOM ocean, on fesom-jax, which upstream does not depend on. |
+| `neuralgcm/ocean/` | Fork-only: the ocean model. Its abstract definitions and helpers need only NeuralGCM's dependencies; `fesom/` holds what needs fesom-jax, which upstream does not depend on. |
 | `external/{coordax,dinosaur,terrax}` | Submodules of the [ai2cm](https://github.com/ai2cm) forks of NeuralGCM's dependencies. |
 | `external/fesom_jax` | A copy of [fesom-jax](https://github.com/koldunovn/fesom_jax), synced with it (see [Directories synced with other repositories](#directories-synced-with-other-repositories)). |
 | `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
