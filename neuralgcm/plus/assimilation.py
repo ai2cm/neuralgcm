@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import dataclasses
 
 import coordax as cx
@@ -22,7 +23,7 @@ _SURFACE_PRESSURE = 'log_surface_pressure'
 _WINDS = ('u_component_of_wind', 'v_component_of_wind')
 
 
-def source_variables(tracers) -> tuple[str, ...]:
+def source_variables(tracers: Sequence[str]) -> tuple[str, ...]:
   """Variables of assimilated data on pressure levels, besides time."""
   return (_GEOPOTENTIAL, 'temperature', *_WINDS, *tracers)
 
