@@ -60,6 +60,7 @@ Also flag any added or modified test that:
  - Pins the current output of the code rather than expected behavior, e.g. expected values that look copied from a run of the code under test with no independent derivation.
  - Uses a numeric threshold or tolerance that isn't defensible independently of the current implementation, i.e. one that a correct change in behavior could break.
  - Rewrites or copies a production class or function in test code instead of using the real one.
+ - Could be flaky: uses unseeded randomness, or has a tolerance on run-to-run variation (e.g. nondeterministic GPU kernels) that looks tuned to observed spread rather than set with margin to effectively always pass.
 
 ### 4. Sibling / mirror coverage pass
 
