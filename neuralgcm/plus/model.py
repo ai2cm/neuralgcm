@@ -17,6 +17,7 @@ from neuralgcm.plus import model_units as model_units_lib
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import orography as orography_lib
 from neuralgcm.plus import physics_step as physics_step_lib
+from neuralgcm.plus import shared_values as shared_values_lib
 from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
 from terrax.core import diagnostics
@@ -44,6 +45,7 @@ class ModelContext:
 
   physics_step: physics_step_lib.PhysicsStepContext
   operators: dict[str, nnx_adapter.NnxContext]
+  shared_randomness: dict[str, nnx_adapter.NnxContext]
 
 
 @jax.tree_util.register_dataclass
@@ -71,6 +73,13 @@ def _repeat(fn: StepFn, n: int) -> StepFn:
   return nnx.scan(fn, length=n, in_axes=(None, nnx.Carry), out_axes=nnx.Carry)
 
 
+def _split(rng: cx.Field, n: int) -> tuple[cx.Field, ...]:
+  """Returns `n` keys split from `rng`."""
+  if not n:
+    return ()
+  return cx.cmap(lambda k: tuple(jax.random.split(k, n)))(rng)
+
+
 def _validate_remat(remat: str):
   if remat not in get_args(Remat):
     raise ValueError(f'remat must be one of {get_args(Remat)}, got {remat!r}.')
@@ -91,7 +100,11 @@ class Model(nnx.Module):
     observations = model.observe(state, queries, forcings)
 
   Forcings are datasets of dynamic inputs, keyed like model inputs, passed to
-  every dynamic input module of the wrapped components.
+  every dynamic input module of the wrapped components. The model adds shared
+  values to them, see `shared_values`: samples of its shared random processes
+  and values of the tendency diagnostics. Operators and the initializer read
+  the shared values of the state they are given, and components of the physics
+  step those described in `PhysicsStep`.
   """
 
   def __init__(
@@ -103,6 +116,9 @@ class Model(nnx.Module):
       timesteps: timesteps_lib.ModelTimesteps,
       units: model_units_lib.ModelUnits,
       mesh: parallelism.Mesh,
+      shared_randomness: (
+          Mapping[str, shared_values_lib.SharedRandomProcess] | None
+      ) = None,
       remat: Remat = 'none',
   ):
     """Initializes the model.
@@ -117,6 +133,9 @@ class Model(nnx.Module):
       mesh: Mesh constraining the sharding of prognostics passed to
         operators. Other arrays are sharded by the meshes of the components
         that compute them, such as the grids' spherical harmonic transforms.
+      shared_randomness: Random processes whose samples are shared values,
+        keyed by the name of their sample. They advance with every physics
+        step.
       remat: Granularity of rematerialization in `step`.
     """
     _validate_remat(remat)
@@ -130,16 +149,25 @@ class Model(nnx.Module):
           f'Operator keys must not start with {NONDIM_PREFIX!r} or be'
           f' {DIAGNOSTICS_KEY!r}, got {reserved}.'
       )
+    shared_randomness = shared_randomness or {}
     nnx_adapter.check_no_shared_state([
         *physics_step.adapters(),
+        *(p.process for p in shared_randomness.values()),
         *operators.values(),
         *module_utils.retrieve_subclass_modules(
             initializer, nnx_adapter.NnxAdapter
         ),
     ])
+    available = physics_step.check_shared_keys(shared_randomness)
+    for name, operator in operators.items():
+      shared_values_lib.check_shared_keys(
+          operator.module, available, f'Operator {name!r}'
+      )
+    shared_values_lib.check_shared_keys(initializer, available, 'Initializer')
     self.initializer = initializer
     self.physics_step = physics_step
     self.operators = nnx.data(dict(operators))
+    self.shared_randomness = nnx.data(dict(shared_randomness))
     self.timesteps = timesteps
     self.units = units
     self.mesh = mesh
@@ -159,41 +187,76 @@ class Model(nnx.Module):
       forcings: Dynamic inputs at the initial time, read by learned
         components of the initializer.
       rng: Key for random processes. It is split into keys for the physics
-        step, the operators and the initializer, and the operators' key is
-        split again across operators in order.
+        step, the operators, the initializer and the shared random processes,
+        and the keys of operators and shared random processes are split again
+        across them in order.
 
     Returns:
       The initial state.
     """
-    split_three = lambda k: tuple(jax.random.split(k, 3))
-    physics_rng, operators_rng, initializer_rng = cx.cmap(split_three)(rng)
-    split_operators = lambda k: tuple(jax.random.split(k, len(self.operators)))
-    operator_rngs = cx.cmap(split_operators)(operators_rng)
+    physics_rng, operators_rng, initializer_rng, shared_rng = _split(rng, 4)
+    operator_rngs = _split(operators_rng, len(self.operators))
+    shared_rngs = _split(shared_rng, len(self.shared_randomness))
     context = ModelContext(
         physics_step=self.physics_step.init_context(physics_rng),
         operators={
             k: op.init_context(key)
             for (k, op), key in zip(self.operators.items(), operator_rngs)
         },
+        shared_randomness={
+            k: process.init_context(key)
+            for (k, process), key in zip(
+                self.shared_randomness.items(), shared_rngs
+            )
+        },
+    )
+    forcings = shared_values_lib.with_shared_values(
+        forcings, self._shared_values(context)
     )
     prognostics = self.initializer(inputs, forcings, initializer_rng)
     return ModelState(prognostics, context)
 
-  def _physics_step(self, state: ModelState, forcings: Forcings) -> ModelState:
-    prognostics, physics_context = self.physics_step(
-        state.prognostics, state.context.physics_step, forcings
-    )
-    operators = {
-        k: op.advance(state.context.operators[k])
-        for k, op in self.operators.items()
+  def _random_samples(self, context: ModelContext) -> State:
+    return {
+        k: p.value(context.shared_randomness[k])
+        for k, p in self.shared_randomness.items()
     }
-    return ModelState(prognostics, ModelContext(physics_context, operators))
+
+  def _shared_values(self, context: ModelContext) -> State:
+    return shared_values_lib.merge_shared_values(
+        self._random_samples(context),
+        self.physics_step.diagnostic_values(context.physics_step),
+        'tendency diagnostics',
+    )
+
+  def _physics_step(self, state: ModelState, forcings: Forcings) -> ModelState:
+    context = state.context
+    prognostics, physics_context = self.physics_step(
+        state.prognostics,
+        context.physics_step,
+        forcings,
+        self._random_samples(context),
+    )
+    return ModelState(
+        prognostics,
+        ModelContext(
+            physics_step=physics_context,
+            operators={
+                k: op.advance(context.operators[k])
+                for k, op in self.operators.items()
+            },
+            shared_randomness={
+                k: p.advance(context.shared_randomness[k])
+                for k, p in self.shared_randomness.items()
+            },
+        ),
+    )
 
   def step(self, state: ModelState, forcings: Forcings) -> ModelState:
     """Returns `state` advanced by one model timestep.
 
-    Random processes of operators advance with every physics step, like those
-    of the physics step.
+    Random processes of operators and shared random processes advance with
+    every physics step, like those of the physics step.
 
     Args:
       state: State to advance.
@@ -227,6 +290,9 @@ class Model(nnx.Module):
   ) -> typing.Observation:
     prognostics = self.mesh.with_sharding_constraint(
         state.prognostics, 'vertical'
+    )
+    forcings = shared_values_lib.with_shared_values(
+        forcings, self._shared_values(state.context)
     )
     outputs = {}
     for k, query in queries.items():
@@ -304,6 +370,8 @@ class ModelComponents:
     operators: Observation operators on nondimensional prognostics.
     assimilation_corrections: Learned corrections of assimilation sources,
       keyed by source name, see `initializers.AssimilationInitializer`.
+    shared_randomness: Random processes whose samples are shared by several
+      components, keyed by the name of their sample, see `shared_values`.
   """
 
   learned_physics: nnx.Module
@@ -315,6 +383,9 @@ class ModelComponents:
   )
   assimilation_corrections: dict[str, nnx.Module] = dataclasses.field(
       default_factory=dict
+  )
+  shared_randomness: dict[str, shared_values_lib.SharedRandomProcess] = (
+      dataclasses.field(default_factory=dict)
   )
 
 
@@ -441,6 +512,7 @@ class ModelConfig:
         timesteps=timesteps,
         units=model_units,
         mesh=grids.model.mesh,
+        shared_randomness=built.shared_randomness,
         remat=self.remat,
     )
 

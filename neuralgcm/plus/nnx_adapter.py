@@ -197,6 +197,10 @@ class NnxAdapter(nnx.Module):
       values |= diagnostic.diagnostic_values()
     return values
 
+  def diagnostic_value_names(self) -> set[str]:
+    """Returns names of the values of the wrapped diagnostic modules."""
+    return set(self.diagnostic_values(self.init_context(None)))
+
   def _context_variable_paths(self) -> dict[int, str]:
     """Returns the paths of context variables, keyed by variable identity."""
     state = nnx.state(self.module, _CONTEXT)
