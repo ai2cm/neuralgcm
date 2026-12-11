@@ -42,9 +42,8 @@ from pathlib import Path
 import numpy as np
 import netCDF4
 
-from . import paths
-from .config import (RAD, ALPHA_EULER_DEG, BETA_EULER_DEG, GAMMA_EULER_DEG,
-                     FORCE_ROTATION)
+from . import paths, rotation
+from .config import RAD, FORCE_ROTATION
 
 # Import-time snapshot of the resolved forcing dir ($FESOM_JRA_DIR → the Levante default);
 # kept for the callers that import the name (data-availability test gates, scripts). The
@@ -146,24 +145,9 @@ def _calendar_year_orig(time0: float, calendar: str) -> int:
 def _rotation_matrix() -> np.ndarray:
     """``build_rotation_matrix`` (``fesom_mesh.c:105``): row-major flat 3×3 mapping
     geographic Cartesian → rotated Cartesian, from Euler (α,β,γ)=(50,15,−90)°.
-    Uses the truncated-π ``RAD`` (config.py) — load-bearing for fidelity."""
-    al = ALPHA_EULER_DEG * RAD
-    be = BETA_EULER_DEG * RAD
-    ga = GAMMA_EULER_DEG * RAD
-    ca, sa = math.cos(al), math.sin(al)
-    cb, sb = math.cos(be), math.sin(be)
-    cg, sg = math.cos(ga), math.sin(ga)
-    return np.array([
-        cg * ca - sg * cb * sa,
-        cg * sa + sg * cb * ca,
-        sg * sb,
-        -sg * ca - cg * cb * sa,
-        -sg * sa + cg * cb * ca,
-        cg * sb,
-        sb * sa,
-        -sb * ca,
-        cb,
-    ], dtype=np.float64)
+    Uses the truncated-π ``RAD`` (config.py) — load-bearing for fidelity.
+    :func:`fesom_jax.rotation.rotation_matrix`, the public name."""
+    return rotation.rotation_matrix()
 
 
 def _g2r_trig(glon, glat, rlon, rlat):
@@ -178,19 +162,11 @@ def _g2r_trig(glon, glat, rlon, rlat):
 def _vector_g2r(u, v, glon, glat, rlon, rlat, M, trig=None):
     """``fesom_vector_g2r`` (``fesom_mesh.c:169``), vectorized over nodes. Rotate a
     geographic (east,north) vector into the model-rotated frame; magnitude-preserving.
-    Returns ``(u_rot, v_rot)``. ``trig`` is an optional precomputed :func:`_g2r_trig`."""
+    Returns ``(u_rot, v_rot)``. ``trig`` is an optional precomputed :func:`_g2r_trig`.
+    :func:`fesom_jax.rotation.to_model_frame`, the public function, op for op."""
     if trig is None:
         trig = _g2r_trig(glon, glat, rlon, rlat)
-    sgl, cgl, sgo, cgo, srl, crl, sro, cro = trig
-    txg = -v * sgl * cgo - u * sgo
-    tyg = -v * sgl * sgo + u * cgo
-    tzg = v * cgl
-    txr = M[0] * txg + M[1] * tyg + M[2] * tzg
-    tyr = M[3] * txg + M[4] * tyg + M[5] * tzg
-    tzr = M[6] * txg + M[7] * tyg + M[8] * tzg
-    v_rot = -srl * cro * txr - srl * sro * tyr + crl * tzr
-    u_rot = -sro * txr + cro * tyr
-    return u_rot, v_rot
+    return rotation.to_model_frame(u, v, rotation.Frame(*trig, M))
 
 
 # --------------------------------------------------------------------------

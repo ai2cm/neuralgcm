@@ -37,7 +37,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .. import halo, jra55, partit, shard_mesh, ssh, sss_runoff, surface_forcing, ushow_output, zarr_output
+from .. import halo, jra55, partit, rotation, shard_mesh, ssh, sss_runoff, surface_forcing, ushow_output, zarr_output
 from .. import precision as PR
 from ..mesh import load_mesh
 from ..run import _chunk_dates
@@ -387,17 +387,8 @@ def g2r(u, v, trig, M):
 
 def r2g(u, v, trig, M):
     """The model's rotated frame -> geographic (east, north): FESOM2 ``vector_r2g`` (gen_modules_rotate_grid.F90:
-    164-202, the transposed Euler matrix)."""
-    sgl, cgl, sgo, cgo, srl, crl, sro, cro = trig
-    txg = -v * srl * cro - u * sro
-    tyg = -v * srl * sro + u * cro
-    tzg = v * crl
-    txr = M[0] * txg + M[3] * tyg + M[6] * tzg
-    tyr = M[1] * txg + M[4] * tyg + M[7] * tzg
-    tzr = M[2] * txg + M[5] * tyg + M[8] * tzg
-    v_g = -sgl * cgo * txr - sgl * sgo * tyr + cgl * tzr
-    u_g = -sgo * txr + cgo * tyr
-    return u_g, v_g
+    164-202, the transposed Euler matrix), :func:`fesom_jax.rotation.to_geographic` op for op."""
+    return rotation.to_geographic(u, v, rotation.Frame(*trig, M))
 
 
 def _rows(forcing: dict, name: str, nsteps: int, n: int):

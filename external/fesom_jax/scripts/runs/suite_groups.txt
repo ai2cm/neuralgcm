@@ -164,6 +164,7 @@ ci fesom_jax/tests/test_pp.py
 ci fesom_jax/tests/test_reference_dump.py
 ci fesom_jax/tests/test_release.py
 ci fesom_jax/tests/test_restart.py
+unit fesom_jax/tests/test_rotation.py
 ci fesom_jax/tests/test_run_config.py
 unit fesom_jax/tests/test_sensitivity.py
 ci fesom_jax/tests/test_ssh.py
