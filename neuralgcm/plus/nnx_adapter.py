@@ -33,8 +33,9 @@ _HELD = nnx.Not(_CONTEXT)
 # Held variables that no call may change: everything but dynamic inputs, which
 # are set from forcings on every call. This includes parameters, orography,
 # transform parameters, normalization statistics and random process parameters,
-# and any variable type terrax adds later, so that a call changing a variable
-# that is not simulation state raises rather than the change being dropped.
+# and any variable type terrax adds later. A call changing one raises when run
+# eagerly; under jit, such changes are dropped without an error (see
+# `NnxAdapter._context_after_call`).
 _CONSTANT = nnx.All(_HELD, nnx.Not(typing.DynamicInput))
 
 
@@ -47,7 +48,8 @@ class NnxAdapter(nnx.Module):
   adapter moves simulation state (`terrax.core.typing.SimulationVariable`)
   into an explicit context. Every other variable other than dynamic inputs is a
   constant, such as a parameter, orography or a normalization statistic, set
-  when the module is built or calibrated; a call that changes one raises. Every
+  when the module is built or calibrated. A call that changes one raises when
+  run eagerly, but under jit the change is dropped without an error. Every
   call merges the context into a fresh copy of the module, sets dynamic inputs
   on the copy from forcings, runs the call, and reads the context back from the
   copy, so the wrapped module itself is never mutated.
@@ -138,9 +140,11 @@ class NnxAdapter(nnx.Module):
 
     Changes to constants are dropped, since constants are read from the
     wrapped module, so they raise rather than being lost silently. Only
-    concrete values are checked: nnx transforms such as `nnx.remat` write
-    every variable they are passed back as a new tracer when traced, so a
-    traced value that is a new object need not have changed.
+    concrete (eager) values are checked: nnx transforms such as `nnx.remat`
+    write every variable they are passed back as a new tracer when traced, so
+    a traced value that is a new object need not have changed. Under jit,
+    every value is a tracer, so changes to constants are dropped without an
+    error.
 
     Args:
       module: Copy of the wrapped module after a call.
