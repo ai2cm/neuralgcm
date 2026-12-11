@@ -141,20 +141,12 @@ def scale_table(
   return xarray.Dataset(data_vars)
 
 
-def scale_field(
+def _scale_field(
     values: xarray.DataArray,
-    levels: coordinates.SigmaLevels | coordinates.PressureLevels | None,
+    levels: coordinates.SigmaLevels | coordinates.PressureLevels,
 ) -> cx.Field:
-  """Returns a scale of a scale table, interpolated in log space to `levels`.
-
-  Args:
-    values: A scalar, or a vertical profile on reference levels.
-    levels: Levels to interpolate a profile to. Unused for scalars.
-  """
   if values.ndim == 0:
     return cx.field(float(values))
-  if levels is None:
-    raise ValueError(f'Scale {values.name!r} is a profile, but has no levels.')
   (dim,) = values.dims
   return field_utils.reconstruct_1d_field_from_ref_values(
       levels,
@@ -192,9 +184,9 @@ def standardize_from_normalized(
   else:
     if missing := [v for v in variables if v not in shifts]:
       raise ValueError(f'Shift table has no shifts for {missing}.')
-    shift_fields = {v: scale_field(shifts[v], levels) for v in variables}
+    shift_fields = {v: _scale_field(shifts[v], levels) for v in variables}
   return transforms.StandardizeFields(
       shifts=shift_fields,
-      scales={v: scale_field(table[v], levels) for v in variables},
+      scales={v: _scale_field(table[v], levels) for v in variables},
       from_normalized=True,
   )
