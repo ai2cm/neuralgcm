@@ -208,6 +208,16 @@ def test_tdma_gradient_vs_finite_difference():
         assert abs(fb - gb[ent, lev]) <= 1e-6 * (1 + abs(fb)), (ent, lev, fb, gb[ent, lev])
 
 
+# The unrolled and scanned forms sum the same K <= 48 terms per column in different orders, which moves a sum by up to
+# ~K·eps (1e-14) of its largest terms: so a gradient is compared to its array's largest magnitude, not element by
+# element, where a small element of a large array can differ by more than 1e-13 of itself.
+ROUNDING = 1e-13
+
+
+def _assert_equal_to_rounding(got, ref):
+    np.testing.assert_allclose(got, ref, rtol=0, atol=ROUNDING * np.abs(ref).max())
+
+
 @pytest.mark.parametrize("batch,K", [((37,), 9), ((4, 5), 48)])
 def test_tdma_column_unroll_is_the_scan(batch, K, monkeypatch):
     """``FESOM_COLUMN_UNROLL=1`` (the level loop unrolled on the ``[..., K]`` arrays, no transpose)
@@ -221,7 +231,7 @@ def test_tdma_column_unroll_is_the_scan(batch, K, monkeypatch):
                      [np.asarray(g) for g in jax.jit(jax.grad(loss, argnums=(0, 1)))(d, b)])
     np.testing.assert_array_equal(out["1"][0], out["0"][0])
     for g1, g0 in zip(out["1"][1], out["0"][1]):
-        np.testing.assert_allclose(g1, g0, rtol=1e-13, atol=0)
+        _assert_equal_to_rounding(g1, g0)
 
 
 def test_unrolled_scan_matches_lax_scan_forward_and_reverse():
@@ -259,7 +269,7 @@ def test_tke_level_scans_column_unroll_is_the_scan(monkeypatch):
     for i in range(3):
         np.testing.assert_array_equal(got[i], ref[i])
     for i in (3, 4):
-        np.testing.assert_allclose(got[i], ref[i], rtol=1e-13, atol=0)
+        _assert_equal_to_rounding(got[i], ref[i])
 
 
 # --------------------------------------------------------------------------
