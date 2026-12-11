@@ -146,6 +146,7 @@ ci fesom_jax/tests/test_gm_nn.py
 unit fesom_jax/tests/test_gradient.py
 ci fesom_jax/tests/test_identity_gates.py
 unit fesom_jax/tests/test_integrate.py
+unit fesom_jax/tests/test_iteration_barriers.py
 ci fesom_jax/tests/test_kpp_wscale.py
 ci fesom_jax/tests/test_longwindow.py
 ci fesom_jax/tests/test_mesh.py
