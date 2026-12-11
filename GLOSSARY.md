@@ -131,8 +131,8 @@ simulation variables into an explicit context, passed in and returned by each
 call, so a model step is a function of its state.
 
 **Physics step** (`PhysicsStep`): one evaluation of learned physics, then the
-dynamical core integrating over one physics timestep with those tendencies
-held fixed, then the tendency diagnostics.
+tendency diagnostics of its tendencies, then the dynamical core integrating
+over one physics timestep with those tendencies held fixed.
 
 **Tendency diagnostic**: a diagnostic computed from the tendencies of a
 physics step rather than from the state.

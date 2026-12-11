@@ -39,6 +39,8 @@ DIAGNOSTICS_KEY = 'diagnostics'
 Remat = Literal['none', 'physics_step', 'aggregation', 'timestep']
 
 
+# eq=False keeps identity hashing: nnx hashes static attributes, and hashing by
+# value would fail on the `units_mapping` dict.
 @dataclasses.dataclass(frozen=True, eq=False)
 class ModelUnits:
   """Simulation units and the physical units of variables at the boundary.
@@ -357,7 +359,9 @@ class Model(nnx.Module):
     Query keys prefixed with `'nondim_'` are served in simulation units, and
     other keys in physical units, with `Field` entries of their queries
     nondimensionalized before evaluation. The `'diagnostics'` key serves
-    tendency diagnostics. Observing does not change the state.
+    tendency diagnostics; query them as `'nondim_diagnostics'` unless their
+    names have physical units in `units_mapping`. Observing does not change
+    the state.
 
     Args:
       state: State to observe.
