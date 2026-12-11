@@ -139,12 +139,12 @@ class NnxAdapter(nnx.Module):
     """Returns the context of a copy, raising if it changed a constant.
 
     Changes to constants are dropped, since constants are read from the
-    wrapped module, so they raise rather than being lost silently. Only
-    concrete (eager) values are checked: nnx transforms such as `nnx.remat`
-    write every variable they are passed back as a new tracer when traced, so
-    a traced value that is a new object need not have changed. Under jit,
-    every value is a tracer, so changes to constants are dropped without an
-    error.
+    wrapped module, so they raise, when checkable, rather than being lost
+    silently. Only concrete (eager) values are checked: nnx transforms such as
+    `nnx.remat` write every variable they are passed back as a new tracer when
+    traced, so a traced value that is a new object need not have changed.
+    Under jit, every value is a tracer, so changes to constants are dropped
+    without an error.
 
     Args:
       module: Copy of the wrapped module after a call.
