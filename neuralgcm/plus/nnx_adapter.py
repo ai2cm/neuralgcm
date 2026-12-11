@@ -13,27 +13,30 @@ import numpy as np
 from terrax.core import diagnostics
 from terrax.core import dynamic_io
 from terrax.core import module_utils
-from terrax.core import orographies
 from terrax.core import random_processes
-from terrax.core import transforms
 from terrax.core import typing
 
 
 T = TypeVar('T')
 
-# Pure (array-valued) nnx state of a wrapped module, excluding constants and
-# dynamic inputs. Opaque to everything but the adapter that created it.
+# Pure (array-valued) simulation state of a wrapped module. Opaque to
+# everything but the adapter that created it.
 NnxContext = nnx.State
 Forcings = dict[str, dict[str, cx.Field]]
 
-# Variables that no call may change: parameters, and values set once when the
-# module is built, such as orography and land-sea masks.
-_CONSTANT = nnx.Any(
-    nnx.Param, orographies.OrographyVariable, transforms.TransformParams
-)
-# Variables held by the wrapped module rather than carried in its context:
-# constants, and dynamic inputs, which are set from forcings on every call.
-_HELD = nnx.Any(_CONSTANT, typing.DynamicInput)
+# Variables carried in contexts: terrax's simulation state, which evolves as a
+# model runs (prognostics, diagnostic accumulators, random process samples and
+# coupling values).
+_CONTEXT = typing.SimulationVariable
+# Variables held by the wrapped module rather than carried in its context.
+_HELD = nnx.Not(_CONTEXT)
+# Held variables that no call may change: everything but dynamic inputs, which
+# are set from forcings on every call. This includes parameters, orography,
+# transform parameters, normalization statistics and random process parameters,
+# and any variable type terrax adds later. A call changing one raises when run
+# eagerly; under jit, such changes are dropped without an error (see
+# `NnxAdapter._context_after_call`).
+_CONSTANT = nnx.All(_HELD, nnx.Not(typing.DynamicInput))
 
 
 @final
@@ -42,13 +45,14 @@ class NnxAdapter(nnx.Module):
 
   terrax modules keep auxiliary state (random process samples, diagnostic
   accumulators, dynamic inputs) in nnx variables that they mutate in place. The
-  adapter moves everything except constants and dynamic inputs into an
-  explicit context. Constants are parameters, orography variables and
-  transform parameters, which are set when the module is built; a call that
-  changes one raises. Every call merges the context into a fresh copy of the
-  module, sets dynamic inputs on the copy from forcings, runs the call, and
-  reads the context back from the copy, so the wrapped module itself is never
-  mutated.
+  adapter moves simulation state (`terrax.core.typing.SimulationVariable`)
+  into an explicit context. Every other variable other than dynamic inputs is a
+  constant, such as a parameter, orography or a normalization statistic, set
+  when the module is built or calibrated. A call that changes one raises when
+  run eagerly, but under jit the change is dropped without an error. Every
+  call merges the context into a fresh copy of the module, sets dynamic inputs
+  on the copy from forcings, runs the call, and reads the context back from the
+  copy, so the wrapped module itself is never mutated.
 
   Modules wrapped by different adapters must not share state carried in
   contexts: each adapter carries its own copy, so updates through one would not
@@ -96,7 +100,7 @@ class NnxAdapter(nnx.Module):
       split_fn = lambda k: tuple(jax.random.split(k, len(processes)))
       for process, key in zip(processes, cx.cmap(split_fn)(rng)):
         process.unconditional_sample(key)
-    return self._context_of(module)
+    return self._context_after_call(module)
 
   @property
   def has_random_processes(self) -> bool:
@@ -117,7 +121,8 @@ class NnxAdapter(nnx.Module):
     Args:
       context: Context of the wrapped module.
       forcings: Dynamic inputs passed to every dynamic input submodule.
-      fn: Function of a copy of the wrapped module holding `context`.
+      fn: Function of a copy of the wrapped module holding `context`. Typed
+        `Any`, since it calls methods of the wrapped module's own class.
 
     Returns:
       The result of `fn` and the context after the call.
@@ -128,17 +133,38 @@ class NnxAdapter(nnx.Module):
     ):
       dynamic_input.update_dynamic_inputs(forcings)
     output = fn(module)
-    self._check_constants_unchanged(module)
-    return output, self._context_of(module)
+    return output, self._context_after_call(module)
 
-  def _check_constants_unchanged(self, module: nnx.Module) -> None:
-    expected = jax.tree.leaves(nnx.state(self.module, _CONSTANT))
+  def _context_after_call(self, module: nnx.Module) -> NnxContext:
+    """Returns the context of a copy, raising if it changed a constant.
+
+    Changes to constants are dropped, since constants are read from the
+    wrapped module, so they raise, when checkable, rather than being lost
+    silently. Only concrete (eager) values are checked: nnx transforms such as
+    `nnx.remat` write every variable they are passed back as a new tracer when
+    traced, so a traced value that is a new object need not have changed.
+    Under jit, every value is a tracer, so changes to constants are dropped
+    without an error.
+
+    Args:
+      module: Copy of the wrapped module after a call.
+
+    Returns:
+      The context of `module`.
+    """
+    expected = jax.tree_util.tree_leaves_with_path(
+        nnx.state(self.module, _CONSTANT)
+    )
     actual = jax.tree.leaves(nnx.state(module, _CONSTANT))
-    if any(a is not b for a, b in zip(actual, expected, strict=True)):
-      raise ValueError(
-          f'{type(self.module).__name__} changed a constant variable, such as a'
-          ' parameter, orography or transform parameter, during a call.'
-      )
+    for (path, b), a in zip(expected, actual, strict=True):
+      if a is not b and not isinstance(a, jax.core.Tracer):
+        raise ValueError(
+            f'{type(self.module).__name__} changed {_format_path(path)!r}'
+            ' during a call. Only simulation state'
+            ' (`terrax.core.typing.SimulationVariable`) and dynamic inputs may'
+            ' change; other variables are constants.'
+        )
+    return self._context_of(module)
 
   def advance(self, context: NnxContext) -> NnxContext:
     """Returns the context with every random process advanced once."""
@@ -147,7 +173,7 @@ class NnxAdapter(nnx.Module):
         module, random_processes.RandomProcessModule
     ):
       process.advance()
-    return self._context_of(module)
+    return self._context_after_call(module)
 
   def advance_clocks(
       self, context: NnxContext, timedelta: np.timedelta64
@@ -159,7 +185,7 @@ class NnxAdapter(nnx.Module):
         module, diagnostics.TemporalDiagnosticModule
     ):
       diagnostic.advance_clock(inputs)
-    return self._context_of(module)
+    return self._context_after_call(module)
 
   def diagnostic_values(self, context: NnxContext) -> dict[str, cx.Field]:
     """Returns values of the diagnostic modules held in `context`."""
@@ -173,14 +199,11 @@ class NnxAdapter(nnx.Module):
 
   def _context_variable_paths(self) -> dict[int, str]:
     """Returns the paths of context variables, keyed by variable identity."""
-    state = nnx.state(self.module, nnx.Not(_HELD))
+    state = nnx.state(self.module, _CONTEXT)
     leaves = jax.tree_util.tree_leaves_with_path(
         state, is_leaf=lambda x: isinstance(x, nnx.Variable)
     )
-    return {
-        id(v): '/'.join(str(getattr(k, 'key', k)) for k in path)
-        for path, v in leaves
-    }
+    return {id(v): _format_path(path) for path, v in leaves}
 
 
 def check_no_shared_state(adapters: Iterable[NnxAdapter]) -> None:
@@ -203,3 +226,13 @@ def check_no_shared_state(adapters: Iterable[NnxAdapter]) -> None:
             ' which each adapter would update separately.'
         )
     seen |= {k: f'{name} at {path!r}' for k, path in paths.items()}
+
+
+def _format_path(path) -> str:
+  """Returns the module attribute path of a state leaf, e.g. `'a/b'`."""
+  # Leaves of variables end in an attribute key (`.value`), which is dropped.
+  return '/'.join(
+      str(getattr(k, 'key', getattr(k, 'idx', k)))
+      for k in path
+      if not isinstance(k, jax.tree_util.GetAttrKey)
+  )

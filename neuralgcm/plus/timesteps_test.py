@@ -83,14 +83,29 @@ class ModelTimestepsTest(parameterized.TestCase):
           message='dycore_substeps',
       ),
       dict(
+          testcase_name='negative_timestep',
+          kwargs=dict(timestep='-1h'),
+          message='timestep must be positive',
+      ),
+      dict(
+          testcase_name='zero_timestep',
+          kwargs=dict(timestep='0s'),
+          message='timestep must be positive',
+      ),
+      dict(
+          testcase_name='negative_physics_timestep',
+          kwargs=dict(timestep='1h', physics_timestep='-20min'),
+          message='physics_timestep must be positive',
+      ),
+      dict(
           testcase_name='zero_substeps',
           kwargs=dict(timestep='1h', dycore_substeps=0),
           message='dycore_substeps',
       ),
   )
-  def test_inconsistent_timesteps_raise(self, kwargs, message):
+  def test_inconsistent_timesteps_raise_when_loaded(self, kwargs, message):
     with self.assertRaisesRegex(ValueError, message):
-      timesteps.TimestepsConfig(**kwargs).build()
+      timesteps.TimestepsConfig(**kwargs)
 
 
 if __name__ == '__main__':

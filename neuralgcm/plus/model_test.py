@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
+from neuralgcm.base import operator_utils
 from neuralgcm.hybrid import atmosphere as hybrid_atmosphere
 from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import initializers
@@ -28,7 +29,7 @@ from terrax.core import time_integrators
 from terrax.core import typing
 
 _FORCING_KEY = 'ocean'
-_CONTEXT_FILTER = nnx.Not(nnx.Any(nnx.Param, typing.DynamicInput))
+_CONTEXT_FILTER = typing.SimulationVariable
 _START = '2020-01-01T00:00'
 _SOURCE = 'pressure'
 _DATA_PRESSURE_LEVELS = (200, 300, 500, 700, 850, 1000)
@@ -467,7 +468,8 @@ class ModelTest(parameterized.TestCase):
     eager = model.step(state, forcings)
     jitted = nnx.jit(lambda m, s: m.step(s, forcings))(model, state)
     # Compilation reorders floating point operations, so results agree only to
-    # round-off.
+    # round-off. The largest measured difference relative to a field's maximum
+    # magnitude is 1.8e-7 (divergence), so tolerances are 1e-6 of it.
     for k, expected in eager.prognostics.items():
       if k == 'time':
         self.assertEqual(jitted.prognostics[k], expected)
@@ -475,8 +477,8 @@ class ModelTest(parameterized.TestCase):
       np.testing.assert_allclose(
           jitted.prognostics[k].data,
           expected.data,
-          rtol=1e-5,
-          atol=1e-5,
+          rtol=0,
+          atol=1e-6 * np.abs(expected.data).max(),
           err_msg=k,
       )
 
@@ -528,15 +530,22 @@ class ModelTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'remat'):
       _config(separate_dycore=False, remat='bogus')
 
-  def test_reserved_operator_key_raises(self):
+  @parameterized.named_parameters(
+      dict(testcase_name='diagnostics', key='diagnostics'),
+      dict(testcase_name='nondim_prefix', key='nondim_x'),
+      dict(testcase_name='prognostics', key='atmosphere_prognostics'),
+  )
+  def test_reserved_operator_key_raises(self, key):
     grids = test_utils.small_grids(False)
 
     def components(grids, model_timesteps, sim_units):
       built = _components(grids, model_timesteps, sim_units)
-      built.operators = {'diagnostics': object()}
+      built.operators = {
+          key: operator_utils.primitive_equations_state_operator(grids.model)
+      }
       return built
 
-    with self.assertRaisesRegex(ValueError, 'diagnostics'):
+    with self.assertRaisesRegex(ValueError, repr(key)):
       _config(separate_dycore=False).build(
           parallelism.Mesh(),
           test_utils.orography_dataset(grids.model.lon_lat_grid),
