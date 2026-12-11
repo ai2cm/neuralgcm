@@ -33,6 +33,7 @@ from neuralgcm.plus import timesteps
 from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
+from terrax.core import data_specs
 from terrax.core import diagnostics
 from terrax.core import dynamic_io
 from terrax.core import feature_transforms
@@ -898,6 +899,24 @@ class AssimilationTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'geopotential'):
       model.initial_state(inputs, _forcings(grids), cx.field(jax.random.key(0)))
 
+  def test_inputs_spec_accepts_inputs(self):
+    grids = test_utils.small_grids(False)
+    for timedelta in (None, ['-6h', '0h']):
+      with self.subTest(str(timedelta)):
+        source = _source(timedelta)
+        model = _build(False, source=source)
+        spec = model.inputs_spec
+        data_specs.validate_inputs(_inputs(grids), spec)
+        data_specs.validate_inputs(_source_inputs(grids, source), spec)
+
+  def test_inputs_spec_rejects_source_without_correction_timedelta(self):
+    grids = test_utils.small_grids(False)
+    model = _build(False, source=_source(['-6h', '0h']))
+    with self.assertRaisesRegex(ValueError, 'TimeDelta'):
+      data_specs.validate_inputs(
+          _source_inputs(grids, _source()), model.inputs_spec
+      )
+
   def test_correction_without_source_raises(self):
     with self.assertRaisesRegex(ValueError, 'no assimilation source'):
       _build(False, with_correction=True)
@@ -1177,7 +1196,7 @@ class ModelConfigTest(absltest.TestCase):
         )
         diagnostics_config['precip_and_evap']['observed_as'] = key
         with self.assertRaisesRegex(ValueError, 'must not start with'):
-          _demo_config(tendency_diagnostics=diagnostics_config)
+          demo_test_utils.model_config(tendency_diagnostics=diagnostics_config)
 
   def test_operator_at_prognostics_key_raises(self):
     with self.assertRaisesRegex(ValueError, r"\['era5:pressure'\] are used"):
