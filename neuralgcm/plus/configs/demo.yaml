@@ -159,6 +159,31 @@ stages:
 calibration:
   time_slice: ['2005-01-01', '2005-01-30']
   batch_count: 10
+parallelism:
+  ensemble_shards: 2
+  field_partitions: {horizontal: {}, vertical: {}}
+remat:
+  step_policy: remat
+  observe_policy: remat
+  process_policy: remat
+evals:
+  - name: eval
+    cadence: 500
+    rollout: 168h
+    target_interval: 6h
+    time_slice: ['2024', '2025']
+    batches: 1
+    batch_size: 1
+    metrics:
+      era5:pressure:
+        variables:
+          - geopotential
+          - temperature
+          - u_component_of_wind
+          - v_component_of_wind
+          - specific_humidity
+        levels: [200, 500, 850]
+        lead_times_in_hours: [12, 24, 48, 72, 168]
 ensemble_size: 2
 ema_num_steps: 100
 checkpoint_every: 500

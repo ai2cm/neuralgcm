@@ -16,7 +16,7 @@ from the start of its sample order, as terrax's `RolloutTrainer` does.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 import copy
 import dataclasses
 import os
@@ -31,6 +31,7 @@ import dacite
 from flax import nnx
 import jax
 from neuralgcm.plus import model as model_lib
+from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import timesteps as timesteps_lib
@@ -47,13 +48,16 @@ from terrax.core import spherical_harmonics
 from terrax.core import transforms
 from terrax.core import xarray_utils
 from terrax.metrics import aggregation
+from terrax.metrics import deterministic_metrics
 from terrax.metrics import evaluators
 from terrax.metrics import probabilistic_losses
+from terrax.metrics import probabilistic_metrics
 from terrax.metrics import scaling
 from terrax.metrics import weighting
 from terrax.training import data_loading
 from terrax.training import model_calibrators
 from terrax.training import trainer as terrax_trainer
+import wandb
 import xarray
 import yaml
 
@@ -115,7 +119,8 @@ class DataConfig:
     time_slice: First and last initial times of training samples, or all
       times if unset.
     time_sample_offset: Interval between candidate initial times.
-    batch_size: Number of samples in a batch.
+    batch_size: Number of samples in a batch on each device of the batch axis
+      of the parallelism mesh.
     shuffle_buffer_size: Bytes of data shuffled together.
     seed: Seed of the order of samples.
   """
@@ -333,18 +338,29 @@ class LossConfig:
         default_evaluator=evaluators.Evaluator.empty(),
     )
 
-  def process_observations(self) -> training.ProcessObservations:
-    """Returns the transform adding spectral targets, see `spectral`."""
+  def process_observations(
+      self, mesh: parallelism.Mesh | None = None
+  ) -> training.ProcessObservations:
+    """Returns the transform adding spectral targets, see `spectral`.
+
+    Args:
+      mesh: Mesh sharding spectral targets by its 'horizontal' schema.
+        Defaults to an unsharded mesh.
+    """
     if not self.spectral:
       return transforms.Identity()
-    to_modal = transforms.ToModal(
-        spherical_harmonics.YlmMapper(
-            truncation_rule='linear',
-            mesh=parallelism.Mesh(),
-            radius=scales.RADIUS.m,
-            basis_as_jax_arrays=True,
-        )
-    )
+    mesh = mesh or parallelism.Mesh()
+    to_modal = transforms.Sequential([
+        transforms.ToModal(
+            spherical_harmonics.YlmMapper(
+                truncation_rule='linear',
+                mesh=mesh,
+                radius=scales.RADIUS.m,
+                basis_as_jax_arrays=True,
+            )
+        ),
+        transforms.ShardFields(mesh=mesh, schema='horizontal'),
+    ])
     process_map = {}
     for key in self.targets:
       process_map[key] = (key, transforms.Identity())
@@ -503,6 +519,211 @@ class CalibrationConfig:
 
 
 @dataclasses.dataclass
+class ParallelismConfig:
+  """Sharding of training over devices, as terrax's `RolloutTrainer` shards.
+
+  Devices form a mesh of `batch`, `ensemble`, `z`, `x` and `y` axes, see
+  terrax's `create_spmd_mesh`, with the devices not used by the other axes on
+  the batch axis. Fields are sharded by schemas of partitions of their
+  dimensions over axes of the mesh: their `batch` and `ensemble` dimensions
+  over the axes of the same names, and other dimensions as
+  `field_partitions` describes.
+
+  Parameters:
+    ensemble_shards: Size of the ensemble axis, which divides ensembles.
+    z_shards: Size of the z axis.
+    x_shards: Size of the x axis.
+    y_shards: Size of the y axis.
+    field_partitions: Mesh axis each dimension of fields is sharded over, by
+      dimension, for each schema. Training uses the 'horizontal' and
+      'vertical' schemas.
+  """
+
+  ensemble_shards: int = 1
+  z_shards: int = 1
+  x_shards: int = 1
+  y_shards: int = 1
+  field_partitions: dict[str, dict[str, str]] = dataclasses.field(
+      default_factory=lambda: {'horizontal': {}, 'vertical': {}}
+  )
+
+  def __post_init__(self):
+    shards = {
+        'ensemble': self.ensemble_shards,
+        'z': self.z_shards,
+        'x': self.x_shards,
+        'y': self.y_shards,
+    }
+    for axis, count in shards.items():
+      if count < 1:
+        raise ValueError(f'{axis}_shards must be positive, got {count}.')
+    if missing := {'horizontal', 'vertical'} - self.field_partitions.keys():
+      raise ValueError(f'field_partitions needs schemas {sorted(missing)}.')
+    for schema, partitions in self.field_partitions.items():
+      for dim, axis in partitions.items():
+        if dim in ('batch', 'ensemble'):
+          raise ValueError(
+              f'{dim} is sharded over the {dim} axis, so schema {schema!r}'
+              ' cannot partition it.'
+          )
+        if axis not in ('z', 'x', 'y'):
+          raise ValueError(
+              f'Schema {schema!r} partitions {dim} over {axis!r}, which is not'
+              ' a z, x or y axis.'
+          )
+
+  def build(self) -> parallelism.Mesh:
+    """Returns the mesh of the devices of this process."""
+    spmd_mesh = terrax_trainer.create_spmd_mesh(
+        ensemble_shards=self.ensemble_shards,
+        z_shards=self.z_shards,
+        x_shards=self.x_shards,
+        y_shards=self.y_shards,
+    )
+    return terrax_trainer.create_training_mesh(spmd_mesh, self.field_partitions)
+
+
+@dataclasses.dataclass
+class EvalMetricsConfig:
+  """RMSE and CRPS of variables of a dataset at pressure levels and lead times.
+
+  As the demo configuration evaluates them, each metric is the mean over the
+  ensemble, the batch and the area-weighted horizontal grid of one variable at
+  one level and one lead time. Values are keyed
+  `{name}.{data_key}.{metric}_P{level}_{lead}h/{variable}`, with `name` the
+  evaluation's.
+
+  Parameters:
+    variables: Names of variables of the dataset, on pressure levels.
+    levels: Pressure levels of the metrics.
+    lead_times_in_hours: Lead times of the metrics.
+    metrics: Metrics of each variable, level and lead time.
+  """
+
+  variables: list[str]
+  levels: list[int]
+  lead_times_in_hours: list[int]
+  metrics: list[Literal['rmse', 'crps']] = dataclasses.field(
+      default_factory=lambda: ['rmse', 'crps']
+  )
+
+  def __post_init__(self):
+    for name in ('variables', 'levels', 'lead_times_in_hours', 'metrics'):
+      if not getattr(self, name):
+        raise ValueError(f'{name} must not be empty.')
+    for metric in self.metrics:
+      if metric not in ('rmse', 'crps'):
+        raise ValueError(f'metrics must be rmse or crps, got {metric!r}.')
+
+  def build(self) -> evaluators.Evaluator:
+    metric_types = {
+        'rmse': deterministic_metrics.RMSE(),
+        'crps': probabilistic_metrics.CRPS(),
+    }
+    metrics, getters, aggregators = {}, {}, {}
+    for level in self.levels:
+      for hours in self.lead_times_in_hours:
+        lead_time = weighting.CoordinateMaskWeighting(
+            coordinates.TimeDelta([np.timedelta64(hours, 'h')]),
+            masked_value=1.0,
+            unmasked_value=0.0,
+        )
+        aggregator = aggregation.Aggregator(
+            dims_to_reduce=_LOSS_DIMS,
+            weight_by=[weighting.GridAreaWeighting(), lead_time],
+        )
+        for name in self.metrics:
+          key = f'{name}_P{level}_{hours}h'
+          metrics[key] = metric_types[name]
+          getters[key] = transforms.Sel({'pressure': level})
+          aggregators[key] = aggregator
+    return evaluators.Evaluator(
+        metrics=metrics, getters=getters, aggregators=aggregators
+    )
+
+
+@dataclasses.dataclass
+class EvalConfig:
+  """Evaluation of rollouts during training.
+
+  Every `cadence` steps, the model is rolled out on `batches` batches of
+  samples from the training data's `time_slice` and from `time_slice`, as
+  terrax's `RolloutTrainer` evaluates, with initial times spread evenly over
+  the times of day. Metrics are recorded for the training samples (`train`),
+  the evaluation samples (`eval`), and the evaluation samples with the moving
+  average of parameters (`eval_ema`).
+
+  The most frequent evaluation also records the loss of the current stage's
+  rollouts, as an evaluation named `loss`.
+
+  Parameters:
+    name: Name of the evaluation, which prefixes the keys of its metrics.
+    cadence: Interval in steps between evaluations.
+    rollout: Length of rollouts, a multiple of `target_interval`.
+    target_interval: Interval between target times, a multiple of the model
+      timestep.
+    time_slice: First and last initial times of evaluation samples.
+    metrics: Metrics of each dataset, by data key.
+    batches: Number of batches of samples.
+    batch_size: Number of samples in a batch on each device of the batch axis
+      of the parallelism mesh.
+  """
+
+  name: str
+  cadence: int
+  rollout: str
+  target_interval: str
+  time_slice: list[str]
+  metrics: dict[str, EvalMetricsConfig]
+  batches: int = 1
+  batch_size: int = 1
+
+  def __post_init__(self):
+    if self.name == 'loss':
+      raise ValueError('Evaluation name "loss" is the loss evaluation\'s.')
+    if self.cadence < 1 or self.batches < 1 or self.batch_size < 1:
+      raise ValueError('cadence, batches and batch_size must be positive.')
+    if len(self.time_slice) != 2:
+      raise ValueError(
+          f'time_slice must be [start, end], got {self.time_slice}.'
+      )
+    if not self.metrics:
+      raise ValueError('An evaluation needs metrics of at least one dataset.')
+    rollout_hours = self.timedelta().deltas[-1] / np.timedelta64(1, 'h')
+    for key, metrics in self.metrics.items():
+      if max(metrics.lead_times_in_hours) > rollout_hours:
+        raise ValueError(
+            f'Lead times of {key} exceed the rollout of {self.rollout}.'
+        )
+
+  def timedelta(self) -> coordinates.TimeDelta:
+    """Returns the initial time and target times of rollouts."""
+    return StageConfig(0, self.rollout, self.target_interval).timedelta()
+
+  def build(self) -> evaluators.NestedEvaluators:
+    """Returns the evaluator of the metrics."""
+    return evaluators.NestedEvaluators(
+        {key: m.build() for key, m in self.metrics.items()},
+        default_evaluator=evaluators.Evaluator.empty(),
+    )
+
+
+@dataclasses.dataclass
+class WandbConfig:
+  """A wandb run that losses and evaluations are logged to.
+
+  Parameters:
+    project: Project of the run.
+    entity: Entity of the run, or the default entity of the API key if unset.
+    name: Name of the run, or a generated name if unset.
+  """
+
+  project: str
+  entity: str | None = None
+  name: str | None = None
+
+
+@dataclasses.dataclass
 class TrainConfig:
   """Configuration of training a model.
 
@@ -515,6 +736,11 @@ class TrainConfig:
     stages: Stages of training, run in order.
     optimizer: Optimizer of the model's parameters.
     calibration: Collection of the model's normalization statistics, if any.
+    parallelism: Sharding of training over devices.
+    remat: Rematerialization of rollouts in the backward pass.
+    evals: Evaluations during training. Their metrics are saved as JSON in
+      the `metrics` directory of the experiment directory.
+    wandb: Run that losses and evaluations are also logged to, if any.
     ensemble_size: Number of ensemble members of each sample.
     ema_num_steps: Number of steps the moving average of parameters spans.
     seed: Seed of the model's initial parameters and ensemble keys.
@@ -533,11 +759,24 @@ class TrainConfig:
       default_factory=OptimizerConfig
   )
   calibration: CalibrationConfig | None = None
+  parallelism: ParallelismConfig = dataclasses.field(
+      default_factory=ParallelismConfig
+  )
+  remat: training.RematConfig = dataclasses.field(
+      default_factory=training.RematConfig
+  )
+  evals: list[EvalConfig] = dataclasses.field(default_factory=list)
+  wandb: WandbConfig | None = None
   ensemble_size: int = 2
   ema_num_steps: int = 100
   seed: int = 0
   log_every: int = 10
   checkpoint_every: int = 1000
+
+  def __post_init__(self):
+    names = [e.name for e in self.evals]
+    if len(set(names)) != len(names):
+      raise ValueError(f'Evaluations must have unique names, got {names}.')
 
   @classmethod
   def from_dict(cls, config: dict) -> TrainConfig:
@@ -596,17 +835,76 @@ def rollout_specs(
   return timed(inputs), timed(forcings)
 
 
+@dataclasses.dataclass
+class _Evaluation:
+  """An evaluation of rollouts during training.
+
+  Attributes:
+    name: Name of the evaluation.
+    cadence: Interval in steps between evaluations.
+    metrics: Evaluator of metrics, if any.
+    loss: Evaluator of a loss, if any.
+    step_fn: Function aggregating metrics and loss of a batch, see
+      `training.Trainer.eval_step_fn`.
+    train_data: Batches of samples of the training data.
+    eval_data: Batches of samples of the evaluation data.
+  """
+
+  name: str
+  cadence: int
+  metrics: evaluators.NestedEvaluators | None
+  loss: training.LossEvaluator | None
+  step_fn: training.EvalStepFn
+  train_data: Iterable[tuple[training.Datasets, training.Datasets]]
+  eval_data: Iterable[tuple[training.Datasets, training.Datasets]]
+
+  def _values(self, params: nnx.State, data) -> dict[str, float]:
+    # `step_fn` aggregates the metrics, if any, and then the loss, if any.
+    aggregations = list(
+        metrics_lib.summed(
+            self.step_fn(params, batch, inputs, forcings)
+            for batch, (inputs, forcings) in enumerate(data)
+        )
+    )
+    values = {}
+    if self.metrics is not None:
+      agg = aggregations.pop(0)
+      values |= metrics_lib.metric_values(self.name, self.metrics, agg)
+    if self.loss is not None:
+      agg = aggregations.pop(0)
+      values |= metrics_lib.loss_values(self.name, self.loss, agg)
+    return values
+
+  def evaluate(
+      self, state: training.TrainState
+  ) -> metrics_lib.OnlineEvalMetrics:
+    """Returns metrics of the parameters and moving average of `state`."""
+    begin = time.time()
+    logging.info('Evaluating %s.', self.name)
+    return metrics_lib.OnlineEvalMetrics(
+        train=self._values(state.params, self.train_data),
+        eval=self._values(state.params, self.eval_data),
+        eval_ema=self._values(state.ema_params, self.eval_data),
+        seconds_per_evaluation=time.time() - begin,
+    )
+
+
 class _Run:
   """State of a run of training, shared by its stages."""
 
   def __init__(self, config: TrainConfig):
     self.config = config
-    model_data = config.model_data.load()
+    self.mesh = config.parallelism.build()
+    self.model_data = config.model_data.load()
     self.model = config.model.build(
-        parallelism.Mesh(), model_data, nnx.Rngs(config.seed)
+        self.mesh, self.model_data, nnx.Rngs(config.seed)
     )
     self.datasets = config.data.open()
-    self.loader = data_loading.DataLoader(self.datasets)
+    self.loader = data_loading.DataLoader(
+        self.datasets,
+        parallelism_mesh=self.mesh,
+        loading_partition_schema='horizontal',
+    )
     self.targets = {
         key: list(targets.variables)
         for key, targets in config.loss.targets.items()
@@ -617,20 +915,27 @@ class _Run:
     }
     self.trainer = training.Trainer(
         optimizer=config.optimizer.build(),
-        loss=config.loss.build(self.coords, model_data),
+        loss=config.loss.build(self.coords, self.model_data),
         queries_spec=self.coords,
         ensemble_axis=cx.SizedAxis('ensemble', config.ensemble_size),
         ema_num_steps=config.ema_num_steps,
         random_process_rng_seed=config.seed,
-        process_observations=config.loss.process_observations(),
+        process_observations=config.loss.process_observations(self.mesh),
+        mesh=self.mesh,
+        remat=config.remat,
     )
+    self.evaluations = [self._evaluation(e) for e in config.evals]
 
-  def _specs(self, stage: StageConfig) -> tuple[Specs, Specs]:
+  def _specs(
+      self,
+      timedelta: coordinates.TimeDelta,
+      targets: Mapping[str, Sequence[str]],
+  ) -> tuple[Specs, Specs]:
     return rollout_specs(
-        stage.timedelta(),
+        timedelta,
         self.model.inputs_spec,
         self.model.forcings_spec,
-        self.targets,
+        targets,
         self.datasets,
     )
 
@@ -640,7 +945,7 @@ class _Run:
   def _batches(
       self, stage: StageConfig
   ) -> Iterator[tuple[training.Datasets, training.Datasets]]:
-    inputs_spec, forcings_spec = self._specs(stage)
+    inputs_spec, forcings_spec = self._specs(stage.timedelta(), self.targets)
     data = self.config.data
     return self.loader.build_train_inputs(
         inputs_spec,
@@ -652,9 +957,91 @@ class _Run:
         dataset_time_slice=tuple(data.time_slice) if data.time_slice else None,
     )
 
+  def _new_evaluation(
+      self,
+      name: str,
+      cadence: int,
+      timedelta: coordinates.TimeDelta,
+      targets: Mapping[str, Sequence[str]],
+      samples: EvalConfig,
+      metrics: evaluators.NestedEvaluators | None,
+      loss: training.LossEvaluator | None,
+  ) -> _Evaluation:
+    """Returns an evaluation of rollouts to the times of `timedelta`.
+
+    Args:
+      name: Name of the evaluation.
+      cadence: Interval in steps between evaluations.
+      timedelta: Initial time and target times of rollouts.
+      targets: Names of target variables, by data key.
+      samples: Evaluation whose batches of samples are evaluated.
+      metrics: Evaluator of metrics, if any.
+      loss: Evaluator of a loss, if any.
+    """
+    inputs_spec, forcings_spec = self._specs(timedelta, targets)
+    queries_spec = {
+        key: {name: _coordinate(self.datasets[key], name) for name in names}
+        for key, names in targets.items()
+    }
+    evaluated = [e for e in (metrics, loss) if e is not None]
+
+    def data(time_slice):
+      return self.loader.build_eval_inputs(
+          inputs_spec,
+          forcings_spec,
+          dataset_time_slice=tuple(time_slice) if time_slice else None,
+          batch_size_per_device=samples.batch_size,
+          time_sample_offset=self._time_sample_offset(),
+          batch_count=samples.batches,
+          balance_diurnal_cycle=True,
+      )
+
+    return _Evaluation(
+        name=name,
+        cadence=cadence,
+        metrics=metrics,
+        loss=loss,
+        step_fn=self.trainer.eval_step_fn(self.model, evaluated, queries_spec),
+        train_data=data(self.config.data.time_slice),
+        eval_data=data(samples.time_slice),
+    )
+
+  def _evaluation(self, config: EvalConfig) -> _Evaluation:
+    targets = {key: m.variables for key, m in config.metrics.items()}
+    return self._new_evaluation(
+        config.name,
+        config.cadence,
+        config.timedelta(),
+        targets,
+        config,
+        metrics=config.build(),
+        loss=None,
+    )
+
+  def _loss_evaluation(self, stage: StageConfig) -> _Evaluation | None:
+    """Returns the evaluation of the loss of `stage`, if there are evals.
+
+    As in terrax's `RolloutTrainer`, it evaluates the batches of the most
+    frequent evaluation, at its cadence.
+    """
+    if not self.config.evals:
+      return None
+    frequent = min(self.config.evals, key=lambda e: e.cadence)
+    return self._new_evaluation(
+        'loss',
+        frequent.cadence,
+        stage.timedelta(),
+        self.targets,
+        frequent,
+        metrics=None,
+        loss=self.trainer.loss,
+    )
+
   def _calibrate(self, calibration: CalibrationConfig) -> None:
     logging.info('Collecting normalization statistics.')
-    inputs_spec, forcings_spec = self._specs(self.config.stages[0])
+    inputs_spec, forcings_spec = self._specs(
+        self.config.stages[0].timedelta(), self.targets
+    )
     calibration.calibrate(
         self.model,
         self.loader,
@@ -667,11 +1054,40 @@ class _Run:
   def _statistics(self) -> nnx.State:
     return nnx.state(self.model, _STATISTICS)
 
+  def _savers(
+      self,
+  ) -> tuple[
+      list[metrics_lib.OnlineMetricsSaver],
+      metrics_lib.WandbMetricsSaver | None,
+  ]:
+    """Returns savers of metrics, and the saver logging to wandb if any."""
+    config = self.config
+    # Only the first process saves metrics, as terrax's `RolloutTrainer` does.
+    if jax.process_index() != 0:
+      return [], None
+    savers = [
+        metrics_lib.JsonMetricsSaver(
+            os.path.join(config.experiment_dir, 'metrics')
+        )
+    ]
+    wandb_saver = None
+    if config.wandb is not None:
+      run = wandb.init(
+          project=config.wandb.project,
+          entity=config.wandb.entity,
+          name=config.wandb.name,
+          config=dataclasses.asdict(config),
+      )
+      wandb_saver = metrics_lib.WandbMetricsSaver(run)
+      savers.append(wandb_saver)
+    return savers, wandb_saver
+
   def run(self) -> training.TrainState:
     config = self.config
     os.makedirs(config.experiment_dir, exist_ok=True)
     with open(os.path.join(config.experiment_dir, 'config.yaml'), 'w') as f:
       yaml.safe_dump(dataclasses.asdict(config), f, sort_keys=False)
+    savers, wandb_saver = self._savers()
     state = self.trainer.init(self.model)
     # Checkpoints hold the training state and the normalization statistics.
     treedef = jax.tree.structure((state, self._statistics()))
@@ -699,21 +1115,64 @@ class _Run:
         stage_end = stage_start + stage.steps
         if start < stage_end:
           batches = self._batches(stage)
-          for step in range(max(start, stage_start), stage_end):
-            inputs, forcings = next(batches)
-            begin = time.time()
-            state, loss = train_step(state, step, inputs, forcings)
-            if (step + 1) % config.log_every == 0 or step + 1 == total_steps:
-              logging.info(
-                  'step %d loss %.6g (%.2fs)', step, loss, time.time() - begin
-              )
-            if (step + 1) % config.checkpoint_every == 0 or (
-                step + 1 == total_steps
-            ):
-              leaves = jax.tree.leaves((state, self._statistics()))
-              checkpoints.save(step + 1, args=ocp.args.StandardSave(leaves))
+          evaluations = self.evaluations
+          if (loss_evaluation := self._loss_evaluation(stage)) is not None:
+            evaluations = [loss_evaluation, *evaluations]
+          state = self._run_stage(
+              state,
+              train_step,
+              batches,
+              range(max(start, stage_start), stage_end),
+              evaluations,
+              savers,
+              wandb_saver,
+              checkpoints,
+              total_steps,
+          )
         stage_start = stage_end
       checkpoints.wait_until_finished()
+    return state
+
+  def _run_stage(
+      self,
+      state: training.TrainState,
+      train_step: training.TrainStepFn,
+      batches: Iterator[tuple[training.Datasets, training.Datasets]],
+      steps: range,
+      evaluations: Sequence[_Evaluation],
+      savers: Sequence[metrics_lib.OnlineMetricsSaver],
+      wandb_saver: metrics_lib.WandbMetricsSaver | None,
+      checkpoints: ocp.CheckpointManager,
+      total_steps: int,
+  ) -> training.TrainState:
+    """Returns `state` after the training steps `steps` of a stage.
+
+    After a step, evaluations whose cadence divides the number of steps taken
+    evaluate the training state, and their metrics are saved under that
+    number, with the mean duration of the training steps since the last
+    evaluation, including loading batches and saving checkpoints.
+    """
+    config = self.config
+    since, since_step = time.time(), steps.start
+    for step in steps:
+      inputs, forcings = next(batches)
+      state, loss = train_step(state, step, inputs, forcings)
+      taken = step + 1
+      if taken % config.log_every == 0 or taken == total_steps:
+        logging.info('step %d loss %.6g', step, loss)
+        if wandb_saver is not None:
+          wandb_saver.log_loss(taken, float(loss))
+      if taken % config.checkpoint_every == 0 or taken == total_steps:
+        leaves = jax.tree.leaves((state, self._statistics()))
+        checkpoints.save(taken, args=ocp.args.StandardSave(leaves))
+      if due := [e for e in evaluations if taken % e.cadence == 0]:
+        state = jax.block_until_ready(state)
+        seconds_per_step = (time.time() - since) / (taken - since_step)
+        metrics = metrics_lib.merged(e.evaluate(state) for e in due)
+        metrics.seconds_per_train_step = seconds_per_step
+        for saver in savers:
+          saver.save(taken, metrics)
+        since, since_step = time.time(), taken
     return state
 
 
