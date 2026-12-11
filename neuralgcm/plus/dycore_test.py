@@ -84,6 +84,16 @@ def _build_orographies(grids):
   return built
 
 
+def _build_dycore(grids, orography_module, config=_DYCORE_CONFIG):
+  return config.build(
+      grids,
+      _TIMESTEPS_CONFIG.build(),
+      orography_module,
+      test_utils.SIM_UNITS,
+      test_utils.TRACER_NAMES,
+  )
+
+
 def _reference_model(grids, orographies, tendencies):
   separate = grids.has_separate_dycore_grid
   return hybrid_atmosphere.LearnedParameterizationSpectralDycore(
@@ -154,13 +164,7 @@ class SpectralDycoreTest(parameterized.TestCase):
   def test_orography_correction_is_the_only_parameter(self):
     grids = test_utils.small_grids(separate_dycore=True)
     orographies = _build_orographies(grids)
-    spectral_dycore = _DYCORE_CONFIG.build(
-        grids,
-        _TIMESTEPS_CONFIG.build(),
-        orographies.dycore,
-        test_utils.SIM_UNITS,
-        test_utils.TRACER_NAMES,
-    )
+    spectral_dycore = _build_dycore(grids, orographies.dycore)
     params = jax.tree.leaves(nnx.state(spectral_dycore, nnx.Param))
     self.assertLen(params, 1)
     self.assertEqual(
@@ -169,13 +173,7 @@ class SpectralDycoreTest(parameterized.TestCase):
 
   def test_state_with_time_raises(self):
     grids = test_utils.small_grids(separate_dycore=False)
-    spectral_dycore = _DYCORE_CONFIG.build(
-        grids,
-        _TIMESTEPS_CONFIG.build(),
-        _build_orographies(grids).dycore,
-        test_utils.SIM_UNITS,
-        test_utils.TRACER_NAMES,
-    )
+    spectral_dycore = _build_dycore(grids, _build_orographies(grids).dycore)
     state = test_utils.initial_state(grids)
     time = cx.field(jdt.to_datetime('2020-01-01T00:00'))
     with self.assertRaisesRegex(ValueError, 'exclude time'):
@@ -183,13 +181,7 @@ class SpectralDycoreTest(parameterized.TestCase):
 
   def test_missing_tendency_raises(self):
     grids = test_utils.small_grids(separate_dycore=False)
-    spectral_dycore = _DYCORE_CONFIG.build(
-        grids,
-        _TIMESTEPS_CONFIG.build(),
-        _build_orographies(grids).dycore,
-        test_utils.SIM_UNITS,
-        test_utils.TRACER_NAMES,
-    )
+    spectral_dycore = _build_dycore(grids, _build_orographies(grids).dycore)
     tendencies = test_utils.tendencies(grids)
     del tendencies['specific_humidity']
     with self.assertRaisesRegex(ValueError, 'must match state keys'):
@@ -198,16 +190,10 @@ class SpectralDycoreTest(parameterized.TestCase):
   def test_orography_on_model_grid_raises(self):
     grids = test_utils.small_grids(separate_dycore=True)
     with self.assertRaisesRegex(ValueError, 'dycore grid'):
-      _DYCORE_CONFIG.build(
-          grids,
-          _TIMESTEPS_CONFIG.build(),
-          _build_orographies(grids).model,
-          test_utils.SIM_UNITS,
-          test_utils.TRACER_NAMES,
-      )
+      _build_dycore(grids, _build_orographies(grids).model)
 
 
-class DycoreConfigTest(absltest.TestCase):
+class DycoreConfigTest(parameterized.TestCase):
 
   def test_filters_are_required(self):
     with self.assertRaisesRegex(TypeError, 'filters'):
@@ -216,13 +202,49 @@ class DycoreConfigTest(absltest.TestCase):
   def test_filter_timescale_parsed_like_timesteps(self):
     grids = test_utils.small_grids(separate_dycore=False)
     dt = np.timedelta64(1200, 's')
-    built = dycore.ModalFilterConfig(timescale='40min', order=3).build(
+    built = dycore.ModalFilterConfig(timescale='00:40:00', order=3).build(
         grids.dycore, dt, test_utils.SIM_UNITS
     )
     expected = dycore.ModalFilterConfig(timescale='40 minutes', order=3).build(
         grids.dycore, dt, test_utils.SIM_UNITS
     )
     self.assertEqual(built.attenuation, expected.attenuation)
+
+  def test_unknown_conserved_prognostic_raises(self):
+    grids = test_utils.small_grids(separate_dycore=False)
+    config = dycore.DycoreConfig(
+        filters=[],
+        conserve_global_mean=['log_surface_pressure', 'temperature_variation'],
+    )
+    with self.assertRaisesRegex(
+        ValueError, r"unknown prognostics \['temperature_variation'\]"
+    ):
+      _build_dycore(grids, _build_orographies(grids).dycore, config)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='temperature', key='temperature'),
+      dict(testcase_name='tracer', key='specific_humidity'),
+  )
+  def test_conserve_global_mean_holds_mean_fixed(self, key):
+    grids = test_utils.small_grids(separate_dycore=False)
+    orography_module = _build_orographies(grids).dycore
+    state = test_utils.initial_state(grids)
+    tendencies = test_utils.tendencies(grids)
+
+    def global_mean(config):
+      result = _build_dycore(grids, orography_module, config).step(
+          state, tendencies
+      )
+      # The (longitude, total) wavenumber (0, 0) coefficient.
+      return result[key].data[..., 0, 0]
+
+    unconstrained = global_mean(dycore.DycoreConfig(filters=[]))
+    conserved = global_mean(
+        dycore.DycoreConfig(filters=[], conserve_global_mean=[key])
+    )
+    initial = state[key].data[..., 0, 0]
+    self.assertGreater(np.abs(unconstrained - initial).max(), 0.0)
+    np.testing.assert_array_equal(conserved, initial)
 
 
 if __name__ == '__main__':
