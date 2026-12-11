@@ -13,7 +13,9 @@ nodal grid. `OUTPUT_DIR` is a local directory or an fsspec URL such as a
 * `{name}.nc` for each table of `scale_tables`: the demo's hardcoded output and
   loss scales.
 
-`configs/demo.yaml` reads these files as its `model_data`.
+`configs/demo.yaml` reads these files as its `model_data`. The scales are the
+demo configuration module's private constants, which this script exists to
+export.
 """
 
 from collections.abc import Mapping, Sequence

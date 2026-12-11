@@ -6,7 +6,13 @@
 #   ai2/scripts/plus/make_demo_model_data.sh [--dry-run]
 set -euo pipefail
 
-DRY_RUN="${1:-}"
+DRY_RUN=""
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY_RUN=--dry-run ;;
+    *) echo "ERROR: unknown argument $arg" >&2; exit 1 ;;
+  esac
+done
 source "$(dirname "${BASH_SOURCE[0]}")/gantry_common.sh"
 
 # Must match the data.datasets['era5:surface'] and model_data paths of configs/demo.yaml.

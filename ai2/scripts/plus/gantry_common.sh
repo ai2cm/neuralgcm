@@ -14,6 +14,7 @@ GANTRY_ARGS=(
   --budget ai2/atec-climate
   --cluster ai2/cm-cloud
   --priority normal
+  # absl writes its log files to --log_dir, which defaults to $TEST_TMPDIR.
   --env TEST_TMPDIR=/tmp/absl
   --yes
 )

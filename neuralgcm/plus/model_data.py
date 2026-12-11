@@ -120,7 +120,13 @@ class ModelDataConfig:
 
 
 def _open_netcdf(path: str) -> xarray.Dataset:
-  """Reads the netCDF file at local path or fsspec URL `path` into memory."""
+  """Reads the dataset at local path or fsspec URL `path` into memory.
+
+  Local paths are opened by xarray with any engine it detects. URLs are read as
+  netCDF files through fsspec.
+  """
+  if fsspec.utils.get_protocol(path) == 'file':
+    return xarray.open_dataset(path).load()
   with fsspec.open(path, 'rb') as f:
     return xarray.open_dataset(f).load()
 

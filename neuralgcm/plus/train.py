@@ -61,7 +61,8 @@ _OVERRIDES = flags.DEFINE_multi_string(
     'override',
     [],
     'KEY=VALUE setting the configuration entry at dotted path KEY, such as'
-    ' stages.0.steps, to VALUE parsed as YAML. May be repeated.',
+    ' stages.0.steps, to VALUE parsed as YAML (write floats in exponent form'
+    ' with a decimal point, e.g. 1.0e-4). May be repeated.',
 )
 
 Specs = dict[str, dict[str, cx.Coordinate]]

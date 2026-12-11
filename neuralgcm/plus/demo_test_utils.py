@@ -83,6 +83,8 @@ def _at_test_resolution(model: dict[str, Any]) -> dict[str, Any]:
 # The demo model of `configs/demo.yaml` at test resolution, as read from YAML.
 MODEL_CONFIG = _at_test_resolution(demo_training()['model'])
 FEATURES = MODEL_CONFIG['features']
+# Features of the demo's assimilation correction, which the feature lists of its
+# other networks extend.
 DEFAULT_FEATURES = MODEL_CONFIG['assimilation_sources']['pressure'][
     'correction'
 ]['features']
@@ -358,8 +360,10 @@ def plus_model(
     config: Configuration of the model, by default `model_config()`.
     data: Model data to build the model from, by default `model_data()`.
   """
-  config = config or model_config()
-  data = data or model_data()
+  if config is None:
+    config = model_config()
+  if data is None:
+    data = model_data()
   parts = config._build_parts(parallelism.Mesh(), data, nnx.Rngs(0))
   components = config._build_components(parts)
   renames = FEATURE_RENAMES
