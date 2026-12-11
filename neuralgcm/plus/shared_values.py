@@ -58,7 +58,7 @@ def merge_shared_values(
     shared: dict[str, cx.Field], values: dict[str, cx.Field], source: str
 ) -> dict[str, cx.Field]:
   """Returns `shared` with `values` of `source` added, raising on overlap."""
-  add_shared_names(shared, values, source)
+  _check_disjoint(shared, values, source)
   return shared | values
 
 
@@ -66,12 +66,18 @@ def add_shared_names(
     names: Collection[str], new: Collection[str], source: str
 ) -> set[str]:
   """Returns `names` with `new` of `source` added, raising on overlap."""
+  _check_disjoint(names, new, source)
+  return set(names) | set(new)
+
+
+def _check_disjoint(
+    names: Collection[str], new: Collection[str], source: str
+) -> None:
   if duplicate := set(names) & set(new):
     raise ValueError(
         f'Shared values {sorted(duplicate)} of {source!r} are already shared'
         ' by another random process or diagnostic.'
     )
-  return set(names) | set(new)
 
 
 def check_shared_keys(
@@ -81,7 +87,8 @@ def check_shared_keys(
 
   Args:
     module: Module whose `SharedValueFeatures` and `ConstrainWaterBudget`
-      submodules read shared values.
+      submodules read shared values. These are the only readers, since
+      `SharedValues` can only be read by key.
     available: Names of the shared values available to `module` when called.
     component: Description of `module` used in errors.
   """
@@ -110,7 +117,7 @@ class SharedValues(dynamic_io.DynamicInputModule):
   def __init__(self):
     self.values = typing.DynamicInput({})
 
-  def update_dynamic_inputs(self, dynamic_inputs) -> None:
+  def update_dynamic_inputs(self, dynamic_inputs: nnx_adapter.Forcings) -> None:
     if _SHARED_VALUES_KEY not in dynamic_inputs:
       raise ValueError(
           f'Shared values {_SHARED_VALUES_KEY!r} not found in dynamic inputs'
@@ -120,9 +127,15 @@ class SharedValues(dynamic_io.DynamicInputModule):
     self.values.set_value(dict(dynamic_inputs[_SHARED_VALUES_KEY]))
 
   def __call__(self, time: cx.Field | None = None) -> dict[str, cx.Field]:
-    """Returns all shared values, which do not depend on `time`."""
-    del time  # unused
-    return self.values.get_value()
+    """Raises, since shared values must be read by key with `get`.
+
+    Reading by key lets a model check at build that every value a component
+    reads is available to it, see `check_shared_keys`.
+    """
+    raise TypeError(
+        'Read shared values with `SharedValues.get(keys)`, so a model can'
+        ' check that they are available.'
+    )
 
   def get(self, keys: Sequence[str]) -> dict[str, cx.Field]:
     """Returns the shared values of `keys`."""

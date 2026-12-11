@@ -113,9 +113,10 @@ mapped between the two. Both grids share the model levels.
 
 **Model timestep**, **physics timestep** and **dycore timestep**
 (`ModelTimesteps`): nested time intervals. One call of `Model.step` advances
-one model timestep. Learned physics runs once per physics timestep, and its
-tendencies are held fixed over the dycore steps within it. Each interval must
-divide the one containing it exactly.
+one model timestep, made of aggregation intervals (`aggregate_every`) that are
+in turn made of physics timesteps. Learned physics runs once per physics
+timestep, and its tendencies are held fixed over the dycore steps within it.
+Each interval must divide the one containing it exactly.
 
 **Model state** (`ModelState`): everything a model needs to continue a run:
 the prognostics and the model context.
@@ -130,8 +131,8 @@ simulation variables into an explicit context, passed in and returned by each
 call, so a model step is a function of its state.
 
 **Physics step** (`PhysicsStep`): one evaluation of learned physics, then the
-dynamical core integrating over one physics timestep with those tendencies
-held fixed, then the tendency diagnostics.
+tendency diagnostics of its tendencies, then the dynamical core integrating
+over one physics timestep with those tendencies held fixed.
 
 **Tendency diagnostic**: a diagnostic computed from the tendencies of a
 physics step rather than from the state.
@@ -146,11 +147,24 @@ wrapped by separate NNX adapters cannot share state, so the model passes
 these values to them with the forcings.
 
 **Model data** (`ModelData`): values read from data files that a model is
-built from: orography, the land/sea mask and scale tables. They can be saved
-with a checkpoint so that loading the model needs no data files.
+built from: orography, the land/sea mask and scale tables. They are meant to
+be saved with a checkpoint so that loading the model needs no data files.
 
 **Scale table**: the physical scale of each output variable, a scalar or a
 vertical profile, which maps network outputs of unit scale to physical values.
+
+**Loss scale table**: a scale table of the factors targets and predictions
+are multiplied by before their loss is taken, about the inverse of a typical
+error of each variable. It is kept in the model data, with the checkpoint, as
+a record of how the model was trained.
+
+**Data key**: the name of one dataset of inputs, forcings or targets, such as
+`era5:pressure`. Model inputs and queries, observation operators and the
+datasets of a training config are keyed by it.
+
+**Training stage** (`StageConfig`): a number of optimizer steps on rollouts of
+one length. Training runs its stages in order, usually with longer rollouts in
+later stages.
 
 **Selector**: YAML that chooses one of several config types by name, as in
 `{type: epd, config: {hidden_size: 384}}`, where `config` holds that type's

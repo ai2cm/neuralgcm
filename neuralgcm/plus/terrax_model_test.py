@@ -97,13 +97,14 @@ class TerraxModelTest(absltest.TestCase):
                 for d in result.dims
             )
             # The adapter runs the members batched, which reorders float32
-            # operations: differences reach 1-2% of a field's spread after
-            # two steps. Giving a member another member's random key changes
-            # its fields by about their spread.
+            # operations. Values near the kinks of the model's networks
+            # amplify that at a few points to differences beyond 5% of a
+            # field's spread on some CPUs, so the fields are compared by RMS:
+            # it is at most 0.05% of the spread after two steps. Giving a
+            # member another member's random key makes it 37% or more.
             data = np.asarray(field.data)
-            np.testing.assert_allclose(
-                result.data[index], data, rtol=0, atol=0.05 * data.std()
-            )
+            rms = np.sqrt(np.mean((result.data[index] - data) ** 2))
+            self.assertLess(rms, 0.05 * data.std())
 
 
 if __name__ == '__main__':

@@ -2,6 +2,7 @@
 
 import dataclasses
 import os
+import shutil
 from unittest import mock
 
 from absl.testing import absltest
@@ -12,7 +13,9 @@ import jax
 import jax.numpy as jnp
 import jax_datetime as jdt
 from neuralgcm.plus import demo_test_utils
+from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import test_utils
+from neuralgcm.plus import timesteps
 from neuralgcm.plus import train
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
@@ -174,7 +177,8 @@ def _write_config(root: str) -> str:
           'wavenumber_scaling_power': 0.5,
           'lead_time_scaling': {'base_squared_error_in_hours': 18.0},
       },
-      'stages': [{'steps': 2, 'rollout': '2h'}],
+      # Two stages, so that a run can resume between them.
+      'stages': [{'steps': 1, 'rollout': '2h'}, {'steps': 1, 'rollout': '2h'}],
       'calibration': {
           'time_slice': ['2020-01-01T00', '2020-01-01T11'],
           'batch_count': 2,
@@ -194,7 +198,7 @@ class TrainTest(absltest.TestCase):
     path = _write_config(self.create_tempdir().full_path)
     with open(path) as f:
       config = train.TrainConfig.from_dict(yaml.safe_load(f))
-    run = train._Run(config)
+    run = config.build()
     trained = run.run()
     params = jax.tree.leaves(trained.params)
     self.assertTrue(all(np.isfinite(x).all() for x in params))
@@ -207,8 +211,10 @@ class TrainTest(absltest.TestCase):
     self.assertTrue(all((c > 0).all() for c in jax.tree.leaves(counters)))
     checkpoints = os.path.join(config.experiment_dir, 'checkpoints')
     self.assertCountEqual(os.listdir(checkpoints), ['1', '2'])
-    with self.subTest('resumes_without_training'):
-      resumed_run = train._Run(config)
+
+    def resume():
+      # A resumed run restores the statistics rather than collecting them.
+      resumed_run = config.build()
       with mock.patch.object(
           train.CalibrationConfig, 'calibrate', side_effect=AssertionError
       ):
@@ -216,9 +222,72 @@ class TrainTest(absltest.TestCase):
       jax.tree.map(np.testing.assert_array_equal, resumed, trained)
       jax.tree.map(
           np.testing.assert_array_equal,
-          resumed_run._statistics(),
-          run._statistics(),
+          resumed_run.statistics(),
+          run.statistics(),
       )
+
+    with self.subTest('resumes_without_training'):
+      resume()
+    with self.subTest('resumes_at_a_stage'):
+      # A run stopped after the first stage continues to the same state.
+      shutil.rmtree(os.path.join(checkpoints, '2'))
+      resume()
+      self.assertCountEqual(os.listdir(checkpoints), ['1', '2'])
+
+  def test_model_with_normalization_needs_calibration(self):
+    path = _write_config(self.create_tempdir().full_path)
+    with open(path) as f:
+      config = train.TrainConfig.from_dict(yaml.safe_load(f))
+    config = dataclasses.replace(config, calibration=None)
+    with self.assertRaisesRegex(ValueError, 'calibration'):
+      config.run()
+
+
+class ConfigTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    with open(_write_config(self.create_tempdir().full_path)) as f:
+      self.config = yaml.safe_load(f)
+
+  def _assert_raises(self, regex, **changes):
+    config = self.config | changes
+    with self.assertRaisesRegex(ValueError, regex):
+      train.TrainConfig.from_dict(config)
+
+  def test_valid_config(self):
+    train.TrainConfig.from_dict(self.config)
+
+  def test_invalid_training_raises(self):
+    self._assert_raises('at least one stage', stages=[])
+    self._assert_raises('ensemble_size', ensemble_size=1)
+    self._assert_raises('log_every', log_every=0)
+    self._assert_raises('checkpoint_every', checkpoint_every=0)
+    calibration = dict(self.config['calibration'], batch_count=0)
+    self._assert_raises('batch_count', calibration=calibration)
+
+  def test_targets_without_dataset_raise(self):
+    data = dict(self.config['data'], datasets={})
+    self._assert_raises('no dataset', data=data)
+
+  def test_invalid_stages_raise(self):
+    for stage, regex in [
+        ({'steps': 0, 'rollout': '2h'}, 'at least one step'),
+        ({'steps': 1, 'rollout': '3h', 'target_interval': '2h'}, 'multiple'),
+        ({'steps': 1, 'rollout': '2h', 'target_interval': '0h'}, 'positive'),
+    ]:
+      with self.subTest(stage=stage):
+        self._assert_raises(regex, stages=[stage])
+
+  def test_min_level_without_levels_raises(self):
+    model_data = demo_test_utils.model_data()
+    targets = train.TargetsConfig(
+        variables={'temperature': 1.0},
+        scales='pressure_correction',
+        min_level=10.0,
+    )
+    with self.assertRaisesRegex(ValueError, 'no vertical levels'):
+      targets.build({'temperature': _GRID}, model_data, [], [])
 
 
 class ApplyOverridesTest(absltest.TestCase):
@@ -384,7 +453,7 @@ class DemoParityTest(absltest.TestCase):
     for i, (stage, demo_stage) in enumerate(zip(stages, demo_stages)):
       with self.subTest(stage=i):
         inputs_spec, forcings_spec = train.rollout_specs(
-            stage.timedelta(),
+            stage.build().timedelta,
             model.inputs_spec,
             model.forcings_spec,
             variables,
@@ -396,7 +465,7 @@ class DemoParityTest(absltest.TestCase):
         )
         self.assertEqual(stage.steps, demo_stage.duration)
         self.assertEqual(
-            train.timesteps_lib.parse_timedelta(data.time_sample_offset),
+            timesteps.parse_timedelta(data.time_sample_offset),
             demo_stage.time_sample_offset,
         )
         self.assertEqual(data.batch_size, demo_stage.batch_size_per_device)
@@ -453,35 +522,30 @@ class DemoCalibrationTest(absltest.TestCase):
     ):
       demo_calibrator(reference, loader, schedule)
 
-    variables = {k: list(v) for k, v in _DEMO_TARGETS.items()}
-    stage = _parse(train.StageConfig, 'stages')[0]
-    inputs_spec, forcings_spec = train.rollout_specs(
-        stage.timedelta(),
-        model.inputs_spec,
-        model.forcings_spec,
-        variables,
-        datasets,
-    )
-    queries_spec = {
-        key: {name: train._coordinate(datasets[key], name) for name in names}
-        for key, names in variables.items()
-    }
     data = _parse(train.DataConfig, 'data')
+    stage = _parse(train.StageConfig, 'stages')[0].build()
     calibration.calibrate(
         model,
         loader,
-        inputs_spec,
-        forcings_spec,
-        queries_spec,
-        train.timesteps_lib.parse_timedelta(data.time_sample_offset),
+        datasets,
+        {k: list(v) for k, v in _DEMO_TARGETS.items()},
+        stage.timedelta,
+        timesteps.parse_timedelta(data.time_sample_offset),
     )
 
     expected = dict(
         nnx.to_flat_state(
-            nnx.state(demo_test_utils.plus_model(reference), train._STATISTICS)
+            nnx.state(
+                demo_test_utils.plus_model(reference),
+                nnx_adapter.NORMALIZATION_STATISTICS,
+            )
         )
     )
-    actual = dict(nnx.to_flat_state(nnx.state(model, train._STATISTICS)))
+    actual = dict(
+        nnx.to_flat_state(
+            nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS)
+        )
+    )
     self.assertEqual(set(actual), set(expected))
     for path, variable in actual.items():
       for k, field in variable.get_value().items():
