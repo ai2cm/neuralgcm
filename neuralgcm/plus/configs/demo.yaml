@@ -4,6 +4,9 @@
 #   python -m neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml \
 #     --remat '{step_policy: remat, observe_policy: remat, process_policy: remat}'
 #
+# reference_train.py, with the same arguments, trains instead with terrax's LearnedParameterizationSpectralDycore
+# and RolloutTrainer, to compare the two; its docstring lists how it differs.
+#
 # The --remat flag rematerializes rollouts as the demo does. The demo's other parallelism, ensembles sharded over 2
 # devices, is what train.py derives on an even number of devices.
 #

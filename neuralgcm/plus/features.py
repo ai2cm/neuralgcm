@@ -11,11 +11,11 @@ prognostics, which it builds itself and which are not configured here.
 from __future__ import annotations
 
 import abc
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 import dataclasses
 import functools
 import re
-from typing import Any
+from typing import Any, final
 
 import coordax as cx
 from flax import nnx
@@ -23,6 +23,7 @@ import numpy as np
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
+from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import orography as orography_lib
 from neuralgcm.plus import registry
 from neuralgcm.plus import shared_values as shared_values_lib
@@ -31,6 +32,7 @@ from terrax.core import coordinates
 from terrax.core import dynamic_io
 from terrax.core import feature_transforms
 from terrax.core import learned_transforms
+from terrax.core import observation_operators
 from terrax.core import orographies
 from terrax.core import parallelism
 from terrax.core import pytree_utils
@@ -65,6 +67,84 @@ def state_shapes(
   }
 
 
+class ValueReaders(abc.ABC):
+  """Reads by components of values that other components of a model compute.
+
+  Several components may read one random process, and operators read values
+  of tendency diagnostics. A plus `Model` shares these values through
+  `shared_values`, while terrax models share the modules that compute them.
+  """
+
+  @abc.abstractmethod
+  def shared_randomness(
+      self, name: str, parts: FeatureParts
+  ) -> transforms.TransformABC:
+    """Features of the sample of the shared random process `name`."""
+
+  @abc.abstractmethod
+  def water_budget(
+      self,
+      parts: FeatureParts,
+      *,
+      var_to_constrain: str,
+      precipitation_key: str,
+      evaporation_key: str,
+  ) -> transforms.TransformABC:
+    """Constraint of a variable by the model's precipitation plus evaporation.
+
+    The precipitation plus evaporation rate is the value of a tendency
+    diagnostic, see `ConstrainWaterBudget`.
+    """
+
+  @abc.abstractmethod
+  def diagnostic_operator(
+      self, diagnostic: nnx.Module, parts: FeatureParts
+  ) -> typing.ObservationOperator:
+    """Operator observing the values of the tendency diagnostic."""
+
+  @abc.abstractmethod
+  def tendency_diagnostic(
+      self, name: str, build: Callable[[], nnx.Module]
+  ) -> nnx.Module:
+    """The tendency diagnostic `name`, which `build` builds.
+
+    Readers that built the diagnostic earlier, to read its values, return
+    that instance, so components read the diagnostic the model updates.
+    """
+
+
+@final
+class SharedValueReaders(ValueReaders):
+  """Reads of values shared by a plus `Model`, see `shared_values`."""
+
+  def shared_randomness(self, name, parts):
+    return shared_values_lib.SharedValueFeatures(parts.shared_values, [name])
+
+  def water_budget(
+      self, parts, *, var_to_constrain, precipitation_key, evaporation_key
+  ):
+    return shared_values_lib.ConstrainWaterBudget(
+        parts.shared_values,
+        var_to_constrain=var_to_constrain,
+        precipitation_key=precipitation_key,
+        evaporation_key=evaporation_key,
+    )
+
+  def diagnostic_operator(self, diagnostic, parts):
+    names = nnx_adapter.NnxAdapter(diagnostic).diagnostic_value_names()
+    return observation_operators.TransformObservationOperator(
+        shared_values_lib.SharedValueFeatures(
+            parts.shared_values, sorted(names)
+        )
+    )
+
+  def tendency_diagnostic(self, name, build):
+    # Components read the diagnostic's values from the shared values, so
+    # each diagnostic is built once, here.
+    del name  # unused
+    return build()
+
+
 class FeatureParts:
   """Parts that the features of one model are built from.
 
@@ -87,7 +167,22 @@ class FeatureParts:
       tracers: Sequence[str],
       physics_timestep: np.timedelta64,
       rngs: nnx.Rngs,
+      readers: ValueReaders | None = None,
   ):
+    """Initializes the parts.
+
+    Args:
+      grids: Model grids.
+      orography: Orographies of the model and dynamical core grids.
+      data: Values derived from data, on the model's grids.
+      sim_units: Units used for nondimensionalization.
+      tracers: Names of tracers in the prognostic state.
+      physics_timestep: Interval between learned physics evaluations.
+      rngs: Random number generators for parameter initialization.
+      readers: Reads of values other components compute. Defaults to the
+        shared values of a plus `Model`.
+    """
+    self.readers = readers or SharedValueReaders()
     self.grids = grids
     self.orography = orography
     self.data = data
@@ -500,10 +595,7 @@ class RandomFieldConfig:
 
 def shared_randomness_feature(name: str, parts: FeatureParts) -> Feature:
   """The sample of the model's shared random process `name`, as a feature."""
-  return Feature(
-      shared_values_lib.SharedValueFeatures(parts.shared_values, [name]),
-      normalized=True,
-  )
+  return Feature(parts.readers.shared_randomness(name, parts), normalized=True)
 
 
 def check_input_names(

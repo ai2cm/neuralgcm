@@ -21,6 +21,7 @@ from unittest import mock
 import coordax as cx
 import dacite
 from flax import nnx
+from neuralgcm.hybrid import atmosphere
 import jax
 import jax_datetime as jdt
 import numpy as np
@@ -28,6 +29,7 @@ from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import orography as orography_lib
+from neuralgcm.plus import reference_model as reference_model_lib
 from neuralgcm.plus import test_utils
 from neuralgcm.plus.scripts import make_demo_model_data
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
@@ -332,6 +334,11 @@ def model_config(**overrides) -> model_lib.ModelConfig:
 
 
 _FEATURE_MODULES = ('transforms', 0, 'feature_modules')
+# Paths of the learned corrections of the demo's operators that read features.
+_OPERATOR_FEATURES = {
+    'era5:pressure': ('observation_correction', 'transforms', 0),
+    'era5:surface': ('transform',) + ('transforms', 0) * 2,
+}
 
 
 def _land_sea_mask_alias(prefix):
@@ -382,11 +389,7 @@ def plus_model(
   # diagnostic they are constrained by, which are shared values here.
   observation_renames = renames | {'sea_ice_embedding': 'surface_embedding'}
   ignore = ('randomness', 'observe_grf', 'p_plus_e_diagnostic')
-  operator_features = {
-      'era5:pressure': ('observation_correction', 'transforms', 0),
-      'era5:surface': ('transform',) + ('transforms', 0) * 2,
-  }
-  for key, prefix in operator_features.items():
+  for key, prefix in _OPERATOR_FEATURES.items():
     copy_state(
         reference.operators[key],
         components.operators[key],
@@ -395,6 +398,51 @@ def plus_model(
         ignore=ignore,
     )
   return config._assemble(parts, components)
+
+
+def yaml_reference_model(
+    reference,
+    config: model_lib.ModelConfig | None = None,
+    data: model_data_lib.ModelData | None = None,
+) -> atmosphere.LearnedParameterizationSpectralDycore:
+  """The reference model of `config` with the state of `reference`.
+
+  Args:
+    reference: Demo model to copy the state of.
+    config: Configuration of the model, by default `model_config()`.
+    data: Model data to build the model from, by default `model_data()`.
+  """
+  if config is None:
+    config = model_config()
+  if data is None:
+    data = model_data()
+  model = reference_model_lib.build(
+      config, parallelism.Mesh(), data, nnx.Rngs(0)
+  )
+  renames = FEATURE_RENAMES
+  copy_state(
+      reference.learned_physics,
+      model.learned_physics,
+      renames | {'randomness': 'advance_grf'},
+      aliases=_land_sea_mask_alias(('features_transform',)),
+  )
+  copy_state(
+      reference.assimilation_sources['pressure'].correction,
+      model.assimilation_sources['pressure'].correction,
+      renames | {'randomness': 'assimilate_grf'},
+  )
+  observation_renames = renames | {
+      'sea_ice_embedding': 'surface_embedding',
+      'randomness': 'observe_grf',
+  }
+  for key, prefix in _OPERATOR_FEATURES.items():
+    copy_state(
+        reference.operators[key],
+        model.operators[key],
+        observation_renames,
+        aliases=_land_sea_mask_alias(prefix + ('inputs_transform',)),
+    )
+  return model
 
 
 def forcings(hours: int = 8) -> dict[str, dict[str, cx.Field]]:

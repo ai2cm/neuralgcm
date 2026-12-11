@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 import dataclasses
+import functools
 from typing import Literal, final, get_args
 
 import coordax as cx
@@ -541,6 +542,7 @@ class ModelConfig:
       mesh: parallelism.Mesh,
       data: model_data_lib.ModelData,
       rngs: nnx.Rngs,
+      readers: features_lib.ValueReaders | None = None,
   ) -> _ModelParts:
     """Builds the pieces of the model that components are built from.
 
@@ -548,6 +550,8 @@ class ModelConfig:
       mesh: Mesh for the model grids.
       data: Values derived from data, on the model's grids.
       rngs: Random number generators for parameter initialization.
+      readers: Reads by components of values other components compute,
+        by default those of a `Model`, see `features.FeatureParts`.
 
     Returns:
       The parts.
@@ -569,6 +573,7 @@ class ModelConfig:
         tracers=tracers,
         physics_timestep=timesteps.physics_timestep,
         rngs=rngs,
+        readers=readers,
     )
     return _ModelParts(
         feature_parts=feature_parts,
@@ -611,11 +616,11 @@ class ModelConfig:
     }
     tendency_diagnostics = {}
     for name, selector in self.tendency_diagnostics.items():
-      diagnostic = selector.build(feature_parts, operators)
-      tendency_diagnostics[name] = diagnostic
-      operators |= selector.build_observers(
-          diagnostic, feature_parts.shared_values
+      diagnostic = feature_parts.readers.tendency_diagnostic(
+          name, functools.partial(selector.build, feature_parts, operators)
       )
+      tendency_diagnostics[name] = diagnostic
+      operators |= selector.build_observers(diagnostic, feature_parts)
     return _ModelComponents(
         learned_physics=self.learned_physics.build(features, feature_parts),
         tendency_diagnostics=tendency_diagnostics,

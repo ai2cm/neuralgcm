@@ -3,8 +3,11 @@
 # neuralgcm/training/ngcm_2_0/demo_hybrid_atmosphere_config.py. Its model data must have been written by
 # make_demo_model_data.sh.
 #
-#   ai2/scripts/plus/train_demo.sh N_GPUS [--timing] [--dry-run]
+#   ai2/scripts/plus/train_demo.sh N_GPUS [--reference] [--timing] [--dry-run]
 #   MEM_FRACTION=0.95 ai2/scripts/plus/train_demo.sh ...   (jax's GPU memory share; jax's default if unset)
+#
+# --reference trains with neuralgcm/plus/reference_train.py, which builds terrax's LearnedParameterizationSpectralDycore
+# and RolloutTrainer from the same YAML, instead of train.py, to compare the two.
 #
 # --timing runs 100 steps of each stage, with a 4 GiB shuffle buffer, an evaluation every 50 steps and batches of 1
 # sample per GPU of the batch axis, to time the stages and evaluations.
@@ -14,16 +17,19 @@
 #
 # Losses and evaluations are logged to the wandb project ai2cm/ngcm-plus, in a run named like the job.
 #
-# train.py writes checkpoints with local paths only, so the job trains into /tmp/run and copies it to OUT, under
-# gs://ngcm-intermediate/plus/runs/, when training exits. A preempted job therefore restarts from scratch.
+# The job trains into /results, the beaker results dataset, which a job resumed after preemption keeps, so it resumes
+# from its latest checkpoint and logs to the same wandb run, as ace's training jobs do. When training exits, the job
+# copies /results to OUT, under gs://ngcm-intermediate/plus/runs/.
 set -euo pipefail
 
-N_GPUS="${1:?usage: train_demo.sh N_GPUS [--timing] [--dry-run]}"
+N_GPUS="${1:?usage: train_demo.sh N_GPUS [--reference] [--timing] [--dry-run]}"
 shift
 TIMING=""
+REFERENCE=""
 DRY_RUN=""
 for arg in "$@"; do
   case "$arg" in
+    --reference) REFERENCE=1 ;;
     --timing) TIMING=1 ;;
     --dry-run) DRY_RUN=--dry-run ;;
     *) echo "ERROR: unknown argument $arg" >&2; exit 1 ;;
@@ -32,10 +38,11 @@ done
 source "$(dirname "${BASH_SOURCE[0]}")/gantry_common.sh"
 MEM_FRACTION="${MEM_FRACTION:-}"
 
-NAME="ngcm-plus-demo${TIMING:+-timing}-${N_GPUS}gpu${MEM_FRACTION:+-mem$MEM_FRACTION}-$COMMIT-$(date -u +%Y%m%d-%H%M)"
+MODULE="neuralgcm.plus.${REFERENCE:+reference_}train"
+NAME="ngcm-plus-demo${REFERENCE:+-reference}${TIMING:+-timing}-${N_GPUS}gpu${MEM_FRACTION:+-mem$MEM_FRACTION}-$COMMIT-$(date -u +%Y%m%d-%H%M)"
 OUT="gs://ngcm-intermediate/plus/runs/$NAME"
 
-OVERRIDES=(experiment_dir=/tmp/run "wandb={entity: ai2cm, project: ngcm-plus, name: $NAME}")
+OVERRIDES=(experiment_dir=/results "wandb={entity: ai2cm, project: ngcm-plus, name: $NAME}")
 if [[ -n "$TIMING" ]]; then
   # The batch axis has the GPUs not sharding ensembles of 2.
   BATCH_GPUS=$((N_GPUS % 2 ? N_GPUS : N_GPUS / 2))
@@ -49,16 +56,16 @@ done
 
 gantry run "${GANTRY_ARGS[@]}" \
   --name "$NAME" \
-  --description "neuralgcm/plus/configs/demo.yaml${TIMING:+, 100 steps per stage,} on $N_GPUS GPUs (commit $COMMIT), output in $OUT" \
+  --description "neuralgcm/plus/configs/demo.yaml with $MODULE${TIMING:+, 100 steps per stage,} on $N_GPUS GPUs (commit $COMMIT), output in $OUT" \
   --gpus "$N_GPUS" \
   --shared-memory 32GiB \
   --env-secret WANDB_API_KEY=wandb-api-key-ai2cm-sa \
   ${MEM_FRACTION:+--env XLA_PYTHON_CLIENT_MEM_FRACTION=$MEM_FRACTION} \
   $DRY_RUN \
   -- bash -c '
-    out="$1"; shift
-    python -m neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml "$@"; status=$?
-    python -c "import fsspec, sys; fsspec.filesystem(\"gs\").put(\"/tmp/run/\", sys.argv[1] + \"/\", recursive=True)" "$out"
+    module="$1"; out="$2"; shift 2
+    python -m "$module" neuralgcm/plus/configs/demo.yaml "$@"; status=$?
+    python -c "import fsspec, sys; fsspec.filesystem(\"gs\").put(\"/results/\", sys.argv[1] + \"/\", recursive=True)" "$out"
     exit $status
-  ' train "$OUT" "${OVERRIDE_FLAGS[@]}"
+  ' train "$MODULE" "$OUT" "${OVERRIDE_FLAGS[@]}"
 echo "output: $OUT"
