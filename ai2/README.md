@@ -107,6 +107,11 @@ gantry run \
   -- python -m <your.module> ...
 ```
 
+[`ai2/scripts/plus/`](scripts/plus/) launches such jobs for the demo
+configuration of `neuralgcm/plus` (`neuralgcm/plus/configs/demo.yaml`) on
+ai2/cm-cloud: `make_demo_model_data.sh` writes its model data to GCS once, and
+`train_demo.sh` trains it.
+
 When `ai2/uv.lock` or the Dockerfile changes, CI fails until the image is
 rebuilt: run `make build_deps_only_image` (needs docker and the beaker CLI; set
 `BEAKER_WORKSPACE` to override `ai2/ngcm`) and commit the updated

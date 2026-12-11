@@ -13,7 +13,6 @@ import jax
 import jax.numpy as jnp
 import jax_datetime as jdt
 from neuralgcm.plus import demo_test_utils
-from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
@@ -32,89 +31,7 @@ import xarray
 import yaml
 
 # The training of the demo configuration, as `TrainConfig` entries.
-DEMO_TRAINING = yaml.safe_load("""
-data:
-  datasets:
-    era5:pressure: pressure.zarr
-    era5:surface: surface.zarr
-    era5:precip: precip.zarr
-    era5:ocean_surface: surface.zarr
-  time_slice: ['1979', '2023']
-  time_sample_offset: 6h
-  batch_size: 1
-  shuffle_buffer_size: 21474836480
-loss:
-  targets:
-    era5:pressure:
-      variables:
-        geopotential: 0.85
-        temperature: 1.0
-        u_component_of_wind: 1.0
-        v_component_of_wind: 1.0
-        specific_humidity: 0.4
-      scales: pressure_loss
-      min_level: 10.0
-    era5:surface:
-      variables:
-        2m_temperature: 1.0
-        2m_dewpoint_temperature: 0.3
-        10m_u_component_of_wind: 0.35
-        10m_v_component_of_wind: 0.35
-        mean_evaporation_rate: 0.5
-        mean_sea_level_pressure: 1.0
-        top_net_thermal_radiation: 0.25
-      scales: surface_loss
-    era5:precip:
-      variables:
-        total_precipitation_6hr: 1.0
-      weight: 2.0
-      scales: precip_loss
-      skip_nan: true
-  spectral: true
-  wavenumber_weighting:
-    cutoff_wavenumber: 50.0
-    inflection_factor: 0.7
-    width_factor: 0.1
-  wavenumber_scaling_power: 0.5
-  lead_time_scaling:
-    base_squared_error_in_hours: 18.0
-    asymptotic_squared_error_in_hours: 240.0
-    asymptotic_norm: 0.04
-    norm_transition_timescale_in_hours: 36.0
-    norm_transition_power: 1.0
-optimizer:
-  learning_rate: 5.0e-4
-  b1: 0.9
-  b2: 0.95
-  eps: 1.0e-6
-  decay:
-    transition_begin: 15000
-    transition_steps: 10000
-    decay_rate: 0.5
-stages:
-  - {steps: 2500, rollout: 6h, target_interval: 6h}
-  - {steps: 5000, rollout: 24h, target_interval: 6h}
-  - {steps: 7500, rollout: 48h, target_interval: 6h}
-  - {steps: 10000, rollout: 72h, target_interval: 6h}
-calibration:
-  time_slice: ['2005-01-01', '2005-01-30']
-  batch_count: 10
-ensemble_size: 2
-ema_num_steps: 100
-""")
-
-# Loss scale tables holding the demo's loss scales.
-DEMO_LOSS_SCALES = {
-    'pressure_loss': model_data_lib.scale_table(
-        {}, demo._PRESSURE_LOSS_NORM_PROFILES, 'pressure'
-    ),
-    'surface_loss': model_data_lib.scale_table(
-        demo._SURFACE_LOSS_NORM_SCALES, {}, 'pressure'
-    ),
-    'precip_loss': model_data_lib.scale_table(
-        demo._PRECIP_LOSS_NORM_SCALES, {}, 'pressure'
-    ),
-}
+DEMO_TRAINING = demo_test_utils.demo_training()
 _GRID = coordinates.LonLatGrid.TL63()
 _DEMO_COORDS = {
     'era5:pressure': cx.coords.compose(
@@ -373,6 +290,48 @@ class ConfigTest(absltest.TestCase):
       targets.build({'temperature': _GRID}, model_data, [], [])
 
 
+class ApplyOverridesTest(absltest.TestCase):
+
+  def test_sets_entries(self):
+    config = {'experiment_dir': 'a', 'stages': [{'steps': 1}, {'steps': 2}]}
+    overridden = train.apply_overrides(
+        config,
+        ['experiment_dir=/results', 'stages.1.steps=100', 'seed=3'],
+    )
+    self.assertEqual(
+        overridden,
+        {
+            'experiment_dir': '/results',
+            'stages': [{'steps': 1}, {'steps': 100}],
+            'seed': 3,
+        },
+    )
+    self.assertEqual(config['stages'][1], {'steps': 2})
+
+  def test_parses_values_as_yaml(self):
+    overridden = train.apply_overrides(
+        {'data': {}}, ['data.time_slice=[2020, "2021"]', 'data.seed=null']
+    )
+    self.assertEqual(
+        overridden, {'data': {'time_slice': [2020, '2021'], 'seed': None}}
+    )
+
+  def test_raises_without_value(self):
+    with self.assertRaisesRegex(ValueError, 'KEY=VALUE'):
+      train.apply_overrides({}, ['seed'])
+
+  def test_raises_for_missing_parent(self):
+    with self.assertRaises(KeyError):
+      train.apply_overrides({}, ['data.seed=1'])
+
+
+class DemoConfigTest(absltest.TestCase):
+
+  def test_parses(self):
+    config = train.TrainConfig.from_dict(DEMO_TRAINING)
+    self.assertEqual(config.checkpoint_every, 500)
+
+
 class DemoParityTest(absltest.TestCase):
   """`DEMO_TRAINING` builds the training of the demo configuration."""
 
@@ -387,10 +346,7 @@ class DemoParityTest(absltest.TestCase):
         key: {v: _DEMO_COORDS[key] for v in names}
         for key, names in _DEMO_TARGETS.items()
     }
-    model_data = dataclasses.replace(
-        demo_test_utils.model_data(), scales=DEMO_LOSS_SCALES
-    )
-    loss = loss_config.build(coords, model_data)
+    loss = loss_config.build(coords, demo_test_utils.model_data())
     process = loss_config.process_observations()
     demo_loss = self.demo['train_schedule'].stages[0].loss
     demo_process = self.demo['process_observations']

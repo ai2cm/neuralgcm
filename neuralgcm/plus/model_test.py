@@ -11,6 +11,7 @@ import functools
 from absl.testing import absltest
 from absl.testing import parameterized
 import coordax as cx
+import dacite
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -30,6 +31,7 @@ from neuralgcm.plus import orography
 from neuralgcm.plus import shared_values
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
+from neuralgcm.plus.scripts import make_demo_model_data
 from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
@@ -1261,6 +1263,19 @@ class DemoConfigTest(absltest.TestCase):
         expected = reference.observe(queries)
         for k in queries:
           _assert_fields_equal(self, actual[k], expected[k])
+
+  def test_full_resolution_matches_demo_structure(self):
+    # `plus_model` raises unless the variables of the two models agree in
+    # paths, types and shapes.
+    config = dacite.from_dict(
+        model_lib.ModelConfig,
+        demo_test_utils.demo_training()['model'],
+        config=dacite.Config(strict=True),
+    )
+    data = test_utils.model_data(
+        coordinates.LonLatGrid.TL63(), make_demo_model_data.scale_tables()
+    )
+    demo_test_utils.plus_model(demo.construct_model(), config, data)
 
 
 if __name__ == '__main__':
