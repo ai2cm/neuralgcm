@@ -14,9 +14,12 @@ dependencies = [
     "dinosaur[tests]",
     "terrax[tests]",
     "dacite",
+    "fsspec",
+    "gcsfs",
     "pytest-xdist",
     "pyyaml",
     "scipy",
+    "wandb",
 ]
 
 [tool.uv]
