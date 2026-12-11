@@ -888,7 +888,7 @@ class AssimilationTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'shares mutable state'):
       _config(False, source=_source()).build(
           parallelism.Mesh(),
-          test_utils.orography_dataset(grids.model.lon_lat_grid),
+          test_utils.model_data(grids.model.lon_lat_grid),
           components,
           nnx.Rngs(0),
       )
@@ -942,7 +942,7 @@ class AssimilationTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'distinct datasets'):
       config.build(
           parallelism.Mesh(),
-          test_utils.orography_dataset(grids.model.lon_lat_grid),
+          test_utils.model_data(grids.model.lon_lat_grid),
           functools.partial(_components, with_correction=False),
           nnx.Rngs(0),
       )
