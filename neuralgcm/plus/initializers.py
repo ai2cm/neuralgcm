@@ -181,7 +181,7 @@ class AssimilationInitializer(Initializer):
     return (self.data_key,)
 
   @property
-  def _mesh(self):
+  def _mesh(self) -> parallelism.Mesh:
     return self.grids.model.mesh
 
   def _read(self, inputs: dict[str, State]) -> State:
@@ -342,6 +342,21 @@ class AssimilationSourceConfig:
   data_key: str = 'era5:pressure'
   pressure_levels: list[float] | None = None
   correction_timedelta: list[str] | None = None
+
+  def __post_init__(self):
+    if self.data_key.startswith(model_units.NONDIM_PREFIX):
+      raise ValueError(
+          f'data_key must not start with {model_units.NONDIM_PREFIX!r}, since'
+          f' source data is in physical units, got {self.data_key!r}.'
+      )
+    if self.pressure_levels is not None and not self.pressure_levels:
+      raise ValueError('pressure_levels must not be empty; use None for all.')
+    timedelta = self._timedelta()
+    if timedelta is not None and np.timedelta64(0, 's') not in timedelta.deltas:
+      raise ValueError(
+          'correction_timedelta must include 0, got'
+          f' {self.correction_timedelta}.'
+      )
 
   def _levels(self) -> coordinates.PressureLevels:
     if self.pressure_levels is None:

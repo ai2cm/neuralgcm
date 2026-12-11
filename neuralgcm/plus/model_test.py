@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
+from neuralgcm.base import operator_utils
 from neuralgcm.hybrid import atmosphere as hybrid_atmosphere
 from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import initializers
@@ -273,12 +274,17 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
 
 
 def _components(
-    grids, model_timesteps, sim_units, seed=0, with_correction=False
+    grids,
+    model_timesteps,
+    sim_units,
+    seed=0,
+    with_correction=False,
+    correction_cls=None,
 ):
   ylm_grid = grids.model.ylm_grid
   corrections = {}
   if with_correction:
-    corrections[_SOURCE] = _Correction(
+    corrections[_SOURCE] = (correction_cls or _Correction)(
         grids.model,
         grids.levels,
         model_timesteps.physics_timestep,
@@ -327,7 +333,13 @@ def _config(separate_dycore, remat='none', source=None):
   )
 
 
-def _build(separate_dycore, remat='none', source=None, with_correction=None):
+def _build(
+    separate_dycore,
+    remat='none',
+    source=None,
+    with_correction=None,
+    correction_cls=None,
+):
   if with_correction is None:
     with_correction = source is not None
   return _config(separate_dycore, remat, source).build(
@@ -335,7 +347,11 @@ def _build(separate_dycore, remat='none', source=None, with_correction=None):
       test_utils.model_data(
           test_utils.small_grids(separate_dycore).model.lon_lat_grid
       ),
-      functools.partial(_components, with_correction=with_correction),
+      functools.partial(
+          _components,
+          with_correction=with_correction,
+          correction_cls=correction_cls,
+      ),
       nnx.Rngs(0),
   )
 
@@ -411,7 +427,12 @@ def _correction_timedelta(source):
 
 
 def _init_random_processes(module, rng):
-  """Samples random processes of `module` as `NnxAdapter.init_context` does."""
+  """Samples random processes of `module` as `NnxAdapter.init_context` does.
+
+  The reference model's `initialize_random_processes` samples all of its
+  processes from one key, while the plus model gives learned physics and each
+  initializer its own key, so the reference must be sampled per module.
+  """
   processes = module_utils.retrieve_subclass_modules(
       module, random_processes.RandomProcessModule
   )
@@ -633,7 +654,8 @@ class ModelTest(parameterized.TestCase):
     eager = model.step(state, forcings)
     jitted = nnx.jit(lambda m, s: m.step(s, forcings))(model, state)
     # Compilation reorders floating point operations, so results agree only to
-    # round-off.
+    # round-off. The largest measured difference relative to a field's maximum
+    # magnitude is 1.8e-7 (divergence), so tolerances are 1e-6 of it.
     for k, expected in eager.prognostics.items():
       if k == 'time':
         self.assertEqual(jitted.prognostics[k], expected)
@@ -641,8 +663,8 @@ class ModelTest(parameterized.TestCase):
       np.testing.assert_allclose(
           jitted.prognostics[k].data,
           expected.data,
-          rtol=1e-5,
-          atol=1e-5,
+          rtol=0,
+          atol=1e-6 * np.abs(expected.data).max(),
           err_msg=k,
       )
 
@@ -694,15 +716,22 @@ class ModelTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'remat'):
       _config(separate_dycore=False, remat='bogus')
 
-  def test_reserved_operator_key_raises(self):
+  @parameterized.named_parameters(
+      dict(testcase_name='diagnostics', key='diagnostics'),
+      dict(testcase_name='nondim_prefix', key='nondim_x'),
+      dict(testcase_name='prognostics', key='atmosphere_prognostics'),
+  )
+  def test_reserved_operator_key_raises(self, key):
     grids = test_utils.small_grids(False)
 
     def components(grids, model_timesteps, sim_units):
       built = _components(grids, model_timesteps, sim_units)
-      built.operators = {'diagnostics': object()}
+      built.operators = {
+          key: operator_utils.primitive_equations_state_operator(grids.model)
+      }
       return built
 
-    with self.assertRaisesRegex(ValueError, 'diagnostics'):
+    with self.assertRaisesRegex(ValueError, repr(key)):
       _config(separate_dycore=False).build(
           parallelism.Mesh(),
           test_utils.model_data(grids.model.lon_lat_grid),
@@ -846,9 +875,89 @@ class AssimilationTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'no assimilation source'):
       _build(False, with_correction=True)
 
+  def test_correction_sharing_state_with_physics_raises(self):
+    grids = test_utils.small_grids(False)
+
+    def components(grids, model_timesteps, sim_units):
+      built = _components(
+          grids, model_timesteps, sim_units, with_correction=True
+      )
+      built.assimilation_corrections[_SOURCE].grf = built.learned_physics.grf
+      return built
+
+    with self.assertRaisesRegex(ValueError, 'shares mutable state'):
+      _config(False, source=_source()).build(
+          parallelism.Mesh(),
+          test_utils.orography_dataset(grids.model.lon_lat_grid),
+          components,
+          nnx.Rngs(0),
+      )
+
+  def test_correction_timedelta_without_correction_raises(self):
+    with self.assertRaisesRegex(ValueError, 'requires a correction'):
+      _build(False, source=_source(['-6h', '0h']), with_correction=False)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='one_wind_component',
+          drop='v_component_of_wind',
+          extra=None,
+          regex='must include both',
+      ),
+      dict(
+          testcase_name='unknown_key',
+          drop=None,
+          extra='not_a_state_variable',
+          regex='not in the model state',
+      ),
+  )
+  def test_invalid_correction_keys_raise(self, drop, extra, regex):
+
+    class Correction(_Correction):
+
+      def __call__(self, inputs):
+        outputs = super().__call__(inputs)
+        if drop is not None:
+          del outputs[drop]
+        if extra is not None:
+          outputs[extra] = outputs['temperature']
+        return outputs
+
+    source = _source()
+    model = _build(False, source=source, correction_cls=Correction)
+    grids = test_utils.small_grids(False)
+    with self.assertRaisesRegex(ValueError, regex):
+      model.initial_state(
+          _source_inputs(grids, source),
+          _forcings(grids),
+          cx.field(jax.random.key(0)),
+      )
+
+  def test_sources_with_same_data_key_raise(self):
+    config = dataclasses.replace(
+        _config(False),
+        assimilation_sources={'a': _source(), 'b': _source()},
+    )
+    grids = test_utils.small_grids(False)
+    with self.assertRaisesRegex(ValueError, 'distinct datasets'):
+      config.build(
+          parallelism.Mesh(),
+          test_utils.orography_dataset(grids.model.lon_lat_grid),
+          functools.partial(_components, with_correction=False),
+          nnx.Rngs(0),
+      )
+
   def test_correction_timedelta_must_include_zero(self):
     with self.assertRaisesRegex(ValueError, 'must include 0'):
-      _build(False, source=_source(['-6h']))
+      _source(['-6h'])
+
+  def test_nondim_data_key_raises(self):
+    with self.assertRaisesRegex(ValueError, 'physical units'):
+      initializers.AssimilationSourceConfig(data_key='nondim_era5')
+
+  def test_empty_pressure_levels_raises(self):
+    with self.assertRaisesRegex(ValueError, 'must not be empty'):
+      initializers.AssimilationSourceConfig(pressure_levels=[])
 
 
 def _build_coupled(remat='none', components=None):
@@ -929,8 +1038,13 @@ class CoupledTest(parameterized.TestCase):
         _P_PLUS_E
     ].data
     evaporation = surface['mean_evaporation_rate'].data
+    # Precipitation is computed as P+E minus evaporation, so the sum differs
+    # from P+E only by float32 rounding, which scales with the larger terms
+    # rather than with P+E itself.
+    scale = max(np.abs(evaporation).max(), np.abs(p_plus_e).max())
+    atol = 4 * np.finfo(np.float32).eps * scale
     np.testing.assert_allclose(
-        evaporation + surface['precipitation'].data, p_plus_e, rtol=1e-6
+        evaporation + surface['precipitation'].data, p_plus_e, rtol=0, atol=atol
     )
     self.assertTrue((evaporation <= 0).all())
     # Both branches of the constraint occur.

@@ -104,6 +104,15 @@ class SharedValuesTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'only set when called by a model'):
       shared_values.SharedValues().update_dynamic_inputs({'ocean': {}})
 
+  def test_shared_values_are_read_only_by_key(self):
+    shared = shared_values.SharedValues()
+    shared.update_dynamic_inputs(
+        shared_values.with_shared_values({}, {'a': cx.field(1.0)})
+    )
+    self.assertEqual(list(shared.get(['a'])), ['a'])
+    with self.assertRaisesRegex(TypeError, 'SharedValues.get'):
+      shared()
+
   def test_shared_values_are_not_context(self):
     features = shared_values.SharedValueFeatures(
         shared_values.SharedValues(), ['a']

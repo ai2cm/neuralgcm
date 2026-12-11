@@ -142,6 +142,22 @@ class NnxAdapterTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'changed'):
       adapter.apply(adapter.init_context(None), {}, lambda m: m(inputs))
 
+  def test_changing_constants_under_jit_is_dropped(self):
+    # Pins a known limitation: traced values cannot be checked for changes,
+    # so a jitted call changing a constant neither raises nor keeps it.
+    adapter = nnx_adapter.NnxAdapter(_Constants())
+
+    def change(adapter):
+      def set_zero(m):
+        m.orography.set_value(jnp.zeros(()))
+
+      adapter.apply(adapter.init_context(None), {}, set_zero)
+
+    nnx.jit(change)(adapter)
+    np.testing.assert_array_equal(
+        adapter.module.orography.get_value(), jnp.ones(())
+    )
+
   def test_shared_context_state_raises(self):
     pair = _Pair(_Stateful())
     with self.assertRaisesRegex(

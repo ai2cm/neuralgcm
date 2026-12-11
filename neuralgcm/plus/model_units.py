@@ -18,6 +18,8 @@ State = dict[str, cx.Field]
 NONDIM_PREFIX = 'nondim_'
 
 
+# eq=False keeps identity hashing: nnx hashes static attributes, and hashing by
+# value would fail on the `units_mapping` dict.
 @dataclasses.dataclass(frozen=True, eq=False)
 class ModelUnits:
   """Simulation units and the physical units of variables at the boundary.
