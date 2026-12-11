@@ -1,5 +1,6 @@
 """Equivalence tests of `Model` against the reference hybrid model."""
 
+import dataclasses
 import functools
 
 from absl.testing import absltest
@@ -132,12 +133,17 @@ class _Extract(nnx.Module):
 
 
 def _components(
-    grids, model_timesteps, sim_units, seed=0, with_correction=False
+    grids,
+    model_timesteps,
+    sim_units,
+    seed=0,
+    with_correction=False,
+    correction_cls=None,
 ):
   ylm_grid = grids.model.ylm_grid
   corrections = {}
   if with_correction:
-    corrections[_SOURCE] = _Correction(
+    corrections[_SOURCE] = (correction_cls or _Correction)(
         grids.model,
         grids.levels,
         model_timesteps.physics_timestep,
@@ -186,7 +192,13 @@ def _config(separate_dycore, remat='none', source=None):
   )
 
 
-def _build(separate_dycore, remat='none', source=None, with_correction=None):
+def _build(
+    separate_dycore,
+    remat='none',
+    source=None,
+    with_correction=None,
+    correction_cls=None,
+):
   if with_correction is None:
     with_correction = source is not None
   return _config(separate_dycore, remat, source).build(
@@ -194,7 +206,11 @@ def _build(separate_dycore, remat='none', source=None, with_correction=None):
       test_utils.orography_dataset(
           test_utils.small_grids(separate_dycore).model.lon_lat_grid
       ),
-      functools.partial(_components, with_correction=with_correction),
+      functools.partial(
+          _components,
+          with_correction=with_correction,
+          correction_cls=correction_cls,
+      ),
       nnx.Rngs(0),
   )
 
@@ -258,7 +274,12 @@ def _correction_timedelta(source):
 
 
 def _init_random_processes(module, rng):
-  """Samples random processes of `module` as `NnxAdapter.init_context` does."""
+  """Samples random processes of `module` as `NnxAdapter.init_context` does.
+
+  The reference model's `initialize_random_processes` samples all of its
+  processes from one key, while the plus model gives learned physics and each
+  initializer its own key, so the reference must be sampled per module.
+  """
   processes = module_utils.retrieve_subclass_modules(
       module, random_processes.RandomProcessModule
   )
@@ -690,9 +711,71 @@ class AssimilationTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'no assimilation source'):
       _build(False, with_correction=True)
 
+  def test_correction_timedelta_without_correction_raises(self):
+    with self.assertRaisesRegex(ValueError, 'requires a correction'):
+      _build(False, source=_source(['-6h', '0h']), with_correction=False)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='one_wind_component',
+          drop='v_component_of_wind',
+          extra=None,
+          regex='must include both',
+      ),
+      dict(
+          testcase_name='unknown_key',
+          drop=None,
+          extra='not_a_state_variable',
+          regex='not in the model state',
+      ),
+  )
+  def test_invalid_correction_keys_raise(self, drop, extra, regex):
+
+    class Correction(_Correction):
+
+      def __call__(self, inputs):
+        outputs = super().__call__(inputs)
+        if drop is not None:
+          del outputs[drop]
+        if extra is not None:
+          outputs[extra] = outputs['temperature']
+        return outputs
+
+    source = _source()
+    model = _build(False, source=source, correction_cls=Correction)
+    grids = test_utils.small_grids(False)
+    with self.assertRaisesRegex(ValueError, regex):
+      model.initial_state(
+          _source_inputs(grids, source),
+          _forcings(grids),
+          cx.field(jax.random.key(0)),
+      )
+
+  def test_sources_with_same_data_key_raise(self):
+    config = dataclasses.replace(
+        _config(False),
+        assimilation_sources={'a': _source(), 'b': _source()},
+    )
+    grids = test_utils.small_grids(False)
+    with self.assertRaisesRegex(ValueError, 'distinct datasets'):
+      config.build(
+          parallelism.Mesh(),
+          test_utils.orography_dataset(grids.model.lon_lat_grid),
+          functools.partial(_components, with_correction=False),
+          nnx.Rngs(0),
+      )
+
   def test_correction_timedelta_must_include_zero(self):
     with self.assertRaisesRegex(ValueError, 'must include 0'):
-      _build(False, source=_source(['-6h']))
+      _source(['-6h'])
+
+  def test_nondim_data_key_raises(self):
+    with self.assertRaisesRegex(ValueError, 'physical units'):
+      initializers.AssimilationSourceConfig(data_key='nondim_era5')
+
+  def test_empty_pressure_levels_raises(self):
+    with self.assertRaisesRegex(ValueError, 'must not be empty'):
+      initializers.AssimilationSourceConfig(pressure_levels=[])
 
 
 if __name__ == '__main__':
