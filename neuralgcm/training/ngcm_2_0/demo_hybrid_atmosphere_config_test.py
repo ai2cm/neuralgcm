@@ -27,6 +27,7 @@ from neuralgcm.training import rollout_training
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config
 import numpy as np
 import pandas as pd
+import pytest
 from terrax.core import coordinates
 from terrax.core import data_specs
 from terrax.core import parallelism
@@ -313,6 +314,7 @@ _EXPECTED_OBSERVATION_KEYS = (
 
 class DemoHybridAtmosphereConfigTest(absltest.TestCase):
 
+  @pytest.mark.slow
   def test_config_contract_and_rollout_shapes(self):
     data_dir = self.create_tempdir().full_path
     trainer_cfg = demo_hybrid_atmosphere_config.get_config.as_buildable(
@@ -406,6 +408,7 @@ class DemoHybridAtmosphereConfigTest(absltest.TestCase):
         set(evals_struct['era5:pressure'].keys()), expected_eval_keys
     )
 
+  @pytest.mark.slow
   def test_tiny_model_rollout_and_loss_are_finite(self):
     tiny = _tiny_model_kwargs()
     data_dir = self.create_tempdir().full_path
@@ -469,6 +472,9 @@ class DemoHybridAtmosphereConfigTest(absltest.TestCase):
     self.assertTrue(np.isfinite(loss), msg=loss)
 
 
+  # Compiling the (rematerialized) train step and the eval functions takes
+  # several minutes on CPU.
+  @pytest.mark.slow
   def test_run_training_end_to_end(self):
     tiny = _tiny_model_kwargs()
     tmp_dir = self.create_tempdir().full_path
