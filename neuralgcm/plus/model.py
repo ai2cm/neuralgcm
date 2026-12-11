@@ -328,7 +328,9 @@ class Model(nnx.Module):
     Query keys prefixed with `'nondim_'` are served in simulation units, and
     other keys in physical units, with `Field` entries of their queries
     nondimensionalized before evaluation. The `'diagnostics'` key serves
-    tendency diagnostics. Observing does not change the state.
+    tendency diagnostics; query them as `'nondim_diagnostics'` unless their
+    names have physical units in `units_mapping`. Observing does not change
+    the state.
 
     Args:
       state: State to observe.

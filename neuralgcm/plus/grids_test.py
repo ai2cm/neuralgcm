@@ -97,16 +97,34 @@ class GridsConfigTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'odd truncation'):
       grids.GridsConfig(truncation=62, levels=grids.SigmaLevelsConfig(8))
 
-  def test_dycore_grid_too_coarse_raises(self):
+  @parameterized.named_parameters(
+      dict(testcase_name='longitude', nodes=(62, 32), message='too coarse'),
+      dict(testcase_name='latitude', nodes=(64, 31), message='too coarse'),
+  )
+  def test_dycore_grid_too_coarse_raises_when_loaded(self, nodes, message):
+    longitude_nodes, latitude_nodes = nodes
+    with self.assertRaisesRegex(ValueError, message):
+      grids.DycoreGridConfig(
+          longitude_nodes=longitude_nodes,
+          latitude_nodes=latitude_nodes,
+          truncation=31,
+      )
+
+  def test_dycore_grid_at_resolution_limit_builds(self):
     config = grids.GridsConfig(
         truncation=31,
         levels=grids.SigmaLevelsConfig(n_levels=8),
         dycore=grids.DycoreGridConfig(
-            longitude_nodes=32, latitude_nodes=16, truncation=31
+            longitude_nodes=63, latitude_nodes=32, truncation=31
         ),
     )
-    with self.assertRaisesRegex(ValueError, 'too coarse'):
-      config.build(parallelism.Mesh())
+    config.build(parallelism.Mesh())
+
+  def test_negative_dycore_truncation_raises(self):
+    with self.assertRaisesRegex(ValueError, 'non-negative'):
+      grids.DycoreGridConfig(
+          longitude_nodes=64, latitude_nodes=32, truncation=-1
+      )
 
   def test_mismatched_radius_raises(self):
     mesh = parallelism.Mesh()

@@ -27,6 +27,7 @@ from neuralgcm.plus import orography as orography_lib
 from neuralgcm.plus import registry
 from neuralgcm.plus import shared_values as shared_values_lib
 from terrax.atmosphere import transforms as atm_transforms
+from terrax.core import coordinates
 from terrax.core import dynamic_io
 from terrax.core import feature_transforms
 from terrax.core import learned_transforms
@@ -96,7 +97,7 @@ class FeatureParts:
     self.rngs = rngs
 
   @property
-  def grid(self):
+  def grid(self) -> coordinates.LonLatGrid:
     return self.grids.model.lon_lat_grid
 
   @property
@@ -238,6 +239,9 @@ class LearnedFieldConfig(FeatureConfig):
 
   size: int
 
+  def __post_init__(self):
+    networks.check_positive(size=self.size)
+
   def build(self, name, parts):
     axis = cx.SizedAxis(f'{name}_axis', self.size)
     return Feature(
@@ -264,6 +268,9 @@ class LevelCnnEmbeddingConfig(FeatureConfig):
 
   size: int
   network: networks.LevelCnnConfig
+
+  def __post_init__(self):
+    networks.check_positive(size=self.size)
 
   def build(self, name, parts):
     levels = parts.grids.levels
@@ -331,6 +338,9 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
   network: networks.NetworkSelector
   forcing_key: str
   input_clip: float = 15.0
+
+  def __post_init__(self):
+    networks.check_positive(size=self.size, input_clip=self.input_clip)
 
   def build(self, name, parts):
     grid = parts.grid
@@ -421,6 +431,9 @@ class FeatureSelector:
 class RandomFieldConfig:
   """Gaussian random fields over a range of length and time scales.
 
+  Not a registered feature: a random process is advanced by the component
+  that owns it, so each learned component configures its own randomness.
+
   Parameters:
     n_fields: Number of fields, with scales spaced between the extremes.
     min_time_hours: Shortest correlation time.
@@ -436,6 +449,23 @@ class RandomFieldConfig:
   min_length_km: float = 85
   max_length_km: float = 10_000
   power: float = 4.0
+
+  def __post_init__(self):
+    networks.check_positive(
+        n_fields=self.n_fields,
+        min_time_hours=self.min_time_hours,
+        min_length_km=self.min_length_km,
+    )
+    if self.min_time_hours > self.max_time_hours:
+      raise ValueError(
+          f'min_time_hours {self.min_time_hours} exceeds max_time_hours'
+          f' {self.max_time_hours}.'
+      )
+    if self.min_length_km > self.max_length_km:
+      raise ValueError(
+          f'min_length_km {self.min_length_km} exceeds max_length_km'
+          f' {self.max_length_km}.'
+      )
 
   def build(
       self, parts: FeatureParts
@@ -559,6 +589,8 @@ def select(
   Returns:
     The selected features, by name.
   """
+  if duplicates := sorted({n for n in names if names.count(n) > 1}):
+    raise ValueError(f'{component} lists features {duplicates} twice.')
   if unknown := [n for n in names if n not in features]:
     raise ValueError(
         f'{component} reads features {unknown} that are not defined,'

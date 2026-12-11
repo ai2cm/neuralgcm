@@ -65,6 +65,10 @@ class ModelTimesteps:
   dycore_substeps: int
 
   def __post_init__(self):
+    for name in ('timestep', 'aggregate_every', 'physics_timestep'):
+      value = getattr(self, name)
+      if value <= np.timedelta64(0, 's'):
+        raise ValueError(f'{name} must be positive, got {value}.')
     # Validates divisibility eagerly so inconsistent timesteps cannot exist.
     _ = self.num_aggregation_steps
     _ = self.num_physics_steps
@@ -142,6 +146,10 @@ class TimestepsConfig:
   aggregate_every: str | None = None
   physics_timestep: str | None = None
   dycore_substeps: int = 1
+
+  def __post_init__(self):
+    # Building is cheap and validates every interval.
+    self.build()
 
   def build(self) -> ModelTimesteps:
     timestep = parse_timedelta(self.timestep)
