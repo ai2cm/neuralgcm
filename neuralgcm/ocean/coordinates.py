@@ -1,12 +1,8 @@
-"""Coordinates of an unstructured ocean mesh, for coordax fields.
+"""Coordinates of an unstructured triangular ocean mesh, for coordax fields.
 
-An unstructured mesh, such as the triangles fesom-jax runs on, has no
-longitude-latitude grid. Scalars such as temperature and salinity are at the
-triangles' vertices (the nodes), each at its own position, and the velocity at
-the triangles (the elements). In the vertical, layer quantities sit on the
-levels and quantities between layers, such as the vertical velocity, on the
-interfaces. The axes are built from a fesom-jax mesh, but the nodes' positions
-apply to any data on the same nodes.
+Scalars sit on the nodes (the triangles' vertices) and velocities on the
+elements (the triangles); vertically, layer values sit on levels and values
+between layers on interfaces. A model builds these from its own mesh.
 """
 
 from __future__ import annotations
@@ -14,7 +10,6 @@ from __future__ import annotations
 import dataclasses
 
 import coordax as cx
-from fesom_jax import mesh as fesom_mesh
 import jax
 import numpy as np
 import xarray
@@ -26,18 +21,15 @@ ELEMENTS = 'element'
 LEVELS = 'ocean_level'
 # the boundaries of the layers, as terrax pairs sigma with sigma_boundaries
 INTERFACES = 'ocean_interface'
-# the u and v components of fesom-jax's vectors (the velocity and its
-# tendencies), in the mesh's rotated frame
 ROTATED_UV_COMPONENTS = 'rotated_uv_component'
 
 
 @jax.tree_util.register_static
 @dataclasses.dataclass(frozen=True, eq=False)
 class MeshNodes(cx.Coordinate):
-  """The surface nodes of an unstructured mesh, such as FESOM's.
+  """The surface nodes of an unstructured mesh, at their geographic positions.
 
-  One dimension, `node`, carrying each node's longitude and latitude in
-  degrees. Coordinates are static pytree nodes compared by value, hence the
+  Coordinates are static pytree nodes compared by value, hence the
   ArrayKey-based `__eq__` and `__hash__` (coordax.LabeledAxis's recipe).
 
   Attributes:
@@ -57,12 +49,6 @@ class MeshNodes(cx.Coordinate):
           f' not of shapes {np.shape(self.longitude)} and'
           f' {np.shape(self.latitude)}'
       )
-
-  @classmethod
-  def from_mesh(cls, mesh: fesom_mesh.Mesh) -> MeshNodes:
-    """The nodes of a fesom-jax mesh, at their geographic coordinates."""
-    longitude, latitude = np.degrees(np.asarray(mesh.geo_coord_nod2D)).T
-    return cls(longitude, latitude)
 
   @property
   def dims(self) -> tuple[str, ...]:
@@ -112,50 +98,27 @@ class MeshNodes(cx.Coordinate):
     )
 
 
-def levels(mesh: fesom_mesh.Mesh) -> cx.Coordinate:
-  """The mesh's layers, on which fesom-jax holds tracers and velocities.
-
-  The mesh has nl - 1 layers, which fesom-jax's physics state pads to nl
-  entries, the last unused, so that layer and interface arrays share a shape.
-  (Its biogeochemistry arrays are not padded, and are not on this axis.)
-
-  Args:
-    mesh: the mesh.
-
-  Returns:
-    The nl-entry axis.
-  """
-  return cx.SizedAxis(LEVELS, mesh.nl)
-
-
-def interfaces(mesh: fesom_mesh.Mesh) -> cx.Coordinate:
-  """The mesh's layer interfaces, the surface first and the deepest floor last.
-
-  fesom-jax holds the vertical velocity, the buoyancy frequency, the vertical
-  diffusivity and viscosity and TKE at the nl interfaces of its nl - 1 layers.
-
-  Args:
-    mesh: the mesh.
-
-  Returns:
-    The nl-entry axis.
-  """
-  return cx.SizedAxis(INTERFACES, mesh.nl)
-
-
-def elements(mesh: fesom_mesh.Mesh) -> cx.Coordinate:
+def elements(count: int) -> cx.Coordinate:
   """The mesh's triangles."""
-  return cx.SizedAxis(ELEMENTS, mesh.elem2D)
+  return cx.SizedAxis(ELEMENTS, count)
+
+
+def levels(count: int) -> cx.Coordinate:
+  """The layers, surface first; `count` is the length of the model's arrays.
+
+  A model may pad its arrays past the last layer, as FESOM pads nl - 1 to nl.
+  """
+  return cx.SizedAxis(LEVELS, count)
+
+
+def interfaces(count: int) -> cx.Coordinate:
+  """The boundaries between layers, from the surface down to the floor."""
+  return cx.SizedAxis(INTERFACES, count)
 
 
 def rotated_uv_components() -> cx.Coordinate:
-  """The u and v on which fesom-jax stacks its velocities and tendencies.
+  """The two components of a vector, in the mesh's own (possibly rotated) frame.
 
-  fesom-jax holds a vector's two components on the last axis of one array
-  (`uv`, `uvnode` and their tendencies), in the mesh's rotated frame: they are
-  not east and north.
-
-  Returns:
-    The two-entry axis.
+  They are not east and north when the mesh's poles are rotated, as FESOM's are.
   """
   return cx.SizedAxis(ROTATED_UV_COMPONENTS, 2)

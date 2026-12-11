@@ -44,12 +44,12 @@ truncation, the highest total wavenumber kept.
 (fractions of surface pressure) or hybrid levels (a blend of pressure and
 sigma).
 
-**FESOM mesh** (`neuralgcm.ocean.coordinates`): the unstructured triangular
-mesh fesom-jax's ocean runs on. Scalars such as temperature are on the
-**nodes**, the triangles' vertices; the velocity is on the **elements**, the
-triangles. Vertically, layer values are on levels and values between layers,
-such as the vertical velocity, on interfaces. Not to be confused with nodal
-values, which are on a longitude-latitude grid.
+**Ocean mesh** (`neuralgcm.ocean.coordinates`): the unstructured triangular
+mesh an ocean model such as FESOM runs on. Scalars such as temperature are on
+the **nodes**, the triangles' vertices; the velocity is on the **elements**,
+the triangles. Vertically, layer values are on levels and values between
+layers, such as the vertical velocity, on interfaces. Not to be confused with
+nodal values, which are on a longitude-latitude grid.
 
 **Sim units** (`terrax.core.units.SimUnits`): the nondimensional units the
 model computes in. By default lengths are in Earth radii and times in units of

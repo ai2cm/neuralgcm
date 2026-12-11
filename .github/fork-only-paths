@@ -19,7 +19,7 @@ external/
 ai2/
 Makefile
 
-# Fork-only model code: the ocean, which needs fesom-jax, a dependency of the
+# Fork-only model code: the ocean, built on fesom-jax, a dependency of the
 # fork only (see ai2/README.md)
 neuralgcm/ocean/
 

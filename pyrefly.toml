@@ -1,12 +1,6 @@
 # Ai2 fork-only pyrefly configuration (never exported upstream). See ai2/README.md.
 project-includes = ["neuralgcm"]
 project-excludes = ["neuralgcm/legacy/**"]
-# The dependencies in external/ are editable installs, which pyrefly doesn't
+# The dependency submodules are editable installs, which pyrefly doesn't
 # resolve through site-packages; point it at their sources directly.
-search-path = [
-    ".",
-    "external/coordax",
-    "external/dinosaur",
-    "external/terrax",
-    "external/fesom_jax",
-]
+search-path = [".", "external/coordax", "external/dinosaur", "external/terrax"]
