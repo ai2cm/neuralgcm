@@ -64,6 +64,11 @@ dynamical core (`ModalOrography`).
 **Dynamical core** (dycore): the numerical solver of the primitive equations,
 from dinosaur.
 
+**Stepper** (`neuralgcm.ocean.stepper.OceanStepper`): a model's physics with no
+state of its own. It starts a state from the model's inputs (a **cold start**,
+with no history of earlier steps) and steps it under a forcing, an **interval**
+of steps per advance; the model holds the state between advances.
+
 **Learned physics**: a learned component that predicts tendencies of processes
 the dynamical core does not resolve, such as radiation, convection and clouds.
 
