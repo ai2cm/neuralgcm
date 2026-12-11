@@ -34,11 +34,9 @@ def small_grids(separate_dycore: bool) -> grids_lib.ModelGrids:
     The grids.
   """
   config = grids_lib.GridsConfig(
-      truncation=31,
+      model=grids_lib.ModelGridConfig(truncation=31),
       levels=grids_lib.SigmaLevelsConfig(n_levels=8),
-      dycore=grids_lib.DycoreGridConfig(
-          longitude_nodes=96, latitude_nodes=48, truncation=30
-      )
+      dycore=grids_lib.DycoreGridConfig(truncation=30)
       if separate_dycore
       else None,
   )
