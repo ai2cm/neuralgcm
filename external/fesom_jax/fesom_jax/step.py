@@ -58,7 +58,7 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
          remat_blocks: bool = False, bulk_uvnode_lag: bool = False, ice_update=None,
          recom_cfg=None, legacy_k33_weights: bool = False, legacy_sw_depth: bool = False,
          pgf_batches: int = 1, cavity_cfg=None, legacy_fct_bounds: bool = False,
-         ts_tendency=None) -> State:
+         ts_tendency=None, ice_tendency=None) -> State:
     """Advance ``state`` one ocean timestep. ``op`` is the static linfs SSH operator
     (:func:`ssh.build_ssh_operator`, built once outside the loop); ``stress_surf`` is
     the element wind stress (:func:`forcing.surface_stress`, static analytical, or
@@ -146,6 +146,15 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     evaluates a learned correction once per interval passes the same fields to every step of the
     interval, as NeuralGCM holds its learned tendencies over the dycore's substeps. Dense runs only
     (:func:`_ts_tendency_fields`). ``None`` ⇒ a dead branch (byte-identical).
+
+    **Held sea-ice tendency.** ``ice_tendency`` (optional ``"a_ice"`` [1/s], ``"m_ice"`` and ``"m_snow"`` [m/s]
+    entries, each ``[nod2D]`` like ``state.a_ice``; a traced input held over the interval like ``ts_tendency``) is
+    added to the ice tracers after their advection, before the cut-off and the thermodynamics
+    (:func:`ice_step._add_ice_tendency`, which also describes ``IceConfig.tendency_creates_ice``). With
+    ``ice_ave_steps`` > 1 only the update steps' tendency acts. It does not conserve: the ice it adds or removes is not
+    exchanged with the ocean. Its gradient reaches the ice state under ``IceConfig.adjoint_mode`` "exact" and
+    "rheology" only. Needs ``ice_cfg`` with a forcing and the standalone ice step; dense runs only
+    (:func:`_ice_tendency_fields`). ``None`` ⇒ a dead branch (byte-identical).
 
     **REcoM (plan 20261025-recom-port).** ``recom_cfg`` (a :class:`fesom_jax.recom.config.RecomConfig`,
     static/hashable) runs the BGC tracers ``State.bgc`` through FESOM2's tracer loop for the IDs > 2 right after
@@ -236,6 +245,7 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
             "single precision supports PP or classical TKE mixing, mEVP sea ice or none, and zstar "
             "without w_split or linfs; got ale/tke/kpp/ice = "
             f"{ale_cfg}/{tke_cfg}/{kpp_cfg}/{ice_cfg}")
+    ice_tendency = _ice_tendency_fields(ice_tendency, ice_cfg, st.a_ice.shape, step_forcing, halo_ctx=halo_ctx)
     zbar3_live = Z3d_live = elem_geo_live = None
     # linfs with partial cells (fesom_jax.partial_cells): FESOM2's kernels read the init_ale geometry, whose bottom
     # interface and bottom mid-depth carry the partial cells, wherever zstar reads the live one; it is static in linfs.
@@ -289,7 +299,8 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
                 params=params, ice_update=ice_update, legacy_sw_depth=legacy_sw_depth,
                 **({} if halo_ctx is None or halo_ctx.mevp_wide is None
                    else {"mevp_wide": halo_ctx.mevp_wide}),
-                **({} if cavity_cfg is None else {"cavity_cfg": cavity_cfg}))
+                **({} if cavity_cfg is None else {"cavity_cfg": cavity_cfg}),
+                **({} if ice_tendency is None else {"ice_tendency": ice_tendency}))
             # Frozen-ice adjoint (paper §2): run the FULL mEVP ice in the forward but
             # stop_gradient the whole ice update so the backward never enters the (unstable)
             # mEVP rheology adjoint. stop_gradient is the identity in the forward ⇒ forward
@@ -894,6 +905,46 @@ def _ts_tendency_fields(tendency, shape, *, halo_ctx):
                                  "(nod2D, nl)")
         fields.append(field)
     return tuple(fields)
+
+
+#: ``step``'s ``ice_tendency`` keys: the ice tracers' tendencies, each optional
+ICE_TENDENCY_KEYS = ("a_ice", "m_ice", "m_snow")
+
+
+def _ice_tendency_fields(tendency, ice_cfg, shape, step_forcing, *, halo_ctx):
+    """``step``'s held sea-ice tendency ``ice_tendency``, checked: a dict of ``[nod2D]`` fields under
+    :data:`ICE_TENDENCY_KEYS`, or ``None``. It needs the sea ice (``ice_cfg``) with a forcing, whose path alone runs
+    the prognostic ice step, and the standalone ice step, and is dense only; an unknown key, a ``None`` entry, a
+    field of the wrong shape or ``IceConfig.tendency_creates_ice`` without an ``"m_ice"`` entry raises rather than
+    being dropped or broadcast."""
+    if tendency is None:
+        return None
+    if ice_cfg is None:
+        raise ValueError("step's ice_tendency needs the sea ice: ice_cfg is None")
+    if step_forcing is None:
+        raise ValueError("step's ice_tendency needs a forcing: without one (step_forcing=None) the prognostic ice "
+                         "step does not run, and the tendency would be dropped")
+    if getattr(type(step_forcing), "COUPLED_FLUX", False):
+        raise NotImplementedError("step's ice_tendency is supported on the standalone ice step only, not the "
+                                  "coupled one")
+    if halo_ctx is not None:
+        raise NotImplementedError("step's ice_tendency is supported on the dense (single-device) path only; "
+                                  "halo_ctx is set")
+    if not isinstance(tendency, dict):
+        raise TypeError(f"step's ice_tendency must be a dict, got {type(tendency).__name__}")
+    unknown = sorted(set(tendency) - set(ICE_TENDENCY_KEYS))
+    if unknown:
+        raise ValueError(f"step's ice_tendency: unknown keys {unknown}; allowed {list(ICE_TENDENCY_KEYS)}")
+    if ice_cfg.tendency_creates_ice and "m_ice" not in tendency:
+        raise ValueError("IceConfig.tendency_creates_ice makes new ice from step's ice-volume tendency, and "
+                         f"ice_tendency has none (keys {sorted(tendency)}): add an 'm_ice' entry or turn it off")
+    for key, field in tendency.items():
+        if field is None:
+            raise ValueError(f"step's ice_tendency[{key!r}] is None; leave the key out for no tendency")
+        if field.shape != tuple(shape):
+            raise ValueError(f"step's ice_tendency[{key!r}] has shape {field.shape}; expected {tuple(shape)} = "
+                             "(nod2D,)")
+    return dict(tendency)
 
 
 def tracer_content_sp(mesh, X, X_old, *, uv_adv, w_e_adv, helem, hnode, hnode_new, h_wp, gm_diag, zbar3_live,

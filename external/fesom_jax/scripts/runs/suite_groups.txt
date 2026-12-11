@@ -100,6 +100,7 @@ ice fesom_jax/tests/test_ice_coupling.py
 ice fesom_jax/tests/test_ice_evp.py
 ice fesom_jax/tests/test_ice_ic.py
 ice fesom_jax/tests/test_ice_step.py
+ice fesom_jax/tests/test_ice_tendency.py
 ice fesom_jax/tests/test_ice_thermo.py
 ice fesom_jax/tests/test_mevp_hooks.py
 scripts scripts/tests/test_lw_forward_seam.py
