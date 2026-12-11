@@ -16,11 +16,13 @@ component reads only values available to it, see `check_shared_keys`.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
+import contextlib
 from typing import final
 
 import coordax as cx
 from flax import nnx
+import jax
 import jax.numpy as jnp
 from neuralgcm.plus import nnx_adapter
 from terrax.core import dynamic_io
@@ -149,6 +151,27 @@ class SharedValues(dynamic_io.DynamicInputModule):
     """Returns no specification: shared values are computed by the model."""
     return {}
 
+  @contextlib.contextmanager
+  def placeholders(self, shapes: Mapping[str, cx.Field]) -> Iterator[None]:
+    """Sets values to `shapes` within the context, as when building.
+
+    Components evaluate the output shapes of their features when built, which
+    reads shared values before a model has computed any.
+
+    Args:
+      shapes: Shapes of the shared values, such as `jax.ShapeDtypeStruct`
+        fields.
+
+    Yields:
+      Nothing; values are restored on exit.
+    """
+    previous = self.values.get_value()
+    self.values.set_value(dict(shapes))
+    try:
+      yield
+    finally:
+      self.values.set_value(previous)
+
 
 @final
 class SharedValueFeatures(transforms.TransformABC):
@@ -245,6 +268,13 @@ class SharedRandomProcess(nnx.Module):
   def init_context(self, rng: cx.Field) -> nnx_adapter.NnxContext:
     """Returns the initial context, sampling the process from `rng`."""
     return self.process.init_context(rng)
+
+  def sample_shape(self) -> cx.Field:
+    """Returns the shape of samples, as a `jax.ShapeDtypeStruct` field."""
+    return jax.eval_shape(
+        lambda key: self.value(self.init_context(cx.field(key))),
+        jax.random.key(0),
+    )
 
   def value(self, context: nnx_adapter.NnxContext) -> cx.Field:
     """Returns the current sample on `coord`."""

@@ -1,11 +1,17 @@
 """Equivalence tests of `Model` against the reference hybrid model."""
 
+# Tests build models in steps, through private `ModelConfig` methods, to
+# assemble reference components or copy reference state into built ones.
+# pylint: disable=protected-access
+
+import copy
 import dataclasses
 import functools
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import coordax as cx
+import dacite
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -13,9 +19,13 @@ import jax_datetime as jdt
 import numpy as np
 from neuralgcm.base import operator_utils
 from neuralgcm.hybrid import atmosphere as hybrid_atmosphere
+from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
+from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import initializers
+from neuralgcm.plus import learned_physics
 from neuralgcm.plus import model as model_lib
+from neuralgcm.plus import networks
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import orography
 from neuralgcm.plus import shared_values
@@ -29,6 +39,7 @@ from terrax.core import dynamic_io
 from terrax.core import feature_transforms
 from terrax.core import module_utils
 from terrax.core import observation_operators
+from terrax.core import orographies as terrax_orographies
 from terrax.core import parallelism
 from terrax.core import random_processes
 from terrax.core import time_integrators
@@ -41,6 +52,13 @@ _START = '2020-01-01T00:00'
 _SOURCE = 'pressure'
 _DATA_PRESSURE_LEVELS = (200, 300, 500, 700, 850, 1000)
 _SOURCE_PRESSURE_LEVELS = [300.0, 500.0, 850.0, 1000.0]
+# Toy components replace the configured learned physics.
+_UNUSED_LEARNED_PHYSICS = learned_physics.LearnedPhysicsConfig(
+    network=networks.NetworkSelector(
+        'epd', {'hidden_size': 8, 'num_process_blocks': 1}
+    ),
+    tendency_scales='physics_tendency',
+)
 
 
 class _LearnedPhysics(nnx.Module):
@@ -251,7 +269,7 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
     precip_features = feature_transforms.DiagnosticValueFeatures(
         precip_and_evap
     )
-  return model_lib.ModelComponents(
+  return model_lib._ModelComponents(
       learned_physics=_LearnedPhysics(
           grids.model, dt, sim_units, nnx.Rngs(seed)
       ),
@@ -279,19 +297,23 @@ def _components(
     sim_units,
     seed=0,
     with_correction=False,
+    correction_timedelta=None,
     correction_cls=None,
 ):
   ylm_grid = grids.model.ylm_grid
   corrections = {}
   if with_correction:
-    corrections[_SOURCE] = (correction_cls or _Correction)(
-        grids.model,
-        grids.levels,
-        model_timesteps.physics_timestep,
-        sim_units,
-        nnx.Rngs(seed + 1),
+    corrections[_SOURCE] = initializers.AssimilationCorrection(
+        (correction_cls or _Correction)(
+            grids.model,
+            grids.levels,
+            model_timesteps.physics_timestep,
+            sim_units,
+            nnx.Rngs(seed + 1),
+        ),
+        _timedelta_coord(correction_timedelta),
     )
-  return model_lib.ModelComponents(
+  return model_lib._ModelComponents(
       learned_physics=_LearnedPhysics(
           grids.model,
           model_timesteps.physics_timestep,
@@ -328,8 +350,23 @@ def _config(separate_dycore, remat='none', source=None):
       ),
       grids=test_utils.small_grids_config(separate_dycore),
       dycore=dycore_lib.DycoreConfig(filters=[]),
-      assimilation_sources={} if source is None else {_SOURCE: source},
+      learned_physics=_UNUSED_LEARNED_PHYSICS,
+      assimilation_sources={} if source is None else {_SOURCE: source.config},
       remat=remat,
+  )
+
+
+def _assemble(config, components, separate_dycore=False):
+  """Builds a model of `config` with components built by `components`."""
+  parts = config._build_parts(
+      parallelism.Mesh(),
+      test_utils.model_data(
+          test_utils.small_grids(separate_dycore).model.lon_lat_grid
+      ),
+      nnx.Rngs(0),
+  )
+  return config._assemble(
+      parts, components(parts.grids, parts.timesteps, parts.sim_units)
   )
 
 
@@ -342,17 +379,17 @@ def _build(
 ):
   if with_correction is None:
     with_correction = source is not None
-  return _config(separate_dycore, remat, source).build(
-      parallelism.Mesh(),
-      test_utils.model_data(
-          test_utils.small_grids(separate_dycore).model.lon_lat_grid
-      ),
+  return _assemble(
+      _config(separate_dycore, remat, source),
       functools.partial(
           _components,
           with_correction=with_correction,
+          correction_timedelta=(
+              None if source is None else source.correction_timedelta
+          ),
           correction_cls=correction_cls,
       ),
-      nnx.Rngs(0),
+      separate_dycore,
   )
 
 
@@ -384,12 +421,15 @@ def _reference_model(model, remat='none', source=None, components=None):
         model_timesteps,
         test_utils.SIM_UNITS,
         with_correction=source is not None,
+        correction_timedelta=(
+            None if source is None else source.correction_timedelta
+        ),
     )
   sources = {}
   if source is not None:
     sources[_SOURCE] = hybrid_atmosphere.AssimilationSource(
         levels=coordinates.PressureLevels(source.pressure_levels),
-        correction=components.assimilation_corrections[_SOURCE],
+        correction=components.assimilation_corrections[_SOURCE].module,
         correction_timedelta=_correction_timedelta(source),
         data_key=source.data_key,
     )
@@ -419,11 +459,15 @@ def _reference_model(model, remat='none', source=None, components=None):
   )
 
 
-def _correction_timedelta(source):
-  if source.correction_timedelta is None:
+def _timedelta_coord(timedelta):
+  if timedelta is None:
     return None
-  deltas = [timesteps.parse_timedelta(t) for t in source.correction_timedelta]
+  deltas = [timesteps.parse_timedelta(t) for t in timedelta]
   return coordinates.TimeDelta(np.array(deltas))
+
+
+def _correction_timedelta(source):
+  return _timedelta_coord(source.correction_timedelta)
 
 
 def _init_random_processes(module, rng):
@@ -705,12 +749,7 @@ class ModelTest(parameterized.TestCase):
       return built
 
     with self.assertRaisesRegex(ValueError, 'shares mutable state'):
-      _config(separate_dycore=False).build(
-          parallelism.Mesh(),
-          test_utils.model_data(grids.model.lon_lat_grid),
-          components,
-          nnx.Rngs(0),
-      )
+      _assemble(_config(separate_dycore=False), components)
 
   def test_invalid_remat_raises_at_config(self):
     with self.assertRaisesRegex(ValueError, 'remat'):
@@ -732,12 +771,7 @@ class ModelTest(parameterized.TestCase):
       return built
 
     with self.assertRaisesRegex(ValueError, repr(key)):
-      _config(separate_dycore=False).build(
-          parallelism.Mesh(),
-          test_utils.model_data(grids.model.lon_lat_grid),
-          components,
-          nnx.Rngs(0),
-      )
+      _assemble(_config(separate_dycore=False), components)
 
   def test_adapter_does_not_mutate_module(self):
     grids = test_utils.small_grids(False)
@@ -753,10 +787,28 @@ class ModelTest(parameterized.TestCase):
     self.assertFalse(_trees_equal(before, context))
 
 
+@dataclasses.dataclass(frozen=True)
+class _Source:
+  """An assimilation source and the input timedeltas of its toy correction."""
+
+  config: initializers.AssimilationSourceConfig
+  correction_timedelta: list[str] | None = None
+
+  @property
+  def data_key(self):
+    return self.config.data_key
+
+  @property
+  def pressure_levels(self):
+    return self.config.pressure_levels
+
+
 def _source(correction_timedelta=None):
-  return initializers.AssimilationSourceConfig(
-      pressure_levels=_SOURCE_PRESSURE_LEVELS,
-      correction_timedelta=correction_timedelta,
+  return _Source(
+      initializers.AssimilationSourceConfig(
+          pressure_levels=_SOURCE_PRESSURE_LEVELS
+      ),
+      correction_timedelta,
   )
 
 
@@ -876,26 +928,17 @@ class AssimilationTest(parameterized.TestCase):
       _build(False, with_correction=True)
 
   def test_correction_sharing_state_with_physics_raises(self):
-    grids = test_utils.small_grids(False)
 
     def components(grids, model_timesteps, sim_units):
       built = _components(
           grids, model_timesteps, sim_units, with_correction=True
       )
-      built.assimilation_corrections[_SOURCE].grf = built.learned_physics.grf
+      correction = built.assimilation_corrections[_SOURCE].module
+      correction.grf = built.learned_physics.grf
       return built
 
     with self.assertRaisesRegex(ValueError, 'shares mutable state'):
-      _config(False, source=_source()).build(
-          parallelism.Mesh(),
-          test_utils.model_data(grids.model.lon_lat_grid),
-          components,
-          nnx.Rngs(0),
-      )
-
-  def test_correction_timedelta_without_correction_raises(self):
-    with self.assertRaisesRegex(ValueError, 'requires a correction'):
-      _build(False, source=_source(['-6h', '0h']), with_correction=False)
+      _assemble(_config(False, source=_source()), components)
 
   @parameterized.named_parameters(
       dict(
@@ -936,20 +979,10 @@ class AssimilationTest(parameterized.TestCase):
   def test_sources_with_same_data_key_raise(self):
     config = dataclasses.replace(
         _config(False),
-        assimilation_sources={'a': _source(), 'b': _source()},
+        assimilation_sources={'a': _source().config, 'b': _source().config},
     )
-    grids = test_utils.small_grids(False)
     with self.assertRaisesRegex(ValueError, 'distinct datasets'):
-      config.build(
-          parallelism.Mesh(),
-          test_utils.model_data(grids.model.lon_lat_grid),
-          functools.partial(_components, with_correction=False),
-          nnx.Rngs(0),
-      )
-
-  def test_correction_timedelta_must_include_zero(self):
-    with self.assertRaisesRegex(ValueError, 'must include 0'):
-      _source(['-6h'])
+      _assemble(config, functools.partial(_components, with_correction=False))
 
   def test_nondim_data_key_raises(self):
     with self.assertRaisesRegex(ValueError, 'physical units'):
@@ -963,13 +996,7 @@ class AssimilationTest(parameterized.TestCase):
 def _build_coupled(remat='none', components=None):
   if components is None:
     components = functools.partial(_coupled_components, shared=True)
-  grids = test_utils.small_grids(False)
-  return _config(separate_dycore=False, remat=remat).build(
-      parallelism.Mesh(),
-      test_utils.model_data(grids.model.lon_lat_grid),
-      components,
-      nnx.Rngs(0),
-  )
+  return _assemble(_config(separate_dycore=False, remat=remat), components)
 
 
 def _coupled_queries(grids):
@@ -1153,6 +1180,174 @@ class CoupledTest(parameterized.TestCase):
           _forcings(grids),
           lambda m: m.observe(inputs, query),
       )
+
+
+def _demo_config(**overrides) -> model_lib.ModelConfig:
+  return dacite.from_dict(
+      model_lib.ModelConfig,
+      demo_test_utils.MODEL_CONFIG | overrides,
+      config=dacite.Config(strict=True),
+  )
+
+
+class ModelConfigTest(absltest.TestCase):
+
+  def test_diagnostic_observed_as_operator_key_raises(self):
+    diagnostics_config = copy.deepcopy(
+        demo_test_utils.MODEL_CONFIG['tendency_diagnostics']
+    )
+    diagnostics_config['precip_and_evap']['observed_as'] = 'era5:surface'
+    with self.assertRaisesRegex(ValueError, r"\['era5:surface'\] are used"):
+      _demo_config(tendency_diagnostics=diagnostics_config)
+
+  def test_reserved_operator_key_raises_at_config(self):
+    for key in ('diagnostics', 'nondim_precip'):
+      with self.subTest(key):
+        diagnostics_config = copy.deepcopy(
+            demo_test_utils.MODEL_CONFIG['tendency_diagnostics']
+        )
+        diagnostics_config['precip_and_evap']['observed_as'] = key
+        with self.assertRaisesRegex(ValueError, 'must not start with'):
+          _demo_config(tendency_diagnostics=diagnostics_config)
+
+  def test_operator_at_prognostics_key_raises(self):
+    with self.assertRaisesRegex(ValueError, r"\['era5:pressure'\] are used"):
+      _demo_config(prognostics_data_key='era5:pressure')
+
+  def test_build_leaves_no_shared_values(self):
+    config = _demo_config()
+    parts = config._build_parts(
+        parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0)
+    )
+    config._build_components(parts)
+    self.assertEqual(parts.feature_parts.shared_values.values.get_value(), {})
+
+
+_FEATURE_MODULES = ('transforms', 0, 'feature_modules')
+
+
+def _land_sea_mask_alias(prefix):
+  """Alias of the demo's land/sea mask, shared by two of its features."""
+  features = prefix + _FEATURE_MODULES
+  return {
+      features
+      + (
+          'surface_embedding',
+          'land_sea_mask_transform',
+          'features',
+          'land_sea_mask',
+      ): features + ('surface_covariates', 'features', 'land_sea_mask')
+  }
+
+
+def _demo_model(reference):
+  """The model of the demo config, with the state of `reference`."""
+  config = _demo_config()
+  parts = config._build_parts(
+      parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0)
+  )
+  components = config._build_components(parts)
+  renames = demo_test_utils.FEATURE_RENAMES
+  demo_test_utils.copy_state(
+      reference.learned_physics,
+      components.learned_physics,
+      renames | {'randomness': 'advance_grf'},
+      aliases=_land_sea_mask_alias(('features_transform',)),
+  )
+  demo_test_utils.copy_state(
+      reference.assimilation_sources['pressure'].correction,
+      components.assimilation_corrections['pressure'].module,
+      renames | {'randomness': 'assimilate_grf'},
+  )
+  # The demo's operators read their own instance of a random process and the
+  # diagnostic they are constrained by, which are shared values here.
+  observation_renames = renames | {'sea_ice_embedding': 'surface_embedding'}
+  ignore = ('randomness', 'observe_grf', 'p_plus_e_diagnostic')
+  operator_features = {
+      'era5:pressure': ('observation_correction', 'transforms', 0),
+      'era5:surface': ('transform',) + ('transforms', 0) * 2,
+  }
+  for key, prefix in operator_features.items():
+    demo_test_utils.copy_state(
+        reference.operators[key],
+        components.operators[key],
+        observation_renames,
+        aliases=_land_sea_mask_alias(prefix + ('inputs_transform',)),
+        ignore=ignore,
+    )
+  return config._assemble(parts, components)
+
+
+class DemoConfigTest(absltest.TestCase):
+  """Tests that the demo config builds the demo model."""
+
+  def test_matches_demo_model(self):
+    reference = demo_test_utils.reference_model()
+    data = demo_test_utils.model_data()
+    for module in module_utils.retrieve_subclass_modules(
+        reference,
+        (terrax_orographies.Orography, terrax_orographies.ModalOrography),
+    ):
+      module.update_from_xarray(
+          data.surface,
+          sim_units=test_utils.SIM_UNITS,
+          data_ylm_map=demo_test_utils.grids().model,
+      )
+    demo_test_utils.randomize_statistics(reference)
+    model = _demo_model(reference)
+
+    grids = demo_test_utils.grids()
+    time = cx.field(jdt.to_datetime(demo_test_utils.START))
+    inputs = {
+        'era5:pressure': test_utils.pressure_level_dataset(
+            grids.model.lon_lat_grid,
+            coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS),
+            time,
+        )
+    }
+    forcings = demo_test_utils.forcings()
+    rng = cx.field(jax.random.key(42))
+
+    state = model.initial_state(inputs, forcings, rng)
+    rngs = _rngs(rng)
+    _init_random_processes(reference.learned_physics, rngs.physics)
+    _init_random_processes(
+        reference.assimilation_sources['pressure'].correction,
+        rngs.initializer,
+    )
+    [observe_rng] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(
+        rngs.shared
+    )
+    _init_random_processes(reference.operators['era5:pressure'], observe_rng)
+    reference.update_dynamic_inputs(forcings)
+    reference.assimilate(inputs)
+    _assert_fields_equal(
+        self, state.prognostics, reference.prognostics.get_value()
+    )
+
+    grid = grids.model.lon_lat_grid
+    pressure = cx.coords.compose(
+        coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS), grid
+    )
+    queries = {
+        'era5:pressure': {k: pressure for k in demo.CORE_PRESSURE_VARS},
+        'era5:surface': {k: grid for k in demo.CORE_SURFACE_VARS},
+        'era5:precip': {
+            f'{k}_6hr': grid
+            for k in ('total_precipitation', 'total_evaporation')
+        },
+    }
+    for step in range(2):
+      with self.subTest(step=step):
+        state = model.step(state, forcings)
+        reference.advance()
+        _assert_fields_equal(
+            self, state.prognostics, reference.prognostics.get_value()
+        )
+        actual = model.observe(state, queries, forcings)
+        expected = reference.observe(queries)
+        for k in queries:
+          _assert_fields_equal(self, actual[k], expected[k])
 
 
 if __name__ == '__main__':

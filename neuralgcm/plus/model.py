@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 import dataclasses
 from typing import Literal, final, get_args
 
@@ -11,14 +11,18 @@ from flax import nnx
 import jax
 from neuralgcm.base import operator_utils
 from neuralgcm.plus import dycore as dycore_lib
+from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import initializers as initializers_lib
+from neuralgcm.plus import learned_physics as learned_physics_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import model_units as model_units_lib
 from neuralgcm.plus import nnx_adapter
+from neuralgcm.plus import operators as operators_lib
 from neuralgcm.plus import orography as orography_lib
 from neuralgcm.plus import physics_step as physics_step_lib
 from neuralgcm.plus import shared_values as shared_values_lib
+from neuralgcm.plus import tendency_diagnostics as tendency_diagnostics_lib
 from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
 from terrax.core import diagnostics
@@ -32,6 +36,18 @@ State = dict[str, cx.Field]
 Forcings = nnx_adapter.Forcings
 NONDIM_PREFIX = model_units_lib.NONDIM_PREFIX
 DIAGNOSTICS_KEY = 'diagnostics'
+
+
+def _check_operator_keys(keys: Iterable[str]) -> None:
+  """Raises if any operator key is reserved for the model's own outputs."""
+  if reserved := [
+      k for k in keys if k.startswith(NONDIM_PREFIX) or k == DIAGNOSTICS_KEY
+  ]:
+    raise ValueError(
+        f'Operator keys must not start with {NONDIM_PREFIX!r} or be'
+        f' {DIAGNOSTICS_KEY!r}, got {reserved}.'
+    )
+
 
 # Granularity of rematerialization in `Model.step`: nothing, every physics
 # step, every aggregation interval, or the whole model timestep.
@@ -139,16 +155,7 @@ class Model(nnx.Module):
       remat: Granularity of rematerialization in `step`.
     """
     _validate_remat(remat)
-    reserved = [
-        k
-        for k in operators
-        if k.startswith(NONDIM_PREFIX) or k == DIAGNOSTICS_KEY
-    ]
-    if reserved:
-      raise ValueError(
-          f'Operator keys must not start with {NONDIM_PREFIX!r} or be'
-          f' {DIAGNOSTICS_KEY!r}, got {reserved}.'
-      )
+    _check_operator_keys(operators)
     shared_randomness = shared_randomness or {}
     nnx_adapter.check_no_shared_state([
         *physics_step.adapters(),
@@ -355,21 +362,48 @@ class Model(nnx.Module):
     return {k: outputs[k] for k in queries}
 
 
-@dataclasses.dataclass
-class ModelComponents:
-  """Components of a model built outside of `ModelConfig`.
+@dataclasses.dataclass(frozen=True)
+class _ModelParts:
+  """Built pieces of a model that its components are built from.
 
-  Temporary until learned physics, diagnostics and operators have their own
-  configuration.
+  Attributes:
+    feature_parts: Parts that features and other components are built
+      from, such as grids and orography.
+    timesteps: Model timesteps.
+    units: Units of the model.
+    dycore: Dynamical core.
+  """
+
+  feature_parts: features_lib.FeatureParts
+  timesteps: timesteps_lib.ModelTimesteps
+  units: model_units_lib.ModelUnits
+  dycore: dycore_lib.DynamicalCore
+
+  @property
+  def grids(self) -> grids_lib.ModelGrids:
+    return self.feature_parts.grids
+
+  @property
+  def sim_units(self) -> units.SimUnits:
+    return self.feature_parts.sim_units
+
+  @property
+  def tracers(self) -> tuple[str, ...]:
+    return self.feature_parts.tracers
+
+
+@dataclasses.dataclass
+class _ModelComponents:
+  """Learned and diagnostic components of a model, see `ModelConfig._assemble`.
 
   Attributes:
     learned_physics: Maps nondimensional prognostics, including `time`, to
       tendencies of every other prognostic.
     tendency_diagnostics: Diagnostic modules called with the tendencies of
-      every physics step.
+      every physics step, in order.
     operators: Observation operators on nondimensional prognostics.
     assimilation_corrections: Learned corrections of assimilation sources,
-      keyed by source name, see `initializers.AssimilationInitializer`.
+      keyed by source name.
     shared_randomness: Random processes whose samples are shared by several
       components, keyed by the name of their sample, see `shared_values`.
   """
@@ -381,18 +415,12 @@ class ModelComponents:
   operators: dict[str, typing.ObservationOperator] = dataclasses.field(
       default_factory=dict
   )
-  assimilation_corrections: dict[str, nnx.Module] = dataclasses.field(
-      default_factory=dict
-  )
+  assimilation_corrections: dict[
+      str, initializers_lib.AssimilationCorrection
+  ] = dataclasses.field(default_factory=dict)
   shared_randomness: dict[str, shared_values_lib.SharedRandomProcess] = (
       dataclasses.field(default_factory=dict)
   )
-
-
-ComponentsFactory = Callable[
-    [grids_lib.ModelGrids, timesteps_lib.ModelTimesteps, units.SimUnits],
-    ModelComponents,
-]
 
 
 @dataclasses.dataclass
@@ -403,8 +431,16 @@ class ModelConfig:
     timesteps: Model timesteps.
     grids: Model and dynamical core grids.
     dycore: Dynamical core.
+    learned_physics: Learned tendencies of the prognostics.
     orography: Orography.
     tracers: Names of tracers in the prognostic state.
+    features: Features read by learned components, by name, see `features`.
+    shared_randomness: Random processes whose samples several components
+      read, by sample name. Each advances once per physics step.
+    tendency_diagnostics: Diagnostics of the tendencies of every physics
+      step, in the order they are computed. A diagnostic's values are shared
+      with operators and with the diagnostics after it.
+    operators: Observation operators, by dataset key.
     prognostics_data_key: Key of the prognostics dataset read at
       initialization and of the operator observing prognostics.
     assimilation_sources: Sources of data the initial state can be derived
@@ -416,11 +452,24 @@ class ModelConfig:
   timesteps: timesteps_lib.TimestepsConfig
   grids: grids_lib.GridsConfig
   dycore: dycore_lib.DycoreConfig
+  learned_physics: learned_physics_lib.LearnedPhysicsConfig
   orography: orography_lib.OrographyConfig = dataclasses.field(
       default_factory=orography_lib.OrographyConfig
   )
   tracers: list[str] = dataclasses.field(
       default_factory=lambda: ['specific_humidity']
+  )
+  features: dict[str, features_lib.FeatureSelector] = dataclasses.field(
+      default_factory=dict
+  )
+  shared_randomness: dict[str, features_lib.RandomFieldConfig] = (
+      dataclasses.field(default_factory=dict)
+  )
+  tendency_diagnostics: dict[
+      str, tendency_diagnostics_lib.TendencyDiagnosticSelector
+  ] = dataclasses.field(default_factory=dict)
+  operators: dict[str, operators_lib.OperatorSelector] = dataclasses.field(
+      default_factory=dict
   )
   prognostics_data_key: str = 'atmosphere_prognostics'
   assimilation_sources: dict[str, initializers_lib.AssimilationSourceConfig] = (
@@ -430,12 +479,21 @@ class ModelConfig:
 
   def __post_init__(self):
     _validate_remat(self.remat)
+    observed = [
+        k for d in self.tendency_diagnostics.values() for k in d.operator_keys
+    ]
+    keys = [*self.operators, *observed, self.prognostics_data_key]
+    _check_operator_keys(keys)
+    if duplicates := sorted({k for k in keys if keys.count(k) > 1}):
+      raise ValueError(
+          f'Operator keys {duplicates} are used more than once, by operators,'
+          ' diagnostics observed as operators or the prognostics operator.'
+      )
 
   def build(
       self,
       mesh: parallelism.Mesh,
       data: model_data_lib.ModelData,
-      components: ComponentsFactory,
       rngs: nnx.Rngs,
   ) -> Model:
     """Builds the model.
@@ -443,15 +501,32 @@ class ModelConfig:
     Args:
       mesh: Mesh for the model grids.
       data: Values derived from data, on the model's grids.
-      components: Builds the components without configuration of their own.
       rngs: Random number generators for parameter initialization.
 
     Returns:
       The model.
     """
+    parts = self._build_parts(mesh, data, rngs)
+    return self._assemble(parts, self._build_components(parts))
+
+  def _build_parts(
+      self,
+      mesh: parallelism.Mesh,
+      data: model_data_lib.ModelData,
+      rngs: nnx.Rngs,
+  ) -> _ModelParts:
+    """Builds the pieces of the model that components are built from.
+
+    Args:
+      mesh: Mesh for the model grids.
+      data: Values derived from data, on the model's grids.
+      rngs: Random number generators for parameter initialization.
+
+    Returns:
+      The parts.
+    """
     sim_units = units.get_si_units()
     tracers = tuple(self.tracers)
-    model_units = model_units_lib.ModelUnits.create(sim_units, tracers)
     timesteps = self.timesteps.build()
     grids = self.grids.build(mesh)
     data.check_grid(grids.model.lon_lat_grid)
@@ -459,8 +534,92 @@ class ModelConfig:
     dycore = self.dycore.build(
         grids, timesteps, orography.dycore, sim_units, tracers
     )
-    built = components(grids, timesteps, sim_units)
-    if self.prognostics_data_key in built.operators:
+    feature_parts = features_lib.FeatureParts(
+        grids=grids,
+        orography=orography,
+        data=data,
+        sim_units=sim_units,
+        tracers=tracers,
+        physics_timestep=timesteps.physics_timestep,
+        rngs=rngs,
+    )
+    return _ModelParts(
+        feature_parts=feature_parts,
+        timesteps=timesteps,
+        units=model_units_lib.ModelUnits.create(sim_units, tracers),
+        dycore=dycore,
+    )
+
+  def _build_components(self, parts: _ModelParts) -> _ModelComponents:
+    """Builds the configured learned and diagnostic components.
+
+    Args:
+      parts: Parts of the model, see `_build_parts`.
+
+    Returns:
+      The components.
+    """
+    feature_parts = parts.feature_parts
+    shared_randomness = {
+        name: shared_values_lib.SharedRandomProcess(
+            config.build(feature_parts), feature_parts.grid
+        )
+        for name, config in self.shared_randomness.items()
+    }
+    shapes = {k: v.sample_shape() for k, v in shared_randomness.items()}
+    with feature_parts.shared_values.placeholders(shapes):
+      return self._build_components_from_feature_parts(
+          feature_parts, shared_randomness
+      )
+
+  def _build_components_from_feature_parts(
+      self,
+      feature_parts: features_lib.FeatureParts,
+      shared_randomness: dict[str, shared_values_lib.SharedRandomProcess],
+  ) -> _ModelComponents:
+    features = features_lib.build_features(self.features, feature_parts)
+    operators = {
+        k: op.build(k, features, feature_parts)
+        for k, op in self.operators.items()
+    }
+    tendency_diagnostics = {}
+    for name, selector in self.tendency_diagnostics.items():
+      diagnostic = selector.build(feature_parts, operators)
+      tendency_diagnostics[name] = diagnostic
+      operators |= selector.build_observers(
+          diagnostic, feature_parts.shared_values
+      )
+    return _ModelComponents(
+        learned_physics=self.learned_physics.build(features, feature_parts),
+        tendency_diagnostics=tendency_diagnostics,
+        operators=operators,
+        assimilation_corrections={
+            name: correction
+            for name, source in self.assimilation_sources.items()
+            if (correction := source.build_correction(features, feature_parts))
+            is not None
+        },
+        shared_randomness=shared_randomness,
+    )
+
+  def _assemble(
+      self, parts: _ModelParts, components: _ModelComponents
+  ) -> Model:
+    """Builds the model from its parts and components.
+
+    Args:
+      parts: Parts of the model, see `_build_parts`.
+      components: Learned and diagnostic components, such as those of
+        `_build_components`.
+
+    Returns:
+      The model.
+    """
+    grids = parts.grids
+    tracers = parts.tracers
+    # Components built from this config pass the checks below by
+    # construction; they guard components built otherwise, such as in tests.
+    if self.prognostics_data_key in components.operators:
       raise ValueError(
           f'Operator key {self.prognostics_data_key!r} is reserved for the'
           ' prognostics operator.'
@@ -469,19 +628,18 @@ class ModelConfig:
         self.prognostics_data_key: (
             operator_utils.primitive_equations_state_operator(grids.model)
         )
-    } | built.operators
+    } | components.operators
     physics_step = physics_step_lib.PhysicsStep(
-        learned_physics=nnx_adapter.NnxAdapter(built.learned_physics),
-        dycore=dycore,
-        timestep=timesteps.physics_timestep,
+        learned_physics=nnx_adapter.NnxAdapter(components.learned_physics),
+        dycore=parts.dycore,
+        timestep=parts.timesteps.physics_timestep,
         tendency_diagnostics={
             k: nnx_adapter.NnxAdapter(d)
-            for k, d in built.tendency_diagnostics.items()
+            for k, d in components.tendency_diagnostics.items()
         },
     )
-    if unknown := set(built.assimilation_corrections) - set(
-        self.assimilation_sources
-    ):
+    corrections = components.assimilation_corrections
+    if unknown := set(corrections) - set(self.assimilation_sources):
       raise ValueError(
           f'Assimilation corrections {sorted(unknown)} have no assimilation'
           f' source, available: {sorted(self.assimilation_sources)}.'
@@ -490,16 +648,16 @@ class ModelConfig:
         initializers_lib.PrognosticsInitializer(
             data_key=self.prognostics_data_key,
             template=_prognostics_template(grids, tracers),
-            units=model_units,
+            units=parts.units,
             mesh=grids.model.mesh,
         ),
         *(
             source.build(
                 tracers=tracers,
                 grids=grids,
-                orography=orography.model,
-                units=model_units,
-                correction=built.assimilation_corrections.get(name),
+                orography=parts.feature_parts.orography.model,
+                units=parts.units,
+                correction=corrections.get(name),
             )
             for name, source in self.assimilation_sources.items()
         ),
@@ -510,10 +668,10 @@ class ModelConfig:
         operators={
             k: nnx_adapter.NnxAdapter(op) for k, op in operators.items()
         },
-        timesteps=timesteps,
-        units=model_units,
+        timesteps=parts.timesteps,
+        units=parts.units,
         mesh=grids.model.mesh,
-        shared_randomness=built.shared_randomness,
+        shared_randomness=components.shared_randomness,
         remat=self.remat,
     )
 
