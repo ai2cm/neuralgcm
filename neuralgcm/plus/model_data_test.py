@@ -65,6 +65,15 @@ class ModelDataTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'does not match the model grid'):
       data.check_grid(grids.model.lon_lat_grid)
 
+  def test_latitude_first_surface_data_is_accepted(self):
+    grid = test_utils.small_grids(False).model.lon_lat_grid
+    surface = test_utils.model_data(grid).surface
+    data = model_data.ModelData.from_datasets(
+        surface.transpose('latitude', 'longitude')
+    )
+    data.check_grid(grid)
+    xarray.testing.assert_identical(data.surface, surface)
+
   def test_unknown_scale_table_raises(self):
     grid = test_utils.small_grids(False).model.lon_lat_grid
     data = test_utils.model_data(grid)
@@ -114,6 +123,8 @@ class StandardizeFromNormalizedTest(parameterized.TestCase):
     variables = (*_SCALARS, *profiles)
     table = model_data.scale_table(_SCALARS, profiles, dim=dim)
     actual = model_data.standardize_from_normalized(table, variables, levels)
+    # The demo builds its standardizer by hand from the same tables, so it
+    # is an independent implementation to compare against.
     expected = demo._build_zero_mean_standardizer(
         variables, _SCALARS, profiles, levels
     )
@@ -130,6 +141,35 @@ class StandardizeFromNormalizedTest(parameterized.TestCase):
     )
     result = actual({'t2m': cx.field(np.array(1.0))})
     np.testing.assert_allclose(result['t2m'].data, 302.0)
+
+  def test_profiled_shifts_are_interpolated_linearly(self):
+    levels = coordinates.SigmaLevels.equidistant(4)
+    ticks, means = (0.1, 0.9), (-2.0, 6.0)
+    table = model_data.scale_table({'t': 1.0}, {}, dim='sigma')
+    shifts = model_data.scale_table({}, {'t': (ticks, means)}, dim='sigma')
+    actual = model_data.standardize_from_normalized(
+        table, ['t'], levels, shifts=shifts
+    )
+    result = actual({'t': cx.field(np.zeros(4), levels)})
+    expected = np.interp(levels.centers, ticks, means)
+    np.testing.assert_allclose(result['t'].data, expected, rtol=1e-6)
+    self.assertLess(result['t'].data.min(), 0)
+
+  def test_profile_on_other_kind_of_levels_raises(self):
+    table = model_data.scale_table({}, _PROFILES, dim='sigma')
+    levels = coordinates.PressureLevels([100.0, 500.0, 1000.0])
+    with self.assertRaisesRegex(ValueError, 'pressure_ dimension'):
+      model_data.standardize_from_normalized(
+          table, ['specific_humidity'], levels
+      )
+
+  def test_decreasing_reference_levels_raise(self):
+    profiles = {'specific_humidity': ((0.9, 0.5, 0.1), (5e-4, 1e-5, 1e-7))}
+    table = model_data.scale_table({}, profiles, dim='sigma')
+    with self.assertRaisesRegex(ValueError, 'must be increasing'):
+      model_data.standardize_from_normalized(
+          table, ['specific_humidity'], coordinates.SigmaLevels.equidistant(4)
+      )
 
   def test_missing_variable_raises(self):
     table = model_data.scale_table(_SCALARS, {}, dim='sigma')
