@@ -254,6 +254,24 @@ def scatter_add_edges_to_elems(vals, edge_tri, num_elems: int, inv=None):
 
 
 # --------------------------------------------------------------------------
+# AB2 first step
+# --------------------------------------------------------------------------
+def first_step_select(is_first_step, first, later, like):
+    """``first`` on the Adams-Bashforth bootstrap step, ``later`` on every other step.
+
+    A Python or NumPy bool (every existing caller) selects at trace time, so the traced
+    graph is exactly the one before the flag could be traced. A JAX boolean scalar selects
+    inside the program with ``jnp.where``, so one compiled step serves both phases (a
+    ``lax.scan`` can carry the flag, and a vmapped batch can mix phases); the selected value
+    is cast to ``like``'s dtype so the flag never promotes the arithmetic. The traced step
+    equals the bool's to round-off, not always bit for bit: XLA may contract arithmetic with
+    a run-time coefficient differently from a constant one."""
+    if isinstance(is_first_step, (bool, np.bool_)):
+        return first if is_first_step else later
+    return jnp.where(is_first_step, first, later).astype(like.dtype)
+
+
+# --------------------------------------------------------------------------
 # Mask
 # --------------------------------------------------------------------------
 def mask_below_bottom(field, level_mask):

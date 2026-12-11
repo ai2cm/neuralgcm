@@ -61,6 +61,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
+from . import ops
 from . import precision as PR
 from .config import C_D, CYCLIC_LENGTH_RAD, G, R_EARTH
 
@@ -593,8 +594,6 @@ def se_block(mesh, st, du, water_flux, cfg: SeConfig, *, dt, is_first_step, exch
     tauM = tau / M
     invM = 1.0 / M
     w = _weights(float(cfg.chi))
-    wold = 0.0 if is_first_step else -(0.5 + _EPS_AB)
-    wnew = 1.0 if is_first_step else (1.5 + _EPS_AB)
     en = mesh.elem_nodes
     gs = mesh.gradient_sca
     f = mesh.coriolis
@@ -609,6 +608,9 @@ def se_block(mesh, st, du, water_flux, cfg: SeConfig, *, dt, is_first_step, exch
     uy = jnp.where(nocav_e, _column_sum(uv[:, :, 1], helem, lm), zero)
     He = jnp.where(nocav_e, _column_sum(jnp.ones_like(helem), helem, lm), zero)
     Rbx, Rby = rx / tau, ry / tau
+    # after ux: a traced flag's weight takes ux's dtype, so a single-precision run stays single
+    wold = ops.first_step_select(is_first_step, 0.0, -(0.5 + _EPS_AB), like=ux)
+    wnew = ops.first_step_select(is_first_step, 1.0, 1.5 + _EPS_AB, like=ux)
     uab = wnew * ux + wold * st.se_sbar_old[:, 0]
     vab = wnew * uy + wold * st.se_sbar_old[:, 1]
     e0, e1, e2 = st.eta_n[en[:, 0]], st.eta_n[en[:, 1]], st.eta_n[en[:, 2]]
