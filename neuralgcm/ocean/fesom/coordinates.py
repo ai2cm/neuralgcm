@@ -44,6 +44,16 @@ class MeshNodes(cx.Coordinate):
   longitude: np.ndarray
   latitude: np.ndarray
 
+  def __post_init__(self):
+    if np.ndim(self.longitude) != 1 or np.shape(self.longitude) != np.shape(
+        self.latitude
+    ):
+      raise ValueError(
+          'longitude and latitude must be one-dimensional and of one length,'
+          f' not of shapes {np.shape(self.longitude)} and'
+          f' {np.shape(self.latitude)}'
+      )
+
   @classmethod
   def from_mesh(cls, mesh: fesom_mesh.Mesh) -> MeshNodes:
     """The nodes of a fesom-jax mesh, at their geographic coordinates."""
@@ -101,8 +111,9 @@ class MeshNodes(cx.Coordinate):
 def levels(mesh: fesom_mesh.Mesh) -> cx.Coordinate:
   """The mesh's layers, on which fesom-jax holds tracers and velocities.
 
-  The mesh has nl - 1 layers, which fesom-jax pads to nl entries, the last
-  unused, so that layer and interface arrays share a shape.
+  The mesh has nl - 1 layers, which fesom-jax's physics state pads to nl
+  entries, the last unused, so that layer and interface arrays share a shape.
+  (Its biogeochemistry arrays are not padded, and are not on this axis.)
 
   Args:
     mesh: the mesh.

@@ -3,6 +3,7 @@
 import functools
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import coordax as cx
 from fesom_jax import mesh as fesom_mesh
 import jax
@@ -18,7 +19,7 @@ def pi_mesh() -> fesom_mesh.Mesh:
   return fesom_mesh.load_mesh()
 
 
-class CoordinatesTest(absltest.TestCase):
+class CoordinatesTest(parameterized.TestCase):
 
   def test_axes_have_the_mesh_sizes(self):
     mesh = pi_mesh()
@@ -45,8 +46,22 @@ class CoordinatesTest(absltest.TestCase):
     self.assertIsNot(again.longitude, nodes.longitude)
     self.assertEqual(again, nodes)
     self.assertEqual(hash(again), hash(nodes))
-    moved = coordinates.MeshNodes(nodes.longitude, nodes.latitude + 1e-6)
-    self.assertNotEqual(moved, nodes)
+    self.assertNotEqual(
+        coordinates.MeshNodes(nodes.longitude + 1e-6, nodes.latitude), nodes
+    )
+    self.assertNotEqual(
+        coordinates.MeshNodes(nodes.longitude, nodes.latitude + 1e-6), nodes
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='lengths_differ', lon_shape=(4,), lat_shape=(5,)),
+      dict(testcase_name='two_dimensional', lon_shape=(4, 2), lat_shape=(4, 2)),
+  )
+  def test_nodes_refuse_positions_not_one_per_node(self, lon_shape, lat_shape):
+    with self.assertRaisesRegex(
+        ValueError, 'one-dimensional and of one length'
+    ):
+      coordinates.MeshNodes(np.zeros(lon_shape), np.zeros(lat_shape))
 
   def test_nodes_pass_through_jit(self):
     # A module holding the nodes passes them to jit as part of a pytree, which
@@ -73,6 +88,18 @@ class CoordinatesTest(absltest.TestCase):
         data, coord_types=(coordinates.MeshNodes, cx.DummyAxis)
     )
     self.assertNotIsInstance(cx.get_coordinate(read), coordinates.MeshNodes)
+
+  def test_xarray_on_another_dimension_is_not_read_as_nodes(self):
+    # Positions alone do not make a dimension the mesh's nodes: reading it as
+    # nodes would rename it to nod2.
+    positions = np.zeros(4)
+    data = xarray.DataArray(
+        positions,
+        dims=('x',),
+        coords={'longitude': ('x', positions), 'latitude': ('x', positions)},
+    )
+    with self.assertRaisesRegex(ValueError, 'dimension .x. != .nod2.'):
+      cx.from_xarray(data, coord_types=(coordinates.MeshNodes,))
 
 
 if __name__ == '__main__':
