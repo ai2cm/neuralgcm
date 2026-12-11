@@ -1,8 +1,11 @@
 # Ai2 fork-only CI (never exported upstream). Runs the pre-commit hooks in
-# .pre-commit-config.yaml on the files each PR changes, and fails on pyrefly
-# type errors the PR introduces. Upstream code is neither formatter- nor
-# pyrefly-clean, so neither check looks at pre-existing problems, and both
-# skip upstream sync PRs, whose changes are upstream's own.
+# .pre-commit-config.yaml on all files. That config excludes the upstream files
+# that don't pass; an upstream sync PR that fails here needs its new failing
+# files added to that list.
+#
+# Also fails on pyrefly type errors the PR introduces. Upstream code is not
+# pyrefly-clean, so that check ignores pre-existing errors, and skips upstream
+# sync PRs, whose changes are upstream's own.
 name: ai2-pre-commit
 
 on:
@@ -17,23 +20,19 @@ permissions:
 
 jobs:
   pre-commit:
-    name: "pre-commit (changed files)"
-    if: github.head_ref != 'automation/upstream-sync'
+    name: "pre-commit (all files)"
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
-        fetch-depth: 0
     - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
     - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
       with:
         path: ~/.cache/pre-commit
         key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
-    - name: Run pre-commit on changed files
-      env:
-        BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      run: make lint LINT_BASE="$BASE_SHA" LINT_ARGS="--show-diff-on-failure --color=always"
+    - name: Run pre-commit on all files
+      run: make lint LINT_ARGS="--show-diff-on-failure --color=always"
 
   pyrefly:
     name: "pyrefly (new errors)"
@@ -54,4 +53,4 @@ jobs:
     - name: Check for new pyrefly errors
       env:
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      run: make typecheck LINT_BASE="$BASE_SHA"
+      run: make typecheck TYPECHECK_BASE="$BASE_SHA"
