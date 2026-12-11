@@ -57,7 +57,8 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
          halo_ctx=None, boundary_node=None, adjoint_cfg=None,
          remat_blocks: bool = False, bulk_uvnode_lag: bool = False, ice_update=None,
          recom_cfg=None, legacy_k33_weights: bool = False, legacy_sw_depth: bool = False,
-         pgf_batches: int = 1, cavity_cfg=None, legacy_fct_bounds: bool = False) -> State:
+         pgf_batches: int = 1, cavity_cfg=None, legacy_fct_bounds: bool = False,
+         ts_tendency=None) -> State:
     """Advance ``state`` one ocean timestep. ``op`` is the static linfs SSH operator
     (:func:`ssh.build_ssh_operator`, built once outside the loop); ``stress_surf`` is
     the element wind stress (:func:`forcing.surface_stress`, static analytical, or
@@ -135,6 +136,16 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     forcing flips to real freshwater/salt fluxes. ``ale_cfg=None`` ⇒ the linfs path
     (``dh/dt=0``), **byte-identical** to the pre-Phase-9 model (a dead branch — no trace).
     Validated at the seam (the C ``fesom_ale_mode_init`` abort parity).
+
+    **Held tracer tendency.** ``ts_tendency`` (a dict with optional ``"T"`` [°C/s] and ``"S"`` [1/s]
+    entries, each ``[nod2D, nl]`` like ``state.T``; a traced input like ``step_forcing``) adds
+    ``dt·tendency·hnode_new`` to the right-hand side of the implicit vertical diffusion of every wet
+    layer (substep 15), where the surface flux ``bc_T``/``bc_S`` and the shortwave enter, so the
+    tracer step integrates it as it does them; in single precision it joins that column's float64
+    arithmetic and the rounding carry. It is a value, not a function of the state: a caller that
+    evaluates a learned correction once per interval passes the same fields to every step of the
+    interval, as NeuralGCM holds its learned tendencies over the dycore's substeps. Dense runs only
+    (:func:`_ts_tendency_fields`). ``None`` ⇒ a dead branch (byte-identical).
 
     **REcoM (plan 20261025-recom-port).** ``recom_cfg`` (a :class:`fesom_jax.recom.config.RecomConfig`,
     static/hashable) runs the BGC tracers ``State.bgc`` through FESOM2's tracer loop for the IDs > 2 right after
@@ -689,14 +700,17 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     # zstar: the impl vert diff layer-center spacings come from the NEW (about-to-commit)
     # thickness hnode_new (Z3d_new, hoisted after vert_vel above) — the dual-geometry's "new"
     # side (vs QR4C on the committed st.hnode). linfs ⇒ None (static).
+    # held tracer tendency (ts_tendency): content increments on the same right-hand side. None ⇒ (None, None).
+    tend_T, tend_S = _ts_tendency_fields(ts_tendency, st.T.shape, halo_ctx=halo_ctx)
     if _sp:
         (T_new, carry_T), (S_new, carry_S) = _ckpt(lambda: tracer_diff.impl_vert_diff(
             mesh, T_adv, S_adv, Kv_eff, hnode_new, dt=dt,
-            bc_T=bc_T, bc_S=bc_S, sw_3d=sw_3d, Z3d=Z3d_diff, carry_T=carry_T, carry_S=carry_S))()
+            bc_T=bc_T, bc_S=bc_S, sw_3d=sw_3d, Z3d=Z3d_diff, carry_T=carry_T, carry_S=carry_S,
+            tendency_T=tend_T, tendency_S=tend_S))()
     else:
         T_new, S_new = _ckpt(lambda: tracer_diff.impl_vert_diff(
             mesh, T_adv, S_adv, Kv_eff, hnode_new, dt=dt,
-            bc_T=bc_T, bc_S=bc_S, sw_3d=sw_3d, Z3d=Z3d_new))()
+            bc_T=bc_T, bc_S=bc_S, sw_3d=sw_3d, Z3d=Z3d_new, tendency_T=tend_T, tendency_S=tend_S))()
     # salinity floor on wet layers only (below-bottom stays 0). Fortran clips after the whole tracer loop, so full
     # REcoM's sinking (stage 3 below) reads S before the floor.
     S_unclipped = S_new
@@ -848,6 +862,38 @@ def _tracers_advect_sp(mesh, st, uv_adv, w_e_adv, hnode_new, h_wp, Kv, gm_diag, 
                                                     Z3d=Z3d_new, legacy_weights=legacy_k33_weights))()
         Kv_eff = Kv + (jax.lax.stop_gradient(k33) if adj.freeze_k33 else k33)
     return T_adv, S_adv, T_old, S_old, carry_T, carry_S, Kv_eff
+
+
+#: ``step``'s ``ts_tendency`` keys: the temperature and the salinity tendency, each optional
+TS_TENDENCY_KEYS = ("T", "S")
+
+
+def _ts_tendency_fields(tendency, shape, *, halo_ctx):
+    """``step``'s held tracer tendency ``ts_tendency`` as the pair (T, S) of ``[nod2D, nl]`` fields, ``None`` for an
+    entry it lacks; ``(None, None)`` for ``None``. The diffusion masks them to the wet layers. Dense only (raises under a halo context, whose local node lanes the caller's fields do not follow);
+    an unknown key, a ``None`` entry or a field of the wrong shape raises rather than being dropped or broadcast."""
+    if tendency is None:
+        return None, None
+    if halo_ctx is not None:
+        raise NotImplementedError("step's ts_tendency is supported on the dense (single-device) path only; "
+                                  "halo_ctx is set")
+    if not isinstance(tendency, dict):
+        raise TypeError(f"step's ts_tendency must be a dict, got {type(tendency).__name__}")
+    unknown = sorted(set(tendency) - set(TS_TENDENCY_KEYS))
+    if unknown:
+        raise ValueError(f"step's ts_tendency: unknown keys {unknown}; allowed {list(TS_TENDENCY_KEYS)}")
+    if any(field is None for field in tendency.values()):
+        raise ValueError(f"step's ts_tendency has an entry that is None (keys {sorted(tendency)}): leave the key out "
+                         "for no tendency")
+    fields = []
+    for key in TS_TENDENCY_KEYS:
+        field = tendency.get(key)
+        if field is not None:
+            if field.shape != tuple(shape):
+                raise ValueError(f"step's ts_tendency[{key!r}] has shape {field.shape}; expected {tuple(shape)} = "
+                                 "(nod2D, nl)")
+        fields.append(field)
+    return tuple(fields)
 
 
 def tracer_content_sp(mesh, X, X_old, *, uv_adv, w_e_adv, helem, hnode, hnode_new, h_wp, gm_diag, zbar3_live,
