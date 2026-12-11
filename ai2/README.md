@@ -101,8 +101,9 @@ make typecheck   # pyrefly errors not present at the merge base with origin/main
 in a temporary worktree, records its errors as a baseline (using the current
 [`pyrefly.toml`](../pyrefly.toml)), and checks your working tree against it.
 Baseline matching ignores line numbers, so moving code doesn't count as a new
-error. It needs `.venv` (`make venv`). Set `TYPECHECK_BASE` to compare against
-another ref.
+error; but nor does a copy of an existing error (same file, column, code and
+message), e.g. a duplicated block of code. It needs `.venv` (`make venv`). Set
+`TYPECHECK_BASE` to compare against another ref.
 
 CI (`ai2-pre-commit`) runs it on each PR, except on upstream sync PRs.
 
