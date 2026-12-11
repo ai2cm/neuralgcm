@@ -11,19 +11,21 @@ NeuralGCM would not know.
 
 When committing changes, do not include Co-Authored-By: Claude in the commit message. This is because Claude bears no accountability or responsibility for the changes, the user is the sole author accountable.
 
-When committing to a branch that has an open PR, check whether the PR description needs to be updated to reflect the changes; update it via the `write-pr-prose` skill (see "PR description template").
+When committing to a branch that has an open PR, check whether the PR description needs to be updated to reflect the changes; update it so it still follows "PR description template".
 
 ### PR description template
 
-When making PRs, use the template that exists in the repo under .github/pull_request_template.md, if one exists.
+When making PRs, use the template in .github/pull_request_template.md.
 
 The PR description becomes the squash-and-merge commit message, so keep it self-contained and describe the final state of the change from main. PR-process information belongs in PR comments, not the description.
 
 ### Code style
 
+These rules apply to new code. Existing code, including upstream NeuralGCM code that uses inheritance and abstract base classes, does not need to be changed to follow them.
+
 - isinstance checks and type: ignore statements are a sign that types should be refactored, when adding them you must justify the decision. Prefer polymorphism over type-checking.
 - Inheritance should be avoided in favor of composition, even if existing code uses inheritance.
-- Methods defined on a class with at least one in-repo subclass must be `@abstractmethod` or `@final`. Exception: `__init__` on `nn.Module` subclasses.
+- Methods defined on a class with at least one in-repo subclass must be `@abstractmethod` or `@final`. Exception: `__init__` on `nnx.Module` subclasses.
 - In-repo inheritance must be at most 1 level deep, ignoring purely-abstract classes (those whose methods are all `@abstractmethod`).
 
 ### Config design
@@ -34,7 +36,7 @@ The PR description becomes the squash-and-merge commit message, so keep it self-
 ### Testing
 
 - Create helpers for repeated test setup (threshold: 3+ instances).
-- Prefer explicit helpers over pytest fixtures; use fixtures only when sharing scope across tests is valuable.
+- Prefer explicit helpers over pytest fixtures or `setUp`/`setUpClass` state; use those only when sharing scope across tests is valuable.
 - When fixing a bug, add a failing test first.
 - Prefer tests that cover user-story-level behavior over tests that lock down subjective API details.
 
@@ -51,7 +53,7 @@ Reviewers label comments to indicate priority:
 - **Question**: Seeking clarification; may or may not require changes.
 - **nit**: Minor style preference; does not require re-review.
 
-## Branch naming
+### Branch naming
 
 When making new branches, use the naming convention:
 `<type>/<short-description>`, where `<type>` is one of:
@@ -59,6 +61,6 @@ When making new branches, use the naming convention:
 - refactor: No changes to features or configurations, just code restructuring or simplification.
 - fix: Bug fixes.
 - exp: Branch used for running experiments that is likely not intended to merge with mainline code. Functionality changes in these branches should first be PR'd using a feature branch.
-- config: Changes to baseline and experimental configurations under configs/.
-- scripts: Changes isolated to a single script or a single directory under scripts/, and subject to less rigorous review than changes to core code.
+- config: Changes to baseline and experimental model or training configurations.
+- scripts: Changes isolated to a single script or a single directory under ai2/scripts/, and subject to less rigorous review than changes to core code.
 - docs: Documentation changes only.

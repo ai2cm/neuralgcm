@@ -11,7 +11,7 @@ For example, this could mean:
  - Re-structuring the PR, either by splitting it into multiple smaller PRs or by re-ordering commits, to make it easier to review.
  - Catching and fixing any issues you can find before the PR is seen by the reviewer.
  - Making comments on the PR to point out potential issues or areas of concern for the reviewer to focus on.
- - Improving the PR title and description (title and description edits should use the `write-pr-prose` skill).
+ - Improving the PR title and description.
 
 Focus specifically on making the reviewer's job easier, not on making the PR perfect.
 Issues involving readability might be particularly important, especially if the changes are hard to understand or the reason for them is not immediately clear.
@@ -44,7 +44,7 @@ For every function, method, or code path that was *modified* (not newly added) b
  - Reduction changes (sum ↔ mean, mean ↔ weighted mean, mean over channels vs samples).
  - Default values of existing arguments.
  - Which inputs cause a raise vs. a return vs. a log.
- - Fields silently dropped from intermediate containers (`BatchData`-like objects, dicts, dataclasses) that downstream code relied on.
+ - Fields silently dropped from intermediate containers (dicts, dataclasses, other data containers) that downstream code relied on.
  - Log lines removed, renamed, or moved (downstream dashboards/parsers may depend on the string).
  - Return types narrowed or widened in ways that change downstream branching.
 
@@ -58,11 +58,11 @@ For every test added or modified to cover new behavior, confirm the assertion wo
 
 ### 4. Sibling / mirror coverage pass
 
-When the PR adds an option, field, or behavior to one builder, config, or registry entry, list the siblings in the same registry or module and decide explicitly for each whether it applies. Common sibling sets in this repo: SFNO variants (SFNO, NoiseConditionedSFNO, etc.), the ace/coupled mirror modules, builder registries, aggregator-config types. If a sibling is intentionally skipped, that decision belongs in the PR description.
+When the PR adds an option, field, or behavior to one builder, config, or registry entry, list the siblings in the same registry or module and decide explicitly for each whether it applies. Typical sibling sets are variants of the same model or module, parallel modules that mirror each other, and entries in the same registry. If a sibling is intentionally skipped, that decision belongs in the PR description.
 
 ### 5. Config back-compat pass (only if the PR touches loaded configs or checkpoint-persisted state)
 
-The only hard back-compat guarantee in this repo is that prior trained checkpoints must still load for **inference**. Resuming an in-progress training job across code or config changes is explicitly not guaranteed (see AGENTS.md). Check:
+The only hard back-compat guarantee in this repo is that prior trained checkpoints must still load for **inference**. Resuming an in-progress training job across code or config changes is explicitly not guaranteed (see "Config design" in CLAUDE.md). Check:
 
  - Can every prior trained checkpoint still be loaded for inference? If not, the PR needs explicit user sign-off.
  - Can every prior inference-time YAML still parse? If a field is being removed or restructured, is there a deprecation warning rather than a hard break, unless the user has approved the break?
@@ -70,14 +70,16 @@ The only hard back-compat guarantee in this repo is that prior trained checkpoin
 
 ### 6. Split heuristic
 
-Recommend splitting the PR if more than one of these is true: it touches >20 files; it introduces a new typed config *and* changes behavior *and* adds a back-compat shim; it bundles a refactor with a new feature. Past PRs that hit two of these took 5–8 days to merge and often attracted reviewer-authored companion PRs; splitting the scaffolding from the migration usually cuts that to 1–2 days per piece.
+Recommend splitting the PR if more than one of these is true: it touches >20 files; it introduces a new typed config *and* changes behavior *and* adds a back-compat shim; it bundles a refactor with a new feature. PRs that hit two of these are slow to review; splitting the scaffolding from the migration usually makes each piece much faster to merge.
 
-Note: an `fme/ace` change and its `fme/coupled` mirror are *not* a reason to split — they should travel together (or, if separated, the second PR's description should cite the first's review) so reviewers don't re-derive the same questions twice.
+Note: a change and its mirror in a parallel module are *not* a reason to split — they should travel together (or, if separated, the second PR's description should cite the first's review) so reviewers don't re-derive the same questions twice.
 
 ### 7. Abstract-or-final / inheritance-depth pass
 
- - Methods defined on a class with at least one in-repo subclass must be `@abstractmethod` or `@final`. Exception: `__init__` on `nn.Module` subclasses.
+ - Methods defined on a class with at least one in-repo subclass must be `@abstractmethod` or `@final`. Exception: `__init__` on `nnx.Module` subclasses.
  - In-repo inheritance must be at most 1 level deep, ignoring purely-abstract classes (those whose methods are all `@abstractmethod`).
+
+These rules apply to code added by the PR; existing classes that predate them need not be changed.
 
 ### 8. AI-agent artifact pass
 
@@ -89,7 +91,7 @@ Quick scan for patterns that AI-generated code drops in and human reviewers cons
  - Stale log lines or comments left over from a refactor.
  - Unnecessary removal of comments or docstrings unrelated to the change.
 
-### 9. Builder pattern pass
+### 9. Builder pattern pass (only if the PR touches dacite-loaded `Config` classes or their implementation classes)
 
 We generally follow a "builder pattern" for configuration in this repo: dataclasses we load using dacite (a `Config`), usually paired with an implementation class that the config's `build()` constructs.
 The rules to check are:
