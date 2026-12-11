@@ -10,10 +10,11 @@ fly, so an ``N``-step backward pass fits device memory.
 
 Two design points (both from the plan):
 
-* **``is_first_step`` must not be a traced carry.** It only flips the AB2 ``ff_step``
+* **``is_first_step`` is not a traced carry here.** It only flips the AB2 ``ff_step``
   (1.0 vs 1.6) and is a compile-time constant. A ``lax.scan`` body must be uniform,
   so we run **step 1 eagerly** (``is_first_step=True``) *outside* the scan and scan
   steps ``2..N`` with ``is_first_step=False`` baked in. No traced bool, one body.
+  (``step`` also accepts a traced flag, for callers that need one program for both.)
 
 * **Loop-invariants are closed over, not carried.** ``mesh``/``op``/``stress_surf``/
   ``params`` are constant across steps; closing over them keeps the carry minimal
