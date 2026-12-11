@@ -1,0 +1,19 @@
+# Directories holding a copy of another repository, kept in step with it by
+# ai2/scripts/sync_directory.py, so that our changes to that repository are
+# made and reviewed here, beside the code that uses them. See "Directories
+# synced with other repositories" in ai2/README.md.
+#
+# One table per directory, with exactly these keys:
+#
+# [name]
+# directory = "external/name"   # the copy, relative to the repository root
+# upstream = "https://github.com/owner/name.git"
+# fork = "https://github.com/ai2cm/name.git"     # fetched by every command
+# fork_push = "git@github.com:ai2cm/name.git"    # pushed to by sync and export
+# branch = "main"               # upstream's branch, mirrored by the fork's
+# commit = ""                   # the upstream commit the copy is based on
+#                               # (double quotes: sync rewrites this line)
+#
+# Add a table with commit = "", then import the copy with
+# `make sync_directory SYNC_NAME=<name> REV=<upstream commit>`. After that,
+# change `commit` only through `make sync_directory`.

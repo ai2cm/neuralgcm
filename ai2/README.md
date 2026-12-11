@@ -19,6 +19,7 @@ review), not as our original commit. We therefore merge upstream into our
 | `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
 | `Makefile` | Fork-only entry point for common tasks. |
 | `.pre-commit-config.yaml` | Fork-only formatting and lint hooks (see [Linting](#linting)). |
+| `ai2/synced_directories.toml` | Directories in `external/` that hold a copy of another repository rather than a submodule (see [Directories synced with other repositories](#directories-synced-with-other-repositories)). |
 | `ai2/docker/`, `ai2/latest_deps_only_image.txt` | The deps-only Beaker image and the name of its current build. |
 | `.github/fork-only-paths` | Paths never exported upstream (see below). |
 
@@ -158,3 +159,33 @@ feature's commits, then replays the hand-made commits on top. Pushes use
 
 Each PR's CI summary (the "fork tooling" job) lists which changed files would be
 exported and which are fork-only.
+
+## Directories synced with other repositories
+
+A dependency we change faster than its upstream can review can be kept as a
+plain copy in `external/<name>/` rather than a submodule, as
+`external/fesom_jax/` is. We change the copy here in ordinary PRs, and offer
+each change upstream from a branch on the repository's ai2cm fork.
+[`ai2/synced_directories.toml`](synced_directories.toml) records each copy's
+upstream, fork and the upstream commit it is based on; the copy is always that
+commit plus our changes.
+
+```bash
+make sync_directory SYNC_NAME=fesom_jax REV=d7e4e5d    # import, or move onto another upstream commit
+make export_directory SYNC_NAME=fesom_jax EXPORT_ARGS="--pr 25 --push"  # PR #25 as ai2cm:export/pr-25
+gh pr create --repo koldunovn/fesom_jax --base main --head ai2cm:export/pr-25
+make check_directories                                 # the changes each copy carries (CI runs this)
+```
+
+- To add a repository, add a table to `synced_directories.toml` with
+  `commit = ""` (its comments list the keys), sync it, and add it to
+  `ai2/pyproject.toml` as an editable source.
+- Put changes to a copy in commits of their own, with messages written for
+  upstream. `export_directory` replays them onto upstream's `main` with
+  `git format-patch --relative` and `git am`, keeping authors and messages,
+  also after the PR here has been squash-merged.
+- `sync_directory` reapplies our changes to the new upstream commit with a
+  3-way merge and stages the result; changes upstream has merged drop out. In
+  a conflict, `ours` is upstream's text and `theirs` is our change.
+- `sync_directory`, and `export_directory` with `--push`, push to the ai2cm
+  fork, whose `main` only mirrors upstream, so they need push access to it.

@@ -30,7 +30,7 @@ PRE_COMMIT ?= uvx pre-commit@4.7.0
 LINT_ARGS ?=
 
 .PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_deps test_all export_upstream lint \
-	build_deps_only_image check_deps_only_image
+	sync_directory export_directory check_directories build_deps_only_image check_deps_only_image
 
 submodules:
 	git submodule update --init --recursive
@@ -74,6 +74,24 @@ lint:
 export_upstream:
 	@test -n "$(BRANCH)" || { echo "usage: make export_upstream BRANCH=<branch> [EXPORT_ARGS=--push]"; exit 1; }
 	python3 ai2/scripts/export_upstream.py $(BRANCH) $(EXPORT_ARGS)
+
+# Directories holding a copy of another repository (ai2/synced_directories.toml;
+# see ai2/README.md). Move a copy onto another upstream commit, keeping our
+# changes (staged, not committed). Fast-forwards the repository's ai2cm fork to
+# that commit.
+sync_directory:
+	@test -n "$(SYNC_NAME)" -a -n "$(REV)" || { echo "usage: make sync_directory SYNC_NAME=<name> REV=<upstream commit, branch or tag>"; exit 1; }
+	python3 ai2/scripts/sync_directory.py sync $(SYNC_NAME) $(REV)
+
+# Build export-<SYNC_NAME>/<name> for an upstream PR from PRs, branches or
+# commits of this repository, e.g. EXPORT_ARGS="--pr 25 --push".
+export_directory:
+	@test -n "$(SYNC_NAME)" -a -n "$(EXPORT_ARGS)" || { echo 'usage: make export_directory SYNC_NAME=<name> EXPORT_ARGS="--pr <n> [--push]"'; exit 1; }
+	python3 ai2/scripts/sync_directory.py export $(SYNC_NAME) $(EXPORT_ARGS)
+
+# Check every synced directory (or just SYNC_NAME) and list the changes it carries.
+check_directories:
+	python3 ai2/scripts/sync_directory.py check $(SYNC_NAME)
 
 # Build the deps-only image, upload it to Beaker, and record its name in
 # ai2/latest_deps_only_image.txt (commit that file). Needs docker and beaker.
