@@ -12,10 +12,11 @@ from the start of its sample order, as terrax's `RolloutTrainer` does.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import dataclasses
 import os
 import time
+from typing import Literal
 
 from absl import app
 from absl import logging
@@ -31,12 +32,16 @@ import numpy as np
 import optax
 import orbax.checkpoint as ocp
 from terrax.core import coordinates
+from terrax.core import field_utils
 from terrax.core import parallelism
+from terrax.core import scales
+from terrax.core import spherical_harmonics
 from terrax.core import transforms
 from terrax.core import xarray_utils
 from terrax.metrics import aggregation
 from terrax.metrics import evaluators
 from terrax.metrics import probabilistic_losses
+from terrax.metrics import scaling
 from terrax.metrics import weighting
 from terrax.training import data_loading
 import xarray
@@ -47,17 +52,20 @@ Specs = dict[str, dict[str, cx.Coordinate]]
 _LOSS_DIMS = (
     'ensemble',
     'batch',
+    'timedelta',
     'pressure',
     'sigma',
     'longitude',
     'latitude',
+    'longitude_wavenumber',
+    'total_wavenumber',
 )
 
 
 def _open(path: str) -> xarray.Dataset:
   if path.endswith('.nc'):
     return xarray.open_dataset(path)
-  return xarray.open_zarr(path)
+  return xarray.open_zarr(path, chunks=None)
 
 
 def _coordinate(dataset: xarray.Dataset, name: str) -> cx.Coordinate:
@@ -110,81 +118,268 @@ class DataConfig:
 
 
 @dataclasses.dataclass
-class LossConfig:
-  """CRPS of target variables, as an area-weighted mean.
-
-  The CRPS of each target is averaged over ensembles, the batch, vertical
-  levels and the horizontal grid, weighting grid cells by area, and the
-  averages summed over targets and target times.
+class TargetsConfig:
+  """Targets of one dataset, and the weights of their losses.
 
   Parameters:
-    targets: Names of target variables, by data key.
-    scales: Name of a scale table of the model data, by data key. Targets of
-      the dataset and their predictions are divided by their scale.
+    variables: Weight of the CRPS of each target variable, by name.
+    weight: Weight of the dataset's loss in the total loss.
+    scales: Name of a scale table of the model data. Targets and predictions
+      are multiplied by their variable's scale before their CRPS is taken, so
+      scales are about the inverse of a typical CRPS. Every target needs one.
+    scale_interpolation: Space vertical profiles of scales are interpolated in.
+    min_level: Level below which scales are zero, leaving those levels out of
+      the loss.
+    skip_nan: Whether NaN values are left out of the loss. Their weights still
+      count in its mean, so they count as zero loss.
   """
 
-  targets: dict[str, list[str]]
-  scales: dict[str, str] = dataclasses.field(default_factory=dict)
+  variables: dict[str, float]
+  weight: float = 1.0
+  scales: str | None = None
+  scale_interpolation: Literal['linear', 'log'] = 'linear'
+  min_level: float | None = None
+  skip_nan: bool = False
 
   def __post_init__(self):
-    if unknown := sorted(set(self.scales) - set(self.targets)):
-      raise ValueError(f'Scales for datasets {unknown} without targets.')
+    if not self.variables:
+      raise ValueError('Targets need at least one variable.')
+    if self.min_level is not None and self.scales is None:
+      raise ValueError('min_level needs scales.')
+
+  def _scales(
+      self,
+      coords: dict[str, cx.Coordinate],
+      model_data: model_data_lib.ModelData,
+  ) -> dict[str, cx.Field]:
+    table = model_data.scale_table(self.scales)
+    scales = {}
+    for name in self.variables:
+      if name not in table:
+        raise ValueError(f'Scale table {self.scales!r} has no {name!r}.')
+      levels = _levels(coords[name])
+      scale = model_data_lib.scale_field(
+          table[name], levels, self.scale_interpolation
+      )
+      if self.min_level is not None and levels is not None:
+        scale = field_utils.zero_mask_axis_outliers(
+            scale, levels, self.min_level
+        )
+      scales[name] = scale
+    return scales
 
   def build(
-      self, coords: Specs, model_data: model_data_lib.ModelData
-  ) -> evaluators.FlattenedEvaluator:
-    """Returns the loss evaluator for targets on `coords`."""
-    scales = {}
-    for key, table_name in self.scales.items():
-      table = model_data.scale_table(table_name)
-      for name in self.targets[key]:
-        if name not in table:
-          raise ValueError(f'Scale table {table_name!r} has no {name!r}.')
-        scale = model_data_lib.scale_field(
-            table[name], _levels(coords[key][name])
-        )
-        scales[f'{key}.{name}'] = 1 / scale
-    flat = [
-        f'{k}.{name}' for k, names in self.targets.items() for name in names
-    ]
-    getter = transforms.ScaleFields(
-        {k: scales.get(k, cx.field(1.0)) for k in flat}
-    )
-    return evaluators.FlattenedEvaluator(
-        evaluators.Evaluator(
-            metrics={'crps': probabilistic_losses.CRPS()},
-            getters={'crps': getter},
-            aggregators={
-                'crps': aggregation.Aggregator(
-                    dims_to_reduce=_LOSS_DIMS,
-                    weight_by=[weighting.GridAreaWeighting()],
-                    scale_by=[],
-                )
-            },
-        )
+      self,
+      coords: dict[str, cx.Coordinate],
+      model_data: model_data_lib.ModelData,
+      weight_by: Sequence[weighting.Weighting],
+      scale_by: Sequence[scaling.ScaleFactor],
+  ) -> evaluators.Evaluator:
+    """Returns the evaluator of the loss of targets on `coords`."""
+    getters = None
+    if self.scales is not None:
+      getters = {
+          'crps': transforms.ScaleFields(self._scales(coords, model_data))
+      }
+    return evaluators.Evaluator(
+        metrics={'crps': probabilistic_losses.CRPS(dict(self.variables))},
+        getters=getters,
+        aggregators={
+            'crps': aggregation.Aggregator(
+                dims_to_reduce=_LOSS_DIMS,
+                weight_by=list(weight_by),
+                scale_by=list(scale_by),
+                skipna=self.skip_nan,
+                keep_weights_for_nans=self.skip_nan,
+            )
+        },
     )
 
 
 @dataclasses.dataclass
-class OptimizerConfig:
-  """Adam, with a constant learning rate.
+class WavenumberWeightingConfig:
+  """Weights of spectral losses that fall from 1 to 0 with total wavenumber.
 
   Parameters:
-    learning_rate: Learning rate.
+    cutoff_wavenumber: Total wavenumber from which weights are zero.
+    inflection_factor: Total wavenumber of the steepest fall, as a fraction of
+      the cutoff.
+    width_factor: Width of the fall, as a fraction of the cutoff.
+  """
+
+  cutoff_wavenumber: float
+  inflection_factor: float = 0.7
+  width_factor: float = 0.1
+
+  def build(self) -> weighting.SigmoidWavenumberWeighting:
+    return weighting.SigmoidWavenumberWeighting(
+        cutoff_wavenumber=self.cutoff_wavenumber,
+        inflection_factor=self.inflection_factor,
+        width_factor=self.width_factor,
+    )
+
+
+@dataclasses.dataclass
+class LeadTimeScalingConfig:
+  """Scales of losses inversely proportional to an expected error growth.
+
+  See terrax's `GeneralizedLeadTimeScaler`, whose parameters these are.
+
+  Parameters:
+    base_squared_error_in_hours: Lead time before the expected variance of
+      errors grows about linearly.
+    asymptotic_squared_error_in_hours: Lead time at which the expected variance
+      of errors starts to level off, or unset if it does not.
+    asymptotic_norm: Mean scale of very long rollouts, relative to that of
+      short ones, or unset to keep the mean scale 1.
+    norm_transition_timescale_in_hours: Rollout length at which the mean scale
+      is halfway to `asymptotic_norm`.
+    norm_transition_power: Power of the rollout length in the mean scale.
+  """
+
+  base_squared_error_in_hours: float
+  asymptotic_squared_error_in_hours: float | None = None
+  asymptotic_norm: float | None = None
+  norm_transition_timescale_in_hours: float | None = None
+  norm_transition_power: float = 1.0
+
+  def build(self) -> scaling.GeneralizedLeadTimeScaler:
+    return scaling.GeneralizedLeadTimeScaler(
+        base_squared_error_in_hours=self.base_squared_error_in_hours,
+        asymptotic_squared_error_in_hours=self.asymptotic_squared_error_in_hours,
+        asymptotic_norm=self.asymptotic_norm,
+        norm_transition_timescale_in_hours=self.norm_transition_timescale_in_hours,
+        norm_transition_power=self.norm_transition_power,
+    )
+
+
+@dataclasses.dataclass
+class LossConfig:
+  """Weighted sum of the CRPS of targets of several datasets.
+
+  The CRPS of each target is averaged over ensembles, the batch, target times,
+  vertical levels and the horizontal grid, weighting grid cells by area.
+  With `spectral`, the loss also scores the spherical harmonic coefficients of
+  each target, under the key `modal_{key}` and with its dataset's weights.
+  Wavenumber weights and scales apply only to these spectral losses.
+
+  Parameters:
+    targets: Targets by data key.
+    spectral: Whether to also score spherical harmonic coefficients of targets,
+      on the grid matching each target's grid with linear truncation.
+    wavenumber_weighting: Weights of spectral losses by total wavenumber.
+    wavenumber_scaling_power: Power of the number of spherical harmonics over
+      4π each spectral loss is scaled by. A power of 0.5 makes the CRPS of
+      coefficients comparable to that of grid values.
+    lead_time_scaling: Scales of losses by lead time.
+  """
+
+  targets: dict[str, TargetsConfig]
+  spectral: bool = False
+  wavenumber_weighting: WavenumberWeightingConfig | None = None
+  wavenumber_scaling_power: float | None = None
+  lead_time_scaling: LeadTimeScalingConfig | None = None
+
+  def __post_init__(self):
+    if not self.targets:
+      raise ValueError('The loss needs at least one dataset of targets.')
+    spectral_only = self.wavenumber_weighting, self.wavenumber_scaling_power
+    if not self.spectral and any(x is not None for x in spectral_only):
+      raise ValueError('Wavenumber weights and scales need spectral losses.')
+
+  def build(
+      self, coords: Specs, model_data: model_data_lib.ModelData
+  ) -> evaluators.NestedEvaluators:
+    """Returns the loss evaluator for targets on `coords`."""
+    weight_by = [weighting.GridAreaWeighting()]
+    if self.wavenumber_weighting is not None:
+      weight_by.append(self.wavenumber_weighting.build())
+    scale_by = []
+    if self.wavenumber_scaling_power is not None:
+      scale_by.append(scaling.WavenumberScaler(self.wavenumber_scaling_power))
+    if self.lead_time_scaling is not None:
+      scale_by.append(self.lead_time_scaling.build())
+    evaluators_by_key = {}
+    weights = {}
+    for key, targets in self.targets.items():
+      evaluator = targets.build(coords[key], model_data, weight_by, scale_by)
+      keys = [key, f'modal_{key}'] if self.spectral else [key]
+      for k in keys:
+        evaluators_by_key[k] = evaluator
+        weights[k] = targets.weight
+    return evaluators.NestedEvaluators(
+        evaluators_by_key,
+        evaluator_weights=weights,
+        default_evaluator=evaluators.Evaluator.empty(),
+    )
+
+  def process_observations(self) -> training.ProcessObservations:
+    """Returns the transform adding spectral targets, see `spectral`."""
+    if not self.spectral:
+      return transforms.Identity()
+    to_modal = transforms.ToModal(
+        spherical_harmonics.YlmMapper(
+            truncation_rule='linear',
+            mesh=parallelism.Mesh(),
+            radius=scales.RADIUS.m,
+            basis_as_jax_arrays=True,
+        )
+    )
+    process_map = {}
+    for key in self.targets:
+      process_map[key] = (key, transforms.Identity())
+      process_map[f'modal_{key}'] = (key, to_modal)
+    return transforms.NestedTransform(
+        process_map, default_transform=transforms.Identity()
+    )
+
+
+@dataclasses.dataclass
+class LearningRateDecayConfig:
+  """Exponential decay of the learning rate.
+
+  Parameters:
+    transition_begin: Step at which the decay begins.
+    transition_steps: Number of steps over which the learning rate is
+      multiplied by `decay_rate`.
+    decay_rate: Factor of the decay over `transition_steps`.
+  """
+
+  transition_begin: int
+  transition_steps: int
+  decay_rate: float
+
+
+@dataclasses.dataclass
+class OptimizerConfig:
+  """Adam, with a constant or exponentially decaying learning rate.
+
+  Parameters:
+    learning_rate: Initial learning rate.
     b1: Decay rate of the moving average of gradients.
     b2: Decay rate of the moving average of squared gradients.
     eps: Term added to the denominator for numerical stability.
+    decay: Decay of the learning rate, or unset for a constant one.
   """
 
   learning_rate: float = 5e-4
   b1: float = 0.9
   b2: float = 0.95
   eps: float = 1e-6
+  decay: LearningRateDecayConfig | None = None
 
   def build(self) -> optax.GradientTransformation:
+    learning_rate = self.learning_rate
+    if self.decay is not None:
+      learning_rate = optax.exponential_decay(
+          init_value=self.learning_rate,
+          transition_steps=self.decay.transition_steps,
+          transition_begin=self.decay.transition_begin,
+          decay_rate=self.decay.decay_rate,
+      )
     return optax.chain(
         optax.scale_by_adam(b1=self.b1, b2=self.b2, eps=self.eps),
-        optax.scale_by_learning_rate(self.learning_rate),
+        optax.scale_by_learning_rate(learning_rate),
     )
 
 
@@ -262,6 +457,54 @@ class TrainConfig:
     return _Run(self).run()
 
 
+def rollout_specs(
+    timedelta: coordinates.TimeDelta,
+    model_inputs_spec: Mapping[str, Mapping[str, object]],
+    model_forcings_spec: Mapping[str, Mapping[str, object]],
+    targets: Mapping[str, Sequence[str]],
+    datasets: Mapping[str, xarray.Dataset],
+) -> tuple[Specs, Specs]:
+  """Returns the data-loader specs of inputs and forcings of rollouts.
+
+  Inputs are the model's inputs at the first timedelta, for the datasets it
+  reads that are in `datasets`, and the targets at every timedelta. Forcings
+  are the model's forcings at every timedelta. Coordinates of variables are
+  those in `datasets`.
+
+  Args:
+    timedelta: Initial time and target times of rollouts.
+    model_inputs_spec: The model's `inputs_spec`.
+    model_forcings_spec: The model's `forcings_spec`.
+    targets: Names of target variables, by data key.
+    datasets: Datasets by data key.
+  """
+  initial = coordinates.TimeDelta(timedelta.deltas[:1])
+  inputs = {}
+  for key, spec in model_inputs_spec.items():
+    if key in datasets:
+      inputs[key] = ([k for k in spec if k != 'time'], initial)
+  for key, names in targets.items():
+    initial_names = inputs.get(key, ([], None))[0]
+    inputs[key] = (list(dict.fromkeys([*initial_names, *names])), timedelta)
+  forcings = {
+      key: ([k for k in spec if k != 'time'], timedelta)
+      for key, spec in model_forcings_spec.items()
+  }
+
+  def timed(variables):
+    specs = {}
+    for key, (names, td) in variables.items():
+      if key not in datasets:
+        raise ValueError(f'No dataset {key!r} in data.datasets.')
+      specs[key] = {
+          name: cx.coords.compose(td, _coordinate(datasets[key], name))
+          for name in names
+      } | {'time': td}
+    return specs
+
+  return timed(inputs), timed(forcings)
+
+
 class _Run:
   """State of a run of training, shared by its stages."""
 
@@ -273,53 +516,34 @@ class _Run:
     )
     self.datasets = config.data.open()
     self.loader = data_loading.DataLoader(self.datasets)
+    self.targets = {
+        key: list(targets.variables)
+        for key, targets in config.loss.targets.items()
+    }
     self.coords = {
         key: {name: _coordinate(self.datasets[key], name) for name in names}
-        for key, names in config.loss.targets.items()
+        for key, names in self.targets.items()
     }
-    self.loss = config.loss.build(self.coords, model_data)
     self.trainer = training.Trainer(
         optimizer=config.optimizer.build(),
-        loss=self.loss,
+        loss=config.loss.build(self.coords, model_data),
         queries_spec=self.coords,
         ensemble_axis=cx.SizedAxis('ensemble', config.ensemble_size),
         ema_num_steps=config.ema_num_steps,
         random_process_rng_seed=config.seed,
+        process_observations=config.loss.process_observations(),
     )
-
-  def _specs(self, timedelta: coordinates.TimeDelta) -> tuple[Specs, Specs]:
-    """Returns the specs of inputs and forcings of rollouts over `timedelta`."""
-    initial = coordinates.TimeDelta(timedelta.deltas[:1])
-    inputs = {}
-    for key, spec in self.model.inputs_spec.items():
-      if key in self.datasets:
-        names = [k for k in spec if k != 'time']
-        inputs[key] = (names, initial)
-    for key, names in self.config.loss.targets.items():
-      initial_names = inputs.get(key, ([], None))[0]
-      inputs[key] = (list(dict.fromkeys(initial_names + names)), timedelta)
-    forcings = {
-        key: ([k for k in spec if k != 'time'], timedelta)
-        for key, spec in self.model.forcings_spec.items()
-    }
-
-    def timed(variables):
-      specs = {}
-      for key, (names, td) in variables.items():
-        if key not in self.datasets:
-          raise ValueError(f'No dataset {key!r} in data.datasets.')
-        specs[key] = {
-            name: cx.coords.compose(td, _coordinate(self.datasets[key], name))
-            for name in names
-        } | {'time': td}
-      return specs
-
-    return timed(inputs), timed(forcings)
 
   def _batches(
       self, stage: StageConfig
   ) -> Iterator[tuple[training.Datasets, training.Datasets]]:
-    inputs_spec, forcings_spec = self._specs(stage.timedelta())
+    inputs_spec, forcings_spec = rollout_specs(
+        stage.timedelta(),
+        self.model.inputs_spec,
+        self.model.forcings_spec,
+        self.targets,
+        self.datasets,
+    )
     data = self.config.data
     return self.loader.build_train_inputs(
         inputs_spec,

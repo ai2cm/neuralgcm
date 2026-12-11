@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import dataclasses
+from typing import Literal
 
 import coordax as cx
 from terrax.core import coordinates
@@ -144,12 +145,15 @@ def scale_table(
 def scale_field(
     values: xarray.DataArray,
     levels: coordinates.SigmaLevels | coordinates.PressureLevels | None,
+    interpolation_space: Literal['linear', 'log'] = 'log',
 ) -> cx.Field:
-  """Returns a scale of a scale table, interpolated in log space to `levels`.
+  """Returns a scale of a scale table, interpolated to `levels`.
 
   Args:
     values: A scalar, or a vertical profile on reference levels.
     levels: Levels to interpolate a profile to. Unused for scalars.
+    interpolation_space: Space a profile is interpolated in. Beyond its
+      reference levels, a profile is constant.
   """
   if values.ndim == 0:
     return cx.field(float(values))
@@ -160,7 +164,7 @@ def scale_field(
       levels,
       list(values[dim].values),
       list(values.values),
-      interpolation_space='log',
+      interpolation_space=interpolation_space,
   )
 
 
