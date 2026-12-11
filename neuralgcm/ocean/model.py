@@ -9,7 +9,8 @@ The interface is in SI units, with temperatures in kelvin. `assimilate` starts
 the ocean cold from the inputs under `data_key`, as the stepper takes them
 (`OceanStepper.input_coordinates`). Each input may carry a `timedelta` axis, as
 terrax's trainer hands the start of a sample; the ocean starts from its zero
-lead, as NeuralGCM's models do. Inputs the stepper does not take are ignored.
+lead, as NeuralGCM's models do. Inputs the stepper does not take are ignored;
+absent ones it can do without take the stepper's defaults, with a warning.
 
 Every prognostic is a labelled field, as terrax's trainer needs to batch the
 model: the stepper's state, the first-step flag and the time. The prognostic
@@ -19,6 +20,7 @@ values are what the stepper observes of its state, and the time.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import logging
 
 import coordax as cx
 from flax import nnx
@@ -183,6 +185,14 @@ class OceanModel(model.Model):
         (self.stepper.required_inputs | {'time'}) - set(given)
     ):
       raise ValueError(f'the ocean inputs lack {missing}')
+    if defaulted := sorted(set(expected) - set(given)):
+      # a misspelt input is ignored and its default taken, so name both
+      logging.warning(
+          'the ocean inputs lack %s, which the stepper defaults; inputs it'
+          ' does not take: %s',
+          defaulted,
+          sorted(set(inputs[self.data_key]) - set(expected)),
+      )
     for name, field in given.items():
       if cx.get_coordinate(field) != expected[name]:
         raise ValueError(
