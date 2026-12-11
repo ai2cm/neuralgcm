@@ -193,7 +193,7 @@ class SpectralDycoreTest(parameterized.TestCase):
       _build_dycore(grids, _build_orographies(grids).model)
 
 
-class DycoreConfigTest(absltest.TestCase):
+class DycoreConfigTest(parameterized.TestCase):
 
   def test_filters_are_required(self):
     with self.assertRaisesRegex(TypeError, 'filters'):
@@ -213,19 +213,38 @@ class DycoreConfigTest(absltest.TestCase):
   def test_unknown_conserved_prognostic_raises(self):
     grids = test_utils.small_grids(separate_dycore=False)
     config = dycore.DycoreConfig(
-        filters=[], conserve_global_mean=['log_surface_pressure', 'temperature']
+        filters=[],
+        conserve_global_mean=['log_surface_pressure', 'temperature_variation'],
     )
     with self.assertRaisesRegex(
-        ValueError, r"unknown prognostics \['temperature'\]"
+        ValueError, r"unknown prognostics \['temperature_variation'\]"
     ):
       _build_dycore(grids, _build_orographies(grids).dycore, config)
 
-  def test_conserved_tracer_is_accepted(self):
+  @parameterized.named_parameters(
+      dict(testcase_name='temperature', key='temperature'),
+      dict(testcase_name='tracer', key='specific_humidity'),
+  )
+  def test_conserve_global_mean_holds_mean_fixed(self, key):
     grids = test_utils.small_grids(separate_dycore=False)
-    config = dycore.DycoreConfig(
-        filters=[], conserve_global_mean=[test_utils.TRACER_NAMES[0]]
+    orography_module = _build_orographies(grids).dycore
+    state = test_utils.initial_state(grids)
+    tendencies = test_utils.tendencies(grids)
+
+    def global_mean(config):
+      result = _build_dycore(grids, orography_module, config).step(
+          state, tendencies
+      )
+      # The (longitude, total) wavenumber (0, 0) coefficient.
+      return result[key].data[..., 0, 0]
+
+    unconstrained = global_mean(dycore.DycoreConfig(filters=[]))
+    conserved = global_mean(
+        dycore.DycoreConfig(filters=[], conserve_global_mean=[key])
     )
-    _build_dycore(grids, _build_orographies(grids).dycore, config)
+    initial = state[key].data[..., 0, 0]
+    self.assertGreater(np.abs(unconstrained - initial).max(), 0.0)
+    np.testing.assert_array_equal(conserved, initial)
 
 
 if __name__ == '__main__':

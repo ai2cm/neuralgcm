@@ -167,11 +167,13 @@ _INTEGRATOR_FACTORIES: dict[str, IntegratorFactory] = {
 }
 
 
-# Prognostic variables of `atm_equations.PrimitiveEquations` besides tracers.
+# Keys of the state passed to `SpectralDycore.step`, besides tracers. These
+# are the names step filters see, not the equation's internal names (such as
+# `temperature_variation`).
 _DYCORE_PROGNOSTICS = (
     'vorticity',
     'divergence',
-    'temperature_variation',
+    'temperature',
     'log_surface_pressure',
 )
 

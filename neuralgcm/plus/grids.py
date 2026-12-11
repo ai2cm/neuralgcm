@@ -162,6 +162,21 @@ class DycoreGridConfig:
   latitude_nodes: int
   truncation: int
 
+  def __post_init__(self):
+    # Same check as `_validate_resolves`, so bad configs fail when loaded.
+    if self.truncation < 0:
+      raise ValueError(
+          f'Dycore truncation must be non-negative, got {self.truncation}.'
+      )
+    if self.longitude_nodes < 2 * self.truncation + 1 or (
+        self.latitude_nodes < self.truncation + 1
+    ):
+      raise ValueError(
+          f'Dycore nodal grid ({self.longitude_nodes}x{self.latitude_nodes})'
+          ' is too coarse for spectral truncation at wavenumber'
+          f' {self.truncation}.'
+      )
+
   def build_lon_lat_grid(self) -> coordinates.LonLatGrid:
     return coordinates.LonLatGrid.construct(
         longitude_nodes=self.longitude_nodes,
