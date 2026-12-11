@@ -91,13 +91,9 @@ _OBSERVATION_FEATURES = DEFAULT_FEATURES + ['surface_embedding']
 MODEL_CONFIG = {
     'timesteps': {'timestep': '1h', 'dycore_substeps': 3},
     'grids': {
-        'truncation': 31,
+        'model': {'truncation': 31},
         'levels': {'n_levels': 8},
-        'dycore': {
-            'longitude_nodes': 96,
-            'latitude_nodes': 48,
-            'truncation': 30,
-        },
+        'dycore': {'truncation': 30},
     },
     'dycore': {
         'filters': [
