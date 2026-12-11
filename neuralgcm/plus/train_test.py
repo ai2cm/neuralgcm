@@ -14,14 +14,19 @@ import jax.numpy as jnp
 import jax_datetime as jdt
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import model_data as model_data_lib
+from neuralgcm.plus import nnx_adapter
+from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
 from neuralgcm.plus import train
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 import numpy as np
 from terrax.core import coordinates
+from terrax.core import normalizations
 from terrax.core import parallelism
 from terrax.core import xarray_utils
+from terrax.training import data_loading
+from terrax.training import model_calibrators
 from terrax.training import trainer
 import xarray
 import yaml
@@ -91,6 +96,9 @@ stages:
   - {steps: 5000, rollout: 24h, target_interval: 6h}
   - {steps: 7500, rollout: 48h, target_interval: 6h}
   - {steps: 10000, rollout: 72h, target_interval: 6h}
+calibration:
+  time_slice: ['2005-01-01', '2005-01-30']
+  batch_count: 10
 ensemble_size: 2
 ema_num_steps: 100
 """)
@@ -177,6 +185,50 @@ def _parse(cls, key: str):
   return dacite.from_dict(cls, value, config=config)
 
 
+def _calibration_datasets(stage: trainer.TrainStage, days: int) -> dict:
+  """Datasets of the variables of `stage`, every 6 hours from 2005-01-01.
+
+  Pressure-level variables and ocean forcings have physical values, which the
+  model is stepped from; other variables are zeros.
+  """
+  count = days * 4
+  interval = np.timedelta64(6, 'h')
+  timedelta = coordinates.TimeDelta(np.arange(count) * interval)
+  start = cx.field(jdt.to_datetime(demo_test_utils.START))
+  grid = demo_test_utils.grids().model.lon_lat_grid
+  levels = coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS)
+  values = {
+      'era5:pressure': test_utils.pressure_level_dataset(
+          grid, levels, start, timedelta
+      )
+  }
+  hourly = demo_test_utils.forcings(count * 6)['era5:ocean_surface']
+  values['era5:ocean_surface'] = {
+      k: f.isel(timedelta=slice(None, None, 6)) for k, f in hourly.items()
+  }
+  fields = {}
+  for key, spec in (stage.inputs_spec | stage.dynamic_inputs_spec).items():
+    fields[key] = {'time': start + timedelta.fields['timedelta']}
+    for name, coord in spec.items():
+      if name == 'time':
+        continue
+      spatial = [
+          c
+          for c in coord.coordinates
+          if not isinstance(c, coordinates.TimeDelta)
+      ]
+      zeros = np.zeros(cx.coords.compose(timedelta, *spatial).shape)
+      default = cx.field(zeros.astype(np.float32), timedelta, *spatial)
+      fields[key][name] = values.get(key, {}).get(name, default)
+  datasets = xarray_utils.ensure_time_axis(xarray_utils.to_xarray(fields))
+  # Shift from the start of the test's data to the demo's calibration period.
+  shift = np.datetime64(demo_test_utils.START) - np.datetime64('2005-01-01')
+  return {
+      key: dataset.assign_coords(time=dataset.time.values - shift)
+      for key, dataset in datasets.items()
+  }
+
+
 def _write_config(root: str) -> str:
   """Writes data, model data and a training config to `root`."""
   datasets = {}
@@ -210,6 +262,10 @@ def _write_config(root: str) -> str:
       },
       # Two stages, so that a run can resume between them.
       'stages': [{'steps': 1, 'rollout': '2h'}, {'steps': 1, 'rollout': '2h'}],
+      'calibration': {
+          'time_slice': ['2020-01-01T00', '2020-01-01T11'],
+          'batch_count': 2,
+      },
       'log_every': 1,
       'checkpoint_every': 1,
   }
@@ -225,24 +281,49 @@ class TrainTest(absltest.TestCase):
     path = _write_config(self.create_tempdir().full_path)
     with open(path) as f:
       config = train.TrainConfig.from_dict(yaml.safe_load(f))
-    trained = config.run()
+    run = config.build()
+    trained = run.run()
     params = jax.tree.leaves(trained.params)
     self.assertTrue(all(np.isfinite(x).all() for x in params))
     # The moving average starts at the initial parameters and lags them, so
     # it differs from the parameters only if training changed them.
     ema = jax.tree.leaves(trained.ema_params)
     self.assertTrue(any((x != y).any() for x, y in zip(params, ema)))
+    counters = nnx.state(run.model, normalizations.StreamingCounter)
+    self.assertNotEmpty(jax.tree.leaves(counters))
+    self.assertTrue(all((c > 0).all() for c in jax.tree.leaves(counters)))
     checkpoints = os.path.join(config.experiment_dir, 'checkpoints')
     self.assertCountEqual(os.listdir(checkpoints), ['1', '2'])
-    with self.subTest('resumes_without_training'):
-      resumed = config.run()
+
+    def resume():
+      # A resumed run restores the statistics rather than collecting them.
+      resumed_run = config.build()
+      with mock.patch.object(
+          train.CalibrationConfig, 'calibrate', side_effect=AssertionError
+      ):
+        resumed = resumed_run.run()
       jax.tree.map(np.testing.assert_array_equal, resumed, trained)
+      jax.tree.map(
+          np.testing.assert_array_equal,
+          resumed_run.statistics(),
+          run.statistics(),
+      )
+
+    with self.subTest('resumes_without_training'):
+      resume()
     with self.subTest('resumes_at_a_stage'):
       # A run stopped after the first stage continues to the same state.
       shutil.rmtree(os.path.join(checkpoints, '2'))
-      resumed = config.run()
-      jax.tree.map(np.testing.assert_array_equal, resumed, trained)
+      resume()
       self.assertCountEqual(os.listdir(checkpoints), ['1', '2'])
+
+  def test_model_with_normalization_needs_calibration(self):
+    path = _write_config(self.create_tempdir().full_path)
+    with open(path) as f:
+      config = train.TrainConfig.from_dict(yaml.safe_load(f))
+    config = dataclasses.replace(config, calibration=None)
+    with self.assertRaisesRegex(ValueError, 'calibration'):
+      config.run()
 
 
 class ConfigTest(absltest.TestCase):
@@ -265,6 +346,8 @@ class ConfigTest(absltest.TestCase):
     self._assert_raises('ensemble_size', ensemble_size=1)
     self._assert_raises('log_every', log_every=0)
     self._assert_raises('checkpoint_every', checkpoint_every=0)
+    calibration = dict(self.config['calibration'], batch_count=0)
+    self._assert_raises('batch_count', calibration=calibration)
 
   def test_targets_without_dataset_raise(self):
     data = dict(self.config['data'], datasets={})
@@ -434,6 +517,88 @@ class DemoParityTest(absltest.TestCase):
             data.shuffle_buffer_size, demo_stage.shuffle_buffer_size
         )
         self.assertEqual(tuple(data.time_slice), demo_stage.train_time_slice)
+
+
+class DemoCalibrationTest(absltest.TestCase):
+  """`DEMO_TRAINING` collects the statistics the demo configuration does."""
+
+  def test_matches_demo_calibrator(self):
+    with demo_test_utils.small_grid_patches():
+      kwargs = _demo_trainer_kwargs()
+    [demo_calibrator] = [
+        c
+        for c in kwargs['calibration_modules']
+        if isinstance(c, model_calibrators.CollectNormalizationStats)
+    ]
+    calibration = _parse(train.CalibrationConfig, 'calibration')
+    self.assertEqual(
+        demo_calibrator,
+        model_calibrators.CollectNormalizationStats(
+            train_stage_idx=0,
+            rng_seed=calibration.seed,
+            time_start=calibration.time_slice[0],
+            time_end=calibration.time_slice[1],
+            batch_count=calibration.batch_count,
+        ),
+    )
+    # One sample tests the collection, while the demo's calibrator, which
+    # retraces the model for each sample, takes about 50 s per sample and model.
+    demo_calibrator = dataclasses.replace(
+        demo_calibrator, time_end='2005-01-02', batch_count=1
+    )
+    calibration = dataclasses.replace(
+        calibration, time_slice=['2005-01-01', '2005-01-02'], batch_count=1
+    )
+    schedule = kwargs['train_schedule']
+    datasets = _calibration_datasets(schedule.stages[0], days=2)
+    loader = data_loading.DataLoader(datasets)
+
+    reference = demo_test_utils.calibrated_reference_model(
+        random_statistics=False
+    )
+    model = demo_test_utils.plus_model(reference)
+    # The demo model derives the keys of its random processes from a key
+    # differently from `Model.initial_state`.
+    with mock.patch.object(
+        type(reference),
+        'initialize_random_processes',
+        demo_test_utils.init_reference_random_processes,
+    ):
+      demo_calibrator(reference, loader, schedule)
+
+    data = _parse(train.DataConfig, 'data')
+    stage = _parse(train.StageConfig, 'stages')[0].build()
+    calibration.calibrate(
+        model,
+        loader,
+        datasets,
+        {k: list(v) for k, v in _DEMO_TARGETS.items()},
+        stage.timedelta,
+        timesteps.parse_timedelta(data.time_sample_offset),
+    )
+
+    expected = dict(
+        nnx.to_flat_state(
+            nnx.state(
+                demo_test_utils.plus_model(reference),
+                nnx_adapter.NORMALIZATION_STATISTICS,
+            )
+        )
+    )
+    actual = dict(
+        nnx.to_flat_state(
+            nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS)
+        )
+    )
+    self.assertEqual(set(actual), set(expected))
+    for path, variable in actual.items():
+      for k, field in variable.get_value().items():
+        expected_field = expected[path].get_value()[k]
+        np.testing.assert_array_equal(
+            field.data, expected_field.data, err_msg=f'{path} {k}'
+        )
+        if isinstance(variable, normalizations.StreamingCounter):
+          self.assertTrue((expected_field.data > 0).all(), msg=f'{path} {k}')
 
 
 if __name__ == '__main__':

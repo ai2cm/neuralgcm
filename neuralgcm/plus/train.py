@@ -5,7 +5,8 @@ Usage::
   python -m neuralgcm.plus.train config.yaml
 
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
-checkpoints of the training state to the experiment directory, and resumes
+checkpoints of the training state and of the model's normalization statistics
+to the experiment directory, and resumes
 from the latest checkpoint there if there is one. A resumed stage draws batches
 from the start of its sample order, as terrax's `RolloutTrainer` does.
 """
@@ -26,6 +27,8 @@ from flax import nnx
 import jax
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
+from neuralgcm.plus import nnx_adapter
+from neuralgcm.plus import terrax_model
 from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus import training
 import numpy as np
@@ -33,6 +36,7 @@ import optax
 import orbax.checkpoint as ocp
 from terrax.core import coordinates
 from terrax.core import field_utils
+from terrax.core import module_utils
 from terrax.core import parallelism
 from terrax.core import scales
 from terrax.core import spherical_harmonics
@@ -44,6 +48,8 @@ from terrax.metrics import probabilistic_losses
 from terrax.metrics import scaling
 from terrax.metrics import weighting
 from terrax.training import data_loading
+from terrax.training import model_calibrators
+from terrax.training import trainer as terrax_trainer
 import xarray
 import yaml
 
@@ -72,6 +78,16 @@ def _coordinate(dataset: xarray.Dataset, name: str) -> cx.Coordinate:
   """Returns the coordinate of variable `name` at one time of `dataset`."""
   values = dataset[name].isel(time=0, drop=True)
   return xarray_utils.from_xarray(values).coordinate
+
+
+def _target_coords(
+    datasets: Mapping[str, xarray.Dataset], targets: Mapping[str, Sequence[str]]
+) -> Specs:
+  """Returns the coordinates of target variables in `datasets`."""
+  return {
+      key: {name: _coordinate(datasets[key], name) for name in names}
+      for key, names in targets.items()
+  }
 
 
 def _levels(
@@ -469,6 +485,81 @@ class StageConfig:
 
 
 @dataclasses.dataclass
+class CalibrationConfig:
+  """Collection of normalization statistics before the first training step.
+
+  The statistics of the model's `StreamNorm` modules are collected by stepping
+  the model once from samples of the first stage's inputs, by terrax's
+  `CollectNormalizationStats`. They are saved in checkpoints, so a resumed run
+  keeps them rather than collecting them again.
+
+  Parameters:
+    time_slice: Start and end times of the samples.
+    batch_count: Number of samples.
+    seed: Seed of the keys of the model's random processes.
+  """
+
+  time_slice: list[str]
+  batch_count: int = 10
+  seed: int = 0
+
+  def __post_init__(self):
+    if len(self.time_slice) != 2:
+      raise ValueError(
+          f'time_slice must be [start, end], got {self.time_slice}'
+      )
+    if self.batch_count < 1:
+      raise ValueError(f'batch_count must be positive, got {self.batch_count}.')
+
+  def calibrate(
+      self,
+      model: model_lib.Model,
+      loader: data_loading.DataLoader,
+      datasets: Mapping[str, xarray.Dataset],
+      targets: Mapping[str, Sequence[str]],
+      timedelta: coordinates.TimeDelta,
+      time_sample_offset: np.timedelta64,
+  ) -> None:
+    """Sets the statistics of `model` from samples of `loader`.
+
+    Args:
+      model: The model, whose statistics are set in place.
+      loader: Loader of `datasets`.
+      datasets: Datasets by data key.
+      targets: Names of target variables, by data key, observed after the
+        step.
+      timedelta: Initial time and target times of the first stage's rollouts.
+      time_sample_offset: Interval between the initial times of samples.
+    """
+    inputs_spec, forcings_spec = rollout_specs(
+        timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
+    )
+    stage = terrax_trainer.TrainStage(
+        duration=0,
+        inputs_spec=inputs_spec,
+        dynamic_inputs_spec=forcings_spec,
+        queries_spec=_target_coords(datasets, targets),
+        loss=None,
+        time_sample_offset=time_sample_offset,
+        train_time_slice=None,
+        eval_time_slice=None,
+    )
+    start, end = self.time_slice
+    calibrator = model_calibrators.CollectNormalizationStats(
+        train_stage_idx=0,
+        rng_seed=self.seed,
+        time_start=start,
+        time_end=end,
+        batch_count=self.batch_count,
+    )
+    calibrator(
+        terrax_model.TerraxModel(model),
+        loader,
+        terrax_trainer.TrainSchedule([stage]),
+    )
+
+
+@dataclasses.dataclass
 class TrainConfig:
   """Configuration of training a model.
 
@@ -480,6 +571,8 @@ class TrainConfig:
     loss: Loss of rollouts.
     stages: Stages of training, run in order.
     optimizer: Optimizer of the model's parameters.
+    calibration: Collection of the model's normalization statistics. Needed
+      for a model with `StreamNorm` modules, unless resuming.
     ensemble_size: Number of ensemble members of each sample.
     ema_num_steps: Number of steps the moving average of parameters spans.
     seed: Seed of the model's initial parameters and ensemble keys.
@@ -497,6 +590,7 @@ class TrainConfig:
   optimizer: OptimizerConfig = dataclasses.field(
       default_factory=OptimizerConfig
   )
+  calibration: CalibrationConfig | None = None
   ensemble_size: int = 2
   ema_num_steps: int = 100
   seed: int = 0
@@ -521,15 +615,8 @@ class TrainConfig:
   def from_dict(cls, config: dict) -> TrainConfig:
     return dacite.from_dict(cls, config, config=dacite.Config(strict=True))
 
-  def run(self) -> training.TrainState:
-    """Trains the model, returning the training state after the last step.
-
-    Writes this config to `config.yaml` in the experiment directory, replacing
-    the config of an earlier run there.
-    """
-    os.makedirs(self.experiment_dir, exist_ok=True)
-    with open(os.path.join(self.experiment_dir, 'config.yaml'), 'w') as f:
-      yaml.safe_dump(dataclasses.asdict(self), f, sort_keys=False)
+  def build(self) -> Training:
+    """Returns the training this config describes."""
     model_data = self.model_data.load()
     model = self.model.build(
         parallelism.Mesh(), model_data, nnx.Rngs(self.seed)
@@ -539,10 +626,7 @@ class TrainConfig:
         key: list(targets.variables)
         for key, targets in self.loss.targets.items()
     }
-    coords = {
-        key: {name: _coordinate(datasets[key], name) for name in names}
-        for key, names in targets.items()
-    }
+    coords = _target_coords(datasets, targets)
     trainer = training.Trainer(
         optimizer=self.optimizer.build(),
         loss=self.loss.build(coords, model_data),
@@ -553,6 +637,7 @@ class TrainConfig:
         process_observations=self.loss.process_observations(),
     )
     loader = data_loading.DataLoader(datasets)
+    stages = [stage.build() for stage in self.stages]
 
     def batches(timedelta):
       inputs_spec, forcings_spec = rollout_specs(
@@ -560,15 +645,43 @@ class TrainConfig:
       )
       return self.data.batches(loader, inputs_spec, forcings_spec)
 
-    return train(
-        model,
-        trainer,
-        [stage.build() for stage in self.stages],
-        batches,
+    calibrate = None
+    if (calibration := self.calibration) is not None:
+      time_sample_offset = timesteps_lib.parse_timedelta(
+          self.data.time_sample_offset
+      )
+
+      def calibrate():
+        calibration.calibrate(
+            model,
+            loader,
+            datasets,
+            targets,
+            stages[0].timedelta,
+            time_sample_offset,
+        )
+
+    return Training(
+        model=model,
+        trainer=trainer,
+        stages=stages,
+        batches=batches,
+        calibrate=calibrate,
         checkpoint_dir=os.path.join(self.experiment_dir, 'checkpoints'),
         log_every=self.log_every,
         checkpoint_every=self.checkpoint_every,
     )
+
+  def run(self) -> training.TrainState:
+    """Trains the model, returning the training state after the last step.
+
+    Writes this config to `config.yaml` in the experiment directory, replacing
+    the config of an earlier run there.
+    """
+    os.makedirs(self.experiment_dir, exist_ok=True)
+    with open(os.path.join(self.experiment_dir, 'config.yaml'), 'w') as f:
+      yaml.safe_dump(dataclasses.asdict(self), f, sort_keys=False)
+    return self.build().run()
 
 
 def rollout_specs(
@@ -625,70 +738,102 @@ Batches = Callable[
 ]
 
 
-def train(
-    model: model_lib.Model,
-    trainer: training.Trainer,
-    stages: Sequence[Stage],
-    batches: Batches,
-    checkpoint_dir: str,
-    log_every: int,
-    checkpoint_every: int,
-) -> training.TrainState:
-  """Trains `model` through `stages`, resuming from a checkpoint if any.
+@dataclasses.dataclass(frozen=True)
+class Training:
+  """A run of training, through stages and resuming from a checkpoint if any.
 
   A stage resumed partway draws batches from the start of its sample order,
   as terrax's `RolloutTrainer` does.
 
-  Args:
-    model: The model, whose parameters are the initial ones.
+  Attributes:
+    model: The model, whose parameters are the initial ones. Its
+      normalization statistics are set by calibration or from a checkpoint.
     trainer: Trainer of the model's parameters.
     stages: Stages of training, run in order.
     batches: Returns batches of inputs and forcings of rollouts over a stage's
       timedelta.
-    checkpoint_dir: Directory of checkpoints of the training state.
+    calibrate: Sets the model's normalization statistics before the first
+      step, unless resuming. Needed if the model has `StreamNorm` modules.
+    checkpoint_dir: Directory of checkpoints of the training state and the
+      normalization statistics.
     log_every: Interval in steps between logs of the loss.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
       also saved after the last step.
-
-  Returns:
-    The training state after the last step.
   """
-  state = trainer.init(model)
-  treedef = jax.tree.structure(state)
-  total_steps = sum(stage.steps for stage in stages)
-  with ocp.CheckpointManager(
-      checkpoint_dir, options=ocp.CheckpointManagerOptions(max_to_keep=2)
-  ) as checkpoints:
-    start = checkpoints.latest_step() or 0
-    if start:
-      logging.info('Resuming from the checkpoint of step %d.', start)
-      leaves = checkpoints.restore(
-          start, args=ocp.args.StandardRestore(jax.tree.leaves(state))
+
+  model: model_lib.Model
+  trainer: training.Trainer
+  stages: Sequence[Stage]
+  batches: Batches
+  calibrate: Callable[[], None] | None
+  checkpoint_dir: str
+  log_every: int
+  checkpoint_every: int
+
+  def statistics(self) -> nnx.State:
+    """Returns the normalization statistics of the model."""
+    return nnx.state(self.model, nnx_adapter.NORMALIZATION_STATISTICS)
+
+  def _start(self) -> None:
+    """Prepares the model for a run that does not resume."""
+    if self.calibrate is not None:
+      logging.info('Collecting normalization statistics.')
+      self.calibrate()
+    elif module_utils.retrieve_subclass_modules(
+        self.model, transforms.StreamNorm
+    ):
+      raise ValueError(
+          'The model has StreamNorm modules, whose statistics need a'
+          ' calibration config.'
       )
-      state = jax.tree.unflatten(treedef, leaves)
-    train_step = trainer.train_step_fn(model)
-    stage_start = 0
-    for stage in stages:
-      stage_end = stage_start + stage.steps
-      if start < stage_end:
-        stage_batches = batches(stage.timedelta)
-        for step in range(max(start, stage_start), stage_end):
-          inputs, forcings = next(stage_batches)
-          begin = time.time()
-          state, loss = train_step(state, step, inputs, forcings)
-          if (step + 1) % log_every == 0 or step + 1 == total_steps:
-            # Converting the loss waits for the step to finish.
-            loss = float(loss)
-            logging.info(
-                'step %d loss %.6g (%.2fs)', step, loss, time.time() - begin
-            )
-          if (step + 1) % checkpoint_every == 0 or step + 1 == total_steps:
-            checkpoints.save(
-                step + 1, args=ocp.args.StandardSave(jax.tree.leaves(state))
-            )
-      stage_start = stage_end
-    checkpoints.wait_until_finished()
-  return state
+
+  def run(self) -> training.TrainState:
+    """Returns the training state after the last step."""
+    state = self.trainer.init(self.model)
+    # Checkpoints hold the training state and the normalization statistics.
+    treedef = jax.tree.structure((state, self.statistics()))
+    total_steps = sum(stage.steps for stage in self.stages)
+    with ocp.CheckpointManager(
+        self.checkpoint_dir,
+        options=ocp.CheckpointManagerOptions(max_to_keep=2),
+    ) as checkpoints:
+      start = checkpoints.latest_step() or 0
+      if start:
+        logging.info('Resuming from the checkpoint of step %d.', start)
+        leaves = checkpoints.restore(
+            start,
+            args=ocp.args.StandardRestore(
+                jax.tree.leaves((state, self.statistics()))
+            ),
+        )
+        state, statistics = jax.tree.unflatten(treedef, leaves)
+        nnx.update(self.model, statistics)
+      else:
+        self._start()
+      train_step = self.trainer.train_step_fn(self.model)
+      stage_start = 0
+      for stage in self.stages:
+        stage_end = stage_start + stage.steps
+        if start < stage_end:
+          stage_batches = self.batches(stage.timedelta)
+          for step in range(max(start, stage_start), stage_end):
+            inputs, forcings = next(stage_batches)
+            begin = time.time()
+            state, loss = train_step(state, step, inputs, forcings)
+            if (step + 1) % self.log_every == 0 or step + 1 == total_steps:
+              # Converting the loss waits for the step to finish.
+              loss = float(loss)
+              logging.info(
+                  'step %d loss %.6g (%.2fs)', step, loss, time.time() - begin
+              )
+            if (step + 1) % self.checkpoint_every == 0 or (
+                step + 1 == total_steps
+            ):
+              leaves = jax.tree.leaves((state, self.statistics()))
+              checkpoints.save(step + 1, args=ocp.args.StandardSave(leaves))
+        stage_start = stage_end
+      checkpoints.wait_until_finished()
+    return state
 
 
 def main(argv: Sequence[str]) -> None:

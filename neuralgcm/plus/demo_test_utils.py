@@ -169,9 +169,9 @@ def grids():
   return test_utils.small_grids(separate_dycore=True)
 
 
-@functools.cache
-def reference_model():
-  """The demo model at test resolution, with placeholder data values."""
+@contextlib.contextmanager
+def small_grid_patches():
+  """Makes the demo's grid and level constructors return the test's."""
   small = grids()
   levels = small.levels
   patches = [
@@ -197,6 +197,13 @@ def reference_model():
               cls, name, staticmethod(lambda *a, _v=value, **k: _v)
           )
       )
+    yield
+
+
+@functools.cache
+def reference_model():
+  """The demo model at test resolution, with placeholder data values."""
+  with small_grid_patches():
     return demo.construct_model()
 
 
@@ -379,10 +386,12 @@ def init_reference_random_processes(reference, rng: cx.Field):
   sample_random_processes(reference.operators['era5:pressure'], observe_rng)
 
 
-def calibrated_reference_model():
+def calibrated_reference_model(random_statistics: bool = True):
   """A copy of the reference with orographies of `model_data`.
 
-  Normalization statistics are random, so that they are not all equal.
+  Args:
+    random_statistics: Whether to set normalization statistics to random
+      values, so that they are not all equal, rather than leave them empty.
   """
   reference = nnx.clone(reference_model())
   data = model_data()
@@ -395,7 +404,8 @@ def calibrated_reference_model():
         sim_units=test_utils.SIM_UNITS,
         data_ylm_map=grids().model,
     )
-  randomize_statistics(reference)
+  if random_statistics:
+    randomize_statistics(reference)
   return reference
 
 
