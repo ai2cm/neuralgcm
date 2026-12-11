@@ -113,9 +113,10 @@ mapped between the two. Both grids share the model levels.
 
 **Model timestep**, **physics timestep** and **dycore timestep**
 (`ModelTimesteps`): nested time intervals. One call of `Model.step` advances
-one model timestep. Learned physics runs once per physics timestep, and its
-tendencies are held fixed over the dycore steps within it. Each interval must
-divide the one containing it exactly.
+one model timestep, made of aggregation intervals (`aggregate_every`) that are
+in turn made of physics timesteps. Learned physics runs once per physics
+timestep, and its tendencies are held fixed over the dycore steps within it.
+Each interval must divide the one containing it exactly.
 
 **Model state** (`ModelState`): everything a model needs to continue a run:
 the prognostics and the model context.
@@ -130,8 +131,8 @@ simulation variables into an explicit context, passed in and returned by each
 call, so a model step is a function of its state.
 
 **Physics step** (`PhysicsStep`): one evaluation of learned physics, then the
-dynamical core integrating over one physics timestep with those tendencies
-held fixed, then the tendency diagnostics.
+tendency diagnostics of its tendencies, then the dynamical core integrating
+over one physics timestep with those tendencies held fixed.
 
 **Tendency diagnostic**: a diagnostic computed from the tendencies of a
 physics step rather than from the state.
