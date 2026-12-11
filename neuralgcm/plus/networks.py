@@ -35,6 +35,12 @@ class ColumnNetworkConfig(abc.ABC):
     """Returns a factory of column networks taking input and output sizes."""
 
 
+def check_positive(**values: float) -> None:
+  """Raises if any of the named values is not positive."""
+  if bad := {k: v for k, v in values.items() if v <= 0}:
+    raise ValueError(f'Must be positive: {bad}.')
+
+
 NETWORKS: registry.Registry[ColumnNetworkConfig] = registry.Registry('Network')
 
 
@@ -52,6 +58,13 @@ class EpdConfig(ColumnNetworkConfig):
   hidden_size: int
   num_process_blocks: int
   n_hidden_layers: int = 3
+
+  def __post_init__(self):
+    check_positive(
+        hidden_size=self.hidden_size,
+        num_process_blocks=self.num_process_blocks,
+        n_hidden_layers=self.n_hidden_layers,
+    )
 
   def column_network_factory(self) -> towers.ForwardTowerFactory:
     mlp_factory = functools.partial(
@@ -111,6 +124,14 @@ class LevelCnnConfig:
 
   channels: list[int]
   kernel_size: int
+
+  def __post_init__(self):
+    if not self.channels:
+      raise ValueError('LevelCnnConfig needs at least one channels entry.')
+    check_positive(
+        kernel_size=self.kernel_size,
+        **{f'channels[{i}]': c for i, c in enumerate(self.channels)},
+    )
 
   def column_network_factory(
       self, levels: cx.Coordinate
