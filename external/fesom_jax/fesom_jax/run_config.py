@@ -179,7 +179,11 @@ _GPU_ENV = {"halo_compact": "FESOM_HALO_COMPACT", "column_unroll": "FESOM_COLUMN
             "visc_upd_barrier": "FESOM_VISC_UPD_BARRIER", "fct_aux_barrier": "FESOM_FCT_AUX_BARRIER",
             "fct_flux_barrier": "FESOM_FCT_FLUX_BARRIER", "o2a_surface": "FESOM_O2A_SURFACE",
             "o2a_lanes_surface": "FESOM_O2A_LANES_SURFACE",
-            "mevp_wide_barrier": "FESOM_MEVP_WIDE_BARRIER", "cpl_forcing_lean": "FESOM_CPL_FORCING_LEAN"}
+            "mevp_wide_barrier": "FESOM_MEVP_WIDE_BARRIER", "cpl_forcing_lean": "FESOM_CPL_FORCING_LEAN",
+            "bulk_iter_barrier": "FESOM_BULK_ITER_BARRIER", "ice_newton_barrier": "FESOM_ICE_NEWTON_BARRIER"}
+# `bulk_iter_barrier`, `ice_newton_barrier`: an optimization barrier between the iterations of the NCAR bulk
+# formulae's Monin-Obukhov loop and of the sea ice's skin-temperature Newton loop, both unrolled in Python, so XLA
+# cannot fuse each loop into one kernel (ops.iteration_barrier; the values unchanged, the bulk derivatives by round-off).
 # Lane ocean_speed2 (performance only, off when absent; configs/core3_cpl.yaml has the measurements):
 # `ice_mm_sum3` (an integer 1-4: the association; 4 = the Triton order behind a barrier) the ice FCT mass-matrix
 # element sum (ice_adv._mm_times); `ice_fct_extreme` the ice FCT cluster bounds as ordered gathers

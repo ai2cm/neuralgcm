@@ -30,6 +30,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from . import ops
 from .ice import IceConfig
 
 
@@ -89,7 +90,7 @@ def _budget(cfg: IceConfig, hice, hsn, t, ta, qa, fsh, flo, ug, S_oc, ch_i, ce_i
     hice_safe = jnp.where(hice > 0.0, hice, 1.0)      # con/hice finite on the ice-free lane
 
     B = jnp.zeros_like(t)
-    for _ in range(5):                                # fixed 5-iter Newton (no break)
+    for it in range(5):                               # fixed 5-iter Newton (no break)
         tk = t + cfg.tmelt
         B = q1 * inv_rhoair * jnp.exp(q2 / tk)
         A2 = (-d1 * ug * t - d3 * ug * B
@@ -99,6 +100,8 @@ def _budget(cfg: IceConfig, hice, hsn, t, ta, qa, fsh, flo, ug, S_oc, ch_i, ce_i
         A3 = A3 + C + d1 * ug + 4.0 * cfg.emiss_ice * cfg.boltzmann * (tk * tk * tk)
         C = C * (tfrez(cfg, S_oc) - t)
         t = t + (A1 + A2 + C) / jnp.where(A3 != 0.0, A3, 1.0)
+        if it < 4:                                    # gpu.ice_newton_barrier (ops.iteration_barrier)
+            t, B = ops.iteration_barrier("FESOM_ICE_NEWTON_BARRIER", t, B)
     t = jnp.minimum(t, 0.0)
 
     tk = t + cfg.tmelt
