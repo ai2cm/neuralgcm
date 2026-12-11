@@ -28,6 +28,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import dataclasses
 import os
+from typing import final
 
 from absl import app
 from absl import logging
@@ -45,8 +46,9 @@ from terrax.training import trainer
 CONFIG_METADATA_KEY = 'plus_train_config'
 
 
+@final
 @dataclasses.dataclass
-class _Savers(metrics_lib.OnlineMetricsSaver):
+class _FanOutSaver(metrics_lib.OnlineMetricsSaver):
   """Saves metrics with each of `savers`."""
 
   savers: Sequence[metrics_lib.OnlineMetricsSaver]
@@ -210,7 +212,7 @@ def run(
   config.save()
   savers, wandb_saver = config.savers_for(options)
   try:
-    build_trainer(config, options, _Savers(savers)).run_training()
+    build_trainer(config, options, _FanOutSaver(savers)).run_training()
   finally:
     if wandb_saver is not None:
       wandb_saver.finish()

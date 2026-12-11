@@ -102,6 +102,7 @@ class ValueReaders(abc.ABC):
   ) -> typing.ObservationOperator:
     """Operator observing the values of the tendency diagnostic."""
 
+  @abc.abstractmethod
   def tendency_diagnostic(
       self, name: str, build: Callable[[], nnx.Module]
   ) -> nnx.Module:
@@ -110,8 +111,6 @@ class ValueReaders(abc.ABC):
     Readers that built the diagnostic earlier, to read its values, return
     that instance, so components read the diagnostic the model updates.
     """
-    del name  # unused
-    return build()
 
 
 @final
@@ -138,6 +137,12 @@ class SharedValueReaders(ValueReaders):
             parts.shared_values, sorted(names)
         )
     )
+
+  def tendency_diagnostic(self, name, build):
+    # Components read the diagnostic's values from the shared values, so
+    # each diagnostic is built once, here.
+    del name  # unused
+    return build()
 
 
 class FeatureParts:
