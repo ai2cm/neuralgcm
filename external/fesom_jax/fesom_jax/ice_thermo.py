@@ -266,10 +266,15 @@ def therm_ice_cell(cfg: IceConfig, h, hsn, A, fsh, flo, Ta, qa, rain, snow, runo
 # --------------------------------------------------------------------------
 # Per-node cutoff — fesom_ice_cut_off (fesom_ice_thermo.c:48-75)
 # --------------------------------------------------------------------------
+def cut_by_cut_off(a_ice, m_ice):
+    """Where :func:`cut_off` zeroes the ice: a_ice<1e-9 OR m_ice<1e-9."""
+    return (a_ice < 1.0e-9) | (m_ice < 1.0e-9)
+
+
 def cut_off(a_ice, m_ice, m_snow):
     """Clamp a_ice≤1; zero all three tracers where a_ice<1e-9 OR m_ice<1e-9. Branchless."""
     a = jnp.minimum(a_ice, 1.0)
-    zero = (a < 1.0e-9) | (m_ice < 1.0e-9)
+    zero = cut_by_cut_off(a, m_ice)
     a = jnp.where(zero, 0.0, a)
     m = jnp.where(zero, 0.0, m_ice)
     ms = jnp.where(zero, 0.0, m_snow)
@@ -303,6 +308,12 @@ class ThermoState(NamedTuple):
     real_salt_flux: jax.Array   # rsf [PSU·m/s] (0 under use_virt_salt=True)
 
 
+def lead_closing(cfg: IceConfig, geo_lat):
+    """``lid_clo`` [m], the thickness with which open-water growth closes leads (its cover is growth/``lid_clo``):
+    ``h0`` in the northern hemisphere, ``h0_s`` in the southern."""
+    return jnp.where(geo_lat > 0.0, cfg.h0, cfg.h0_s)
+
+
 def thermodynamics(cfg: IceConfig, *, m_ice, m_snow, a_ice, u_ice, v_ice, t_skin,
                    srfoce_temp, srfoce_salt, srfoce_u, srfoce_v,
                    fsh, flo, Tair, qa, u_wind, v_wind, rain, snow, runo,
@@ -315,7 +326,7 @@ def thermodynamics(cfg: IceConfig, *, m_ice, m_snow, a_ice, u_ice, v_ice, t_skin
     ustar = compute_ustar(cfg, u_ice, v_ice, srfoce_u, srfoce_v)
     ug = _safe_sqrt(u_wind * u_wind + v_wind * v_wind)
     rsss = srfoce_salt if cfg.ref_sss_local else jnp.full_like(srfoce_salt, cfg.ref_sss)
-    lid_clo = jnp.where(geo_lat > 0.0, cfg.h0, cfg.h0_s)
+    lid_clo = lead_closing(cfg, geo_lat)
 
     out = jax.vmap(lambda *a: therm_ice_cell(cfg, *a, use_virt_salt=use_virt_salt))(
         m_ice, m_snow, a_ice, fsh, flo, Tair, qa, rain, snow, runo,
