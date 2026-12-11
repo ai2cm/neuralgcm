@@ -49,7 +49,7 @@ jobs:
     - name: Install environment
       run: make venv PYTHON=${{ matrix.python-version }}
     - name: Run tests
-      run: make test PYTEST_ARGS="--durations 20"
+      run: make test PYTEST_ARGS="--durations 20 --enforce-fast-timeout"
 
   neuralgcm-slow:
     name: "neuralgcm slow tests (python 3.12)"

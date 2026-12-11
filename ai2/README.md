@@ -70,6 +70,12 @@ config) are skipped by default: run only them with `make test
 PYTEST_MARKERS=slow`, or everything with `make test PYTEST_MARKERS=`. CI runs
 them in a separate job.
 
+CI enforces the marker: its main test job passes `--enforce-fast-timeout`,
+which fails any test not marked slow that takes over 60 s
+(`FAST_TEST_TIMEOUT_SECONDS` in `conftest.py`). Speed such a test up or mark
+it slow. The limit is off locally, where wall-clock time depends on machine
+load.
+
 ## Linting
 
 [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) formats Python with

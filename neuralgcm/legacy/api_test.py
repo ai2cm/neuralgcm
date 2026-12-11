@@ -15,6 +15,7 @@ from absl.testing import absltest
 import jax
 import neuralgcm
 import numpy as np
+import pytest
 import xarray
 
 jax.config.update('jax_threefry_partitionable', False)
@@ -127,6 +128,7 @@ class APITest(absltest.TestCase):
     self.assertDictEqual(inputs, expected_inputs)
     self.assertDictEqual(forcings, expected_forcings)
 
+  @pytest.mark.slow
   def test_stochastic_model_basics(self):
     timesteps = 3
     dt = np.timedelta64(1, 'h')
