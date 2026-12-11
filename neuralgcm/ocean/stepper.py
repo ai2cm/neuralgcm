@@ -90,8 +90,9 @@ class OceanStepper(nnx.Module, abc.ABC):
       dtypes as `state`.
 
     Raises:
-      ValueError: `forcing` lacks a field, or a tendency is of something
-        `tendency_coordinates` does not name (`check_interval_arguments`).
+      ValueError: `forcing` lacks a field, a tendency is of something
+        `tendency_coordinates` does not name, or a field of either is on
+        another coordinate (`check_interval_arguments`).
     """
 
   @abc.abstractmethod
@@ -112,13 +113,25 @@ def check_interval_arguments(
     tendencies: the interval's tendencies, or None.
 
   Raises:
-    ValueError: `forcing` lacks a field the stepper takes, or a tendency is of
-      something the stepper holds no tendency of.
+    ValueError: `forcing` lacks a field the stepper takes, a tendency is of
+      something the stepper holds no tendency of, or a field of either is on
+      another coordinate than the stepper's.
   """
   if missing := sorted(set(stepper.forcing_coordinates) - set(forcing)):
     raise ValueError(f'the surface forcing lacks {missing}')
-  if other := sorted(set(tendencies or {}) - set(stepper.tendency_coordinates)):
+  tendencies = tendencies or {}
+  if other := sorted(set(tendencies) - set(stepper.tendency_coordinates)):
     raise ValueError(
         f'no tendency of {other} can be held; only of'
         f' {sorted(stepper.tendency_coordinates)}'
     )
+  for kind, given, expected in (
+      ('surface forcing', forcing, stepper.forcing_coordinates),
+      ('tendency', tendencies, stepper.tendency_coordinates),
+  ):
+    for name in sorted(set(given) & set(expected)):
+      if cx.get_coordinate(given[name]) != expected[name]:
+        raise ValueError(
+            f'the {kind} of {name} is on {cx.get_coordinate(given[name])},'
+            f' not {expected[name]}'
+        )

@@ -4,6 +4,9 @@ These hold of any stepper that keeps the interval's contract
 (`testing.check_interval_contract`).
 """
 
+import logging
+import unittest
+
 from absl.testing import absltest
 import coordax as cx
 import jax
@@ -14,6 +17,7 @@ from neuralgcm.ocean import testing
 import numpy as np
 from terrax.core import coordinates as terrax_coordinates
 from terrax.core import data_specs
+from terrax.core import api
 from terrax.core import transforms
 from terrax.core import typing
 from terrax.core import units
@@ -32,6 +36,43 @@ def _observed(ocean: model_lib.OceanModel, name: str) -> np.ndarray:
   coordinate = cx.get_coordinate(ocean.prognostic_values()[name])
   query: typing.Queries = {testing.OCEAN_KEY: {name: coordinate}}
   return np.asarray(ocean.observe(query)[testing.OCEAN_KEY][name].data)
+
+
+def _surface_query(stepper) -> typing.Queries:
+  """A query of the sea-surface temperature on the stepper's nodes."""
+  return {testing.OCEAN_KEY: {'sea_surface_temperature': stepper.nodes}}
+
+
+def _surface_temperatures(trajectory) -> np.ndarray:
+  """The sea-surface temperatures of a trajectory of `_surface_query`."""
+  return np.asarray(
+      trajectory[testing.OCEAN_KEY]['sea_surface_temperature'].data
+  )
+
+
+def _rounding(ocean: model_lib.OceanModel, advances: int) -> float:
+  """The relative difference rounding allows between programs compiled apart.
+
+  Each step's few operations may round apart by an ulp or so; this allows four
+  float32 ulps per step taken over `advances`.
+
+  Args:
+    ocean: the ocean advanced.
+    advances: the advances taken.
+  """
+  steps = advances * ocean.steps_per_advance
+  return 4 * steps * float(np.finfo(np.float32).eps)
+
+
+def _assimilation_warnings(
+    test: unittest.TestCase, inputs: typing.Observation
+) -> list[str]:
+  """The warnings about the ocean inputs an ocean logs as it assimilates."""
+  ocean = testing.ocean_model(testing.light_stepper())
+  with test.assertLogs(level='WARNING') as logs:
+    logging.warning('assimilating')  # assertLogs fails if nothing logs
+    ocean.assimilate(inputs)
+  return [line for line in logs.output if 'ocean inputs' in line]
 
 
 def _stacked(fields: list[cx.Field], axis: cx.Coordinate) -> cx.Field:
@@ -117,6 +158,19 @@ class AssimilateTest(absltest.TestCase):
     ocean.assimilate(inputs)
     self.assertNotIn('chlorophyll', ocean.prognostic_values())
 
+  def test_warns_of_the_inputs_it_defaults(self):
+    # a misspelt optional input is ignored and its default taken, which the
+    # warning shows by naming both
+    stepper = testing.light_stepper()
+    inputs = testing.ocean_inputs(stepper)
+    ocean_inputs = inputs[testing.OCEAN_KEY]
+    ocean_inputs['sea_surface_heigth'] = ocean_inputs.pop('sea_surface_height')
+    (warning,) = _assimilation_warnings(self, inputs)
+    self.assertIn("['sea_surface_height']", warning)
+    self.assertIn("['sea_surface_heigth']", warning)
+    complete = testing.ocean_inputs(stepper)
+    self.assertEmpty(_assimilation_warnings(self, complete))
+
   def test_an_ocean_never_assimilated_shows_it(self):
     ocean = testing.ocean_model(testing.light_stepper())
     self.assertTrue(np.all(np.isnan(_observed(ocean, 'temperature'))))
@@ -197,10 +251,9 @@ class AdvanceTest(absltest.TestCase):
     batched.update_dynamic_inputs(_batched(airs, batch))
     batched.assimilate(_batched(starts, batch))
     batched.advance()
-    query: typing.Queries = {
-        testing.OCEAN_KEY: {'sea_surface_temperature': stepper.nodes}
-    }
-    seen = batched.observe(query)[testing.OCEAN_KEY]['sea_surface_temperature']
+    seen = batched.observe(_surface_query(stepper))[testing.OCEAN_KEY][
+        'sea_surface_temperature'
+    ]
     self.assertEqual(seen.dims, ('batch', coordinates.NODES))
     np.testing.assert_array_equal(np.asarray(seen.data), np.stack(alone))
     self.assertFalse(np.array_equal(alone[0], alone[1]))
@@ -224,6 +277,75 @@ class AdvanceTest(absltest.TestCase):
         ocean.assimilate(testing.ocean_inputs(stepper))
         with self.assertRaisesRegex(ValueError, message):
           ocean.advance()
+
+
+class InferenceTest(absltest.TestCase):
+  """The ocean forecasts through terrax's inference API, as it is deployed."""
+
+  def test_a_forecast_matches_the_ocean_advanced_by_hand(self):
+    stepper = testing.light_stepper()
+    inference = api.InferenceModel.from_model_api(testing.ocean_model(stepper))
+    _, trajectory = api.forecast_steps(
+        inference,
+        inputs=testing.ocean_inputs(stepper),
+        queries=_surface_query(stepper),
+        timedelta=np.timedelta64(1, 'h'),
+        steps=3,
+        dynamic_inputs=testing.air_inputs(stepper),
+    )
+    seen = trajectory[testing.OCEAN_KEY]['sea_surface_temperature']
+    self.assertEqual(seen.dims, ('timedelta', coordinates.NODES))
+    by_hand = _started(stepper)
+    expected = []
+    for _ in range(3):
+      by_hand.advance()
+      expected.append(_observed(by_hand, 'sea_surface_temperature'))
+    np.testing.assert_allclose(
+        _surface_temperatures(trajectory),
+        np.stack(expected),
+        rtol=_rounding(by_hand, 3),
+    )
+
+  def test_a_warm_restart_continues_the_forecast(self):
+    # the simulation state carries the first-step flag and the tracers'
+    # history, so a forecast resumed from it continues as one unbroken; a
+    # cold start from the values it shows would not
+    stepper = testing.light_stepper()
+    inference = api.InferenceModel.from_model_api(testing.ocean_model(stepper))
+    air = testing.air_inputs(stepper)
+    hour = np.timedelta64(1, 'h')
+
+    def forecast(inputs, steps):
+      return api.forecast_steps(
+          inference,
+          inputs=inputs,
+          queries=_surface_query(stepper),
+          timedelta=hour,
+          steps=steps,
+          dynamic_inputs=air,
+      )
+
+    _, unbroken = forecast(testing.ocean_inputs(stepper), 3)
+    an_hour_in, _ = forecast(testing.ocean_inputs(stepper), 1)
+    _, resumed = api.unroll_from_advance(
+        inference,
+        an_hour_in,
+        _surface_query(stepper),
+        timedelta=hour,
+        steps=2,
+        dynamic_inputs=air,
+    )
+    rounding = _rounding(testing.ocean_model(stepper), 2)
+    expected = _surface_temperatures(unbroken)[1:]
+    np.testing.assert_allclose(
+        _surface_temperatures(resumed), expected, rtol=rounding
+    )
+    shown = _started(stepper)
+    shown.advance()
+    _, cold = forecast({testing.OCEAN_KEY: shown.prognostic_values()}, 2)
+    self.assertFalse(
+        np.allclose(_surface_temperatures(cold), expected, rtol=rounding)
+    )
 
 
 class ConfigurationTest(absltest.TestCase):
