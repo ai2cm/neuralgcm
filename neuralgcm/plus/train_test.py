@@ -155,7 +155,7 @@ def _calibration_datasets(stage: trainer.TrainStage, days: int) -> dict:
   }
 
 
-def _write_config(root: str) -> str:
+def write_config(root: str) -> str:
   """Writes data, model data and a training config to `root`."""
   datasets = {}
   for key, dataset in training_test_utils.training_data().items():
@@ -229,7 +229,7 @@ def _write_config(root: str) -> str:
 class TrainTest(absltest.TestCase):
 
   def test_trains_and_resumes(self):
-    path = _write_config(self.create_tempdir().full_path)
+    path = write_config(self.create_tempdir().full_path)
     with open(path) as f:
       config = train.TrainConfig.from_dict(yaml.safe_load(f))
     run = config.build()
@@ -323,10 +323,10 @@ class TrainTest(absltest.TestCase):
       self.assertCountEqual(os.listdir(checkpoints), ['1', '2'])
 
   def test_model_with_normalization_needs_calibration(self):
-    path = _write_config(self.create_tempdir().full_path)
+    path = write_config(self.create_tempdir().full_path)
     with open(path) as f:
       config = train.TrainConfig.from_dict(yaml.safe_load(f))
-    config = dataclasses.replace(config, calibration=None)
+    config = dataclasses.replace(config, calibration=None, wandb=None)
     with self.assertRaisesRegex(ValueError, 'calibration'):
       config.run()
 
@@ -335,8 +335,20 @@ class ConfigTest(absltest.TestCase):
 
   def setUp(self):
     super().setUp()
-    with open(_write_config(self.create_tempdir().full_path)) as f:
+    with open(write_config(self.create_tempdir().full_path)) as f:
       self.config = yaml.safe_load(f)
+
+  def test_resumes_wandb_run(self):
+    # A run resumed in the experiment directory, as after a preemption, logs
+    # to the wandb run of the first.
+    config = train.TrainConfig.from_dict(self.config)
+    with mock.patch.object(train.wandb, 'init') as wandb_init:
+      config.savers_for(train.Parallelism())
+      config.savers_for(train.Parallelism())
+    first, resumed = wandb_init.call_args_list
+    self.assertTrue(first.kwargs['id'])
+    self.assertEqual(resumed.kwargs['id'], first.kwargs['id'])
+    self.assertEqual(resumed.kwargs['resume'], 'allow')
 
   def _assert_raises(self, regex, **changes):
     config = self.config | changes
@@ -803,7 +815,7 @@ class ParallelismTest(absltest.TestCase):
       train.batch_size_per_device(6, mesh)
 
   def test_batch_size_must_divide_over_devices(self):
-    with open(_write_config(self.create_tempdir().full_path)) as f:
+    with open(write_config(self.create_tempdir().full_path)) as f:
       config = yaml.safe_load(f)
     config['data']['batch_size'] = 6
     with self.assertRaisesRegex(ValueError, 'not a multiple'):

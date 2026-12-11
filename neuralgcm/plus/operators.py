@@ -12,7 +12,6 @@ from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
 from neuralgcm.plus import registry
-from neuralgcm.plus import shared_values as shared_values_lib
 from terrax.atmosphere import observation_operators as atm_observations
 from terrax.core import coordinates
 from terrax.core import observation_operators
@@ -189,11 +188,9 @@ class WaterBudgetConfig:
           f' {self.evaporation!r}.'
       )
 
-  def build(
-      self, shared: shared_values_lib.SharedValues
-  ) -> shared_values_lib.ConstrainWaterBudget:
-    return shared_values_lib.ConstrainWaterBudget(
-        shared,
+  def build(self, parts: features_lib.FeatureParts) -> transforms.TransformABC:
+    return parts.readers.water_budget(
+        parts,
         var_to_constrain=self.constrain,
         precipitation_key=self.precipitation,
         evaporation_key=self.evaporation,
@@ -272,7 +269,7 @@ class SurfaceOperatorConfig(OperatorConfig):
         ),
     ]
     if self.water_budget is not None:
-      predict.append(self.water_budget.build(parts.shared_values))
+      predict.append(self.water_budget.build(parts))
     return observation_operators.TransformObservationOperator(
         transforms.Sequential([
             transforms.Sequential(predict),
@@ -308,12 +305,3 @@ class OperatorSelector:
       parts: features_lib.FeatureParts,
   ) -> typing.ObservationOperator:
     return self._operator.build(name, features, parts)
-
-
-def shared_values_operator(
-    shared: shared_values_lib.SharedValues, keys
-) -> observation_operators.TransformObservationOperator:
-  """An operator observing shared values, such as tendency diagnostics."""
-  return observation_operators.TransformObservationOperator(
-      shared_values_lib.SharedValueFeatures(shared, sorted(keys))
-  )

@@ -8,10 +8,7 @@ import dataclasses
 from typing import Any
 
 from neuralgcm.plus import features as features_lib
-from neuralgcm.plus import nnx_adapter
-from neuralgcm.plus import operators as operators_lib
 from neuralgcm.plus import registry
-from neuralgcm.plus import shared_values as shared_values_lib
 from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
 from terrax.atmosphere import diagnostics as atm_diagnostics
@@ -168,11 +165,10 @@ class TendencyDiagnosticSelector:
   def build_observers(
       self,
       diagnostic: diagnostics.DiagnosticModule,
-      shared: shared_values_lib.SharedValues,
+      parts: features_lib.FeatureParts,
   ) -> dict[str, typing.ObservationOperator]:
     """Operators observing the values of `diagnostic`, by `operator_keys`."""
-    names = nnx_adapter.NnxAdapter(diagnostic).diagnostic_value_names()
     return {
-        k: operators_lib.shared_values_operator(shared, names)
+        k: parts.readers.diagnostic_operator(diagnostic, parts)
         for k in self.operator_keys
     }
