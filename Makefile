@@ -61,14 +61,9 @@ test_dinosaur:
 test_terrax:
 	cd external/terrax && uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) terrax
 
-# fesom-jax's `ci` group: the pi-mesh tests its own CI runs, selected as that CI
-# selects them from its scripts/runs/suite_groups.txt. Left out, because they
-# cannot pass in this environment:
-# - the tke tests that compare against programs traced with jax 0.10.1, the
-#   version fesom-jax's CI pins (they assert that version; ai2/uv.lock has a
-#   newer jax);
-# - the restart and snapshot tests, which write through zarr 2's API (see the
-#   zarr override in ai2/pyproject.toml).
+# fesom-jax's `ci` group (the tests its own CI runs), minus tests that cannot
+# pass here: the tke tests pinned to jax 0.10.1, and the restart and snapshot
+# tests, which need zarr 2 (see ai2/pyproject.toml).
 FESOM_JAX_DESELECT := \
 	fesom_jax/tests/test_tke_cuts.py::test_no_cuts_traces_the_pinned_core_program \
 	fesom_jax/tests/test_tke_cuts_pi.py::test_no_cuts_traces_the_pinned_mixing_tke_program \

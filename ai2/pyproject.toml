@@ -1,9 +1,9 @@
 # Ai2 fork-only development environment (never exported upstream).
 #
 # This is a virtual project: it is not installed itself, it only pins an
-# environment containing neuralgcm (this repository, editable), the
-# coordax/dinosaur/terrax submodules and the fesom_jax copy under external/
-# (editable), plus test tooling. Use it via the Makefile at the repository root, e.g. `make venv`.
+# environment containing neuralgcm (this repository) and the packages under
+# external/, all editable, plus test tooling. Use it via the Makefile at the
+# repository root, e.g. `make venv`.
 [project]
 name = "ai2-neuralgcm-dev"
 version = "0"
@@ -23,10 +23,9 @@ package = false
 # neuralgcm declares `terrax @ git+https://...`, which conflicts with a local
 # checkout. Override it so the source below is used instead.
 #
-# fesom-jax declares zarr<3, which terrax's zarr>=3.1.4 rules out. fesom-jax
-# imports zarr only inside its output modules (canonical_redist, zarr_output,
-# ushow_output), which neuralgcm does not use, so keep zarr 3. Drop this once
-# fesom-jax accepts zarr 3 or makes zarr optional.
+# fesom-jax declares zarr<3, but terrax needs zarr 3. fesom-jax uses zarr only
+# in output modules neuralgcm does not use, so keep zarr 3 until fesom-jax
+# supports it.
 override-dependencies = ["terrax", "zarr>=3.1.4"]
 
 [tool.uv.sources]
