@@ -50,8 +50,8 @@ def small_grids(separate_dycore: bool) -> grids_lib.ModelGrids:
 
 def orography_dataset(lon_lat_grid: coordinates.LonLatGrid) -> xarray.Dataset:
   """Smooth, non-zero synthetic orography in meters on `lon_lat_grid`."""
-  lon = np.deg2rad(lon_lat_grid.fields['longitude'].data)
-  lat = np.deg2rad(lon_lat_grid.fields['latitude'].data)
+  lon = np.deg2rad(np.asarray(lon_lat_grid.fields['longitude'].data))
+  lat = np.deg2rad(np.asarray(lon_lat_grid.fields['latitude'].data))
   lon, lat = np.meshgrid(lon, lat, indexing='ij')
   values = 1500.0 * np.cos(lat) ** 2 * (1 + np.sin(2 * lon) * np.cos(3 * lat))
   orography = cx.field(values, lon_lat_grid).to_xarray()
