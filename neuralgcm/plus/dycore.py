@@ -102,8 +102,13 @@ class SpectralDycore(DynamicalCore):
     forcing = time_integrators.ExplicitODE.from_functions(
         lambda state: tendencies
     )
+    # `ExplicitODE.from_functions` is inherited from dinosaur, whose annotation
+    # returns dinosaur's `ExplicitODE` rather than terrax's, so the argument
+    # does not type check although it is the type `compose_equations` expects.
+    # The result is annotated as a union including explicit-only equations,
+    # but composing with an `ImplicitExplicitODE` returns a `ComposedODE`.
     equation = equations.compose_equations((self.equation, forcing))  # pyrefly: ignore[bad-argument-type]
-    integrator = self.integrator_factory(equation, self.dt)
+    integrator = self.integrator_factory(equation, self.dt)  # pyrefly: ignore[bad-argument-type]
 
     def dycore_step(integrator, x):
       x_next = integrator(x)
@@ -160,6 +165,15 @@ class ModalFilterConfig:
 _INTEGRATOR_FACTORIES: dict[str, IntegratorFactory] = {
     'imex_rk3_sil': time_integrators.ImexRk3Sil,
 }
+
+
+# Prognostic variables of `atm_equations.PrimitiveEquations` besides tracers.
+_DYCORE_PROGNOSTICS = (
+    'vorticity',
+    'divergence',
+    'temperature_variation',
+    'log_surface_pressure',
+)
 
 
 @dataclasses.dataclass
@@ -225,6 +239,15 @@ class DycoreConfig:
         ],
         ylm_map=grids.dycore,
     )
+    unknown = set(self.conserve_global_mean) - (
+        set(_DYCORE_PROGNOSTICS) | set(tracer_names)
+    )
+    if unknown:
+      raise ValueError(
+          f'conserve_global_mean has unknown prognostics {sorted(unknown)},'
+          f' expected names from {list(_DYCORE_PROGNOSTICS)} or tracers'
+          f' {list(tracer_names)}.'
+      )
     if self.conserve_global_mean:
       step_filter = step_filters.ModalFixedGlobalMeanFilter(
           ylm_grid=grids.dycore.ylm_grid,
