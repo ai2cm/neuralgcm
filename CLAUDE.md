@@ -27,7 +27,7 @@ These rules apply to new code. Existing code, including upstream NeuralGCM code 
 - Inheritance should be avoided in favor of composition, even if existing code uses inheritance.
 - Methods defined on a class with at least one in-repo subclass must be `@abstractmethod` or `@final`. Exception: `__init__` on `nnx.Module` subclasses.
 - In-repo inheritance must be at most 1 level deep, ignoring purely-abstract classes (those whose methods are all `@abstractmethod`).
-- Before writing a new transform, module or utility, check whether one already exists in `neuralgcm/` or the `external/` packages (coordax, dinosaur, terrax). Use it when it fits the purpose, even if that means reading into a dependency or configuring it differently (e.g. an existing standardization with its mean set to zero, rather than a new scaling class). Write our own version only when it is a real improvement on the existing pattern.
+- Before writing a new transform, module or utility, check whether one already exists in `neuralgcm/` or the packages under `external/`. Use it when it fits the purpose, even if that means reading into a dependency or configuring it differently (e.g. an existing standardization with its mean set to zero, rather than a new scaling class). Write our own version only when it is a real improvement on the existing pattern.
 
 ### Config design
 
