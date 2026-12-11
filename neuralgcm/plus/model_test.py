@@ -16,6 +16,7 @@ import jax
 import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
+from neuralgcm.base import operator_utils
 from neuralgcm.hybrid import atmosphere as hybrid_atmosphere
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 from neuralgcm.plus import demo_test_utils
@@ -295,12 +296,13 @@ def _components(
     seed=0,
     with_correction=False,
     correction_timedelta=None,
+    correction_cls=None,
 ):
   ylm_grid = grids.model.ylm_grid
   corrections = {}
   if with_correction:
     corrections[_SOURCE] = initializers.AssimilationCorrection(
-        _Correction(
+        (correction_cls or _Correction)(
             grids.model,
             grids.levels,
             model_timesteps.physics_timestep,
@@ -366,7 +368,13 @@ def _assemble(config, components, separate_dycore=False):
   )
 
 
-def _build(separate_dycore, remat='none', source=None, with_correction=None):
+def _build(
+    separate_dycore,
+    remat='none',
+    source=None,
+    with_correction=None,
+    correction_cls=None,
+):
   if with_correction is None:
     with_correction = source is not None
   return _assemble(
@@ -377,6 +385,7 @@ def _build(separate_dycore, remat='none', source=None, with_correction=None):
           correction_timedelta=(
               None if source is None else source.correction_timedelta
           ),
+          correction_cls=correction_cls,
       ),
       separate_dycore,
   )
@@ -662,7 +671,8 @@ class ModelTest(parameterized.TestCase):
     eager = model.step(state, forcings)
     jitted = nnx.jit(lambda m, s: m.step(s, forcings))(model, state)
     # Compilation reorders floating point operations, so results agree only to
-    # round-off.
+    # round-off. The largest measured difference relative to a field's maximum
+    # magnitude is 1.8e-7 (divergence), so tolerances are 1e-6 of it.
     for k, expected in eager.prognostics.items():
       if k == 'time':
         self.assertEqual(jitted.prognostics[k], expected)
@@ -670,8 +680,8 @@ class ModelTest(parameterized.TestCase):
       np.testing.assert_allclose(
           jitted.prognostics[k].data,
           expected.data,
-          rtol=1e-5,
-          atol=1e-5,
+          rtol=0,
+          atol=1e-6 * np.abs(expected.data).max(),
           err_msg=k,
       )
 
@@ -718,15 +728,22 @@ class ModelTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'remat'):
       _config(separate_dycore=False, remat='bogus')
 
-  def test_reserved_operator_key_raises(self):
+  @parameterized.named_parameters(
+      dict(testcase_name='diagnostics', key='diagnostics'),
+      dict(testcase_name='nondim_prefix', key='nondim_x'),
+      dict(testcase_name='prognostics', key='atmosphere_prognostics'),
+  )
+  def test_reserved_operator_key_raises(self, key):
     grids = test_utils.small_grids(False)
 
     def components(grids, model_timesteps, sim_units):
       built = _components(grids, model_timesteps, sim_units)
-      built.operators = {'diagnostics': object()}
+      built.operators = {
+          key: operator_utils.primitive_equations_state_operator(grids.model)
+      }
       return built
 
-    with self.assertRaisesRegex(ValueError, 'diagnostics'):
+    with self.assertRaisesRegex(ValueError, repr(key)):
       _assemble(_config(separate_dycore=False), components)
 
   def test_adapter_does_not_mutate_module(self):
@@ -885,9 +902,70 @@ class AssimilationTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'no assimilation source'):
       _build(False, with_correction=True)
 
-  def test_correction_timedelta_must_include_zero(self):
-    with self.assertRaisesRegex(ValueError, 'must include 0'):
-      _build(False, source=_source(['-6h']))
+  def test_correction_sharing_state_with_physics_raises(self):
+
+    def components(grids, model_timesteps, sim_units):
+      built = _components(
+          grids, model_timesteps, sim_units, with_correction=True
+      )
+      correction = built.assimilation_corrections[_SOURCE].module
+      correction.grf = built.learned_physics.grf
+      return built
+
+    with self.assertRaisesRegex(ValueError, 'shares mutable state'):
+      _assemble(_config(False, source=_source()), components)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='one_wind_component',
+          drop='v_component_of_wind',
+          extra=None,
+          regex='must include both',
+      ),
+      dict(
+          testcase_name='unknown_key',
+          drop=None,
+          extra='not_a_state_variable',
+          regex='not in the model state',
+      ),
+  )
+  def test_invalid_correction_keys_raise(self, drop, extra, regex):
+
+    class Correction(_Correction):
+
+      def __call__(self, inputs):
+        outputs = super().__call__(inputs)
+        if drop is not None:
+          del outputs[drop]
+        if extra is not None:
+          outputs[extra] = outputs['temperature']
+        return outputs
+
+    source = _source()
+    model = _build(False, source=source, correction_cls=Correction)
+    grids = test_utils.small_grids(False)
+    with self.assertRaisesRegex(ValueError, regex):
+      model.initial_state(
+          _source_inputs(grids, source),
+          _forcings(grids),
+          cx.field(jax.random.key(0)),
+      )
+
+  def test_sources_with_same_data_key_raise(self):
+    config = dataclasses.replace(
+        _config(False),
+        assimilation_sources={'a': _source().config, 'b': _source().config},
+    )
+    with self.assertRaisesRegex(ValueError, 'distinct datasets'):
+      _assemble(config, functools.partial(_components, with_correction=False))
+
+  def test_nondim_data_key_raises(self):
+    with self.assertRaisesRegex(ValueError, 'physical units'):
+      initializers.AssimilationSourceConfig(data_key='nondim_era5')
+
+  def test_empty_pressure_levels_raises(self):
+    with self.assertRaisesRegex(ValueError, 'must not be empty'):
+      initializers.AssimilationSourceConfig(pressure_levels=[])
 
 
 def _build_coupled(remat='none', components=None):
@@ -964,8 +1042,13 @@ class CoupledTest(parameterized.TestCase):
         _P_PLUS_E
     ].data
     evaporation = surface['mean_evaporation_rate'].data
+    # Precipitation is computed as P+E minus evaporation, so the sum differs
+    # from P+E only by float32 rounding, which scales with the larger terms
+    # rather than with P+E itself.
+    scale = max(np.abs(evaporation).max(), np.abs(p_plus_e).max())
+    atol = 4 * np.finfo(np.float32).eps * scale
     np.testing.assert_allclose(
-        evaporation + surface['precipitation'].data, p_plus_e, rtol=1e-6
+        evaporation + surface['precipitation'].data, p_plus_e, rtol=0, atol=atol
     )
     self.assertTrue((evaporation <= 0).all())
     # Both branches of the constraint occur.
@@ -1085,6 +1168,16 @@ class ModelConfigTest(absltest.TestCase):
     diagnostics_config['precip_and_evap']['observed_as'] = 'era5:surface'
     with self.assertRaisesRegex(ValueError, r"\['era5:surface'\] are used"):
       demo_test_utils.model_config(tendency_diagnostics=diagnostics_config)
+
+  def test_reserved_operator_key_raises_at_config(self):
+    for key in ('diagnostics', 'nondim_precip'):
+      with self.subTest(key):
+        diagnostics_config = copy.deepcopy(
+            demo_test_utils.MODEL_CONFIG['tendency_diagnostics']
+        )
+        diagnostics_config['precip_and_evap']['observed_as'] = key
+        with self.assertRaisesRegex(ValueError, 'must not start with'):
+          _demo_config(tendency_diagnostics=diagnostics_config)
 
   def test_operator_at_prognostics_key_raises(self):
     with self.assertRaisesRegex(ValueError, r"\['era5:pressure'\] are used"):

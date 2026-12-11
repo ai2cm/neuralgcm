@@ -36,5 +36,29 @@ class TendencyDiagnosticSelectorTest(absltest.TestCase):
       selector.build(demo_test_utils.feature_parts(), operators={})
 
 
+class PrecipitationAndEvaporationConfigTest(absltest.TestCase):
+
+  def _config(self, intervals, resolution='1h'):
+    return tendency_diagnostics.PrecipitationAndEvaporationConfig(
+        operator='op', intervals=intervals, resolution=resolution
+    )
+
+  def test_no_intervals_raises(self):
+    with self.assertRaisesRegex(ValueError, 'needs an interval'):
+      self._config({})
+
+  def test_interval_not_multiple_of_resolution_raises(self):
+    with self.assertRaisesRegex(ValueError, "'6hr' of '6h' must be a positive"):
+      self._config({'6hr': '6h'}, resolution='4h')
+
+  def test_non_positive_resolution_raises(self):
+    with self.assertRaisesRegex(ValueError, 'resolution must be positive'):
+      self._config({'6hr': '6h'}, resolution='0h')
+
+  def test_unparseable_interval_raises_at_load(self):
+    with self.assertRaises(ValueError):
+      self._config({'6hr': 'six hours'})
+
+
 if __name__ == '__main__':
   absltest.main()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 import dataclasses
 from typing import Literal, final, get_args
 
@@ -38,6 +38,18 @@ State = dict[str, cx.Field]
 Forcings = nnx_adapter.Forcings
 NONDIM_PREFIX = model_units_lib.NONDIM_PREFIX
 DIAGNOSTICS_KEY = 'diagnostics'
+
+
+def _check_operator_keys(keys: Iterable[str]) -> None:
+  """Raises if any operator key is reserved for the model's own outputs."""
+  if reserved := [
+      k for k in keys if k.startswith(NONDIM_PREFIX) or k == DIAGNOSTICS_KEY
+  ]:
+    raise ValueError(
+        f'Operator keys must not start with {NONDIM_PREFIX!r} or be'
+        f' {DIAGNOSTICS_KEY!r}, got {reserved}.'
+    )
+
 
 # Granularity of rematerialization in `Model.step`: nothing, every physics
 # step, every aggregation interval, or the whole model timestep.
@@ -145,16 +157,7 @@ class Model(nnx.Module):
       remat: Granularity of rematerialization in `step`.
     """
     _validate_remat(remat)
-    reserved = [
-        k
-        for k in operators
-        if k.startswith(NONDIM_PREFIX) or k == DIAGNOSTICS_KEY
-    ]
-    if reserved:
-      raise ValueError(
-          f'Operator keys must not start with {NONDIM_PREFIX!r} or be'
-          f' {DIAGNOSTICS_KEY!r}, got {reserved}.'
-      )
+    _check_operator_keys(operators)
     shared_randomness = shared_randomness or {}
     nnx_adapter.check_no_shared_state([
         *physics_step.adapters(),
@@ -355,7 +358,9 @@ class Model(nnx.Module):
     Query keys prefixed with `'nondim_'` are served in simulation units, and
     other keys in physical units, with `Field` entries of their queries
     nondimensionalized before evaluation. The `'diagnostics'` key serves
-    tendency diagnostics. Observing does not change the state.
+    tendency diagnostics; query them as `'nondim_diagnostics'` unless their
+    names have physical units in `units_mapping`. Observing does not change
+    the state.
 
     Args:
       state: State to observe.
@@ -502,11 +507,10 @@ class ModelConfig:
   def __post_init__(self):
     _validate_remat(self.remat)
     observed = [
-        d.observed_as
-        for d in self.tendency_diagnostics.values()
-        if d.observed_as is not None
+        k for d in self.tendency_diagnostics.values() for k in d.operator_keys
     ]
     keys = [*self.operators, *observed, self.prognostics_data_key]
+    _check_operator_keys(keys)
     if duplicates := sorted({k for k in keys if keys.count(k) > 1}):
       raise ValueError(
           f'Operator keys {duplicates} are used more than once, by operators,'
@@ -609,11 +613,9 @@ class ModelConfig:
     for name, selector in self.tendency_diagnostics.items():
       diagnostic = selector.build(feature_parts, operators)
       tendency_diagnostics[name] = diagnostic
-      if selector.observed_as is not None:
-        names = nnx_adapter.NnxAdapter(diagnostic).diagnostic_value_names()
-        operators[selector.observed_as] = operators_lib.shared_values_operator(
-            feature_parts.shared_values, names
-        )
+      operators |= selector.build_observers(
+          diagnostic, feature_parts.shared_values
+      )
     return _ModelComponents(
         learned_physics=self.learned_physics.build(features, feature_parts),
         tendency_diagnostics=tendency_diagnostics,
@@ -642,6 +644,8 @@ class ModelConfig:
     """
     grids = parts.grids
     tracers = parts.tracers
+    # Components built from this config pass the checks below by
+    # construction; they guard components built otherwise, such as in tests.
     if self.prognostics_data_key in components.operators:
       raise ValueError(
           f'Operator key {self.prognostics_data_key!r} is reserved for the'
