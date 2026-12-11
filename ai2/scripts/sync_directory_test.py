@@ -333,7 +333,14 @@ def make_pr(repo, number, commits):
   return shas
 
 
-def test_export_of_merged_pr_keeps_its_commits_and_only_the_copy(synced):
+@pytest.mark.parametrize(
+    'upstream_has_first',
+    [False, True],
+    ids=['all-new-upstream', 'first-already-upstream'],
+)
+def test_export_of_merged_pr_keeps_its_commits_and_only_the_copy(
+    synced, upstream_has_first
+):
   upstream, _, repo = synced
   alice, bob, _ = make_pr(
       repo,
@@ -354,15 +361,26 @@ def test_export_of_merged_pr_keeps_its_commits_and_only_the_copy(synced):
   )
   commit(repo, {f'{DIRECTORY}/README.md': 'later\n'}, 'Later change (#8)')
   git(repo, 'push', '-q', 'origin', 'main')
+  if upstream_has_first:
+    commit(
+        upstream,
+        {'pkg/core.py': core(l2='hook'), 'pkg/hook.py': 'hook\n'},
+        'Upstream takes the hook',
+    )
 
   result = run_script(repo, 'export', 'dep', '--pr', '7')
 
   assert result.returncode == 0, result.stderr
   branch = 'export-dep/pr-7'
-  assert subjects(repo, f'{ref(upstream, "main")}..{branch}') == [
+  expected = [
       'Alice|[core] Add a hook',
       'Bob|Fix the hook; use it in the model',
   ]
+  if upstream_has_first:
+    # Alice's commit adds nothing, so it is left out, and the export says so.
+    expected = expected[1:]
+    assert '1 commit(s) were already upstream' in result.stdout
+  assert subjects(repo, f'{ref(upstream, "main")}..{branch}') == expected
   assert git(repo, 'show', f'{branch}:pkg/core.py') == core(
       l2='hook', l9='fixed'
   )
@@ -451,9 +469,16 @@ def test_export_of_a_pr_without_changes_to_the_copy_fails(synced):
   assert 'PR #9' in result.stderr and DIRECTORY in result.stderr
 
 
-def test_check_fails_when_recorded_commit_is_not_on_fork(synced):
+@pytest.mark.parametrize(
+    'fetched', [False, True], ids=['commit-not-here', 'commit-fetched-here']
+)
+def test_check_fails_when_recorded_commit_is_not_on_fork(synced, fetched):
   upstream, fork, repo = synced
   new = commit(upstream, {'pkg/core.py': core(l9='new')}, 'Upstream change')
+  if fetched:
+    # As after a local sync whose push to the fork failed: the commit is here,
+    # but not on the fork.
+    git(repo, 'fetch', '-q', str(upstream), 'main')
   pathlib.Path(repo, CONFIG).write_text(config_entry(upstream, fork, new))
   git(repo, 'commit', '-q', '-am', 'Record a commit by hand')
 
@@ -486,8 +511,18 @@ def test_check_with_no_dependencies(tmp_path):
             lambda text: text.replace(f'"{DIRECTORY}"', '"../outside"'),
             '../outside',
         ),
+        (
+            lambda text: text.replace('commit = ""', "commit = ''"),
+            'double quotes',
+        ),
     ],
-    ids=['missing-key', 'unknown-key', 'short-commit', 'outside-path'],
+    ids=[
+        'missing-key',
+        'unknown-key',
+        'short-commit',
+        'outside-path',
+        'single-quoted-commit',
+    ],
 )
 def test_config_errors_name_the_problem(repos, edit, name):
   _, _, repo = repos

@@ -12,6 +12,7 @@
 # fork_push = "git@github.com:ai2cm/name.git"    # pushed to by sync and export
 # branch = "main"               # upstream's branch, mirrored by the fork's
 # commit = ""                   # the upstream commit the copy is based on
+#                               # (double quotes: sync rewrites this line)
 #
 # Add a table with commit = "", then import the copy with
 # `make sync_directory SYNC_NAME=<name> REV=<upstream commit>`. After that,

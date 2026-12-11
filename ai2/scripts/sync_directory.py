@@ -178,11 +178,14 @@ class SyncedDirectory:
 
 def load_config(path: str = CONFIG) -> dict[str, SyncedDirectory]:
   try:
-    data = tomllib.loads(pathlib.Path(path).read_text())
+    text = pathlib.Path(path).read_text()
   except FileNotFoundError:
     raise SyncError(f'{path} not found.') from None
+  try:
+    data = tomllib.loads(text)
   except tomllib.TOMLDecodeError as e:
     raise SyncError(f'{path}: {e}') from None
+  lines = text.splitlines(keepends=True)
   entries = {}
   for name, table in data.items():
     if not isinstance(table, dict):
@@ -202,6 +205,9 @@ def load_config(path: str = CONFIG) -> dict[str, SyncedDirectory]:
           f'{path}: [{name}] {", ".join(not_strings)} must be strings.'
       )
     entries[name] = SyncedDirectory(name=name, **table)
+    # Checked here so that sync, which rewrites this line last, fails before
+    # it changes anything.
+    commit_line(lines, name, path)
   return entries
 
 
@@ -214,9 +220,11 @@ def get_entry(
   return entries[name]
 
 
-def set_commit(name: str, sha: str, path: str = CONFIG) -> None:
-  """Rewrites the `commit` line of table [name], keeping the file's comments."""
-  lines = pathlib.Path(path).read_text().splitlines(keepends=True)
+def commit_line(lines: Sequence[str], name: str, path: str) -> int:
+  """The index of table [name]'s `commit = "..."` line, the one sync rewrites.
+
+  Raises SyncError unless there is exactly one, with a double-quoted value.
+  """
   table = None
   matches = []
   for i, line in enumerate(lines):
@@ -225,12 +233,21 @@ def set_commit(name: str, sha: str, path: str = CONFIG) -> None:
       table = stripped
     elif table == f'[{name}]' and re.match(r'commit\s*=', stripped):
       matches.append(i)
-  if len(matches) != 1:
+  if len(matches) != 1 or not re.fullmatch(
+      r'commit\s*=\s*"[^"]*"', lines[matches[0]].split('#', 1)[0].strip()
+  ):
     raise SyncError(
-        f'{path}: expected one `commit = "..."` line in [{name}], found '
-        f'{len(matches)}.'
+        f'{path}: [{name}] needs one line `commit = "..."`, in double quotes,'
+        f' which sync rewrites; found {len(matches)} commit line(s)'
+        + (f': {lines[matches[0]].strip()}' if len(matches) == 1 else '.')
     )
-  i = matches[0]
+  return matches[0]
+
+
+def set_commit(name: str, sha: str, path: str = CONFIG) -> None:
+  """Rewrites the `commit` line of table [name], keeping the file's comments."""
+  lines = pathlib.Path(path).read_text().splitlines(keepends=True)
+  i = commit_line(lines, name, path)
   lines[i] = re.sub(r'=\s*"[^"]*"', f'= "{sha}"', lines[i], count=1)
   pathlib.Path(path).write_text(''.join(lines))
   if load_config(path)[name].commit != sha:

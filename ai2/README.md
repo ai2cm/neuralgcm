@@ -187,5 +187,5 @@ make check_directories                                 # the changes each copy c
 - `sync_directory` reapplies our changes to the new upstream commit with a
   3-way merge and stages the result; changes upstream has merged drop out. In
   a conflict, `ours` is upstream's text and `theirs` is our change.
-- Both commands push to the ai2cm fork, whose `main` only mirrors upstream, so
-  they need push access to it.
+- `sync_directory`, and `export_directory` with `--push`, push to the ai2cm
+  fork, whose `main` only mirrors upstream, so they need push access to it.
