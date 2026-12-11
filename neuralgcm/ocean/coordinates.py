@@ -19,11 +19,13 @@ import jax
 import numpy as np
 import xarray
 
-NODES = 'nod2'  # fesom-jax's name for the surface nodes
-LEVELS = 'fesom_level'
+# Dimension names. The vertical ones say they are the ocean's, so that they do
+# not clash with an atmosphere's levels in a coupled model or its data.
+NODES = 'node'
+ELEMENTS = 'element'
+LEVELS = 'ocean_level'
 # the boundaries of the layers, as terrax pairs sigma with sigma_boundaries
-INTERFACES = 'fesom_interface'
-ELEMENTS = 'elem2'
+INTERFACES = 'ocean_interface'
 # the u and v components of fesom-jax's vectors (the velocity and its
 # tendencies), in the mesh's rotated frame
 ROTATED_UV_COMPONENTS = 'rotated_uv_component'
@@ -34,7 +36,7 @@ ROTATED_UV_COMPONENTS = 'rotated_uv_component'
 class MeshNodes(cx.Coordinate):
   """The surface nodes of an unstructured mesh, such as FESOM's.
 
-  One dimension, `nod2`, carrying each node's longitude and latitude in
+  One dimension, `node`, carrying each node's longitude and latitude in
   degrees. Coordinates are static pytree nodes compared by value, hence the
   ArrayKey-based `__eq__` and `__hash__` (coordax.LabeledAxis's recipe).
 

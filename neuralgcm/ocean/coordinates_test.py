@@ -104,14 +104,16 @@ class MeshNodesTest(parameterized.TestCase):
 
   def test_xarray_on_another_dimension_is_not_read_as_nodes(self):
     # Positions alone do not make a dimension the mesh's nodes: reading it as
-    # nodes would rename it to nod2.
+    # nodes would rename it.
     positions = np.zeros(4)
     data = xarray.DataArray(
         positions,
         dims=('x',),
         coords={'longitude': ('x', positions), 'latitude': ('x', positions)},
     )
-    with self.assertRaisesRegex(ValueError, 'dimension .x. != .nod2.'):
+    with self.assertRaisesRegex(
+        ValueError, f'dimension .x. != .{coordinates.NODES}.'
+    ):
       cx.from_xarray(data, coord_types=(coordinates.MeshNodes,))
 
 
