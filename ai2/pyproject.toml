@@ -1,9 +1,9 @@
 # Ai2 fork-only development environment (never exported upstream).
 #
 # This is a virtual project: it is not installed itself, it only pins an
-# environment containing neuralgcm (this repository) and the packages under
-# external/, all editable, plus test tooling. Use it via the Makefile at the
-# repository root, e.g. `make venv`.
+# environment containing neuralgcm (this repository), the packages under
+# external/ and our fork-only package in ngcm_tools/, all editable, plus test
+# tooling. Use it via the Makefile at the repository root, e.g. `make venv`.
 [project]
 name = "ai2-neuralgcm-dev"
 version = "0"
@@ -16,6 +16,7 @@ dependencies = [
     "fesom-jax[dev]",
     "pytest-xdist",
     "scipy",
+    "ngcm-tools",
 ]
 
 [tool.uv]
@@ -34,6 +35,7 @@ coordax = { path = "../external/coordax", editable = true }
 dinosaur = { path = "../external/dinosaur", editable = true }
 terrax = { path = "../external/terrax", editable = true }
 fesom-jax = { path = "../external/fesom_jax", editable = true }
+ngcm-tools = { path = "ngcm_tools", editable = true }
 
 [dependency-groups]
 # CUDA-enabled jax for the deps-only image (ai2/docker/Dockerfile). Not
