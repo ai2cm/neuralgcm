@@ -15,6 +15,8 @@ import numpy as np
 import pytest
 
 from fesom_jax import precision as PR
+from fesom_jax.tests._checks import assert_single_state, implicit_promotions
+from fesom_jax.tests._constant_air import constant_air
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -282,32 +284,8 @@ def _sp_two_steps(pi_prod, check_mixing=False, physics=None):
                               forcing_static=fs, **kw)
         return st
 
-    mixed = []
     if check_mixing:
-        from jax._src import dtypes as D
-        orig = D.lattice_result_type
-        F = {np.dtype("float32"), np.dtype("float64")}
-
-        def chk(*args):
-            fl = set()
-            for a in args:
-                dt = getattr(a, "dtype", None)
-                weak = getattr(a, "weak_type", False) or getattr(getattr(a, "aval", None), "weak_type", False)
-                if dt is not None and not weak and np.dtype(dt) in F:
-                    fl.add(np.dtype(dt))
-            if len(fl) == 2:
-                import traceback
-                fr = [f for f in traceback.extract_stack() if "/fesom_jax/" in f.filename
-                      and "/tests/" not in f.filename and "precision.py" not in f.filename]
-                mixed.append(f"{fr[-1].filename.split('/')[-1]}:{fr[-1].lineno}" if fr else "?")
-            return orig(*args)
-        D.lattice_result_type = chk
-        try:
-            with PR.scope("single"):
-                jax.make_jaxpr(go)(st, sfs)
-        finally:
-            D.lattice_result_type = orig
-        return mixed
+        return implicit_promotions(lambda: jax.make_jaxpr(go)(st, sfs))
     with PR.scope("single"):
         return PR.jit(go, "single")(st, sfs)
 
@@ -321,18 +299,7 @@ def test_single_step_has_no_implicit_promotion(pi_prod):
 
 
 def test_single_step_dtypes_and_finite(pi_prod):
-    _assert_single_state(_sp_two_steps(pi_prod))
-
-
-def _assert_single_state(out):
-    """Every State field float32 but the WP_full ones (float64), and finite."""
-    for f in dataclasses.fields(out):
-        a = getattr(out, f.name)
-        if a is None:                             # the ICE_AVG_FIELDS of an ice_ave_steps 1 State
-            continue
-        want = jnp.float64 if f.name in PR.STATE_F64 else jnp.float32
-        assert a.dtype == want, f.name
-        assert bool(jnp.all(jnp.isfinite(a))), f.name
+    assert_single_state(_sp_two_steps(pi_prod))
 
 
 # ---- every physics single precision accepts, on pi without forcing files ---------------------------------------------
@@ -364,16 +331,12 @@ def pi_air():
     from fesom_jax import ssh
     from fesom_jax.mesh import load_mesh
     from fesom_jax.phc_ic import cold_start_state, PACKAGED_PI_IC_DIR
-    from fesom_jax.surface_forcing import StepForcing, _static_from_mesh
+    from fesom_jax.surface_forcing import _static_from_mesh
     mesh = load_mesh()
     s0 = cold_start_state(mesh, PACKAGED_PI_IC_DIR, xp=np)
-    sst = np.asarray(s0.T[:, 0], np.float64)
-    tair = sst - 1.5
-    full = lambda value: np.full_like(sst, value)                                  # noqa: E731
-    sf = StepForcing(u_air=full(6.0), v_air=full(-2.0), shum=0.8 * 3.8e-3 * np.exp(17.27 * tair / (tair + 237.3)),
-                     shortwave=full(180.0), longwave=full(330.0), Tair=tair, prec_rain=full(3e-8),
-                     prec_snow=full(0.0), Ssurf_month=np.asarray(s0.S[:, 0], np.float64), chl=full(0.1))
-    static = _static_from_mesh(mesh, runoff_node=np.zeros_like(sst), a_ice=np.zeros_like(sst))
+    sf = constant_air(s0, tair=np.asarray(s0.T[:, 0]) - 1.5, shortwave=180.0, longwave=330.0, rain=3e-8)
+    nodes = np.zeros(int(mesh.nod2D))
+    static = _static_from_mesh(mesh, runoff_node=nodes, a_ice=nodes)
     op = PR.cast_tree(ssh.build_ssh_operator(mesh, dt=1800.0, precond_variant=1))
     return mesh, s0, SimpleNamespace(static=static), [PR.cast_tree(sf)] * 2, op
 
@@ -386,7 +349,7 @@ def test_accepted_single_step_has_no_implicit_promotion(pi_air, mixing, ice, ale
 
 @pytest.mark.parametrize("mixing,ice,ale", ACCEPTED)
 def test_accepted_single_step_dtypes_and_finite(pi_air, mixing, ice, ale):
-    _assert_single_state(_sp_two_steps(pi_air, physics=_accepted_physics(mixing, ice, ale)))
+    assert_single_state(_sp_two_steps(pi_air, physics=_accepted_physics(mixing, ice, ale)))
 
 
 def test_single_step_refuses_kpp(pi_air):
