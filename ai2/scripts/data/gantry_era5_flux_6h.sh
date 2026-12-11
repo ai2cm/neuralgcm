@@ -4,11 +4,12 @@
 #
 #   ai2/scripts/data/gantry_era5_flux_6h.sh NAME -- ERA5_FLUX_6H_ARGS...
 #   DRY_RUN=1 ...                              print gantry's spec without submitting
+#   SCRIPT=era5_flux_6h_verify.py ...          run another script in ai2/scripts/data (default era5_flux_6h.py)
 #   CPUS=32 MEMORY=128GiB ...                  resources (default 16 CPUs, 64GiB)
 #   PRIORITY=normal MIN_RUNTIME=4h ...         beaker priority (default low) and the runtime guaranteed before
 #                                              preemption (default 1h); a preempted build resumes when rerun
 #
-# The arguments after -- go to era5_flux_6h.py, e.g.
+# The arguments after -- go to the script, e.g.
 #
 #   ... pilot -- --output gs://ngcm-intermediate/datasets/era5_surface/..._pilot.zarr \
 #       --start 2020-01-01 --stop 2020-01-31T18 --check --workers 8
@@ -50,4 +51,4 @@ args=(
   --yes
 )
 if [[ -n "${DRY_RUN:-}" ]]; then args+=(--dry-run); fi
-gantry run "${args[@]}" -- python ai2/scripts/data/era5_flux_6h.py "$@"
+gantry run "${args[@]}" -- python "ai2/scripts/data/${SCRIPT:-era5_flux_6h.py}" "$@"
