@@ -150,6 +150,7 @@ ci fesom_jax/tests/test_kpp_wscale.py
 ci fesom_jax/tests/test_longwindow.py
 ci fesom_jax/tests/test_mesh.py
 unit fesom_jax/tests/test_momentum.py
+unit fesom_jax/tests/test_traced_first_step.py
 ci fesom_jax/tests/test_nn_twin.py
 ci fesom_jax/tests/test_obs_compare.py
 ci fesom_jax/tests/test_obs_ice.py
@@ -163,6 +164,7 @@ ci fesom_jax/tests/test_pp.py
 ci fesom_jax/tests/test_reference_dump.py
 ci fesom_jax/tests/test_release.py
 ci fesom_jax/tests/test_restart.py
+unit fesom_jax/tests/test_rotation.py
 ci fesom_jax/tests/test_run_config.py
 unit fesom_jax/tests/test_sensitivity.py
 ci fesom_jax/tests/test_ssh.py

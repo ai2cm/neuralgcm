@@ -51,7 +51,7 @@ S_FLOOR = 0.5
 
 
 def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params = None,
-         *, dt: float = DT_DEFAULT, is_first_step: bool = False,
+         *, dt: float = DT_DEFAULT, is_first_step=False,
          step_forcing=None, forcing_static=None, ice_cfg=None, gm_cfg=None,
          kpp_cfg=None, tke_cfg=None, ale_cfg=None, visc_cfg=None, tracer_cfg=None,
          halo_ctx=None, boundary_node=None, adjoint_cfg=None,
@@ -61,7 +61,9 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     """Advance ``state`` one ocean timestep. ``op`` is the static linfs SSH operator
     (:func:`ssh.build_ssh_operator`, built once outside the loop); ``stress_surf`` is
     the element wind stress (:func:`forcing.surface_stress`, static analytical, or
-    zeros for a rest test). ``is_first_step`` selects the AB2 first-step branch.
+    zeros for a rest test). ``is_first_step`` selects the AB2 first-step branch: a Python
+    bool selects it at trace time (two compiled variants, as before); a JAX boolean scalar
+    selects it inside one program (see :func:`fesom_jax.ops.first_step_select`).
 
     ``params`` (a :class:`fesom_jax.params.Params`) carries the differentiable
     physics tunables (the PP backgrounds ``k_ver``/``a_ver``). ``None`` ⇒

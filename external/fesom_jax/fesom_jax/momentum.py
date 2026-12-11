@@ -199,7 +199,7 @@ def compute_vel_rhs(mesh: Mesh, uv, uv_rhsAB, eta_n, pgf_x, pgf_y, w_e, hnode,
                                                       **({"cavity": True} if cavity else {}))
 
     # (5) assemble:  uv_rhs = dt·(rhs + uv_rhsAB·ff_step)/area
-    ff_step = 1.0 if is_first_step else _AB2
+    ff_step = ops.first_step_select(is_first_step, 1.0, _AB2, like=uv_rhsAB_new)
     inv_area = (1.0 / mesh.elem_area)[:, None, None]
     uv_rhs = dt * (rhs + uv_rhsAB_new * ff_step) * inv_area
     uv_rhs = ops.mask_below_bottom(uv_rhs, lm)
