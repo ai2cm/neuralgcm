@@ -1038,8 +1038,13 @@ class CoupledTest(parameterized.TestCase):
         _P_PLUS_E
     ].data
     evaporation = surface['mean_evaporation_rate'].data
+    # Precipitation is computed as P+E minus evaporation, so the sum differs
+    # from P+E only by float32 rounding, which scales with the larger terms
+    # rather than with P+E itself.
+    scale = max(np.abs(evaporation).max(), np.abs(p_plus_e).max())
+    atol = 4 * np.finfo(np.float32).eps * scale
     np.testing.assert_allclose(
-        evaporation + surface['precipitation'].data, p_plus_e, rtol=1e-6
+        evaporation + surface['precipitation'].data, p_plus_e, rtol=0, atol=atol
     )
     self.assertTrue((evaporation <= 0).all())
     # Both branches of the constraint occur.
