@@ -85,9 +85,9 @@ class OrographyConfig:
     # Orography is set from data here, inside the build, so returned modules
     # are always complete, and terrax's own conversion from data is reused.
     # TODO: orography is model state saved in checkpoints, yet every build
-    # requires `surface_data`, including builds whose values will be replaced
-    # by a restored checkpoint. Decide whether such builds may omit the data
-    # when checkpoint restoring is added.
+    # requires `surface_data`, including builds whose values a restored
+    # checkpoint will replace. Training loads this data on resume anyway; make
+    # it optional when adding a restore path without it, such as inference.
     for module in {id(model): model, id(dycore): dycore}.values():
       module.update_from_xarray(
           surface_data, sim_units=sim_units, data_ylm_map=grids.model
