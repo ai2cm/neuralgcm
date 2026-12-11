@@ -91,10 +91,10 @@ later fixes a file, remove it from the list.
 
 [`ai2/docker/Dockerfile`](docker/Dockerfile) builds a *deps-only* image (as in
 [ai2cm/ace](https://github.com/ai2cm/ace)): every third-party dependency pinned
-by `ai2/uv.lock`, with CUDA 12 jax, but not neuralgcm or the submodules. Jobs
-install those from their git checkout, so the image only changes when
-third-party dependencies do, and a job is fully pinned by one commit of this
-repository. The current image is named in
+by `ai2/uv.lock`, with CUDA 12 jax, but not neuralgcm or the packages in
+`external/`. Jobs install those from their git checkout, so the image only
+changes when third-party dependencies do, and a job is fully pinned by one
+commit of this repository. The current image is named in
 [`ai2/latest_deps_only_image.txt`](latest_deps_only_image.txt).
 
 With [gantry](https://github.com/allenai/beaker-gantry) (which checks out
@@ -179,8 +179,11 @@ make check_directories                                 # the changes each copy c
 ```
 
 - To add a repository, add a table to `synced_directories.toml` with
-  `commit = ""` (its comments list the keys), sync it, and add it to
-  `ai2/pyproject.toml` as an editable source.
+  `commit = ""` (its comments list the keys) and sync it. To install and test
+  it like the others, also add it to `ai2/pyproject.toml` as an editable
+  source, add a `make test_<name>` target to `test_deps` and the CI
+  `dependencies` matrix, and add `-e external/<name>` to the gantry
+  `--install` lines here and in `ai2/docker/Dockerfile`.
 - Put changes to a copy in commits of their own, with messages written for
   upstream. `export_directory` replays them onto upstream's `main` with
   `git format-patch --relative` and `git am`, keeping authors and messages,

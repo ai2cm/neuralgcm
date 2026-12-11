@@ -1,5 +1,5 @@
-# Ai2 fork-only CI (never exported upstream). Tests neuralgcm and its
-# dependency submodules in the environment pinned by ai2/uv.lock.
+# Ai2 fork-only CI (never exported upstream). Tests neuralgcm and the packages
+# in external/ in the environment pinned by ai2/uv.lock.
 name: ai2-tests
 
 on:
