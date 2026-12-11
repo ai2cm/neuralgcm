@@ -155,12 +155,12 @@ TINY_NETWORK = {
 TINY_FEATURES = ['lon_lat', 'orography', 'surface_embedding']
 
 
-def tiny_model() -> model_lib.Model:
-  """A small model that reads forcings and samples a random process.
+def tiny_model_config() -> dict:
+  """Config of a small model that reads forcings and samples a random process.
 
   It compiles in a fraction of the time of the demo model.
   """
-  config = {
+  return {
       'timesteps': {'timestep': '1h', 'dycore_substeps': 1},
       'grids': demo_test_utils.MODEL_CONFIG['grids'],
       'dycore': demo_test_utils.MODEL_CONFIG['dycore'],
@@ -190,6 +190,12 @@ def tiny_model() -> model_lib.Model:
           },
       },
   }
+
+
+def tiny_model() -> model_lib.Model:
+  """The model of `tiny_model_config`."""
   return dacite.from_dict(
-      model_lib.ModelConfig, config, config=dacite.Config(strict=True)
+      model_lib.ModelConfig,
+      tiny_model_config(),
+      config=dacite.Config(strict=True),
   ).build(parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0))
