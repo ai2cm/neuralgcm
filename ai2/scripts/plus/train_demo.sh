@@ -5,6 +5,8 @@
 #
 #   ai2/scripts/plus/train_demo.sh N_GPUS [--reference] [--timing] [--dry-run]
 #   MEM_FRACTION=0.95 ai2/scripts/plus/train_demo.sh ...   (jax's GPU memory share; jax's default if unset)
+#   XLA_FLAGS=... NCCL_DEBUG=WARN ai2/scripts/plus/train_demo.sh ...   (forwarded to the job if set, to debug GPUs)
+#   NAME_SUFFIX=nocmdbuf ai2/scripts/plus/train_demo.sh ...   (appended to the job and wandb run name)
 #
 # --reference trains with neuralgcm/plus/reference_train.py, which builds terrax's LearnedParameterizationSpectralDycore
 # and RolloutTrainer from the same YAML, instead of train.py, to compare the two.
@@ -37,9 +39,16 @@ for arg in "$@"; do
 done
 source "$(dirname "${BASH_SOURCE[0]}")/gantry_common.sh"
 MEM_FRACTION="${MEM_FRACTION:-}"
+NAME_SUFFIX="${NAME_SUFFIX:-}"
+ENV_FLAGS=()
+for var in XLA_FLAGS NCCL_DEBUG; do
+  if [[ -n "${!var:-}" ]]; then
+    ENV_FLAGS+=(--env "$var=${!var}")
+  fi
+done
 
 MODULE="neuralgcm.plus.${REFERENCE:+reference_}train"
-NAME="ngcm-plus-demo${REFERENCE:+-reference}${TIMING:+-timing}-${N_GPUS}gpu${MEM_FRACTION:+-mem$MEM_FRACTION}-$COMMIT-$(date -u +%Y%m%d-%H%M)"
+NAME="ngcm-plus-demo${REFERENCE:+-reference}${TIMING:+-timing}-${N_GPUS}gpu${MEM_FRACTION:+-mem$MEM_FRACTION}${NAME_SUFFIX:+-$NAME_SUFFIX}-$COMMIT-$(date -u +%Y%m%d-%H%M)"
 OUT="gs://ngcm-intermediate/plus/runs/$NAME"
 
 OVERRIDES=(experiment_dir=/results "wandb={entity: ai2cm, project: ngcm-plus, name: $NAME}")
@@ -61,6 +70,7 @@ gantry run "${GANTRY_ARGS[@]}" \
   --shared-memory 32GiB \
   --env-secret WANDB_API_KEY=wandb-api-key-ai2cm-sa \
   ${MEM_FRACTION:+--env XLA_PYTHON_CLIENT_MEM_FRACTION=$MEM_FRACTION} \
+  "${ENV_FLAGS[@]}" \
   $DRY_RUN \
   -- bash -c '
     module="$1"; out="$2"; shift 2
