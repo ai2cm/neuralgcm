@@ -706,8 +706,16 @@ class FreeRun:
     """Returns `fn` run on each device's members, or on all without a mesh."""
     if self.mesh.spmd_mesh is None:
       return fn
+    # Members are independent, so no value is shared across devices and the
+    # check of which values vary across them is not needed. It also rejects
+    # terrax's diagnostics, whose `lax.cond` branches differ in whether their
+    # output varies (a broadcast constant against a per-member value).
     return jax.shard_map(
-        fn, mesh=self.mesh.spmd_mesh, in_specs=in_specs, out_specs=out_specs
+        fn,
+        mesh=self.mesh.spmd_mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
+        check_vma=False,
     )
 
   def _copied(self, data: Datasets) -> Datasets:
