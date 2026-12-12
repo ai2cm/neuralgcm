@@ -40,6 +40,7 @@ import dataclasses
 import functools
 import logging
 import math
+import re
 
 import coordax as cx
 from flax import nnx
@@ -489,6 +490,25 @@ def _members_finite(observation, member_dims: tuple[str, ...]) -> jax.Array:
   return functools.reduce(jnp.logical_and, finite)
 
 
+# Ops that exchange data between devices, as named in compiled HLO.
+_COLLECTIVES = (
+    'all-gather',
+    'all-reduce',
+    'all-to-all',
+    'collective-permute',
+    'reduce-scatter',
+    'collective-broadcast',
+)
+
+
+def collective_counts(hlo_text: str) -> dict[str, int]:
+  """Returns the number of each collective op in compiled HLO text."""
+  return {
+      op: len(re.findall(rf'\s{op}(-start)?\(', hlo_text))
+      for op in _COLLECTIVES
+  }
+
+
 @dataclasses.dataclass
 class FreeRun:
   """Free runs of a model's ensemble, sharded over the batch and ensemble axes.
@@ -501,6 +521,16 @@ class FreeRun:
   member i % ensemble size; members past `members` are run, since their
   devices are there anyway, but not scored. Every member has its own key,
   from `seed`.
+
+  Members never exchange data, so without spatial sharding (z, x and y axes of
+  one device) a chunk needs no collective. Every per-member array, of the
+  state and of the running sums, is pinned to the batch and ensemble axes,
+  and everything else is replicated, rather than left to XLA's sharding
+  propagation: on 8 GPUs, state the initialization left replicated, such as
+  diagnostic accumulators and random-process counters, was otherwise
+  gathered inside the chunk's loop, and the run deadlocked in that
+  all-gather. Each chunk length is compiled ahead of time and its program
+  checked: one with a collective raises rather than risking a deadlock.
 
   Attributes:
     model: The model, whose parameters are replaced by those given to `run`.
@@ -563,6 +593,81 @@ class FreeRun:
     )
     self._init = jax.jit(self._init_fn)
     self._chunk = jax.jit(self._chunk_fn)
+    # Compiled chunks, by number of outputs.
+    self._compiled = {}
+
+  def _spec(self, shape: tuple[int, ...]) -> jax.sharding.PartitionSpec:
+    """Returns the sharding of an array: per member, or replicated.
+
+    Per-member arrays have batch and ensemble dimensions first, or after a
+    leading quarter dimension (the running sums of series). Their other
+    dimensions are left to the partitioner, which spatial sharding constrains.
+    """
+    spec = jax.sharding.PartitionSpec
+    members = (self.batch_size, self.ensemble_size)
+    free = spec.UNCONSTRAINED
+    if shape[:2] == members:
+      return spec('batch', 'ensemble', *[free] * (len(shape) - 2))
+    if len(shape) >= 3 and shape[1:3] == members:
+      return spec(None, 'batch', 'ensemble', *[free] * (len(shape) - 3))
+    return spec()
+
+  def _pinned(self, tree):
+    """Returns `tree` with each array constrained to its `_spec`."""
+    spmd_mesh = self.mesh.spmd_mesh
+    if spmd_mesh is None:
+      return tree
+    return jax.tree.map(
+        lambda x: jax.lax.with_sharding_constraint(
+            x, jax.sharding.NamedSharding(spmd_mesh, self._spec(x.shape))
+        ),
+        tree,
+    )
+
+  def _placed(self, tree):
+    """Returns host or uncommitted arrays of `tree` placed by their `_spec`."""
+    spmd_mesh = self.mesh.spmd_mesh
+    if spmd_mesh is None:
+      return tree
+
+    def place(x):
+      # Unconstrained dimensions are replicated when placing.
+      spec = jax.sharding.PartitionSpec(*[
+          None if p is jax.sharding.PartitionSpec.UNCONSTRAINED else p
+          for p in self._spec(np.shape(x))
+      ])
+      return jax.device_put(x, jax.sharding.NamedSharding(spmd_mesh, spec))
+
+    return jax.tree.map(place, tree)
+
+  def _spatially_sharded(self) -> bool:
+    spmd_mesh = self.mesh.spmd_mesh
+    if spmd_mesh is None:
+      return False
+    return any(spmd_mesh.shape.get(axis, 1) > 1 for axis in ('z', 'x', 'y'))
+
+  def _compiled_chunk(self, args):
+    """Returns the chunk compiled for `args`, checking its collectives."""
+    count = int(args[4].shape[0])
+    if count not in self._compiled:
+      compiled = self._chunk.lower(*args).compile()
+      counts = {
+          op: n for op, n in collective_counts(compiled.as_text()).items() if n
+      }
+      logging.info(
+          'Free run: compiled a chunk of %d outputs, collectives %s.',
+          count,
+          counts or 'none',
+      )
+      if counts and not self._spatially_sharded():
+        raise RuntimeError(
+            f'The free run chunk of {count} outputs has collectives {counts},'
+            ' though members are independent and fields are not spatially'
+            ' sharded: a per-member array is not sharded over the batch and'
+            ' ensemble axes. Running it could deadlock.'
+        )
+      self._compiled[count] = compiled
+    return self._compiled[count]
 
   def _merge(self, params, non_params) -> model_lib.Model:
     return nnx.merge(self._graphdef, params, non_params, copy=True)
@@ -590,7 +695,7 @@ class FreeRun:
     initial_state = self._vectorized(
         lambda m, *args: m.initial_state(*args), axes
     )
-    return initial_state(model, init, forcings, rng)
+    return self._pinned(initial_state(model, init, forcings, rng))
 
   def _maps(self, observation) -> dict[str, jax.Array]:
     maps = {}
@@ -613,7 +718,7 @@ class FreeRun:
     model_observe = self._vectorized(lambda m, *args: m.observe(*args), axes)
 
     def body(model, carry, quarter):
-      state, acc = carry
+      state, acc = self._pinned(carry)
       for _ in range(self._steps_per_output):
         state = model_step(model, state, forcings)
         prognostics = mesh.with_sharding_constraint(
@@ -630,12 +735,12 @@ class FreeRun:
           reference,
           self.statistics,
       )
-      return (state, acc), None
+      return self._pinned((state, acc)), None
 
     (state, acc), _ = nnx.scan(
         body, in_axes=(None, nnx.Carry, 0), out_axes=(nnx.Carry, 0)
-    )(model, (state, acc), quarters)
-    return state, acc
+    )(model, self._pinned((state, acc)), quarters)
+    return self._pinned((state, acc))
 
   def run(
       self, params: nnx.State
@@ -655,11 +760,13 @@ class FreeRun:
       self, params: nnx.State
   ) -> tuple[model_lib.ModelState, dict[str, object], int]:
     quarters = self.schedule.quarters()
-    reference = device_reference(self.reference)
-    acc = zeros_accumulator(
-        (self.batch_size, self.ensemble_size),
-        self.statistics,
-        self.schedule.quarter_count(),
+    reference = self._placed(device_reference(self.reference))
+    acc = self._placed(
+        zeros_accumulator(
+            (self.batch_size, self.ensemble_size),
+            self.statistics,
+            self.schedule.quarter_count(),
+        )
     )
     state = None
     scored = np.zeros(self.batch_size * self.ensemble_size, bool)
@@ -669,15 +776,16 @@ class FreeRun:
       inputs, forcings = self.chunk_data(first, count)
       if state is None:
         state = self._init(params, self._non_params, inputs, forcings)
-      state, acc = self._chunk(
+      args = (
           params,
           self._non_params,
           state,
           forcings,
-          jnp.asarray(quarters[first : first + count]),
+          self._placed(quarters[first : first + count]),
           reference,
           acc,
       )
+      state, acc = self._compiled_chunk(args)(*args)
       chunks += 1
       alive = np.asarray(jax.device_get(acc['alive'])).reshape(-1)
       logging.info(

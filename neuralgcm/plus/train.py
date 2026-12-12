@@ -97,6 +97,14 @@ _FIELD_PARTITIONS = flags.DEFINE_string(
     'YAML mapping of each schema to the mesh axis each dimension of fields is'
     ' sharded over, e.g. "{horizontal: {longitude: x}, vertical: {}}".',
 )
+_FREE_RUN_ONLY = flags.DEFINE_bool(
+    'free_run_only',
+    False,
+    'Runs only the free runs of free_run_evals, from the initial parameters'
+    ' after calibration, logging their metrics, and exits: no training,'
+    ' checkpoints, metrics files or wandb run. For checking a free run on the'
+    ' devices of a launch.',
+)
 _REMAT = flags.DEFINE_string(
     'remat',
     '{}',
@@ -1735,6 +1743,23 @@ class Training:
           ' calibration config.'
       )
 
+  def free_runs(self) -> dict[str, float]:
+    """Returns the metrics of the free runs of the initial parameters.
+
+    Calibrates the model, if needed, and runs every free run evaluation once,
+    without training, checkpoints or savers.
+    """
+    self._start()
+    state = self.trainer.init(self.model)
+    free_runs = [
+        e for e in self.evaluations() if isinstance(e, _FreeRunEvaluation)
+    ]
+    if not free_runs:
+      raise ValueError('The config has no free_run_evals.')
+    return terrax_trainer._merge_online_metrics(  # pylint: disable=protected-access
+        [e.evaluate(state) for e in free_runs]
+    ).eval_ema
+
   def run(self) -> training.TrainState:
     """Returns the training state after the last step.
 
@@ -1894,6 +1919,13 @@ def main(argv: Sequence[str]) -> None:
           config=dacite.Config(strict=True),
       ),
   )
+  if _FREE_RUN_ONLY.value:
+    logging.info(
+        'Free runs on %d devices with %s.', jax.device_count(), options
+    )
+    for key, value in sorted(config.build(options).free_runs().items()):
+      logging.info('%s: %s', key, value)
+    return
   logging.info('Training on %d devices with %s.', jax.device_count(), options)
   config.run(options)
 

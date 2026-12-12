@@ -343,5 +343,20 @@ class MetricsTest(absltest.TestCase):
     self.assertEqual(values['free_run.trade_wind_q4_era5'], -6.0)
 
 
+class CollectiveCountsTest(absltest.TestCase):
+
+  def test_collective_counts(self):
+    hlo = """
+      %a = f32[8] all-gather(f32[2] %x), dimensions={0}
+      %b = f32[2] all-reduce-start(f32[2] %y), to_apply=%sum
+      %c = f32[2] all-reduce-done(f32[2] %b)
+      %d = f32[2] add(f32[2] %x, f32[2] %y)
+    """
+    counts = free_run.collective_counts(hlo)
+    self.assertEqual(counts['all-gather'], 1)
+    self.assertEqual(counts['all-reduce'], 1)
+    self.assertEqual(sum(counts.values()), 2)
+
+
 if __name__ == '__main__':
   absltest.main()

@@ -10,6 +10,7 @@ from unittest import mock
 
 from absl.testing import absltest
 import jax
+from neuralgcm.plus import free_run
 from neuralgcm.plus import train
 from neuralgcm.plus import train_test
 import numpy as np
@@ -123,6 +124,53 @@ class FreeRunTest(absltest.TestCase):
     # Members have their own keys, so their states differ.
     drift = 'whole.t850_drift_q1'
     self.assertLess(whole[f'{drift}_min'], whole[f'{drift}_max'])
+
+  def test_chunks_compile_once_without_collectives(self):
+    # Members are independent and fields not spatially sharded, so a chunk
+    # must not exchange data between devices: a collective in the chunk's
+    # loop deadlocked a free run on 8 GPUs.
+    run = self.chunked.run
+    run.run(self.state.ema_params)
+    # Three chunks of two outputs share one program.
+    self.assertEqual(list(run._compiled), [2])  # pylint: disable=protected-access
+    hlo = run._compiled[2].as_text()  # pylint: disable=protected-access
+    self.assertEqual(sum(free_run.collective_counts(hlo).values()), 0)
+    self.assertNotIn(' conditional(', hlo)
+
+  def test_states_are_sharded_over_members(self):
+    run = self.chunked.run
+    members = (run.batch_size, run.ensemble_size)
+    self.assertEqual(run.mesh.spmd_mesh.devices.size, math.prod(members))
+    params = self.state.ema_params
+    inputs, forcings = run.chunk_data(0, 2)
+    initial = run._init(params, run._non_params, inputs, forcings)  # pylint: disable=protected-access
+    final, accumulator, _ = run.run(params)
+    del accumulator  # On the host.
+    for name, state in [('initial', initial), ('final', final)]:
+      leaves = jax.tree.leaves(state)
+      per_member = [x for x in leaves if x.shape[:2] == members]
+      self.assertNotEmpty(per_member)
+      for x in per_member:
+        with self.subTest(f'{name} {x.shape}'):
+          self.assertEqual(x.sharding.shard_shape(x.shape)[:2], (1, 1))
+
+  def test_free_runs_without_training(self):
+    # As `train --free_run_only` runs them.
+    with mock.patch.object(
+        train.ocp, 'CheckpointManager', side_effect=AssertionError
+    ):
+      values = self.training.free_runs()
+    for name in ['chunked', 'whole']:
+      self.assertEqual(values[f'{name}.members_finite'], 6.0)
+      self.assertEqual(values[f'{name}.days_finite_min'], 0.25)
+
+  def test_collective_in_chunk_raises(self):
+    run = dataclasses.replace(self.chunked.run)
+    with mock.patch.object(
+        free_run, 'collective_counts', return_value={'all-gather': 1}
+    ):
+      with self.assertRaisesRegex(RuntimeError, 'all-gather'):
+        run.run(self.state.ema_params)
 
   def test_stops_once_every_member_is_not_finite(self):
     params = jax.tree.map(lambda x: x * np.nan, self.state.ema_params)
