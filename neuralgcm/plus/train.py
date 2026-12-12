@@ -30,18 +30,22 @@ import math
 import os
 import time
 from typing import Literal
+import uuid
 
 from absl import app
 from absl import flags
 from absl import logging
 import coordax as cx
 import dacite
+from etils import epath
 from flax import nnx
 import jax
+from neuralgcm.plus import free_run as free_run_lib
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import nnx_adapter
+from neuralgcm.plus import optimizers
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus import training
@@ -92,6 +96,14 @@ _FIELD_PARTITIONS = flags.DEFINE_string(
     '{horizontal: {}, vertical: {}}',
     'YAML mapping of each schema to the mesh axis each dimension of fields is'
     ' sharded over, e.g. "{horizontal: {longitude: x}, vertical: {}}".',
+)
+_FREE_RUN_ONLY = flags.DEFINE_bool(
+    'free_run_only',
+    False,
+    'Runs only the free runs of free_run_evals, from the initial parameters'
+    ' after calibration, logging their metrics, and exits: no training,'
+    ' checkpoints, metrics files or wandb run. For checking a free run on the'
+    ' devices of a launch.',
 )
 _REMAT = flags.DEFINE_string(
     'remat',
@@ -468,26 +480,55 @@ class LearningRateDecayConfig:
 
 @dataclasses.dataclass
 class OptimizerConfig:
-  """Adam, with a constant or exponentially decaying learning rate.
+  """Adam or Muon, with a constant or exponentially decaying learning rate.
+
+  Muon (`optimizers.muon`) updates the kernels of dense and convolutional
+  layers with both sides of at least `optimizers.MIN_MUON_SIDE`, and Adam the
+  other parameters. Its optimizer state differs from Adam's, so a run uses
+  one type from its start.
 
   Parameters:
-    learning_rate: Initial learning rate.
-    b1: Decay rate of the moving average of gradients.
-    b2: Decay rate of the moving average of squared gradients.
-    eps: Term added to the denominator for numerical stability.
-    decay: Decay of the learning rate, or unset for a constant one.
+    type: The optimizer.
+    learning_rate: Initial learning rate of Adam, which with Muon updates the
+      parameters Muon does not.
+    b1: Decay rate of Adam's moving average of gradients.
+    b2: Decay rate of Adam's moving average of squared gradients.
+    eps: Term added to Adam's denominator for numerical stability.
+    decay: Decay of the learning rates, or unset for constant ones.
+    muon_learning_rate: Initial learning rate of the parameters Muon updates,
+      on Adam's scale. Only for Muon, which needs it.
   """
 
+  type: Literal['adam', 'muon'] = 'adam'
   learning_rate: float = 5e-4
   b1: float = 0.9
   b2: float = 0.95
   eps: float = 1e-6
   decay: LearningRateDecayConfig | None = None
+  muon_learning_rate: float | None = None
+
+  def __post_init__(self):
+    if self.type not in ('adam', 'muon'):
+      raise ValueError(f'type must be adam or muon, got {self.type!r}.')
+    if (self.type == 'muon') != (self.muon_learning_rate is not None):
+      raise ValueError('muon_learning_rate is needed by Muon, and only Muon.')
+
+  def _schedule(self, learning_rate: float) -> optax.ScalarOrSchedule:
+    if self.decay is None:
+      return learning_rate
+    return self.decay.build(learning_rate)
 
   def build(self) -> optax.GradientTransformation:
-    learning_rate = self.learning_rate
-    if self.decay is not None:
-      learning_rate = self.decay.build(self.learning_rate)
+    learning_rate = self._schedule(self.learning_rate)
+    if self.type == 'muon':
+      assert self.muon_learning_rate is not None
+      return optimizers.muon(
+          learning_rate=self._schedule(self.muon_learning_rate),
+          adam_learning_rate=learning_rate,
+          b1=self.b1,
+          b2=self.b2,
+          eps=self.eps,
+      )
     return optax.chain(
         optax.scale_by_adam(b1=self.b1, b2=self.b2, eps=self.eps),
         optax.scale_by_learning_rate(learning_rate),
@@ -500,11 +541,15 @@ class Stage:
 
   Attributes:
     steps: Number of optimizer steps.
-    timedelta: Initial time and target times of rollouts.
+    timedelta: Initial time and target times of the data of rollouts, which
+      cover the pushforward and the scored rollout after it.
+    pushforward: Duration rollouts are stepped forward before they are
+      scored, see `training.rollout_aggregations`.
   """
 
   steps: int
   timedelta: coordinates.TimeDelta
+  pushforward: np.timedelta64 = np.timedelta64(0, 's')
 
 
 @dataclasses.dataclass
@@ -513,14 +558,21 @@ class StageConfig:
 
   Parameters:
     steps: Number of optimizer steps.
-    rollout: Length of rollouts, a multiple of `target_interval`.
+    rollout: Length of the scored rollouts, a multiple of `target_interval`.
     target_interval: Interval between target times, a multiple of the model
       timestep. Defaults to `rollout`.
+    pushforward: Duration rollouts are stepped forward before the scored
+      rollout starts, without being observed or differentiated (the
+      pushforward trick of Brandstetter et al. 2022), see
+      `training.rollout_aggregations`. Targets are the data at the times
+      after it. A non-negative multiple of `target_interval`, since data is
+      loaded at evenly spaced times over the pushforward and the rollout.
   """
 
   steps: int
   rollout: str
   target_interval: str | None = None
+  pushforward: str = '0h'
 
   def __post_init__(self):
     if self.steps < 1:
@@ -528,7 +580,7 @@ class StageConfig:
     self._timedelta()
 
   def _timedelta(self) -> coordinates.TimeDelta:
-    """Returns the initial time and target times of rollouts."""
+    """Returns the initial time and target times of the data of rollouts."""
     rollout = timesteps_lib.parse_timedelta(self.rollout)
     interval_str = self.target_interval or self.rollout
     interval = timesteps_lib.parse_timedelta(interval_str)
@@ -540,10 +592,21 @@ class StageConfig:
           f'rollout {self.rollout} is not a positive multiple of'
           f' target_interval {interval_str}.'
       )
+    pushforward = self._pushforward()
+    pushforward_count, remainder = divmod(pushforward, interval)
+    if remainder or pushforward_count < 0:
+      raise ValueError(
+          f'pushforward {self.pushforward} is not a non-negative multiple of'
+          f' target_interval {interval_str}.'
+      )
+    count += pushforward_count
     return coordinates.TimeDelta(interval * np.arange(int(count) + 1))
 
+  def _pushforward(self) -> np.timedelta64:
+    return timesteps_lib.parse_timedelta(self.pushforward)
+
   def build(self) -> Stage:
-    return Stage(self.steps, self._timedelta())
+    return Stage(self.steps, self._timedelta(), self._pushforward())
 
 
 @dataclasses.dataclass
@@ -847,8 +910,180 @@ class EvalConfig:
 
 
 @dataclasses.dataclass
+class FreeRunFieldConfig:
+  """A map of a variable at a pressure level, observed in free runs.
+
+  Parameters:
+    variable: Name of the variable, a loss target of `data_key`, since free
+      runs observe the loss targets.
+    level: Pressure level, in the units of the dataset's levels (hPa).
+    data_key: Key of the dataset.
+  """
+
+  variable: str
+  level: float
+  data_key: str = 'era5:pressure'
+
+
+def _free_run_fields() -> dict[str, FreeRunFieldConfig]:
+  return {
+      't850': FreeRunFieldConfig('temperature', 850.0),
+      'z500': FreeRunFieldConfig('geopotential', 500.0),
+      'u850': FreeRunFieldConfig('u_component_of_wind', 850.0),
+  }
+
+
+@dataclasses.dataclass
+class FreeRunEvalConfig:
+  """A free run of the moving average of parameters during training.
+
+  Every `cadence` steps, an ensemble of `members` is initialized from the data
+  at `start` and stepped forward for `duration`, given only the model's
+  forcings (sea surface temperature and sea ice), and observed every
+  `output_interval`, as the offline one-year stability test runs a
+  checkpoint (`ai2/scripts/atmosphere/free_run.py`); `free_run` defines the
+  statistics as that test does. The run steps through `duration` in chunks
+  of `chunk`, loading only each chunk's forcings, and stops early once every
+  member has gone non-finite. Statistics of the data at the same outputs, the
+  reference, are computed once, when the evaluation is built.
+
+  Unlike `EvalConfig` evaluations, which evaluate the state after `step`
+  training steps when the cadence divides `step + 1`, a free run evaluates
+  the state after `step` steps when the cadence divides `step`: the state
+  checkpointed at `step`, so a cadence that is a multiple of
+  `keep_checkpoint_every` scores only kept checkpoints. A run resumed at such
+  a step evaluates it again.
+
+  Metrics are recorded for the moving average (`eval_ema`), keyed
+  `{name}.{metric}`, see `free_run.metric_values`:
+
+  * `days_finite/member{i}`, `days_finite_min`: days each member, and the
+    least of them, stayed finite.
+  * `members_finite`: members finite for the whole duration.
+  * `{field}_drift_q{k}`, with `_min` and `_max`: global-mean drift from the
+    data of each `drift` field over quarter k, over members finite through
+    it.
+  * `time_mean_rmse/{field}`: area-weighted RMSE of each `time_mean_rmse`
+    field's time-mean map against the data's, over members finite for the
+    whole duration.
+  * `trade_wind_q{k}`, `trade_wind_q{k}_era5`: the trade-wind index of
+    `trade_wind`, over members finite through quarter k, and the data's.
+  * `seconds_per_evaluation`: wall time of the run.
+
+  Parameters:
+    name: Name of the evaluation, which prefixes the keys of its metrics.
+    cadence: Interval in steps between free runs, a multiple of
+      `checkpoint_every` and of `keep_checkpoint_every` if set.
+    start: Initial time, such as '2020-01-01T00' (quoted in YAML).
+    duration: Length of the run, a multiple of `output_interval`.
+    members: Number of ensemble members scored, each with its own key.
+    seed: Seed of the keys of the members, the same at every evaluation.
+    output_interval: Interval between outputs, a multiple of the model
+      timestep and of the data's time step.
+    chunk: Length of each jitted chunk of the run, a multiple of
+      `output_interval`.
+    fields: Maps observed for the statistics, by short name.
+    drift: Fields whose global-mean drift is recorded by quarter.
+    time_mean_rmse: Fields whose time-mean RMSE is recorded.
+    trade_wind: Field of 850 hPa zonal wind whose trade-wind index is
+      recorded by quarter, if any.
+    matmul_precision: jax's default precision of float32 matrix products in
+      the run, 'highest' as in the offline test, or unset to keep training's.
+  """
+
+  name: str
+  cadence: int
+  start: str = '2020-01-01T00'
+  duration: str = '366d'
+  members: int = 6
+  seed: int = 0
+  output_interval: str = '6h'
+  chunk: str = '30d'
+  fields: dict[str, FreeRunFieldConfig] = dataclasses.field(
+      default_factory=_free_run_fields
+  )
+  drift: list[str] = dataclasses.field(default_factory=lambda: ['t850'])
+  time_mean_rmse: list[str] = dataclasses.field(
+      default_factory=lambda: ['z500', 't850', 'u850']
+  )
+  trade_wind: str | None = 'u850'
+  matmul_precision: Literal['default', 'high', 'highest'] | None = 'highest'
+
+  def __post_init__(self):
+    if self.name == 'loss':
+      raise ValueError('Evaluation name "loss" is the loss evaluation\'s.')
+    if self.cadence < 1 or self.members < 1:
+      raise ValueError('cadence and members must be positive.')
+    if self.matmul_precision not in ('default', 'high', 'highest', None):
+      raise ValueError(
+          'matmul_precision must be default, high, highest or unset, got'
+          f' {self.matmul_precision!r}.'
+      )
+    try:
+      np.datetime64(self.start)
+    except ValueError as e:
+      raise ValueError(f'start {self.start!r} is not a time.') from e
+    interval = self._interval()
+    if interval <= np.timedelta64(0, 's'):
+      raise ValueError(
+          f'output_interval must be positive, got {self.output_interval}.'
+      )
+    for name in ('duration', 'chunk'):
+      value = timesteps_lib.parse_timedelta(getattr(self, name))
+      count, remainder = divmod(value, interval)
+      if remainder or count < 1:
+        raise ValueError(
+            f'{name} {getattr(self, name)} is not a positive multiple of'
+            f' output_interval {self.output_interval}.'
+        )
+    used = [*self.drift, *self.time_mean_rmse]
+    if self.trade_wind is not None:
+      used.append(self.trade_wind)
+    if missing := sorted(set(used) - set(self.fields)):
+      raise ValueError(f'Free run {self.name} has no fields {missing}.')
+
+  def _interval(self) -> np.timedelta64:
+    return timesteps_lib.parse_timedelta(self.output_interval)
+
+  def schedule(self) -> free_run_lib.Schedule:
+    interval = self._interval()
+    return free_run_lib.Schedule(
+        start=np.datetime64(self.start, 's'),
+        interval=interval,
+        outputs=int(timesteps_lib.parse_timedelta(self.duration) // interval),
+        chunk_outputs=int(
+            timesteps_lib.parse_timedelta(self.chunk) // interval
+        ),
+    )
+
+  def statistics(self, coords: Specs) -> free_run_lib.Statistics:
+    """Returns the statistics, on the grid of the queries `coords`."""
+    grids = set()
+    for field in self.fields.values():
+      coord = coords[field.data_key][field.variable]
+      grids.add(cx.coords.extract(coord, coordinates.LonLatGrid))
+    if len(grids) != 1:
+      raise ValueError(f'Fields of free run {self.name} are on several grids.')
+    (grid,) = grids
+    return free_run_lib.Statistics(
+        fields={
+            name: free_run_lib.MapField(f.data_key, f.variable, f.level)
+            for name, f in self.fields.items()
+        },
+        drift=tuple(self.drift),
+        time_mean_rmse=tuple(self.time_mean_rmse),
+        trade_wind=self.trade_wind,
+        longitude=np.asarray(grid.fields['longitude'].data),
+        latitude=np.asarray(grid.fields['latitude'].data),
+    )
+
+
+@dataclasses.dataclass
 class WandbConfig:
   """A wandb run that losses and evaluations are logged to.
+
+  The run's id is saved in the experiment directory, as `wandb_run_id`, so
+  that a run resumed there, e.g. after preemption, logs to the same wandb run.
 
   Parameters:
     project: Project of the run.
@@ -866,7 +1101,9 @@ class TrainConfig:
   """Configuration of training a model.
 
   Parameters:
-    experiment_dir: Directory of checkpoints and of a copy of the config.
+    experiment_dir: Directory of checkpoints and of a copy of the config: a
+      local path, or a path such as `gs://bucket/dir` of a file system that
+      `etils.epath` supports.
     model: The model.
     model_data: Data the model is built from.
     data: Datasets of inputs, forcings and targets.
@@ -877,6 +1114,7 @@ class TrainConfig:
       for a model with `StreamNorm` modules, unless resuming.
     evals: Evaluations during training. Their metrics are saved as JSON in
       the `metrics` directory of the experiment directory.
+    free_run_evals: Free runs during training, saved with the evaluations.
     wandb: Run that losses and evaluations are also logged to, if any.
     ensemble_size: Number of ensemble members of each sample.
     ema_num_steps: Number of steps the moving average of parameters spans.
@@ -884,6 +1122,9 @@ class TrainConfig:
     log_every: Interval in steps between logs of the loss.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
       also saved after the last step.
+    keep_checkpoint_every: Interval in steps between checkpoints kept for
+      good, a multiple of `checkpoint_every`. The two latest checkpoints are
+      always kept as well. Defaults to keeping only those.
   """
 
   experiment_dir: str
@@ -897,12 +1138,16 @@ class TrainConfig:
   )
   calibration: CalibrationConfig | None = None
   evals: list[EvalConfig] = dataclasses.field(default_factory=list)
+  free_run_evals: list[FreeRunEvalConfig] = dataclasses.field(
+      default_factory=list
+  )
   wandb: WandbConfig | None = None
   ensemble_size: int = 2
   ema_num_steps: int = 100
   seed: int = 0
   log_every: int = 10
   checkpoint_every: int = 1000
+  keep_checkpoint_every: int | None = None
 
   def __post_init__(self):
     if not self.stages:
@@ -915,15 +1160,55 @@ class TrainConfig:
     for name in ('ema_num_steps', 'log_every', 'checkpoint_every'):
       if getattr(self, name) < 1:
         raise ValueError(f'{name} must be positive, got {getattr(self, name)}.')
+    keep = self.keep_checkpoint_every
+    if keep is not None and (keep < 1 or keep % self.checkpoint_every):
+      raise ValueError(
+          'keep_checkpoint_every must be a positive multiple of'
+          f' checkpoint_every {self.checkpoint_every}, got {keep}.'
+      )
     if missing := sorted(set(self.loss.targets) - set(self.data.datasets)):
       raise ValueError(f'Loss targets {missing} have no dataset in data.')
-    names = [e.name for e in self.evals]
+    timestep = self.model.timesteps.build().timestep
+    for i, stage in enumerate(self.stages):
+      if stage.build().pushforward % timestep:
+        raise ValueError(
+            f'pushforward {stage.pushforward} of stage {i} is not a multiple'
+            f' of the model timestep {timestep}.'
+        )
+    names = [e.name for e in [*self.evals, *self.free_run_evals]]
     if len(set(names)) != len(names):
       raise ValueError(f'Evaluations must have unique names, got {names}.')
     for e in self.evals:
       if missing := sorted(set(e.metrics) - set(self.data.datasets)):
         raise ValueError(
             f'Metrics {missing} of evaluation {e.name} have no dataset in data.'
+        )
+    for e in self.free_run_evals:
+      self._check_free_run(e, timestep)
+
+  def _check_free_run(
+      self, e: FreeRunEvalConfig, timestep: np.timedelta64
+  ) -> None:
+    """Raises if free run `e` does not fit the rest of the config."""
+    interval = timesteps_lib.parse_timedelta(e.output_interval)
+    if interval % timestep:
+      raise ValueError(
+          f'output_interval {e.output_interval} of free run {e.name} is not a'
+          f' multiple of the model timestep {timestep}.'
+      )
+    for name in ('checkpoint_every', 'keep_checkpoint_every'):
+      every = getattr(self, name)
+      if every is not None and e.cadence % every:
+        raise ValueError(
+            f'cadence {e.cadence} of free run {e.name} is not a multiple of'
+            f' {name} {every}, so the checkpoints it scores would not be kept.'
+        )
+    for field in e.fields.values():
+      targets = self.loss.targets.get(field.data_key)
+      if targets is None or field.variable not in targets.variables:
+        raise ValueError(
+            f'Field {field.variable} of {field.data_key} of free run {e.name}'
+            ' is not a loss target, which free runs observe.'
         )
 
   @classmethod
@@ -987,6 +1272,7 @@ class TrainConfig:
         samples: EvalConfig,
         metrics: evaluators.NestedEvaluators | None,
         loss: training.LossEvaluator | None,
+        pushforward: np.timedelta64 = np.timedelta64(0, 's'),
     ) -> _Evaluation:
       """Returns an evaluation of rollouts over `timedelta`.
 
@@ -998,6 +1284,8 @@ class TrainConfig:
         samples: Evaluation whose batches of samples are evaluated.
         metrics: Evaluator of metrics, if any.
         loss: Evaluator of a loss, if any.
+        pushforward: Duration rollouts are stepped forward before they are
+          evaluated, see `training.rollout_aggregations`.
       """
       inputs_spec, forcings_spec = rollout_specs(
           timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
@@ -1023,11 +1311,93 @@ class TrainConfig:
           metrics=metrics,
           loss=loss,
           step_fn=trainer.eval_step_fn(
-              model, evaluated, _target_coords(datasets, targets)
+              model, evaluated, _target_coords(datasets, targets), pushforward
           ),
           train_data=data(self.data.time_slice),
           eval_data=data(samples.time_slice),
       )
+
+    def free_run_evaluation(e: FreeRunEvalConfig) -> _FreeRunEvaluation:
+      """Returns the free run `e`, computing its reference statistics."""
+      schedule = e.schedule()
+      statistics = e.statistics(coords)
+      interval = schedule.interval
+      free_run_lib.check_times(
+          datasets,
+          sorted({f.data_key for f in e.fields.values()} | forcing_keys),
+          schedule.start,
+          schedule.times()[-1],
+          interval,
+      )
+      for f in e.fields.values():
+        for dim, values in [
+            ('longitude', statistics.longitude),
+            ('latitude', statistics.latitude),
+        ]:
+          if not np.allclose(datasets[f.data_key][dim].values, values):
+            raise ValueError(
+                f'The {dim} of dataset {f.data_key} is not that of its grid.'
+            )
+      logging.info('Computing reference statistics of free run %s.', e.name)
+      begin = time.time()
+      reference = free_run_lib.reference_statistics(
+          datasets, statistics, schedule
+      )
+      logging.info(
+          'Computed reference statistics of free run %s in %.0f s.',
+          e.name,
+          time.time() - begin,
+      )
+      # Enough copies of the initial condition for `members` members, filling
+      # every device of the batch axis.
+      batch_devices = mesh.spmd_mesh.shape.get('batch', 1)
+      per_device = math.ceil(e.members / (self.ensemble_size * batch_devices))
+
+      def chunk_data(first, count):
+        timedelta = coordinates.TimeDelta(interval * np.arange(count + 1))
+        inputs_spec, forcings_spec = rollout_specs(
+            timedelta, model.inputs_spec, model.forcings_spec, {}, datasets
+        )
+        chunk_start = schedule.start + first * interval
+        chunk_end = chunk_start + count * interval
+        specs = (inputs_spec, forcings_spec) if first == 0 else (forcings_spec,)
+        # The chunk's only sample starts at `chunk_start`: the only time of
+        # the slice from which the whole chunk is in it. It is loaded once,
+        # without a batch dimension, and copied to the members on device.
+        (sample,) = list(
+            loader.build_eval_inputs(
+                *specs,
+                dataset_time_slice=(str(chunk_start), str(chunk_end)),
+                batch_size_per_device=None,
+                time_sample_offset=interval,
+                batch_count=1,
+            )
+        )
+        return sample if first == 0 else (None, sample)
+
+      return _FreeRunEvaluation(
+          name=e.name,
+          cadence=e.cadence,
+          run=free_run_lib.FreeRun(
+              model=model,
+              unsharded_model=self.model.build(
+                  parallelism.Mesh(), model_data, nnx.Rngs(self.seed)
+              ),
+              mesh=mesh,
+              ensemble_size=self.ensemble_size,
+              batch_size=per_device * batch_devices,
+              members=e.members,
+              seed=e.seed,
+              queries=coords,
+              statistics=statistics,
+              schedule=schedule,
+              reference=reference,
+              chunk_data=chunk_data,
+              matmul_precision=e.matmul_precision,
+          ),
+      )
+
+    forcing_keys = set(model.forcings_spec)
 
     def evaluations():
       return [
@@ -1041,7 +1411,7 @@ class TrainConfig:
               loss=None,
           )
           for e in self.evals
-      ]
+      ] + [free_run_evaluation(e) for e in self.free_run_evals]
 
     loss_evaluation = None
     if self.evals:
@@ -1049,15 +1419,16 @@ class TrainConfig:
       # of the most frequent evaluation, at its cadence.
       frequent = min(self.evals, key=lambda e: e.cadence)
 
-      def loss_evaluation(timedelta):
+      def loss_evaluation(stage):
         return evaluation(
             'loss',
             frequent.cadence,
-            timedelta,
+            stage.timedelta,
             targets,
             frequent,
             metrics=None,
             loss=trainer.loss,
+            pushforward=stage.pushforward,
         )
 
     calibrate = None
@@ -1082,6 +1453,7 @@ class TrainConfig:
         checkpoint_dir=os.path.join(self.experiment_dir, 'checkpoints'),
         log_every=self.log_every,
         checkpoint_every=self.checkpoint_every,
+        keep_checkpoint_every=self.keep_checkpoint_every,
         evaluations=evaluations,
         loss_evaluation=loss_evaluation,
         savers=functools.partial(self._savers, options),
@@ -1103,6 +1475,8 @@ class TrainConfig:
           project=self.wandb.project,
           entity=self.wandb.entity,
           name=self.wandb.name,
+          id=self._wandb_run_id(),
+          resume='allow',
           config=dataclasses.asdict(self)
           | {
               'parallelism': dataclasses.asdict(options),
@@ -1112,6 +1486,21 @@ class TrainConfig:
       wandb_saver = metrics_lib.WandbMetricsSaver(run)
       savers.append(wandb_saver)
     return savers, wandb_saver
+
+  def _wandb_run_id(self) -> str:
+    """Returns the id of the run's wandb run, saved in the experiment dir.
+
+    The id is saved before the wandb run starts, so that a run stopped at any
+    point resumes the same wandb run.
+    """
+    path = epath.Path(self.experiment_dir) / 'wandb_run_id'
+    if path.exists():
+      return path.read_text().strip()
+    # wandb's own ids are 8 lowercase letters and digits.
+    run_id = uuid.uuid4().hex[:8]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(run_id)
+    return run_id
 
   def run(self, options: Parallelism | None = None) -> training.TrainState:
     """Trains the model, returning the training state after the last step.
@@ -1123,9 +1512,11 @@ class TrainConfig:
       options: Sharding and rematerialization on the devices of this launch,
         see `build`.
     """
-    os.makedirs(self.experiment_dir, exist_ok=True)
-    with open(os.path.join(self.experiment_dir, 'config.yaml'), 'w') as f:
-      yaml.safe_dump(dataclasses.asdict(self), f, sort_keys=False)
+    experiment_dir = epath.Path(self.experiment_dir)
+    experiment_dir.mkdir(parents=True, exist_ok=True)
+    (experiment_dir / 'config.yaml').write_text(
+        yaml.safe_dump(dataclasses.asdict(self), sort_keys=False)
+    )
     return self.build(options).run()
 
 
@@ -1215,6 +1606,10 @@ class _Evaluation:
   train_data: Iterable[tuple[training.Datasets, training.Datasets]]
   eval_data: Iterable[tuple[training.Datasets, training.Datasets]]
 
+  def is_due(self, step: int) -> bool:
+    """Returns whether the state after `step` training steps is evaluated."""
+    return (step + 1) % self.cadence == 0 or step == 0
+
   def _values(self, params: nnx.State, data) -> dict[str, float]:
     # `step_fn` aggregates the metrics, if any, and then the loss, if any.
     aggregations = list(
@@ -1249,6 +1644,47 @@ class _Evaluation:
     )
 
 
+@dataclasses.dataclass
+class _FreeRunEvaluation:
+  """A free run of the moving average of parameters during training.
+
+  Attributes:
+    name: Name of the evaluation.
+    cadence: Interval in steps between free runs.
+    run: The free run.
+  """
+
+  name: str
+  cadence: int
+  run: free_run_lib.FreeRun
+
+  def is_due(self, step: int) -> bool:
+    """Returns whether the state after `step` training steps is evaluated."""
+    return step % self.cadence == 0
+
+  def evaluate(
+      self, state: training.TrainState
+  ) -> metrics_lib.OnlineEvalMetrics:
+    """Returns metrics of a free run of the moving average of `state`."""
+    begin = time.time()
+    logging.info('Evaluating free run %s.', self.name)
+    _, accumulator, _ = self.run.run(state.ema_params)
+    values = free_run_lib.metric_values(
+        self.name,
+        accumulator,
+        self.run.members,
+        self.run.reference,
+        self.run.schedule,
+        self.run.statistics,
+    )
+    seconds = time.time() - begin
+    values[f'{self.name}.seconds_per_evaluation'] = seconds
+    logging.info('Free run %s: %s', self.name, values)
+    return metrics_lib.OnlineEvalMetrics(
+        eval_ema=values, seconds_per_evaluation=seconds
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class Training:
   """A run of training, through stages and resuming from a checkpoint if any.
@@ -1270,11 +1706,13 @@ class Training:
     log_every: Interval in steps between logs of the loss.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
       also saved after the last step.
+    keep_checkpoint_every: Interval in steps between checkpoints kept besides
+      the two latest, if any.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
-    loss_evaluation: Returns the evaluation of the loss of rollouts over a
-      stage's timedelta, run alongside `evaluations`, if any.
+    loss_evaluation: Returns the evaluation of the loss of a stage's
+      rollouts, with its pushforward, run alongside `evaluations`, if any.
     savers: Returns savers of the metrics of evaluations, and the saver
       logging losses to wandb if any. Called once at the start of the run.
   """
@@ -1287,8 +1725,9 @@ class Training:
   checkpoint_dir: str
   log_every: int
   checkpoint_every: int
-  evaluations: Callable[[], Sequence[_Evaluation]] = list
-  loss_evaluation: Callable[[coordinates.TimeDelta], _Evaluation] | None = None
+  keep_checkpoint_every: int | None = None
+  evaluations: Callable[[], Sequence[_Evaluation | _FreeRunEvaluation]] = list
+  loss_evaluation: Callable[[Stage], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
 
   def statistics(self) -> nnx.State:
@@ -1308,13 +1747,32 @@ class Training:
           ' calibration config.'
       )
 
+  def free_runs(self) -> dict[str, float]:
+    """Returns the metrics of the free runs of the initial parameters.
+
+    Calibrates the model, if needed, and runs every free run evaluation once,
+    without training, checkpoints or savers.
+    """
+    self._start()
+    state = self.trainer.init(self.model)
+    free_runs = [
+        e for e in self.evaluations() if isinstance(e, _FreeRunEvaluation)
+    ]
+    if not free_runs:
+      raise ValueError('The config has no free_run_evals.')
+    return terrax_trainer._merge_online_metrics(  # pylint: disable=protected-access
+        [e.evaluate(state) for e in free_runs]
+    ).eval_ema
+
   def run(self) -> training.TrainState:
     """Returns the training state after the last step.
 
     As in terrax's `RolloutTrainer`, an evaluation evaluates the state after
     `step` training steps if its cadence divides `step + 1`, as well as the
     state before the first step of a run that does not resume and the state
-    after the last step, and its metrics are saved under `step`. With the
+    after the last step, and its metrics are saved under `step`. A free run
+    evaluates the state after `step` steps if its cadence divides `step`,
+    see `FreeRunEvalConfig`. With the
     metrics of the evaluations at their most frequent cadence is saved the
     mean duration of the training steps since the last such evaluation.
     """
@@ -1336,7 +1794,9 @@ class Training:
     total_steps = sum(stage.steps for stage in self.stages)
     with ocp.CheckpointManager(
         self.checkpoint_dir,
-        options=ocp.CheckpointManagerOptions(max_to_keep=2),
+        options=ocp.CheckpointManagerOptions(
+            max_to_keep=2, keep_period=self.keep_checkpoint_every
+        ),
     ) as checkpoints:
       start = checkpoints.latest_step() or 0
       if start:
@@ -1373,7 +1833,6 @@ class Training:
           saver.save(step, metrics)
 
       evaluations = list(self.evaluations())
-      train_step = self.trainer.train_step_fn(self.model)
       train_seconds, train_steps = 0.0, 0
       stage_start = 0
       stage_evaluations = evaluations
@@ -1382,16 +1841,13 @@ class Training:
         if start < stage_end:
           stage_evaluations = list(evaluations)
           if self.loss_evaluation is not None:
-            stage_evaluations.insert(0, self.loss_evaluation(stage.timedelta))
+            stage_evaluations.insert(0, self.loss_evaluation(stage))
           min_cadence = min((e.cadence for e in stage_evaluations), default=0)
           batches = self.batches(stage.timedelta)
+          train_step = self.trainer.train_step_fn(self.model, stage.pushforward)
           for step in range(max(start, stage_start), stage_end):
             # `state` is the state after `step` training steps.
-            if due := [
-                e
-                for e in stage_evaluations
-                if (step + 1) % e.cadence == 0 or step == 0
-            ]:
+            if due := [e for e in stage_evaluations if e.is_due(step)]:
               # Waits for the training steps being timed to finish.
               begin = time.time()
               state = jax.block_until_ready(state)
@@ -1467,6 +1923,13 @@ def main(argv: Sequence[str]) -> None:
           config=dacite.Config(strict=True),
       ),
   )
+  if _FREE_RUN_ONLY.value:
+    logging.info(
+        'Free runs on %d devices with %s.', jax.device_count(), options
+    )
+    for key, value in sorted(config.build(options).free_runs().items()):
+      logging.info('%s: %s', key, value)
+    return
   logging.info('Training on %d devices with %s.', jax.device_count(), options)
   config.run(options)
 

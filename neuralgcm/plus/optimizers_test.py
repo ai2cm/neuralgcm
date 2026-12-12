@@ -1,0 +1,164 @@
+"""Tests for `optimizers` and the Muon option of `train.OptimizerConfig`."""
+
+import collections
+
+from absl.testing import absltest
+from flax import nnx
+import jax
+import jax.numpy as jnp
+import numpy as np
+from neuralgcm.plus import demo_test_utils
+from neuralgcm.plus import optimizers
+from neuralgcm.plus import train
+import optax
+
+
+def _is_number(x):
+  return x is None or isinstance(x, optax.contrib.MuonDimensionNumbers)
+
+
+def _muon_kernels(params) -> collections.Counter:
+  """Counts the (shape, dimension numbers) of parameters Muon updates."""
+  numbers = jax.tree.leaves(
+      optimizers.muon_dimension_numbers(params), is_leaf=_is_number
+  )
+  return collections.Counter(
+      (x.shape, n)
+      for x, n in zip(jax.tree.leaves(params), numbers, strict=True)
+      if n is not None
+  )
+
+
+def _params():
+  # Shapes and names as in the demo model at TL63.
+  return {
+      'tower': {
+          'encode': {
+              'kernel': nnx.Param(
+                  jnp.linspace(-1.0, 1.0, 628 * 384).reshape(628, 384)
+              ),
+              'bias': nnx.Param(jnp.zeros(384)),
+          },
+          'decode': {
+              'kernel': nnx.Param(jnp.ones((384, 7))),
+              'bias': nnx.Param(jnp.zeros(7)),
+          },
+      },
+      'cnn': {
+          'kernel': nnx.Param(jnp.ones((5, 64, 32))),
+          'bias': nnx.Param(jnp.zeros((32, 1))),
+      },
+      'orography': {'correction': nnx.Param(jnp.ones((126, 64)))},
+      'grf': {'_raw_corr_length': nnx.Param(jnp.ones((20, 1)))},
+  }
+
+
+class MuonDimensionNumbersTest(absltest.TestCase):
+
+  def test_matches_legacy_demo_model(self):
+    # The demo model of terrax's trainer, which the rule was written for, and
+    # the plus model of configs/demo.yaml with its state.
+    reference = demo_test_utils.reference_model()
+    model = demo_test_utils.plus_model(reference)
+    expected = _muon_kernels(nnx.state(reference, nnx.Param))
+    actual = _muon_kernels(nnx.state(model, nnx.Param))
+    self.assertEqual(actual, expected)
+    shapes = {shape for shape, _ in actual}
+    # Dense kernels of the EPD networks and the CNN's convolution kernels.
+    self.assertContainsSubset({(384, 384), (5, 64, 64), (5, 5, 64)}, shapes)
+
+  def test_takes_large_kernels_only(self):
+    numbers = optimizers.muon_dimension_numbers(_params())
+    leaves = jax.tree_util.tree_leaves_with_path(numbers, is_leaf=_is_number)
+    muon = {jax.tree_util.keystr(path) for path, n in leaves if n is not None}
+    self.assertEqual(
+        muon, {"['tower']['encode']['kernel'].value", "['cnn']['kernel'].value"}
+    )
+
+
+class MuonOptimizerConfigTest(absltest.TestCase):
+
+  def _config(self, **changes):
+    return train.OptimizerConfig(
+        **{
+            'type': 'muon',
+            'learning_rate': 5e-4,
+            'muon_learning_rate': 1e-3,
+            'decay': train.LearningRateDecayConfig(
+                transition_begin=2, transition_steps=4, decay_rate=0.5
+            ),
+        }
+        | changes
+    )
+
+  def test_matches_optax_muon(self):
+    config = self._config()
+    schedule = lambda lr: optax.exponential_decay(
+        lr, transition_steps=4, transition_begin=2, decay_rate=0.5
+    )
+    expected = optax.contrib.muon(
+        learning_rate=schedule(1e-3),
+        adam_learning_rate=schedule(5e-4),
+        beta=0.95,
+        ns_steps=5,
+        eps=1e-6,
+        nesterov=False,
+        adam_b1=0.9,
+        adam_b2=0.95,
+        muon_weight_dimension_numbers=optimizers.muon_dimension_numbers,
+        consistent_rms=0.2,
+    )
+    adam = optax.chain(
+        optax.scale_by_adam(b1=0.9, b2=0.95, eps=1e-6),
+        optax.scale_by_learning_rate(schedule(5e-4)),
+    )
+    optimizer = config.build()
+    params = _params()
+    grads = jax.tree.map(lambda x: jnp.sin(3.0 * x + 1.0), params)
+    state = optimizer.init(params)
+    expected_state = expected.init(params)
+    adam_state = adam.init(params)
+    # Steps before and after the decay begins.
+    for _ in range(4):
+      updates, state = optimizer.update(grads, state, params)
+      expected_updates, expected_state = expected.update(
+          grads, expected_state, params
+      )
+      adam_updates, adam_state = adam.update(grads, adam_state, params)
+      jax.tree.map(np.testing.assert_array_equal, updates, expected_updates)
+      # Parameters Muon does not update get Adam's updates.
+      for path in (
+          ('tower', 'decode', 'kernel'),
+          ('tower', 'encode', 'bias'),
+          ('orography', 'correction'),
+          ('grf', '_raw_corr_length'),
+      ):
+        get = lambda tree, path=path: _get(tree, path).get_value()
+        np.testing.assert_allclose(get(updates), get(adam_updates), rtol=1e-6)
+      encode = ('tower', 'encode', 'kernel')
+      self.assertFalse(
+          np.allclose(
+              _get(updates, encode).get_value(),
+              _get(adam_updates, encode).get_value(),
+          )
+      )
+
+  def test_muon_learning_rate_only_with_muon(self):
+    with self.assertRaisesRegex(ValueError, 'muon_learning_rate'):
+      self._config(muon_learning_rate=None)
+    with self.assertRaisesRegex(ValueError, 'muon_learning_rate'):
+      self._config(type='adam')
+
+  def test_invalid_type_raises(self):
+    with self.assertRaisesRegex(ValueError, 'adam or muon'):
+      self._config(type='sgd')
+
+
+def _get(tree, path):
+  for key in path:
+    tree = tree[key]
+  return tree
+
+
+if __name__ == '__main__':
+  absltest.main()
