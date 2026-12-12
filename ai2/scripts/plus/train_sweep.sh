@@ -20,7 +20,8 @@
 # two, of 2 and 3 steps (6 h rollouts, then 24 h rollouts after the arm's pushforward), every evaluation (loss, the
 # 168 h eval and a 2-day free run) every 3 steps and at step 0, and checkpoints every 3 steps. It trains a fresh run
 # into gs://ngcm-intermediate/plus/smoke/, without wandb or retries, and exits. The log names the collectives of each
-# compiled evaluation rollout ("Evaluation rollout: compiled") and free run chunk; there should be none.
+# compiled evaluation rollout ("Evaluation rollout: compiled") and free run chunk; there should be none. Python
+# tracebacks of every thread are logged every 10 minutes, to locate a hang.
 #
 #   SMOKE=1 CLUSTER=ai2/cm-droplet N_GPUS=4 WANDB_USERNAME=... ai2/scripts/plus/train_sweep.sh pf24h
 set -euo pipefail
@@ -87,6 +88,10 @@ if [[ -n "$PUSHFORWARD" ]]; then
   done
 fi
 OVERRIDE_FLAGS=(--remat "{step_policy: remat, observe_policy: remat, process_policy: remat}")
+if [[ "${SMOKE:-0}" == 1 ]]; then
+  # Python tracebacks of every thread every 10 minutes, to locate a hang.
+  OVERRIDE_FLAGS+=(--traceback_every 600)
+fi
 for override in "${OVERRIDES[@]}"; do
   OVERRIDE_FLAGS+=(--override "$override")
 done

@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import copy
 import dataclasses
+import faulthandler
 import functools
 import math
 import os
@@ -104,6 +105,12 @@ _FREE_RUN_ONLY = flags.DEFINE_bool(
     ' after calibration, logging their metrics, and exits: no training,'
     ' checkpoints, metrics files or wandb run. For checking a free run on the'
     ' devices of a launch.',
+)
+_TRACEBACK_EVERY = flags.DEFINE_integer(
+    'traceback_every',
+    0,
+    'If positive, logs the Python traceback of every thread every this many'
+    ' seconds, to locate a run that hangs. 0 logs none.',
 )
 _REMAT = flags.DEFINE_string(
     'remat',
@@ -1854,6 +1861,13 @@ class Training:
       for stage in self.stages:
         stage_end = stage_start + stage.steps
         if start < stage_end:
+          logging.info(
+              'Stage of steps %d to %d: data to lead %s, pushforward %s.',
+              stage_start,
+              stage_end - 1,
+              stage.timedelta.deltas[-1],
+              stage.pushforward,
+          )
           stage_evaluations = list(evaluations)
           if self.loss_evaluation is not None:
             stage_evaluations.insert(0, self.loss_evaluation(stage))
@@ -1924,6 +1938,8 @@ def main(argv: Sequence[str]) -> None:
         'Usage: python -m neuralgcm.plus.train config.yaml'
         ' [--override KEY=VALUE ...] [--remat YAML] [--z_shards N ...]'
     )
+  if _TRACEBACK_EVERY.value > 0:
+    faulthandler.dump_traceback_later(_TRACEBACK_EVERY.value, repeat=True)
   with open(argv[1]) as f:
     config = yaml.safe_load(f)
   config = TrainConfig.from_dict(apply_overrides(config, _OVERRIDES.value))
