@@ -14,7 +14,7 @@
 # Every 2,500 steps, at each kept checkpoint, the run's moving average of parameters is run freely for 366 days from
 # ERA5 on 2020-01-01T00 with 6 ensemble members, forced by ERA5's sea surface (FreeRunEvalConfig in
 # neuralgcm/plus/train.py), as the offline one-year stability test runs a checkpoint; its metrics are logged under
-# eval_ema/free_run.*.
+# eval_ema/free_run.*. FREE_RUN=0 leaves it out.
 set -euo pipefail
 
 ARM="${1:?usage: train_sweep.sh ARM [--dry-run]}"
@@ -45,8 +45,10 @@ OVERRIDES=(
   optimizer.learning_rate=5.0e-4
   optimizer.muon_learning_rate=5.0e-4
   keep_checkpoint_every=2500
-  "free_run_evals=[{name: free_run, cadence: 2500, members: 6, start: '2020-01-01T00', duration: 366d}]"
 )
+if [[ "${FREE_RUN:-1}" != 0 ]]; then
+  OVERRIDES+=("free_run_evals=[{name: free_run, cadence: 2500, members: 6, start: '2020-01-01T00', duration: 366d}]")
+fi
 if [[ -n "$PUSHFORWARD" ]]; then
   OVERRIDES+=(stages.{1,2,3}.pushforward=$PUSHFORWARD)
 fi
