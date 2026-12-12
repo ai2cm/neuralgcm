@@ -166,6 +166,11 @@ datasets of a training config are keyed by it.
 one length. Training runs its stages in order, usually with longer rollouts in
 later stages.
 
+**Free run** (`FreeRunEvalConfig`, `free_run.py`): a rollout from data at one
+initial time that is given only forcings afterwards, for months to years, to
+test stability and climate drift rather than forecast skill. Training can
+score its checkpoints with one, as the offline one-year test does.
+
 **Selector**: YAML that chooses one of several config types by name, as in
 `{type: epd, config: {hidden_size: 384}}`, where `config` holds that type's
 options. Each kind of config has a `registry.Registry` of its types.

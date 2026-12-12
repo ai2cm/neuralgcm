@@ -10,6 +10,11 @@
 # the wandb project ai2cm/ngcm-plus, and trains on N_GPUS GPUs (1, 2, 4 or 8, see train_demo.sh) into
 # gs://ngcm-intermediate/plus/runs/plus-muon5e-4-ARM, from which it resumes, wandb run included, when beaker restarts
 # it after preemption. Submitting an arm again also resumes its run there; delete the directory to start over.
+#
+# Every 2,500 steps, at each kept checkpoint, the run's moving average of parameters is run freely for 366 days from
+# ERA5 on 2020-01-01T00 with 6 ensemble members, forced by ERA5's sea surface (FreeRunEvalConfig in
+# neuralgcm/plus/train.py), as the offline one-year stability test runs a checkpoint; its metrics are logged under
+# eval_ema/free_run.*.
 set -euo pipefail
 
 ARM="${1:?usage: train_sweep.sh ARM [--dry-run]}"
@@ -40,6 +45,7 @@ OVERRIDES=(
   optimizer.learning_rate=5.0e-4
   optimizer.muon_learning_rate=5.0e-4
   keep_checkpoint_every=2500
+  "free_run_evals=[{name: free_run, cadence: 2500, members: 6, start: '2020-01-01T00', duration: 366d}]"
 )
 if [[ -n "$PUSHFORWARD" ]]; then
   OVERRIDES+=(stages.{1,2,3}.pushforward=$PUSHFORWARD)

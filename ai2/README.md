@@ -111,7 +111,8 @@ gantry run \
 configuration of `neuralgcm/plus` (`neuralgcm/plus/configs/demo.yaml`) on
 ai2/cm-nimbus: `make_demo_model_data.sh` writes its model data to GCS once, and
 `train_demo.sh` trains it. `train_sweep.sh` trains the arms of a sweep of Muon
-with pushforwards.
+with pushforwards, each scoring its kept checkpoints with a one-year free run
+(`FreeRunEvalConfig` in `neuralgcm/plus/train.py`).
 
 When `ai2/uv.lock` or the Dockerfile changes, CI fails until the image is
 rebuilt: run `make build_deps_only_image` (needs docker and the beaker CLI; set

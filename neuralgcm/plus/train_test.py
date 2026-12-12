@@ -480,6 +480,11 @@ class DemoConfigTest(absltest.TestCase):
         'optimizer.type=muon',
         'optimizer.learning_rate=5.0e-4',
         'optimizer.muon_learning_rate=5.0e-4',
+        'keep_checkpoint_every=2500',
+        (
+            'free_run_evals=[{name: free_run, cadence: 2500, members: 6, start:'
+            " '2020-01-01T00', duration: 366d}]"
+        ),
     ] + [f'stages.{i}.pushforward=120h' for i in (1, 2, 3)]
     config = train.TrainConfig.from_dict(
         train.apply_overrides(DEMO_TRAINING, overrides)
@@ -492,6 +497,13 @@ class DemoConfigTest(absltest.TestCase):
     )
     # Data of 72 h rollouts after 120 h, every 6 h.
     self.assertEqual(stages[3].timedelta.deltas[-1], np.timedelta64(192, 'h'))
+    # A year of 6-hourly outputs from 2020, scoring every kept checkpoint.
+    (free_run,) = config.free_run_evals
+    self.assertEqual(free_run.cadence, config.keep_checkpoint_every)
+    schedule = free_run.schedule()
+    self.assertEqual(schedule.start, np.datetime64('2020-01-01T00'))
+    self.assertEqual(schedule.outputs, 366 * 4)
+    self.assertEqual(free_run.members, 6)
 
 
 class DemoParityTest(absltest.TestCase):
