@@ -1362,17 +1362,18 @@ class TrainConfig:
         chunk_end = chunk_start + count * interval
         specs = (inputs_spec, forcings_spec) if first == 0 else (forcings_spec,)
         # The chunk's only sample starts at `chunk_start`: the only time of
-        # the slice from which the whole chunk is in it.
-        (batch,) = list(
+        # the slice from which the whole chunk is in it. It is loaded once,
+        # without a batch dimension, and copied to the members on device.
+        (sample,) = list(
             loader.build_eval_inputs(
                 *specs,
                 dataset_time_slice=(str(chunk_start), str(chunk_end)),
-                batch_size_per_device=per_device,
+                batch_size_per_device=None,
                 time_sample_offset=interval,
                 batch_count=1,
             )
         )
-        return batch if first == 0 else (None, batch)
+        return sample if first == 0 else (None, sample)
 
       return _FreeRunEvaluation(
           name=e.name,

@@ -6,6 +6,7 @@
 #
 #   ai2/scripts/plus/free_run_smoke.sh [--dry-run]
 #   N_GPUS=4 ai2/scripts/plus/free_run_smoke.sh ...   (GPUs of the job; 8 if unset)
+#   CLUSTER=ai2/cm-droplet N_GPUS=4 ai2/scripts/plus/free_run_smoke.sh ...   (cluster; ai2/cm-nimbus if unset)
 #
 # The log names the collectives of each compiled chunk ("Free run: compiled a chunk"); there should be none.
 set -euo pipefail
@@ -18,6 +19,12 @@ for arg in "$@"; do
   esac
 done
 source "$(dirname "${BASH_SOURCE[0]}")/gantry_common.sh"
+# The cluster of gantry_common.sh, unless CLUSTER is set.
+for i in "${!GANTRY_ARGS[@]}"; do
+  if [[ "${GANTRY_ARGS[$i]}" == --cluster ]]; then
+    GANTRY_ARGS[$((i + 1))]="${CLUSTER:-${GANTRY_ARGS[$((i + 1))]}}"
+  fi
+done
 
 N_GPUS="${N_GPUS:-8}"
 OVERRIDES=(

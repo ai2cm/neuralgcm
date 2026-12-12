@@ -545,7 +545,8 @@ class FreeRun:
     schedule: The outputs of the run.
     reference: Reference statistics.
     chunk_data: Returns the inputs, for the first chunk, and the forcings of
-      a chunk.
+      a chunk, of one sample without a batch dimension: they are copied to
+      the `batch_size` members on device.
     matmul_precision: jax's default precision of float32 matrix products in
       the run, see `jax.default_matmul_precision`, or unset to keep the
       process's. The offline test runs at 'highest'.
@@ -577,6 +578,7 @@ class FreeRun:
           f' positive multiple of the model timestep {self.model.timestep}.'
       )
     self._steps_per_output = int(steps)
+    self._batch = cx.SizedAxis('batch', self.batch_size)
     self._ensemble = cx.SizedAxis('ensemble', self.ensemble_size)
     self._level_indices = {}
     for name, field in self.statistics.fields.items():
@@ -623,6 +625,34 @@ class FreeRun:
         ),
         tree,
     )
+
+  def _copied(self, data: Datasets) -> Datasets:
+    """Returns `data` of one sample copied to every batch slot.
+
+    Each device keeps only the copies of its own slots: the copies are
+    constrained to the batch axis like the members.
+    """
+
+    def copy(field: cx.Field) -> cx.Field:
+      if 'batch' in field.dims:
+        raise ValueError(f'Data of the free run has a batch dimension: {field}')
+      field = field.broadcast_like(
+          cx.coords.compose(self._batch, field.coordinate)
+      )
+      spmd_mesh = self.mesh.spmd_mesh
+      if spmd_mesh is None:
+        return field
+      spec = jax.sharding.PartitionSpec(
+          'batch',
+          *[jax.sharding.PartitionSpec.UNCONSTRAINED] * (field.ndim - 1),
+      )
+      sharding = jax.sharding.NamedSharding(spmd_mesh, spec)
+      return cx.field(
+          jax.lax.with_sharding_constraint(field.data, sharding),
+          field.coordinate,
+      )
+
+    return jax.tree.map(copy, data, is_leaf=cx.is_field)
 
   def _placed(self, tree):
     """Returns host or uncommitted arrays of `tree` placed by their `_spec`."""
@@ -672,9 +702,8 @@ class FreeRun:
   def _merge(self, params, non_params) -> model_lib.Model:
     return nnx.merge(self._graphdef, params, non_params, copy=True)
 
-  def _axes(self, forcings: Datasets) -> cx.Coordinate:
-    field = jax.tree.leaves(forcings, is_leaf=cx.is_field)[0]
-    return cx.coords.compose(field.axes['batch'], self._ensemble)
+  def _axes(self) -> cx.Coordinate:
+    return cx.coords.compose(self._batch, self._ensemble)
 
   def _vectorized(self, fn, axes):
     return module_utils.vectorize_module_fn(
@@ -683,7 +712,8 @@ class FreeRun:
 
   def _init_fn(self, params, non_params, inputs, forcings):
     model = self._merge(params, non_params)
-    axes = self._axes(forcings)
+    inputs, forcings = self._copied(inputs), self._copied(forcings)
+    axes = self._axes()
     keys = train_utils.batch_and_ensemble_parallel_rng_key(
         batch_size=axes.shape[0],
         ensemble_size=self.ensemble_size,
@@ -712,7 +742,8 @@ class FreeRun:
       self, params, non_params, state, forcings, quarters, reference, acc
   ):
     model = self._merge(params, non_params)
-    axes = self._axes(forcings)
+    forcings = self._copied(forcings)
+    axes = self._axes()
     mesh = self.mesh
     model_step = self._vectorized(lambda m, *args: m.step(*args), axes)
     model_observe = self._vectorized(lambda m, *args: m.observe(*args), axes)

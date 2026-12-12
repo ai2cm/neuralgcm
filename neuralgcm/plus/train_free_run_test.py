@@ -1,5 +1,6 @@
 """Tests of free runs during training, with a small model and data."""
 
+import contextlib
 import copy
 import dataclasses
 import json
@@ -14,6 +15,7 @@ from neuralgcm.plus import free_run
 from neuralgcm.plus import train
 from neuralgcm.plus import train_test
 import numpy as np
+from terrax.training import train_utils
 import yaml
 
 # Six hours of hourly outputs, run in chunks of two hours or in one chunk.
@@ -47,6 +49,34 @@ def _leaves(tree) -> list[np.ndarray]:
   ]
 
 
+def _devices(count: int) -> contextlib.ExitStack:
+  """Returns a context in which jax sees only the first `count` devices.
+
+  Training lays out its mesh, and terrax's loader its shards, over all of
+  jax's devices, so a run on `count` of the 8 test devices is a run on a
+  machine with `count` devices.
+  """
+  devices = jax.devices()[:count]
+  stack = contextlib.ExitStack()
+  for name in ['devices', 'local_devices']:
+    stack.enter_context(
+        mock.patch.object(jax, name, lambda *_, **__: list(devices))
+    )
+  for name in ['device_count', 'local_device_count']:
+    stack.enter_context(
+        mock.patch.object(jax, name, lambda *_, **__: len(devices))
+    )
+  # Its device mesh is of all devices; terrax then reshapes `jax.devices()`.
+  stack.enter_context(
+      mock.patch.object(
+          train_utils.mesh_utils,
+          'create_device_mesh',
+          side_effect=NotImplementedError,
+      )
+  )
+  return stack
+
+
 class _Interrupted(Exception):
   pass
 
@@ -64,10 +94,19 @@ def _interrupted_after(batches, count: int):
 
 
 class FreeRunTest(absltest.TestCase):
+  """Free runs on the 8 test devices, a batch axis of 4 by an ensemble of 2."""
+
+  DEVICES = 8
+  # Batch slots, ensemble members, and devices of the batch and ensemble axes:
+  # six members are the 2 ensemble members of 4 copies of the initial
+  # condition, one on each device of the batch axis.
+  LAYOUT = (4, 2, 4, 2)
 
   @classmethod
   def setUpClass(cls):
     super().setUpClass()
+    cls._devices = _devices(cls.DEVICES)
+    cls._devices.__enter__()
     cls._root = tempfile.TemporaryDirectory()
     root = cls._root.name
     config = _config(
@@ -85,7 +124,14 @@ class FreeRunTest(absltest.TestCase):
   @classmethod
   def tearDownClass(cls):
     cls._root.cleanup()
+    cls._devices.close()
     super().tearDownClass()
+
+  def _member_layout(self) -> tuple[int, int, int, int]:
+    """Returns the batch and ensemble sizes, and their devices."""
+    run = self.chunked.run
+    shape = run.mesh.spmd_mesh.shape
+    return run.batch_size, run.ensemble_size, shape['batch'], shape['ensemble']
 
   def test_chunks_match_one_rollout(self):
     params = self.state.ema_params
@@ -113,9 +159,7 @@ class FreeRunTest(absltest.TestCase):
       with self.subTest(key):
         self.assertTrue(np.isfinite(value), key)
         np.testing.assert_allclose(chunked[f'chunked.{key}'], value, rtol=1e-5)
-    # Six members, each of the 2 ensemble members of 4 copies of the initial
-    # condition, one on each device of the batch axis of the test's mesh.
-    self.assertEqual(self.chunked.run.batch_size, 4)
+    self.assertEqual(self._member_layout(), self.LAYOUT)
     self.assertEqual(whole['whole.members_finite'], 6.0)
     self.assertEqual(whole['whole.days_finite_min'], 0.25)
     days = [whole[f'whole.days_finite/member{i}'] for i in range(6)]
@@ -139,8 +183,9 @@ class FreeRunTest(absltest.TestCase):
 
   def test_states_are_sharded_over_members(self):
     run = self.chunked.run
-    members = (run.batch_size, run.ensemble_size)
-    self.assertEqual(run.mesh.spmd_mesh.devices.size, math.prod(members))
+    batch, ensemble, batch_devices, ensemble_devices = self._member_layout()
+    members = (batch, ensemble)
+    shard = (batch // batch_devices, ensemble // ensemble_devices)
     params = self.state.ema_params
     inputs, forcings = run.chunk_data(0, 2)
     initial = run._init(params, run._non_params, inputs, forcings)  # pylint: disable=protected-access
@@ -152,7 +197,7 @@ class FreeRunTest(absltest.TestCase):
       self.assertNotEmpty(per_member)
       for x in per_member:
         with self.subTest(f'{name} {x.shape}'):
-          self.assertEqual(x.sharding.shard_shape(x.shape)[:2], (1, 1))
+          self.assertEqual(x.sharding.shard_shape(x.shape)[:2], shard)
 
   def test_free_runs_without_training(self):
     # As `train --free_run_only` runs them.
@@ -182,6 +227,27 @@ class FreeRunTest(absltest.TestCase):
     self.assertEqual(values['chunked.days_finite_min'], 0.0)
     self.assertEqual(values['chunked.members_finite'], 0.0)
     self.assertTrue(math.isnan(values['chunked.time_mean_rmse/t850']))
+
+
+class FreeRunOn4DevicesTest(FreeRunTest):
+  """Free runs on 4 devices: 2 copies on each device of a batch axis of 2."""
+
+  DEVICES = 4
+  LAYOUT = (4, 2, 2, 2)
+
+
+class FreeRunOn2DevicesTest(FreeRunTest):
+  """Free runs on 2 devices: 3 copies on one device of the batch axis."""
+
+  DEVICES = 2
+  LAYOUT = (3, 2, 1, 2)
+
+
+class FreeRunOn1DeviceTest(FreeRunTest):
+  """Free runs on 1 device: 3 copies of ensembles of 2."""
+
+  DEVICES = 1
+  LAYOUT = (3, 2, 1, 1)
 
 
 class ResumeTest(absltest.TestCase):
