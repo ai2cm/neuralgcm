@@ -499,6 +499,7 @@ _COLLECTIVES = (
     'reduce-scatter',
     'collective-broadcast',
 )
+_COLLECTIVE_OP = re.compile(r'\s(' + '|'.join(_COLLECTIVES) + r')(-start)?\(')
 
 
 def collective_counts(hlo_text: str) -> dict[str, int]:
@@ -507,6 +508,65 @@ def collective_counts(hlo_text: str) -> dict[str, int]:
       op: len(re.findall(rf'\s{op}(-start)?\(', hlo_text))
       for op in _COLLECTIVES
   }
+
+
+def collective_sources(hlo_text: str, limit: int = 10) -> list[str]:
+  """Returns where up to `limit` collectives of compiled HLO text come from.
+
+  Each is the op, with the jax operation and source line of its metadata.
+  """
+  sources = []
+  for line in hlo_text.splitlines():
+    if not (match := _COLLECTIVE_OP.search(line)):
+      continue
+    op_name = re.search(r'op_name="([^"]*)"', line)
+    source_file = re.search(r'source_file="([^"]*)"', line)
+    source_line = re.search(r'source_line=(\d+)', line)
+    where = op_name.group(1) if op_name else 'no op_name'
+    if source_file:
+      where += f' at {source_file.group(1)}'
+      if source_line:
+        where += f':{source_line.group(1)}'
+    sources.append(f'{match.group(1)}: {where}')
+    if len(sources) == limit:
+      break
+  return sources
+
+
+def _member_spec(coord: cx.Coordinate) -> jax.sharding.PartitionSpec:
+  """Returns the sharding of a field's batch and ensemble dimensions."""
+  return jax.sharding.PartitionSpec(
+      *[dim if dim in ('batch', 'ensemble') else None for dim in coord.dims]
+  )
+
+
+def _resized(coord: cx.Coordinate, axes: Mapping[str, cx.Coordinate]):
+  """Returns `coord` with its axes of the dimensions of `axes` replaced."""
+  parts = (
+      coord.coordinates if isinstance(coord, cx.CartesianProduct) else (coord,)
+  )
+  return cx.coords.compose(*[
+      axes.get(part.dims[0], part) if part.ndim == 1 else part for part in parts
+  ])
+
+
+def _split_fields(tree):
+  """Returns the structure, coordinates and arrays of a tree of fields.
+
+  shard_map splits arrays, not fields, whose coordinates hold their sizes.
+  """
+  fields, treedef = jax.tree.flatten(tree, is_leaf=cx.is_field)
+  for field in fields:
+    if not cx.is_field(field):
+      raise ValueError(f'A state of a free run has a non-field leaf: {field}')
+  return treedef, [f.coordinate for f in fields], [f.data for f in fields]
+
+
+def _join_fields(treedef, coords, arrays):
+  """Returns the tree of fields of `_split_fields`."""
+  return jax.tree.unflatten(
+      treedef, [cx.field(a, c) for a, c in zip(arrays, coords)]
+  )
 
 
 @dataclasses.dataclass
@@ -522,18 +582,23 @@ class FreeRun:
   devices are there anyway, but not scored. Every member has its own key,
   from `seed`.
 
-  Members never exchange data, so without spatial sharding (z, x and y axes of
-  one device) a chunk needs no collective. Every per-member array, of the
-  state and of the running sums, is pinned to the batch and ensemble axes,
-  and everything else is replicated, rather than left to XLA's sharding
-  propagation: on 8 GPUs, state the initialization left replicated, such as
-  diagnostic accumulators and random-process counters, was otherwise
-  gathered inside the chunk's loop, and the run deadlocked in that
-  all-gather. Each chunk length is compiled ahead of time and its program
-  checked: one with a collective raises rather than risking a deadlock.
+  Members never exchange data, so each device runs its own members, under
+  `jax.shard_map` over the batch and ensemble axes, as a program of one
+  device: the model, its parameters, the data of one sample and the
+  reference statistics are replicated, and the states, keys and running sums
+  of the members are split between devices. On 8 GPUs, leaving the layout to
+  XLA's sharding propagation gave a chunk all-gathers within its loop, in
+  which the run deadlocked; constraining the shardings did not remove them.
+  Each chunk length is compiled ahead of time and its program checked: one
+  with a collective raises rather than risking a deadlock. Fields cannot be
+  sharded spatially (over the z, x or y axes) in a free run.
 
   Attributes:
-    model: The model, whose parameters are replaced by those given to `run`.
+    model: The model, whose parameters are replaced by those given to `run`,
+      and whose other state, such as normalization statistics, is used.
+    unsharded_model: The same model built without a mesh, which runs the
+      members of each device: a model built with the mesh constrains its
+      fields' sharding, which shard_map does not allow.
     mesh: Mesh sharding the rollouts.
     ensemble_size: Size of the ensemble axis.
     batch_size: Size of the batch axis, over all devices.
@@ -553,6 +618,7 @@ class FreeRun:
   """
 
   model: model_lib.Model
+  unsharded_model: model_lib.Model
   mesh: parallelism.Mesh
   ensemble_size: int
   batch_size: int
@@ -578,8 +644,34 @@ class FreeRun:
           f' positive multiple of the model timestep {self.model.timestep}.'
       )
     self._steps_per_output = int(steps)
-    self._batch = cx.SizedAxis('batch', self.batch_size)
-    self._ensemble = cx.SizedAxis('ensemble', self.ensemble_size)
+    spmd_mesh = self.mesh.spmd_mesh
+    shape = dict(spmd_mesh.shape) if spmd_mesh is not None else {}
+    if spatial := {a: n for a, n in shape.items() if a in 'zxy' and n > 1}:
+      raise ValueError(
+          f'A free run cannot shard fields spatially, over mesh axes {spatial}.'
+      )
+    batch_devices = shape.get('batch', 1)
+    ensemble_devices = shape.get('ensemble', 1)
+    if self.batch_size % batch_devices:
+      raise ValueError(
+          f'Batch size {self.batch_size} is not a multiple of the'
+          f' {batch_devices} devices of the batch axis.'
+      )
+    if self.ensemble_size % ensemble_devices:
+      raise ValueError(
+          f'Ensemble size {self.ensemble_size} is not a multiple of the'
+          f' {ensemble_devices} devices of the ensemble axis.'
+      )
+    # The members of each device.
+    self._batch = cx.SizedAxis('batch', self.batch_size // batch_devices)
+    self._ensemble = cx.SizedAxis(
+        'ensemble', self.ensemble_size // ensemble_devices
+    )
+    self._local_axes = {'batch': self._batch, 'ensemble': self._ensemble}
+    self._global_axes = {
+        'batch': cx.SizedAxis('batch', self.batch_size),
+        'ensemble': cx.SizedAxis('ensemble', self.ensemble_size),
+    }
     self._level_indices = {}
     for name, field in self.statistics.fields.items():
       coord = self.queries[field.data_key][field.variable]
@@ -588,113 +680,68 @@ class FreeRun:
           levels.dims[0],
           _level_index(levels.centers, field.level),
       )
-    graphdef, _, non_params = nnx.split(self.model, nnx.Param, ...)
-    self._graphdef = graphdef
-    self._non_params = train_utils.ensure_replicated(
-        non_params, mesh=self.mesh.spmd_mesh
-    )
+    self._graphdef, _, _ = nnx.split(self.unsharded_model, nnx.Param, ...)
+    _, _, non_params = nnx.split(self.model, nnx.Param, ...)
+    self._non_params = train_utils.ensure_replicated(non_params, mesh=spmd_mesh)
     self._init = jax.jit(self._init_fn)
     self._chunk = jax.jit(self._chunk_fn)
     # Compiled chunks, by number of outputs.
     self._compiled = {}
 
-  def _spec(self, shape: tuple[int, ...]) -> jax.sharding.PartitionSpec:
-    """Returns the sharding of an array: per member, or replicated.
-
-    Per-member arrays have batch and ensemble dimensions first, or after a
-    leading quarter dimension (the running sums of series). Their other
-    dimensions are left to the partitioner, which spatial sharding constrains.
-    """
+  def _accumulator_specs(self) -> dict[str, object]:
+    """Returns the shardings of the running sums of `zeros_accumulator`."""
     spec = jax.sharding.PartitionSpec
-    members = (self.batch_size, self.ensemble_size)
-    free = spec.UNCONSTRAINED
-    if shape[:2] == members:
-      return spec('batch', 'ensemble', *[free] * (len(shape) - 2))
-    if len(shape) >= 3 and shape[1:3] == members:
-      return spec(None, 'batch', 'ensemble', *[free] * (len(shape) - 3))
-    return spec()
+    members = spec('batch', 'ensemble')
+    return {
+        'alive': members,
+        'finite_outputs': members,
+        'series': {
+            name: spec(None, 'batch', 'ensemble')
+            for name in self.statistics.series
+        },
+        'maps': {name: members for name in self.statistics.time_mean_rmse},
+    }
 
-  def _pinned(self, tree):
-    """Returns `tree` with each array constrained to its `_spec`."""
-    spmd_mesh = self.mesh.spmd_mesh
-    if spmd_mesh is None:
-      return tree
-    return jax.tree.map(
-        lambda x: jax.lax.with_sharding_constraint(
-            x, jax.sharding.NamedSharding(spmd_mesh, self._spec(x.shape))
-        ),
-        tree,
+  def _per_device(self, fn, in_specs, out_specs):
+    """Returns `fn` run on each device's members, or on all without a mesh."""
+    if self.mesh.spmd_mesh is None:
+      return fn
+    return jax.shard_map(
+        fn, mesh=self.mesh.spmd_mesh, in_specs=in_specs, out_specs=out_specs
     )
 
   def _copied(self, data: Datasets) -> Datasets:
-    """Returns `data` of one sample copied to every batch slot.
-
-    Each device keeps only the copies of its own slots: the copies are
-    constrained to the batch axis like the members.
-    """
+    """Returns `data` of one sample copied to every batch slot of a device."""
 
     def copy(field: cx.Field) -> cx.Field:
       if 'batch' in field.dims:
         raise ValueError(f'Data of the free run has a batch dimension: {field}')
-      field = field.broadcast_like(
+      return field.broadcast_like(
           cx.coords.compose(self._batch, field.coordinate)
-      )
-      spmd_mesh = self.mesh.spmd_mesh
-      if spmd_mesh is None:
-        return field
-      spec = jax.sharding.PartitionSpec(
-          'batch',
-          *[jax.sharding.PartitionSpec.UNCONSTRAINED] * (field.ndim - 1),
-      )
-      sharding = jax.sharding.NamedSharding(spmd_mesh, spec)
-      return cx.field(
-          jax.lax.with_sharding_constraint(field.data, sharding),
-          field.coordinate,
       )
 
     return jax.tree.map(copy, data, is_leaf=cx.is_field)
-
-  def _placed(self, tree):
-    """Returns host or uncommitted arrays of `tree` placed by their `_spec`."""
-    spmd_mesh = self.mesh.spmd_mesh
-    if spmd_mesh is None:
-      return tree
-
-    def place(x):
-      # Unconstrained dimensions are replicated when placing.
-      spec = jax.sharding.PartitionSpec(*[
-          None if p is jax.sharding.PartitionSpec.UNCONSTRAINED else p
-          for p in self._spec(np.shape(x))
-      ])
-      return jax.device_put(x, jax.sharding.NamedSharding(spmd_mesh, spec))
-
-    return jax.tree.map(place, tree)
-
-  def _spatially_sharded(self) -> bool:
-    spmd_mesh = self.mesh.spmd_mesh
-    if spmd_mesh is None:
-      return False
-    return any(spmd_mesh.shape.get(axis, 1) > 1 for axis in ('z', 'x', 'y'))
 
   def _compiled_chunk(self, args):
     """Returns the chunk compiled for `args`, checking its collectives."""
     count = int(args[4].shape[0])
     if count not in self._compiled:
       compiled = self._chunk.lower(*args).compile()
-      counts = {
-          op: n for op, n in collective_counts(compiled.as_text()).items() if n
-      }
+      hlo = compiled.as_text()
+      counts = {op: n for op, n in collective_counts(hlo).items() if n}
+      sources = collective_sources(hlo)
       logging.info(
-          'Free run: compiled a chunk of %d outputs, collectives %s.',
+          'Free run: compiled a chunk of %d outputs, collectives %s%s',
           count,
           counts or 'none',
+          ''.join(f'\n  {s}' for s in sources),
       )
-      if counts and not self._spatially_sharded():
+      if counts:
         raise RuntimeError(
             f'The free run chunk of {count} outputs has collectives {counts},'
-            ' though members are independent and fields are not spatially'
-            ' sharded: a per-member array is not sharded over the batch and'
-            ' ensemble axes. Running it could deadlock.'
+            ' though its members are independent. Running it could deadlock.'
+            ' The first ones come from:\n  '
+            + '\n  '.join(sources)
         )
       self._compiled[count] = compiled
     return self._compiled[count]
@@ -707,25 +754,46 @@ class FreeRun:
 
   def _vectorized(self, fn, axes):
     return module_utils.vectorize_module_fn(
-        fn, {}, axes, allow_non_vector_axes=True, mesh=self.mesh
+        fn, {}, axes, allow_non_vector_axes=True, mesh=parallelism.Mesh()
     )
 
-  def _init_fn(self, params, non_params, inputs, forcings):
+  def _init_local(self, params, non_params, inputs, forcings, keys):
+    """Returns the initial states of one device's members."""
     model = self._merge(params, non_params)
     inputs, forcings = self._copied(inputs), self._copied(forcings)
     axes = self._axes()
-    keys = train_utils.batch_and_ensemble_parallel_rng_key(
-        batch_size=axes.shape[0],
-        ensemble_size=self.ensemble_size,
-        seeds=(self.seed,),
-        mesh=self.mesh.spmd_mesh,
-    )
     rng = cx.field(keys, axes)
     init = data_loading.sel_init_fields(inputs)
     initial_state = self._vectorized(
         lambda m, *args: m.initial_state(*args), axes
     )
-    return self._pinned(initial_state(model, init, forcings, rng))
+    return initial_state(model, init, forcings, rng)
+
+  def _init_fn(self, params, non_params, inputs, forcings):
+    keys = train_utils.batch_and_ensemble_parallel_rng_key(
+        batch_size=self.batch_size,
+        ensemble_size=self.ensemble_size,
+        seeds=(self.seed,),
+        mesh=None,
+    )
+    local_keys = jax.ShapeDtypeStruct(self._axes().shape, keys.dtype)
+    shapes = jax.eval_shape(
+        self._init_local, params, non_params, inputs, forcings, local_keys
+    )
+    treedef, local_coords, _ = _split_fields(shapes)
+
+    def init(*args):
+      return _split_fields(self._init_local(*args))[2]
+
+    replicated = jax.sharding.PartitionSpec()
+    members = jax.sharding.PartitionSpec('batch', 'ensemble')
+    arrays = self._per_device(
+        init,
+        in_specs=(replicated,) * 4 + (members,),
+        out_specs=[_member_spec(c) for c in local_coords],
+    )(params, non_params, inputs, forcings, keys)
+    coords = [_resized(c, self._global_axes) for c in local_coords]
+    return _join_fields(treedef, coords, arrays)
 
   def _maps(self, observation) -> dict[str, jax.Array]:
     maps = {}
@@ -738,24 +806,20 @@ class FreeRun:
       maps[name] = values[:, :, index]
     return maps
 
-  def _chunk_fn(
+  def _chunk_local(
       self, params, non_params, state, forcings, quarters, reference, acc
   ):
+    """Returns the states and sums of one device's members after a chunk."""
     model = self._merge(params, non_params)
     forcings = self._copied(forcings)
     axes = self._axes()
-    mesh = self.mesh
     model_step = self._vectorized(lambda m, *args: m.step(*args), axes)
     model_observe = self._vectorized(lambda m, *args: m.observe(*args), axes)
 
     def body(model, carry, quarter):
-      state, acc = self._pinned(carry)
+      state, acc = carry
       for _ in range(self._steps_per_output):
         state = model_step(model, state, forcings)
-        prognostics = mesh.with_sharding_constraint(
-            state.prognostics, 'horizontal'
-        )
-        state = dataclasses.replace(state, prognostics=prognostics)
       observation = model_observe(model, state, self.queries, forcings)
       finite = _members_finite(observation, ('batch', 'ensemble'))
       acc = accumulate(
@@ -766,12 +830,47 @@ class FreeRun:
           reference,
           self.statistics,
       )
-      return self._pinned((state, acc)), None
+      return (state, acc), None
 
     (state, acc), _ = nnx.scan(
         body, in_axes=(None, nnx.Carry, 0), out_axes=(nnx.Carry, 0)
-    )(model, self._pinned((state, acc)), quarters)
-    return self._pinned((state, acc))
+    )(model, (state, acc), quarters)
+    return state, acc
+
+  def _chunk_fn(
+      self, params, non_params, state, forcings, quarters, reference, acc
+  ):
+    treedef, coords, arrays = _split_fields(state)
+    local_coords = [_resized(c, self._local_axes) for c in coords]
+
+    def chunk(params, non_params, arrays, *args):
+      state = _join_fields(treedef, local_coords, arrays)
+      state, acc = self._chunk_local(params, non_params, state, *args)
+      return _split_fields(state)[2], acc
+
+    replicated = jax.sharding.PartitionSpec()
+    state_specs = [_member_spec(c) for c in coords]
+    acc_specs = self._accumulator_specs()
+    arrays, acc = self._per_device(
+        chunk,
+        in_specs=(replicated, replicated, state_specs)
+        + (replicated,) * 3
+        + (acc_specs,),
+        out_specs=(state_specs, acc_specs),
+    )(params, non_params, arrays, forcings, quarters, reference, acc)
+    return _join_fields(treedef, coords, arrays), acc
+
+  def _placed(self, tree, specs):
+    """Returns the arrays of `tree` placed by `specs`, a prefix of it."""
+    spmd_mesh = self.mesh.spmd_mesh
+    if spmd_mesh is None:
+      return tree
+
+    def place(spec, subtree):
+      sharding = jax.sharding.NamedSharding(spmd_mesh, spec)
+      return jax.tree.map(lambda x: jax.device_put(x, sharding), subtree)
+
+    return jax.tree.map(place, specs, tree)
 
   def run(
       self, params: nnx.State
@@ -790,14 +889,16 @@ class FreeRun:
   def _run(
       self, params: nnx.State
   ) -> tuple[model_lib.ModelState, dict[str, object], int]:
+    replicated = jax.sharding.PartitionSpec()
     quarters = self.schedule.quarters()
-    reference = self._placed(device_reference(self.reference))
+    reference = self._placed(device_reference(self.reference), replicated)
     acc = self._placed(
         zeros_accumulator(
             (self.batch_size, self.ensemble_size),
             self.statistics,
             self.schedule.quarter_count(),
-        )
+        ),
+        self._accumulator_specs(),
     )
     state = None
     scored = np.zeros(self.batch_size * self.ensemble_size, bool)
@@ -812,7 +913,7 @@ class FreeRun:
           self._non_params,
           state,
           forcings,
-          self._placed(quarters[first : first + count]),
+          self._placed(quarters[first : first + count], replicated),
           reference,
           acc,
       )

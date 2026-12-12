@@ -1380,6 +1380,9 @@ class TrainConfig:
           cadence=e.cadence,
           run=free_run_lib.FreeRun(
               model=model,
+              unsharded_model=self.model.build(
+                  parallelism.Mesh(), model_data, nnx.Rngs(self.seed)
+              ),
               mesh=mesh,
               ensemble_size=self.ensemble_size,
               batch_size=per_device * batch_devices,
