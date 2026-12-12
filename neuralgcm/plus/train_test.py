@@ -232,6 +232,22 @@ def _write_config(root: str) -> str:
 
 class TrainTest(absltest.TestCase):
 
+  def test_keeps_checkpoints_every_keep_checkpoint_every(self):
+    path = _write_config(self.create_tempdir().full_path)
+    with open(path) as f:
+      config = yaml.safe_load(f)
+    config |= {
+        'stages': [{'steps': 4, 'rollout': '2h'}],
+        'evals': [],
+        'wandb': None,
+        'keep_checkpoint_every': 2,
+    }
+    config = train.TrainConfig.from_dict(config)
+    config.build().run()
+    checkpoints = os.path.join(config.experiment_dir, 'checkpoints')
+    # The two latest checkpoints, and those every 2 steps.
+    self.assertCountEqual(os.listdir(checkpoints), ['2', '3', '4'])
+
   def test_trains_and_resumes(self):
     path = _write_config(self.create_tempdir().full_path)
     with open(path) as f:
@@ -359,6 +375,10 @@ class ConfigTest(absltest.TestCase):
     self._assert_raises('ensemble_size', ensemble_size=1)
     self._assert_raises('log_every', log_every=0)
     self._assert_raises('checkpoint_every', checkpoint_every=0)
+    self._assert_raises(
+        'keep_checkpoint_every', checkpoint_every=2, keep_checkpoint_every=3
+    )
+    self._assert_raises('keep_checkpoint_every', keep_checkpoint_every=0)
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
 

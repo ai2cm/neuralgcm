@@ -39,6 +39,7 @@ OVERRIDES=(
   optimizer.type=muon
   optimizer.learning_rate=5.0e-4
   optimizer.muon_learning_rate=5.0e-4
+  keep_checkpoint_every=2500
 )
 if [[ -n "$PUSHFORWARD" ]]; then
   OVERRIDES+=(stages.{1,2,3}.pushforward=$PUSHFORWARD)

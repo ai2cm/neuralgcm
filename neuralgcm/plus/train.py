@@ -943,6 +943,9 @@ class TrainConfig:
     log_every: Interval in steps between logs of the loss.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
       also saved after the last step.
+    keep_checkpoint_every: Interval in steps between checkpoints kept for
+      good, a multiple of `checkpoint_every`. The two latest checkpoints are
+      always kept as well. Defaults to keeping only those.
   """
 
   experiment_dir: str
@@ -962,6 +965,7 @@ class TrainConfig:
   seed: int = 0
   log_every: int = 10
   checkpoint_every: int = 1000
+  keep_checkpoint_every: int | None = None
 
   def __post_init__(self):
     if not self.stages:
@@ -974,6 +978,12 @@ class TrainConfig:
     for name in ('ema_num_steps', 'log_every', 'checkpoint_every'):
       if getattr(self, name) < 1:
         raise ValueError(f'{name} must be positive, got {getattr(self, name)}.')
+    keep = self.keep_checkpoint_every
+    if keep is not None and (keep < 1 or keep % self.checkpoint_every):
+      raise ValueError(
+          'keep_checkpoint_every must be a positive multiple of'
+          f' checkpoint_every {self.checkpoint_every}, got {keep}.'
+      )
     if missing := sorted(set(self.loss.targets) - set(self.data.datasets)):
       raise ValueError(f'Loss targets {missing} have no dataset in data.')
     timestep = self.model.timesteps.build().timestep
@@ -1152,6 +1162,7 @@ class TrainConfig:
         checkpoint_dir=os.path.join(self.experiment_dir, 'checkpoints'),
         log_every=self.log_every,
         checkpoint_every=self.checkpoint_every,
+        keep_checkpoint_every=self.keep_checkpoint_every,
         evaluations=evaluations,
         loss_evaluation=loss_evaluation,
         savers=functools.partial(self._savers, options),
@@ -1359,6 +1370,8 @@ class Training:
     log_every: Interval in steps between logs of the loss.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
       also saved after the last step.
+    keep_checkpoint_every: Interval in steps between checkpoints kept besides
+      the two latest, if any.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
@@ -1376,6 +1389,7 @@ class Training:
   checkpoint_dir: str
   log_every: int
   checkpoint_every: int
+  keep_checkpoint_every: int | None = None
   evaluations: Callable[[], Sequence[_Evaluation]] = list
   loss_evaluation: Callable[[Stage], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
@@ -1425,7 +1439,9 @@ class Training:
     total_steps = sum(stage.steps for stage in self.stages)
     with ocp.CheckpointManager(
         self.checkpoint_dir,
-        options=ocp.CheckpointManagerOptions(max_to_keep=2),
+        options=ocp.CheckpointManagerOptions(
+            max_to_keep=2, keep_period=self.keep_checkpoint_every
+        ),
     ) as checkpoints:
       start = checkpoints.latest_step() or 0
       if start:
