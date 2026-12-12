@@ -1253,6 +1253,15 @@ class TrainConfig:
     loader = data_loading.DataLoader(
         datasets, parallelism_mesh=mesh, loading_partition_schema='horizontal'
     )
+    unsharded = None
+    if not any(mesh.spmd_mesh.shape.get(a, 1) > 1 for a in 'zxy'):
+      # Rolls out each device's samples in evaluations and free runs.
+      unsharded = training.Unsharded(
+          model=self.model.build(
+              parallelism.Mesh(), model_data, nnx.Rngs(self.seed)
+          ),
+          process_observations=self.loss.process_observations(),
+      )
     stages = [stage.build() for stage in self.stages]
     time_sample_offset = timesteps_lib.parse_timedelta(
         self.data.time_sample_offset
@@ -1311,7 +1320,11 @@ class TrainConfig:
           metrics=metrics,
           loss=loss,
           step_fn=trainer.eval_step_fn(
-              model, evaluated, _target_coords(datasets, targets), pushforward
+              model,
+              evaluated,
+              _target_coords(datasets, targets),
+              pushforward,
+              unsharded,
           ),
           train_data=data(self.data.time_slice),
           eval_data=data(samples.time_slice),
@@ -1319,6 +1332,10 @@ class TrainConfig:
 
     def free_run_evaluation(e: FreeRunEvalConfig) -> _FreeRunEvaluation:
       """Returns the free run `e`, computing its reference statistics."""
+      if unsharded is None:
+        raise ValueError(
+            f'Free run {e.name} cannot run with fields sharded spatially.'
+        )
       schedule = e.schedule()
       statistics = e.statistics(coords)
       interval = schedule.interval
@@ -1380,9 +1397,7 @@ class TrainConfig:
           cadence=e.cadence,
           run=free_run_lib.FreeRun(
               model=model,
-              unsharded_model=self.model.build(
-                  parallelism.Mesh(), model_data, nnx.Rngs(self.seed)
-              ),
+              unsharded_model=unsharded.model,
               mesh=mesh,
               ensemble_size=self.ensemble_size,
               batch_size=per_device * batch_devices,

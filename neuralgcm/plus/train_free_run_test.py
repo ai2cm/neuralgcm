@@ -11,7 +11,7 @@ from unittest import mock
 
 from absl.testing import absltest
 import jax
-from neuralgcm.plus import free_run
+from neuralgcm.plus import per_device
 from neuralgcm.plus import train
 from neuralgcm.plus import train_test
 import numpy as np
@@ -178,7 +178,7 @@ class FreeRunTest(absltest.TestCase):
     # Three chunks of two outputs share one program.
     self.assertEqual(list(run._compiled), [2])  # pylint: disable=protected-access
     hlo = run._compiled[2].as_text()  # pylint: disable=protected-access
-    self.assertEqual(sum(free_run.collective_counts(hlo).values()), 0)
+    self.assertEqual(sum(per_device.collective_counts(hlo).values()), 0)
     self.assertNotIn(' conditional(', hlo)
 
   def test_states_are_sharded_over_members(self):
@@ -212,7 +212,7 @@ class FreeRunTest(absltest.TestCase):
   def test_collective_in_chunk_raises(self):
     run = dataclasses.replace(self.chunked.run)
     with mock.patch.object(
-        free_run, 'collective_counts', return_value={'all-gather': 1}
+        per_device, 'collective_counts', return_value={'all-gather': 1}
     ):
       with self.assertRaisesRegex(RuntimeError, 'all-gather'):
         run.run(self.state.ema_params)

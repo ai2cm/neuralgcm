@@ -15,6 +15,14 @@
 # ERA5 on 2020-01-01T00 with 6 ensemble members, forced by ERA5's sea surface (FreeRunEvalConfig in
 # neuralgcm/plus/train.py), as the offline one-year stability test runs a checkpoint; its metrics are logged under
 # eval_ema/free_run.*. FREE_RUN=0 leaves it out.
+#
+# SMOKE=1 submits a smoke test of the arm instead, in about an hour: the arm's config with its stages cut to the first
+# two, of 2 and 3 steps (6 h rollouts, then 24 h rollouts after the arm's pushforward), every evaluation (loss, the
+# 168 h eval and a 2-day free run) every 3 steps and at step 0, and checkpoints every 3 steps. It trains a fresh run
+# into gs://ngcm-intermediate/plus/smoke/, without wandb or retries, and exits. The log names the collectives of each
+# compiled evaluation rollout ("Evaluation rollout: compiled") and free run chunk; there should be none.
+#
+#   SMOKE=1 CLUSTER=ai2/cm-droplet N_GPUS=4 WANDB_USERNAME=... ai2/scripts/plus/train_sweep.sh pf24h
 set -euo pipefail
 
 ARM="${1:?usage: train_sweep.sh ARM [--dry-run]}"
@@ -35,8 +43,21 @@ esac
 source "$(dirname "${BASH_SOURCE[0]}")/gantry_common.sh"
 
 N_GPUS="${N_GPUS:-8}"
+STAMP="$COMMIT-$(date -u +%Y%m%d-%H%M)"
 NAME="plus-muon5e-4-$ARM"
 OUT="gs://ngcm-intermediate/plus/runs/$NAME"
+DESCRIPTION=""
+FREE_RUN_EVAL="{name: free_run, cadence: 2500, members: 6, start: '2020-01-01T00', duration: 366d}"
+PUSHFORWARD_STAGES=(1 2 3)
+RETRIES=5
+if [[ "${SMOKE:-0}" == 1 ]]; then
+  NAME="$NAME-smoke"
+  OUT="gs://ngcm-intermediate/plus/smoke/$NAME-$STAMP"
+  DESCRIPTION="Smoke test: "
+  FREE_RUN_EVAL="{name: free_run, cadence: 3, members: 6, start: '2020-01-01T00', duration: 2d, chunk: 1d}"
+  PUSHFORWARD_STAGES=(1)
+  RETRIES=0
+fi
 
 OVERRIDES=(
   "experiment_dir=$OUT"
@@ -46,11 +67,24 @@ OVERRIDES=(
   optimizer.muon_learning_rate=5.0e-4
   keep_checkpoint_every=2500
 )
+if [[ "${SMOKE:-0}" == 1 ]]; then
+  # The shuffle buffer is 4 GiB rather than 20, filled in a fraction of the time.
+  OVERRIDES+=(
+    wandb=null
+    keep_checkpoint_every=null
+    checkpoint_every=3
+    "stages=[{steps: 2, rollout: 6h, target_interval: 6h}, {steps: 3, rollout: 24h, target_interval: 6h}]"
+    evals.0.cadence=3
+    data.shuffle_buffer_size=4294967296
+  )
+fi
 if [[ "${FREE_RUN:-1}" != 0 ]]; then
-  OVERRIDES+=("free_run_evals=[{name: free_run, cadence: 2500, members: 6, start: '2020-01-01T00', duration: 366d}]")
+  OVERRIDES+=("free_run_evals=[$FREE_RUN_EVAL]")
 fi
 if [[ -n "$PUSHFORWARD" ]]; then
-  OVERRIDES+=(stages.{1,2,3}.pushforward=$PUSHFORWARD)
+  for stage in "${PUSHFORWARD_STAGES[@]}"; do
+    OVERRIDES+=("stages.$stage.pushforward=$PUSHFORWARD")
+  done
 fi
 OVERRIDE_FLAGS=(--remat "{step_policy: remat, observe_policy: remat, process_policy: remat}")
 for override in "${OVERRIDES[@]}"; do
@@ -59,12 +93,12 @@ done
 
 # Beaker resumes a preempted job by default; --retries also restarts it after failures, such as NCCL errors.
 gantry run "${GANTRY_ARGS[@]}" \
-  --name "ngcm-$NAME-$COMMIT-$(date -u +%Y%m%d-%H%M)" \
-  --description "neuralgcm/plus/configs/demo.yaml, Muon 5e-4, pushforward ${PUSHFORWARD:-0} from stage 2, on $N_GPUS GPUs (commit $COMMIT), output in $OUT" \
+  --name "ngcm-$NAME-$STAMP" \
+  --description "${DESCRIPTION}neuralgcm/plus/configs/demo.yaml, Muon 5e-4, pushforward ${PUSHFORWARD:-0} from stage 2, on $N_GPUS GPUs (commit $COMMIT), output in $OUT" \
   --gpus "$N_GPUS" \
   --shared-memory 32GiB \
   --min-runtime 2h \
-  --retries 5 \
+  --retries "$RETRIES" \
   --env-secret WANDB_API_KEY=wandb-api-key-ai2cm-sa \
   --env "WANDB_USERNAME=$WANDB_USERNAME" \
   $DRY_RUN \

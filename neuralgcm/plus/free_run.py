@@ -40,13 +40,13 @@ import dataclasses
 import functools
 import logging
 import math
-import re
 
 import coordax as cx
 from flax import nnx
 import jax
 import jax.numpy as jnp
 from neuralgcm.plus import model as model_lib
+from neuralgcm.plus import per_device
 import numpy as np
 import pandas as pd
 from terrax.core import coordinates
@@ -490,85 +490,6 @@ def _members_finite(observation, member_dims: tuple[str, ...]) -> jax.Array:
   return functools.reduce(jnp.logical_and, finite)
 
 
-# Ops that exchange data between devices, as named in compiled HLO.
-_COLLECTIVES = (
-    'all-gather',
-    'all-reduce',
-    'all-to-all',
-    'collective-permute',
-    'reduce-scatter',
-    'collective-broadcast',
-)
-_COLLECTIVE_OP = re.compile(r'\s(' + '|'.join(_COLLECTIVES) + r')(-start)?\(')
-
-
-def collective_counts(hlo_text: str) -> dict[str, int]:
-  """Returns the number of each collective op in compiled HLO text."""
-  return {
-      op: len(re.findall(rf'\s{op}(-start)?\(', hlo_text))
-      for op in _COLLECTIVES
-  }
-
-
-def collective_sources(hlo_text: str, limit: int = 10) -> list[str]:
-  """Returns where up to `limit` collectives of compiled HLO text come from.
-
-  Each is the op, with the jax operation and source line of its metadata.
-  """
-  sources = []
-  for line in hlo_text.splitlines():
-    if not (match := _COLLECTIVE_OP.search(line)):
-      continue
-    op_name = re.search(r'op_name="([^"]*)"', line)
-    source_file = re.search(r'source_file="([^"]*)"', line)
-    source_line = re.search(r'source_line=(\d+)', line)
-    where = op_name.group(1) if op_name else 'no op_name'
-    if source_file:
-      where += f' at {source_file.group(1)}'
-      if source_line:
-        where += f':{source_line.group(1)}'
-    sources.append(f'{match.group(1)}: {where}')
-    if len(sources) == limit:
-      break
-  return sources
-
-
-def _member_spec(coord: cx.Coordinate) -> jax.sharding.PartitionSpec:
-  """Returns the sharding of a field's batch and ensemble dimensions."""
-  return jax.sharding.PartitionSpec(
-      *[dim if dim in ('batch', 'ensemble') else None for dim in coord.dims]
-  )
-
-
-def _resized(coord: cx.Coordinate, axes: Mapping[str, cx.Coordinate]):
-  """Returns `coord` with its axes of the dimensions of `axes` replaced."""
-  parts = (
-      coord.coordinates if isinstance(coord, cx.CartesianProduct) else (coord,)
-  )
-  return cx.coords.compose(*[
-      axes.get(part.dims[0], part) if part.ndim == 1 else part for part in parts
-  ])
-
-
-def _split_fields(tree):
-  """Returns the structure, coordinates and arrays of a tree of fields.
-
-  shard_map splits arrays, not fields, whose coordinates hold their sizes.
-  """
-  fields, treedef = jax.tree.flatten(tree, is_leaf=cx.is_field)
-  for field in fields:
-    if not cx.is_field(field):
-      raise ValueError(f'A state of a free run has a non-field leaf: {field}')
-  return treedef, [f.coordinate for f in fields], [f.data for f in fields]
-
-
-def _join_fields(treedef, coords, arrays):
-  """Returns the tree of fields of `_split_fields`."""
-  return jax.tree.unflatten(
-      treedef, [cx.field(a, c) for a, c in zip(arrays, coords)]
-  )
-
-
 @dataclasses.dataclass
 class FreeRun:
   """Free runs of a model's ensemble, sharded over the batch and ensemble axes.
@@ -704,19 +625,7 @@ class FreeRun:
 
   def _per_device(self, fn, in_specs, out_specs):
     """Returns `fn` run on each device's members, or on all without a mesh."""
-    if self.mesh.spmd_mesh is None:
-      return fn
-    # Members are independent, so no value is shared across devices and the
-    # check of which values vary across them is not needed. It also rejects
-    # terrax's diagnostics, whose `lax.cond` branches differ in whether their
-    # output varies (a broadcast constant against a per-member value).
-    return jax.shard_map(
-        fn,
-        mesh=self.mesh.spmd_mesh,
-        in_specs=in_specs,
-        out_specs=out_specs,
-        check_vma=False,
-    )
+    return per_device.shard_map(fn, self.mesh.spmd_mesh, in_specs, out_specs)
 
   def _copied(self, data: Datasets) -> Datasets:
     """Returns `data` of one sample copied to every batch slot of a device."""
@@ -734,24 +643,9 @@ class FreeRun:
     """Returns the chunk compiled for `args`, checking its collectives."""
     count = int(args[4].shape[0])
     if count not in self._compiled:
-      compiled = self._chunk.lower(*args).compile()
-      hlo = compiled.as_text()
-      counts = {op: n for op, n in collective_counts(hlo).items() if n}
-      sources = collective_sources(hlo)
-      logging.info(
-          'Free run: compiled a chunk of %d outputs, collectives %s%s',
-          count,
-          counts or 'none',
-          ''.join(f'\n  {s}' for s in sources),
+      self._compiled[count] = per_device.compile_without_collectives(
+          self._chunk, args, f'Free run chunk of {count} outputs'
       )
-      if counts:
-        raise RuntimeError(
-            f'The free run chunk of {count} outputs has collectives {counts},'
-            ' though its members are independent. Running it could deadlock.'
-            ' The first ones come from:\n  '
-            + '\n  '.join(sources)
-        )
-      self._compiled[count] = compiled
     return self._compiled[count]
 
   def _merge(self, params, non_params) -> model_lib.Model:
@@ -788,20 +682,20 @@ class FreeRun:
     shapes = jax.eval_shape(
         self._init_local, params, non_params, inputs, forcings, local_keys
     )
-    treedef, local_coords, _ = _split_fields(shapes)
+    treedef, local_coords, _ = per_device.split_fields(shapes)
 
     def init(*args):
-      return _split_fields(self._init_local(*args))[2]
+      return per_device.split_fields(self._init_local(*args))[2]
 
     replicated = jax.sharding.PartitionSpec()
     members = jax.sharding.PartitionSpec('batch', 'ensemble')
     arrays = self._per_device(
         init,
         in_specs=(replicated,) * 4 + (members,),
-        out_specs=[_member_spec(c) for c in local_coords],
+        out_specs=[per_device.field_spec(c) for c in local_coords],
     )(params, non_params, inputs, forcings, keys)
-    coords = [_resized(c, self._global_axes) for c in local_coords]
-    return _join_fields(treedef, coords, arrays)
+    coords = [per_device.resized(c, self._global_axes) for c in local_coords]
+    return per_device.join_fields(treedef, coords, arrays)
 
   def _maps(self, observation) -> dict[str, jax.Array]:
     maps = {}
@@ -848,16 +742,16 @@ class FreeRun:
   def _chunk_fn(
       self, params, non_params, state, forcings, quarters, reference, acc
   ):
-    treedef, coords, arrays = _split_fields(state)
-    local_coords = [_resized(c, self._local_axes) for c in coords]
+    treedef, coords, arrays = per_device.split_fields(state)
+    local_coords = [per_device.resized(c, self._local_axes) for c in coords]
 
     def chunk(params, non_params, arrays, *args):
-      state = _join_fields(treedef, local_coords, arrays)
+      state = per_device.join_fields(treedef, local_coords, arrays)
       state, acc = self._chunk_local(params, non_params, state, *args)
-      return _split_fields(state)[2], acc
+      return per_device.split_fields(state)[2], acc
 
     replicated = jax.sharding.PartitionSpec()
-    state_specs = [_member_spec(c) for c in coords]
+    state_specs = [per_device.field_spec(c) for c in coords]
     acc_specs = self._accumulator_specs()
     arrays, acc = self._per_device(
         chunk,
@@ -866,7 +760,7 @@ class FreeRun:
         + (acc_specs,),
         out_specs=(state_specs, acc_specs),
     )(params, non_params, arrays, forcings, quarters, reference, acc)
-    return _join_fields(treedef, coords, arrays), acc
+    return per_device.join_fields(treedef, coords, arrays), acc
 
   def _placed(self, tree, specs):
     """Returns the arrays of `tree` placed by `specs`, a prefix of it."""

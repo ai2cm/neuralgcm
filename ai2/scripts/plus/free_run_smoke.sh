@@ -19,12 +19,6 @@ for arg in "$@"; do
   esac
 done
 source "$(dirname "${BASH_SOURCE[0]}")/gantry_common.sh"
-# The cluster of gantry_common.sh, unless CLUSTER is set.
-for i in "${!GANTRY_ARGS[@]}"; do
-  if [[ "${GANTRY_ARGS[$i]}" == --cluster ]]; then
-    GANTRY_ARGS[$((i + 1))]="${CLUSTER:-${GANTRY_ARGS[$((i + 1))]}}"
-  fi
-done
 
 N_GPUS="${N_GPUS:-8}"
 OVERRIDES=(
