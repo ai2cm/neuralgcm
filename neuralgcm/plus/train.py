@@ -30,18 +30,21 @@ import math
 import os
 import time
 from typing import Literal
+import uuid
 
 from absl import app
 from absl import flags
 from absl import logging
 import coordax as cx
 import dacite
+from etils import epath
 from flax import nnx
 import jax
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import nnx_adapter
+from neuralgcm.plus import optimizers
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus import training
@@ -468,26 +471,55 @@ class LearningRateDecayConfig:
 
 @dataclasses.dataclass
 class OptimizerConfig:
-  """Adam, with a constant or exponentially decaying learning rate.
+  """Adam or Muon, with a constant or exponentially decaying learning rate.
+
+  Muon (`optimizers.muon`) updates the kernels of dense and convolutional
+  layers with both sides of at least `optimizers.MIN_MUON_SIDE`, and Adam the
+  other parameters. Its optimizer state differs from Adam's, so a run uses
+  one type from its start.
 
   Parameters:
-    learning_rate: Initial learning rate.
-    b1: Decay rate of the moving average of gradients.
-    b2: Decay rate of the moving average of squared gradients.
-    eps: Term added to the denominator for numerical stability.
-    decay: Decay of the learning rate, or unset for a constant one.
+    type: The optimizer.
+    learning_rate: Initial learning rate of Adam, which with Muon updates the
+      parameters Muon does not.
+    b1: Decay rate of Adam's moving average of gradients.
+    b2: Decay rate of Adam's moving average of squared gradients.
+    eps: Term added to Adam's denominator for numerical stability.
+    decay: Decay of the learning rates, or unset for constant ones.
+    muon_learning_rate: Initial learning rate of the parameters Muon updates,
+      on Adam's scale. Only for Muon, which needs it.
   """
 
+  type: Literal['adam', 'muon'] = 'adam'
   learning_rate: float = 5e-4
   b1: float = 0.9
   b2: float = 0.95
   eps: float = 1e-6
   decay: LearningRateDecayConfig | None = None
+  muon_learning_rate: float | None = None
+
+  def __post_init__(self):
+    if self.type not in ('adam', 'muon'):
+      raise ValueError(f'type must be adam or muon, got {self.type!r}.')
+    if (self.type == 'muon') != (self.muon_learning_rate is not None):
+      raise ValueError('muon_learning_rate is needed by Muon, and only Muon.')
+
+  def _schedule(self, learning_rate: float) -> optax.ScalarOrSchedule:
+    if self.decay is None:
+      return learning_rate
+    return self.decay.build(learning_rate)
 
   def build(self) -> optax.GradientTransformation:
-    learning_rate = self.learning_rate
-    if self.decay is not None:
-      learning_rate = self.decay.build(self.learning_rate)
+    learning_rate = self._schedule(self.learning_rate)
+    if self.type == 'muon':
+      assert self.muon_learning_rate is not None
+      return optimizers.muon(
+          learning_rate=self._schedule(self.muon_learning_rate),
+          adam_learning_rate=learning_rate,
+          b1=self.b1,
+          b2=self.b2,
+          eps=self.eps,
+      )
     return optax.chain(
         optax.scale_by_adam(b1=self.b1, b2=self.b2, eps=self.eps),
         optax.scale_by_learning_rate(learning_rate),
@@ -500,11 +532,15 @@ class Stage:
 
   Attributes:
     steps: Number of optimizer steps.
-    timedelta: Initial time and target times of rollouts.
+    timedelta: Initial time and target times of the data of rollouts, which
+      cover the pushforward and the scored rollout after it.
+    pushforward: Duration rollouts are stepped forward before they are
+      scored, see `training.rollout_aggregations`.
   """
 
   steps: int
   timedelta: coordinates.TimeDelta
+  pushforward: np.timedelta64 = np.timedelta64(0, 's')
 
 
 @dataclasses.dataclass
@@ -513,14 +549,21 @@ class StageConfig:
 
   Parameters:
     steps: Number of optimizer steps.
-    rollout: Length of rollouts, a multiple of `target_interval`.
+    rollout: Length of the scored rollouts, a multiple of `target_interval`.
     target_interval: Interval between target times, a multiple of the model
       timestep. Defaults to `rollout`.
+    pushforward: Duration rollouts are stepped forward before the scored
+      rollout starts, without being observed or differentiated (the
+      pushforward trick of Brandstetter et al. 2022), see
+      `training.rollout_aggregations`. Targets are the data at the times
+      after it. A non-negative multiple of `target_interval`, since data is
+      loaded at evenly spaced times over the pushforward and the rollout.
   """
 
   steps: int
   rollout: str
   target_interval: str | None = None
+  pushforward: str = '0h'
 
   def __post_init__(self):
     if self.steps < 1:
@@ -528,7 +571,7 @@ class StageConfig:
     self._timedelta()
 
   def _timedelta(self) -> coordinates.TimeDelta:
-    """Returns the initial time and target times of rollouts."""
+    """Returns the initial time and target times of the data of rollouts."""
     rollout = timesteps_lib.parse_timedelta(self.rollout)
     interval_str = self.target_interval or self.rollout
     interval = timesteps_lib.parse_timedelta(interval_str)
@@ -540,10 +583,21 @@ class StageConfig:
           f'rollout {self.rollout} is not a positive multiple of'
           f' target_interval {interval_str}.'
       )
+    pushforward = self._pushforward()
+    pushforward_count, remainder = divmod(pushforward, interval)
+    if remainder or pushforward_count < 0:
+      raise ValueError(
+          f'pushforward {self.pushforward} is not a non-negative multiple of'
+          f' target_interval {interval_str}.'
+      )
+    count += pushforward_count
     return coordinates.TimeDelta(interval * np.arange(int(count) + 1))
 
+  def _pushforward(self) -> np.timedelta64:
+    return timesteps_lib.parse_timedelta(self.pushforward)
+
   def build(self) -> Stage:
-    return Stage(self.steps, self._timedelta())
+    return Stage(self.steps, self._timedelta(), self._pushforward())
 
 
 @dataclasses.dataclass
@@ -850,6 +904,9 @@ class EvalConfig:
 class WandbConfig:
   """A wandb run that losses and evaluations are logged to.
 
+  The run's id is saved in the experiment directory, as `wandb_run_id`, so
+  that a run resumed there, e.g. after preemption, logs to the same wandb run.
+
   Parameters:
     project: Project of the run.
     entity: Entity of the run, or the default entity of the API key if unset.
@@ -866,7 +923,9 @@ class TrainConfig:
   """Configuration of training a model.
 
   Parameters:
-    experiment_dir: Directory of checkpoints and of a copy of the config.
+    experiment_dir: Directory of checkpoints and of a copy of the config: a
+      local path, or a path such as `gs://bucket/dir` of a file system that
+      `etils.epath` supports.
     model: The model.
     model_data: Data the model is built from.
     data: Datasets of inputs, forcings and targets.
@@ -917,6 +976,13 @@ class TrainConfig:
         raise ValueError(f'{name} must be positive, got {getattr(self, name)}.')
     if missing := sorted(set(self.loss.targets) - set(self.data.datasets)):
       raise ValueError(f'Loss targets {missing} have no dataset in data.')
+    timestep = self.model.timesteps.build().timestep
+    for i, stage in enumerate(self.stages):
+      if stage.build().pushforward % timestep:
+        raise ValueError(
+            f'pushforward {stage.pushforward} of stage {i} is not a multiple'
+            f' of the model timestep {timestep}.'
+        )
     names = [e.name for e in self.evals]
     if len(set(names)) != len(names):
       raise ValueError(f'Evaluations must have unique names, got {names}.')
@@ -987,6 +1053,7 @@ class TrainConfig:
         samples: EvalConfig,
         metrics: evaluators.NestedEvaluators | None,
         loss: training.LossEvaluator | None,
+        pushforward: np.timedelta64 = np.timedelta64(0, 's'),
     ) -> _Evaluation:
       """Returns an evaluation of rollouts over `timedelta`.
 
@@ -998,6 +1065,8 @@ class TrainConfig:
         samples: Evaluation whose batches of samples are evaluated.
         metrics: Evaluator of metrics, if any.
         loss: Evaluator of a loss, if any.
+        pushforward: Duration rollouts are stepped forward before they are
+          evaluated, see `training.rollout_aggregations`.
       """
       inputs_spec, forcings_spec = rollout_specs(
           timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
@@ -1023,7 +1092,7 @@ class TrainConfig:
           metrics=metrics,
           loss=loss,
           step_fn=trainer.eval_step_fn(
-              model, evaluated, _target_coords(datasets, targets)
+              model, evaluated, _target_coords(datasets, targets), pushforward
           ),
           train_data=data(self.data.time_slice),
           eval_data=data(samples.time_slice),
@@ -1049,15 +1118,16 @@ class TrainConfig:
       # of the most frequent evaluation, at its cadence.
       frequent = min(self.evals, key=lambda e: e.cadence)
 
-      def loss_evaluation(timedelta):
+      def loss_evaluation(stage):
         return evaluation(
             'loss',
             frequent.cadence,
-            timedelta,
+            stage.timedelta,
             targets,
             frequent,
             metrics=None,
             loss=trainer.loss,
+            pushforward=stage.pushforward,
         )
 
     calibrate = None
@@ -1103,6 +1173,8 @@ class TrainConfig:
           project=self.wandb.project,
           entity=self.wandb.entity,
           name=self.wandb.name,
+          id=self._wandb_run_id(),
+          resume='allow',
           config=dataclasses.asdict(self)
           | {
               'parallelism': dataclasses.asdict(options),
@@ -1112,6 +1184,21 @@ class TrainConfig:
       wandb_saver = metrics_lib.WandbMetricsSaver(run)
       savers.append(wandb_saver)
     return savers, wandb_saver
+
+  def _wandb_run_id(self) -> str:
+    """Returns the id of the run's wandb run, saved in the experiment dir.
+
+    The id is saved before the wandb run starts, so that a run stopped at any
+    point resumes the same wandb run.
+    """
+    path = epath.Path(self.experiment_dir) / 'wandb_run_id'
+    if path.exists():
+      return path.read_text().strip()
+    # wandb's own ids are 8 lowercase letters and digits.
+    run_id = uuid.uuid4().hex[:8]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(run_id)
+    return run_id
 
   def run(self, options: Parallelism | None = None) -> training.TrainState:
     """Trains the model, returning the training state after the last step.
@@ -1123,9 +1210,11 @@ class TrainConfig:
       options: Sharding and rematerialization on the devices of this launch,
         see `build`.
     """
-    os.makedirs(self.experiment_dir, exist_ok=True)
-    with open(os.path.join(self.experiment_dir, 'config.yaml'), 'w') as f:
-      yaml.safe_dump(dataclasses.asdict(self), f, sort_keys=False)
+    experiment_dir = epath.Path(self.experiment_dir)
+    experiment_dir.mkdir(parents=True, exist_ok=True)
+    (experiment_dir / 'config.yaml').write_text(
+        yaml.safe_dump(dataclasses.asdict(self), sort_keys=False)
+    )
     return self.build(options).run()
 
 
@@ -1273,8 +1362,8 @@ class Training:
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
-    loss_evaluation: Returns the evaluation of the loss of rollouts over a
-      stage's timedelta, run alongside `evaluations`, if any.
+    loss_evaluation: Returns the evaluation of the loss of a stage's
+      rollouts, with its pushforward, run alongside `evaluations`, if any.
     savers: Returns savers of the metrics of evaluations, and the saver
       logging losses to wandb if any. Called once at the start of the run.
   """
@@ -1288,7 +1377,7 @@ class Training:
   log_every: int
   checkpoint_every: int
   evaluations: Callable[[], Sequence[_Evaluation]] = list
-  loss_evaluation: Callable[[coordinates.TimeDelta], _Evaluation] | None = None
+  loss_evaluation: Callable[[Stage], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
 
   def statistics(self) -> nnx.State:
@@ -1373,7 +1462,6 @@ class Training:
           saver.save(step, metrics)
 
       evaluations = list(self.evaluations())
-      train_step = self.trainer.train_step_fn(self.model)
       train_seconds, train_steps = 0.0, 0
       stage_start = 0
       stage_evaluations = evaluations
@@ -1382,9 +1470,10 @@ class Training:
         if start < stage_end:
           stage_evaluations = list(evaluations)
           if self.loss_evaluation is not None:
-            stage_evaluations.insert(0, self.loss_evaluation(stage.timedelta))
+            stage_evaluations.insert(0, self.loss_evaluation(stage))
           min_cadence = min((e.cadence for e in stage_evaluations), default=0)
           batches = self.batches(stage.timedelta)
+          train_step = self.trainer.train_step_fn(self.model, stage.pushforward)
           for step in range(max(start, stage_start), stage_end):
             # `state` is the state after `step` training steps.
             if due := [

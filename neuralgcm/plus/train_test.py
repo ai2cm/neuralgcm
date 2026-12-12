@@ -195,8 +195,12 @@ def _write_config(root: str) -> str:
           'wavenumber_scaling_power': 0.5,
           'lead_time_scaling': {'base_squared_error_in_hours': 18.0},
       },
-      # Two stages, so that a run can resume between them.
-      'stages': [{'steps': 1, 'rollout': '2h'}, {'steps': 1, 'rollout': '2h'}],
+      # Two stages, so that a run can resume between them. The second scores
+      # rollouts after a pushforward.
+      'stages': [
+          {'steps': 1, 'rollout': '2h'},
+          {'steps': 1, 'rollout': '2h', 'pushforward': '2h'},
+      ],
       'calibration': {
           'time_slice': ['2020-01-01T00', '2020-01-01T11'],
           'batch_count': 2,
@@ -289,6 +293,8 @@ class TrainTest(absltest.TestCase):
           self.assertTrue(np.isfinite(metrics[split][key]), (split, key))
     with self.subTest('logs_to_wandb'):
       wandb_init.assert_called_once()
+      run_id = wandb_init.call_args.kwargs['id']
+      self.assertEqual(wandb_init.call_args.kwargs['resume'], 'allow')
       logged = [c.args[0] for c in wandb_init.return_value.log.call_args_list]
       # The evaluation before the first step is logged before any loss.
       self.assertIn('eval/loss.total', logged[0])
@@ -304,9 +310,11 @@ class TrainTest(absltest.TestCase):
           mock.patch.object(
               train.CalibrationConfig, 'calibrate', side_effect=AssertionError
           ),
-          mock.patch.object(train.wandb, 'init'),
+          mock.patch.object(train.wandb, 'init') as resumed_init,
       ):
         resumed = resumed_run.run()
+      # The resumed run logs to the same wandb run.
+      self.assertEqual(resumed_init.call_args.kwargs['id'], run_id)
       jax.tree.map(np.testing.assert_array_equal, resumed, trained)
       jax.tree.map(
           np.testing.assert_array_equal,
@@ -375,6 +383,19 @@ class ConfigTest(absltest.TestCase):
         ({'steps': 0, 'rollout': '2h'}, 'at least one step'),
         ({'steps': 1, 'rollout': '3h', 'target_interval': '2h'}, 'multiple'),
         ({'steps': 1, 'rollout': '2h', 'target_interval': '0h'}, 'positive'),
+        (
+            {'steps': 1, 'rollout': '2h', 'pushforward': '-2h'},
+            'pushforward -2h is not a non-negative multiple',
+        ),
+        (
+            {
+                'steps': 1,
+                'rollout': '1h',
+                'target_interval': '30min',
+                'pushforward': '30min',
+            },
+            'not a multiple of the model timestep',
+        ),
     ]:
       with self.subTest(stage=stage):
         self._assert_raises(regex, stages=[stage])
@@ -430,6 +451,27 @@ class DemoConfigTest(absltest.TestCase):
   def test_parses(self):
     config = train.TrainConfig.from_dict(DEMO_TRAINING)
     self.assertEqual(config.checkpoint_every, 500)
+
+  def test_parses_sweep_overrides(self):
+    # The overrides of an arm of ai2/scripts/plus/train_sweep.sh.
+    overrides = [
+        'experiment_dir=gs://bucket/runs/plus-muon5e-4-pf120h',
+        'wandb={entity: ai2cm, project: ngcm-plus, name: plus-muon5e-4-pf120h}',
+        'optimizer.type=muon',
+        'optimizer.learning_rate=5.0e-4',
+        'optimizer.muon_learning_rate=5.0e-4',
+    ] + [f'stages.{i}.pushforward=120h' for i in (1, 2, 3)]
+    config = train.TrainConfig.from_dict(
+        train.apply_overrides(DEMO_TRAINING, overrides)
+    )
+    self.assertEqual(config.optimizer.type, 'muon')
+    stages = [stage.build() for stage in config.stages]
+    self.assertEqual(
+        [s.pushforward // np.timedelta64(1, 'h') for s in stages],
+        [0, 120, 120, 120],
+    )
+    # Data of 72 h rollouts after 120 h, every 6 h.
+    self.assertEqual(stages[3].timedelta.deltas[-1], np.timedelta64(192, 'h'))
 
 
 class DemoParityTest(absltest.TestCase):

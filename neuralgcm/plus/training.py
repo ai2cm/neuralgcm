@@ -201,6 +201,70 @@ def _leading(
   )
 
 
+_NO_PUSHFORWARD = np.timedelta64(0, 's')
+
+
+def _pushforward_steps(
+    pushforward: np.timedelta64, timestep: np.timedelta64
+) -> int:
+  """Returns the number of model steps of `pushforward`.
+
+  Raises:
+    ValueError: If `pushforward` is negative or not a multiple of `timestep`.
+  """
+  steps, remainder = divmod(pushforward, timestep)
+  if pushforward < _NO_PUSHFORWARD or remainder:
+    raise ValueError(
+        'pushforward must be a non-negative multiple of the model timestep'
+        f' {timestep}, got {pushforward}.'
+    )
+  return int(steps)
+
+
+def _after_pushforward(
+    targets: Datasets, pushforward: np.timedelta64
+) -> Datasets:
+  """Returns targets after `pushforward`, with timedeltas counted from it."""
+  after = data_loading.sel_timedelta_fields(
+      targets, slice(pushforward + np.timedelta64(1, 's'), None)
+  )
+
+  def shift(field):
+    axis = cx.coords.extract(field.coordinate, coordinates.TimeDelta)
+    shifted = coordinates.TimeDelta(axis.deltas - pushforward)
+    return field.order_as(axis, ...).untag(axis).tag(shifted, ...)
+
+  return jax.tree.map(shift, after, is_leaf=cx.is_field)
+
+
+def _pushforward(
+    model: model_lib.Model,
+    initial_state: Callable[..., model_lib.ModelState],
+    advance: Callable[..., model_lib.ModelState],
+    init: Datasets,
+    forcings: Datasets,
+    rng: cx.Field,
+    steps: int,
+) -> model_lib.ModelState:
+  """Returns states initialized from `init` and advanced `steps` model steps.
+
+  The states are computed from the parameters of `model` under
+  `jax.lax.stop_gradient`, so that no value of the computation is kept for
+  the backward pass, and returned under `jax.lax.stop_gradient`.
+  """
+  graphdef, params, others = nnx.split(model, nnx.Param, ...)
+  frozen = nnx.merge(graphdef, jax.lax.stop_gradient(params), others, copy=True)
+  state = initial_state(frozen, init, forcings, rng)
+
+  def body(model, state):
+    return advance(model, state, forcings)
+
+  state = nnx.scan(
+      body, in_axes=(None, nnx.Carry), out_axes=nnx.Carry, length=steps
+  )(frozen, state)
+  return jax.lax.stop_gradient(state)
+
+
 def rollout_aggregations(
     model: model_lib.Model,
     inputs: Datasets,
@@ -211,6 +275,7 @@ def rollout_aggregations(
     process_observations: ProcessObservations | None = None,
     mesh: parallelism.Mesh | None = None,
     remat: RematConfig | None = None,
+    pushforward: np.timedelta64 = _NO_PUSHFORWARD,
 ) -> tuple[AggregationStates, ...]:
   """Returns aggregations of evaluations of an ensemble rollout of `model`.
 
@@ -218,6 +283,17 @@ def rollout_aggregations(
   and observed at the timedeltas of the targets, the entries of `inputs` after
   timedelta 0 described by `queries_spec`. Each evaluator evaluates each
   observation, and its aggregations of all observations are summed.
+
+  With a `pushforward`, the pushforward trick (Brandstetter et al. 2022), the
+  initial states are first stepped forward over `pushforward` without being
+  observed, and the rollout that is scored starts from where they end up.
+  Only targets after `pushforward` are scored, against predictions at the
+  same times; evaluators see their timedeltas counted from the end of the
+  pushforward. Nothing before the end of the pushforward is differentiated:
+  its states are computed from parameters under `jax.lax.stop_gradient`, so
+  they hold no values for the backward pass and need no rematerialization,
+  and the state it ends in is under `jax.lax.stop_gradient` too. Each
+  ensemble member's random processes continue from its own pushforward.
 
   Prognostics, predictions and targets are sharded by the 'horizontal'
   schema of `mesh`. Terrax's `RolloutTrainer` also constrains the sharding of
@@ -235,7 +311,10 @@ def rollout_aggregations(
     process_observations: Transform of predictions and targets before they are
       evaluated, e.g. adding spectral copies of datasets. Defaults to none.
     mesh: Mesh sharding the rollout. Defaults to an unsharded mesh.
-    remat: Rematerialization of the rollout. Defaults to none.
+    remat: Rematerialization of the scored rollout. Defaults to none.
+    pushforward: Duration the initial states are stepped forward before the
+      scored rollout, a non-negative multiple of the model timestep. `inputs`
+      and `forcings` cover it as well as the scored rollout. Defaults to none.
 
   Returns:
     The aggregations of each evaluator.
@@ -248,6 +327,9 @@ def rollout_aggregations(
   targets = data_loading.select_query_data(
       data_loading.sel_target_fields(inputs), queries_spec
   )
+  pushforward_steps = _pushforward_steps(pushforward, model.timestep)
+  if pushforward_steps:
+    targets = _after_pushforward(targets, pushforward)
   timedelta, steps = _target_timedelta(targets, model.timestep)
   context = {'times': timedelta.fields['timedelta']}
 
@@ -266,6 +348,7 @@ def rollout_aggregations(
     prediction = model_observe(model, state, queries, forcings)
     return mesh.with_sharding_constraint(prediction, 'horizontal')
 
+  advance = step
   step = _rematerialized(step, remat.step_policy, 'sim_state')
   observe = _rematerialized(observe, remat.observe_policy, 'predictions')
   process = _rematerialized(
@@ -302,7 +385,12 @@ def rollout_aggregations(
     )
     return (state, agg_states), None
 
-  state = initial_state(model, init, forcings, rng)
+  if pushforward_steps:
+    state = _pushforward(
+        model, initial_state, advance, init, forcings, rng, pushforward_steps
+    )
+  else:
+    state = initial_state(model, init, forcings, rng)
   first_targets = jax.tree.map(
       lambda f: f.isel({'timedelta': 0}), targets, is_leaf=cx.is_field
   )
@@ -332,6 +420,7 @@ def rollout_loss(
     process_observations: ProcessObservations | None = None,
     mesh: parallelism.Mesh | None = None,
     remat: RematConfig | None = None,
+    pushforward: np.timedelta64 = _NO_PUSHFORWARD,
 ) -> jax.Array:
   """Returns the loss of an ensemble rollout of `model` against targets.
 
@@ -349,6 +438,7 @@ def rollout_loss(
       process_observations,
       mesh,
       remat,
+      pushforward,
   )
   return loss.evaluate_total({}, {}, agg_states).data
 
@@ -454,7 +544,11 @@ class Trainer:
     )
     return cx.field(keys, batch_axis, self.ensemble_axis)
 
-  def train_step_fn(self, model: model_lib.Model) -> TrainStepFn:
+  def train_step_fn(
+      self,
+      model: model_lib.Model,
+      pushforward: np.timedelta64 = _NO_PUSHFORWARD,
+  ) -> TrainStepFn:
     """Returns a jitted function taking one optimizer step on `model`.
 
     The function takes the training state, the index of the step, from which
@@ -466,6 +560,8 @@ class Trainer:
       model: Model whose parameters are trained. Its parameters are replaced by
         those of the training state, and its other variables are held at their
         values when this is called.
+      pushforward: Duration rollouts are stepped forward before they are
+        scored, see `rollout_aggregations`. Defaults to none.
     """
     merge, states = self._split(model)
     decay = 1 - 2 / (self.ema_num_steps + 1)
@@ -487,6 +583,7 @@ class Trainer:
             process_observations,
             self.mesh,
             self.remat,
+            pushforward,
         )
 
       loss, grads = jax.value_and_grad(loss_fn)(state.params)
@@ -510,6 +607,7 @@ class Trainer:
       model: model_lib.Model,
       evaluations: Sequence[LossEvaluator],
       queries_spec: data_specs.QueriesSpec,
+      pushforward: np.timedelta64 = _NO_PUSHFORWARD,
   ) -> EvalStepFn:
     """Returns a jitted function evaluating rollouts of `model`.
 
@@ -522,6 +620,8 @@ class Trainer:
       model: Model whose parameters are replaced by those given.
       evaluations: Evaluators of each observation.
       queries_spec: Queries of the targets.
+      pushforward: Duration rollouts are stepped forward before they are
+        evaluated, see `rollout_aggregations`. Defaults to none.
     """
     merge, states = self._split(model)
 
@@ -539,6 +639,7 @@ class Trainer:
           queries_spec,
           process_observations,
           self.mesh,
+          pushforward=pushforward,
       )
 
     def eval_step(params, batch, inputs, forcings):
