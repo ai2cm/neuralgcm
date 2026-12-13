@@ -17,6 +17,10 @@
 # train.py shards the demo's ensembles of 2 over 2 GPUs if N_GPUS is even, and batches over the rest of the GPUs, so
 # the config's batches of 4 samples need N_GPUS of 1, 2, 4 or 8. Rollouts are rematerialized, as in the demo.
 #
+# Both run through run_patched.py, with the runtime patches of the baseline demo training (PR #27's
+# train_demo_config.py): matmul Fourier transforms, since XLA gathers the batch onto every GPU around FFTs, and
+# terrax's rollouts vectorized with the batch outermost.
+#
 # Losses and evaluations are logged to the wandb project ai2cm/ngcm-plus, in a run named like the job.
 #
 # The job trains into /results, the beaker results dataset, which a job resumed after preemption keeps, so it resumes
@@ -74,7 +78,7 @@ gantry run "${GANTRY_ARGS[@]}" \
   $DRY_RUN \
   -- bash -c '
     module="$1"; out="$2"; shift 2
-    python -m "$module" neuralgcm/plus/configs/demo.yaml "$@"; status=$?
+    python ai2/scripts/plus/run_patched.py "$module" neuralgcm/plus/configs/demo.yaml "$@"; status=$?
     python -c "import fsspec, sys; fsspec.filesystem(\"gs\").put(\"/results/\", sys.argv[1] + \"/\", recursive=True)" "$out"
     exit $status
   ' train "$MODULE" "$OUT" "${OVERRIDE_FLAGS[@]}"
