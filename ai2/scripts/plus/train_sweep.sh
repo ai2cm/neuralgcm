@@ -107,5 +107,5 @@ gantry run "${GANTRY_ARGS[@]}" \
   --env-secret WANDB_API_KEY=wandb-api-key-ai2cm-sa \
   --env "WANDB_USERNAME=$WANDB_USERNAME" \
   $DRY_RUN \
-  -- python -m neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml "${OVERRIDE_FLAGS[@]}"
+  -- python ai2/scripts/plus/run_patched.py neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml "${OVERRIDE_FLAGS[@]}"
 echo "output: $OUT"
