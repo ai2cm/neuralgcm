@@ -29,6 +29,7 @@ requires-python = ">=3.12"
 dependencies = [
     "absl-py",
     "coordax>=0.2.9",
+    "dacite",
     "dinosaur>=1.5.1",
     "dm-haiku",
     "fiddle>=0.3.1",

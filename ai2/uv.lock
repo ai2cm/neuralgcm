@@ -1976,6 +1976,7 @@ source = { editable = "../" }
 dependencies = [
     { name = "absl-py" },
     { name = "coordax" },
+    { name = "dacite" },
     { name = "dinosaur" },
     { name = "dm-haiku" },
     { name = "fiddle" },
@@ -2004,6 +2005,7 @@ requires-dist = [
     { name = "absl-py", marker = "extra == 'tests'" },
     { name = "chex", marker = "extra == 'tests'" },
     { name = "coordax", specifier = ">=0.2.9" },
+    { name = "dacite" },
     { name = "dinosaur", specifier = ">=1.5.1" },
     { name = "dm-haiku" },
     { name = "fiddle", specifier = ">=0.3.1" },
