@@ -882,8 +882,9 @@ TS_TENDENCY_KEYS = ("T", "S")
 
 def _ts_tendency_fields(tendency, shape, *, halo_ctx):
     """``step``'s held tracer tendency ``ts_tendency`` as the pair (T, S) of ``[nod2D, nl]`` fields, ``None`` for an
-    entry it lacks; ``(None, None)`` for ``None``. The diffusion masks them to the wet layers. Dense only (raises under a halo context, whose local node lanes the caller's fields do not follow);
-    an unknown key, a ``None`` entry or a field of the wrong shape raises rather than being dropped or broadcast."""
+    entry it lacks; ``(None, None)`` for ``None``. The diffusion masks them to the wet layers. Dense only (raises
+    under a halo context, whose local node lanes the caller's fields do not follow); an unknown key, a ``None`` entry
+    or a field of the wrong shape raises rather than being dropped or broadcast."""
     if tendency is None:
         return None, None
     if halo_ctx is not None:
