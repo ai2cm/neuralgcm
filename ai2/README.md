@@ -69,7 +69,8 @@ Tests run in parallel (`pytest -n auto`); set `PYTEST_XDIST=` to run serially.
 
 [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) formats Python with
 [pyink](https://github.com/google/pyink) (Google's fork of black) using the
-settings closest to upstream's, and runs some basic file checks.
+settings closest to upstream's, runs some basic file checks, and checks for
+new pyrefly errors (see [Type checking](#type-checking)).
 
 ```bash
 make lint   # runs every hook on all files
@@ -77,7 +78,8 @@ make lint   # runs every hook on all files
 
 `make lint` fixes what it can; review and commit the changes. With
 `pre-commit install` (see [Setup](#setup)) the hooks also run on staged files
-at each commit. CI (`ai2-pre-commit`) runs `make lint` on every PR.
+at each commit. CI (`ai2-pre-commit`) runs `make lint` on every PR, skipping
+the pyrefly hook, which has its own CI job.
 
 Upstream's code doesn't all pass these hooks, and reformatting it here would
 conflict with upstream merges and add noise to upstream PRs. So the config
@@ -105,7 +107,18 @@ error; but nor does a copy of an existing error (same file, column, code and
 message), e.g. a duplicated block of code. It needs `.venv` (`make venv`). Set
 `TYPECHECK_BASE` to compare against another ref.
 
-CI (`ai2-pre-commit`) runs it on each PR, except on upstream sync PRs.
+The `pyrefly-new-errors` pre-commit hook runs `make typecheck` (in `make lint`,
+and at each commit if you ran `pre-commit install`) when a Python file or
+`pyrefly.toml` changes; it takes a few seconds. At commit time pre-commit
+stashes unstaged changes first, so it checks what you are committing, but
+untracked Python files under `neuralgcm/` are checked too. On a branch stacked
+on another PR, errors from the PRs below yours also count as new unless you set
+`TYPECHECK_BASE` to the branch you are stacked on, e.g.
+`export TYPECHECK_BASE=origin/<parent-branch>`. To skip it for one commit, use
+`SKIP=pyrefly-new-errors git commit ...`.
+
+CI (`ai2-pre-commit`) runs it on each PR against the PR's base branch, except
+on upstream sync PRs.
 
 ## Running on Beaker
 

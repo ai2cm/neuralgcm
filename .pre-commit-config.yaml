@@ -48,3 +48,15 @@ repos:
   - id: check-yaml
   - id: end-of-file-fixer
   - id: trailing-whitespace
+- repo: local
+  hooks:
+  # Same check as CI's "pyrefly (new errors)" job; see ai2/README.md. Runs
+  # pyrefly on the whole working tree, which pre-commit has reduced to the
+  # staged changes (plus any untracked files). Skipped in CI's "pre-commit (all
+  # files)" job, since that job has no .venv and the pyrefly job covers it.
+  - id: pyrefly-new-errors
+    name: pyrefly (new errors)
+    entry: make typecheck
+    language: system
+    pass_filenames: false
+    files: \.pyi?$|^pyrefly\.toml$
