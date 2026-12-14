@@ -42,7 +42,7 @@ if [[ -n "$TIMING" ]]; then
   OVERRIDES+=(stages.{0,1,2,3}.steps=100 data.shuffle_buffer_size=4294967296 evals.0.cadence=50
     data.batch_size=$BATCH_GPUS evals.0.batch_size=$BATCH_GPUS)
 fi
-OVERRIDE_FLAGS=(--remat "{step_policy: remat, observe_policy: remat, process_policy: remat}")
+OVERRIDE_FLAGS=(--remat_step remat --remat_observe remat --remat_process remat)
 for override in "${OVERRIDES[@]}"; do
   OVERRIDE_FLAGS+=(--override "$override")
 done
