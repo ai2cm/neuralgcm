@@ -1,14 +1,8 @@
-"""The held tracer tendency (``step``'s ``ts_tendency``, ``step._ts_tendency_fields``, ``tracer_diff``'s ``tendency``) on
-pi, on the forced path of a constant air state (no forcing files), PP mixing, no sea ice.
+"""Tests for the held tracer tendency, ``step(ts_tendency=)``, on pi with a constant atmosphere (no forcing files).
 
-A top-layer temperature tendency equal to a surface heat flux spread over the top layer reproduces that flux handed
-in through ``Params.surface_adj``: only if the seam adds ``dt·tendency·hnode_new`` where the surface flux enters (the
-right-hand side of the implicit vertical diffusion). On pi's analytical path, where no surface flux depends on the
-state, a uniform tendency changes the heat and salt content by exactly ``dt·rate·volume`` in one step. (Not over
-more: the density it changed moves the flow, and the linear free surface's flux through the sea surface moves the
-content.) A zero tendency leaves the state unchanged. The gradient with respect to the tendency's amplitude agrees
-with central differences. In single precision the step has no implicit float32/float64 promotion and stays float32,
-and the diffusion column's float64 arithmetic and rounding carry keep the tendency's content. The guards raise."""
+The main checks: a top-layer temperature tendency must reproduce the surface heat flux it stands in for, and a
+uniform tendency must change the heat and salt content by ``dt·rate·volume`` in one step. Single-precision steps
+must stay float32."""
 
 from __future__ import annotations
 

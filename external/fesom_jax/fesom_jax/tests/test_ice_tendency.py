@@ -1,17 +1,9 @@
-"""The held sea-ice tendency (``step``'s ``ice_tendency``, ``step._ice_tendency_fields``,
-``ice_step._add_ice_tendency``) on pi, with its seeded sea ice under a constant cold air state (no forcing files),
-mEVP, PP mixing.
+"""Tests for the held sea-ice tendency, ``step(ice_tendency=)``, on pi with seeded sea ice, mEVP and a cold constant
+atmosphere (no forcing files).
 
-A zero tendency leaves the state unchanged. A tendency of the ice volume or the snow volume, added after the
-advection and before the cut-off and the thermodynamics, changes that volume by ``ice_dt·rate`` node by node wherever
-the ice is thick enough that the thermodynamics' growth barely depends on it, for a rate that varies from node to
-node. A large negative snow tendency leaves no snow below zero: the floor, which the cut-off does not apply to snow on
-ice, holds it at zero. A cover tendency is bounded by the cut-off: nothing leaves [0, 1], a large positive one only
-raises the cover against the step without it, and a large negative one only lowers the cover and the ice and clears
-the snow. Beyond the advection's reach of the ice, a cover and ice-volume tendency make no ice, unless
-``IceConfig.tendency_creates_ice``; the new ice has the tendency's volume and the lead-closing cover. The gradient
-of the mean ice volume with respect to the tendency's amplitude agrees with central differences. The guards raise,
-the absent forcing and the coupled ice step among them."""
+The main checks: an ice or snow volume tendency must add ``ice_dt·rate`` where the ice is thick, and the cut-off
+must keep the cover within [0, 1]. Without ``IceConfig.tendency_creates_ice`` a tendency makes no new ice; with it,
+new ice gets the tendency's volume and the lead-closing cover."""
 
 from __future__ import annotations
 
