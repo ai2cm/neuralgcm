@@ -10,8 +10,9 @@ Each override sets the entry of the configuration at dotted path KEY, such as
 Sharding over devices and rematerialization depend on the devices of a
 launch, not the experiment, so they are flags rather than part of the
 configuration, see `Parallelism`: ``--z_shards``, ``--x_shards``,
-``--y_shards``, ``--field_partitions`` and ``--remat``. Ensembles are sharded
-over as many devices as their size allows, and batches over the rest.
+``--y_shards``, ``--field_partitions`` and ``--remat``, e.g. ``--remat all``
+or ``--remat step,observe``. Ensembles are sharded over as many devices as
+their size allows, and batches over the rest.
 
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
@@ -53,6 +54,7 @@ from neuralgcm.plus import training
 import numpy as np
 import optax
 import orbax.checkpoint as ocp
+import pandas as pd
 from terrax.core import coordinates
 from terrax.core import field_utils
 from terrax.core import module_utils
@@ -112,11 +114,21 @@ _TRACEBACK_EVERY = flags.DEFINE_integer(
     'If positive, logs the Python traceback of every thread every this many'
     ' seconds, to locate a run that hangs. 0 logs none.',
 )
-_REMAT = flags.DEFINE_string(
+_REMAT_PARTS = ('step', 'observe', 'process')
+_REMAT = flags.DEFINE_list(
     'remat',
-    '{}',
-    'YAML mapping of the fields of training.RematConfig, e.g.'
-    ' "{step_policy: remat}". Unset fields keep values for the backward pass.',
+    [],
+    'Parts of a rollout to rematerialize, which saves memory by computing'
+    ' their intermediate values again in the backward pass: "all", or a'
+    ' comma-separated list of "step" (each model step), "observe" (each'
+    ' observation of model states) and "process" (each processing of'
+    ' predictions and targets). Other parts keep their values in device'
+    ' memory, which is fastest. See training.RematConfig.',
+)
+flags.register_validator(
+    'remat',
+    lambda parts: set(parts) <= {'all', *_REMAT_PARTS},
+    message=f'--remat must be "all" or a list of {", ".join(_REMAT_PARTS)}.',
 )
 
 Specs = dict[str, dict[str, cx.Coordinate]]
@@ -171,6 +183,34 @@ def _levels(
 
 
 @dataclasses.dataclass
+class TimeSlice:
+  """Range of times of a dataset, which includes both of its ends.
+
+  Times are dates or datetimes as pandas reads them, such as '1979',
+  '2005-01-30' or '2020-01-01T06'. A time that names a whole period includes all
+  of it, so that '1979' to '2023' is from the start of 1979 to the end of 2023.
+
+  Parameters:
+    start: First time of the range.
+    end: Last time of the range.
+  """
+
+  start: str
+  end: str
+
+  def __post_init__(self):
+    for name, time in (('start', self.start), ('end', self.end)):
+      try:
+        pd.Timestamp(time)
+      except ValueError as e:
+        raise ValueError(f'{name} must be a time, got {time!r}.') from e
+
+  def as_tuple(self) -> tuple[str, str]:
+    """Returns the start and end, as terrax's data loaders take a slice."""
+    return (self.start, self.end)
+
+
+@dataclasses.dataclass
 class DataConfig:
   """Datasets read in training.
 
@@ -188,17 +228,13 @@ class DataConfig:
   """
 
   datasets: dict[str, str]
-  time_slice: list[str] | None = None
+  time_slice: TimeSlice | None = None
   time_sample_offset: str = '6h'
   batch_size: int = 1
   shuffle_buffer_size: int = 2**30
   seed: int = 0
 
   def __post_init__(self):
-    if self.time_slice is not None and len(self.time_slice) != 2:
-      raise ValueError(
-          f'time_slice must be [start, end], got {self.time_slice}.'
-      )
     if self.batch_size < 1:
       raise ValueError(f'batch_size must be positive, got {self.batch_size}.')
 
@@ -223,7 +259,9 @@ class DataConfig:
         time_sample_offset=timesteps_lib.parse_timedelta(
             self.time_sample_offset
         ),
-        dataset_time_slice=tuple(self.time_slice) if self.time_slice else None,
+        dataset_time_slice=(
+            self.time_slice.as_tuple() if self.time_slice else None
+        ),
     )
 
 
@@ -715,15 +753,11 @@ class CalibrationConfig:
     seed: Seed of the keys of the model's random processes.
   """
 
-  time_slice: list[str]
+  time_slice: TimeSlice
   batch_count: int = 10
   seed: int = 0
 
   def __post_init__(self):
-    if len(self.time_slice) != 2:
-      raise ValueError(
-          f'time_slice must be [start, end], got {self.time_slice}'
-      )
     if self.batch_count < 1:
       raise ValueError(f'batch_count must be positive, got {self.batch_count}.')
 
@@ -760,7 +794,7 @@ class CalibrationConfig:
         train_time_slice=None,
         eval_time_slice=None,
     )
-    start, end = self.time_slice
+    start, end = self.time_slice.as_tuple()
     calibrator = model_calibrators.CollectNormalizationStats(
         train_stage_idx=0,
         rng_seed=self.seed,
@@ -959,7 +993,7 @@ class EvalConfig:
   cadence: int
   rollout: str
   target_interval: str
-  time_slice: list[str]
+  time_slice: TimeSlice
   metrics: dict[str, EvalMetricsConfig]
   batches: int = 1
   batch_size: int = 1
@@ -969,10 +1003,6 @@ class EvalConfig:
       raise ValueError('Evaluation name "loss" is the loss evaluation\'s.')
     if self.cadence < 1 or self.batches < 1 or self.batch_size < 1:
       raise ValueError('cadence, batches and batch_size must be positive.')
-    if len(self.time_slice) != 2:
-      raise ValueError(
-          f'time_slice must be [start, end], got {self.time_slice}.'
-      )
     if not self.metrics:
       raise ValueError('An evaluation needs metrics of at least one dataset.')
     # A lead time that is not a target time would weight no observation.
@@ -1419,11 +1449,11 @@ class TrainConfig:
       )
       evaluated = [e for e in (metrics, loss) if e is not None]
 
-      def data(time_slice):
+      def data(time_slice: TimeSlice | None):
         return loader.build_eval_inputs(
             inputs_spec,
             forcings_spec,
-            dataset_time_slice=tuple(time_slice) if time_slice else None,
+            dataset_time_slice=time_slice.as_tuple() if time_slice else None,
             batch_size_per_device=batch_size_per_device(
                 samples.batch_size, mesh
             ),
@@ -2122,28 +2152,32 @@ def apply_overrides(config: dict, overrides: Sequence[str]) -> dict:
   return config
 
 
+def parallelism_from_flags() -> Parallelism:
+  """Returns the sharding and rematerialization the launch flags describe."""
+  parts = _REMAT_PARTS if 'all' in _REMAT.value else _REMAT.value
+  return Parallelism(
+      z_shards=_Z_SHARDS.value,
+      x_shards=_X_SHARDS.value,
+      y_shards=_Y_SHARDS.value,
+      field_partitions=yaml.safe_load(_FIELD_PARTITIONS.value),
+      remat=training.RematConfig(
+          **{f'{part}_policy': 'remat' for part in parts}
+      ),
+  )
+
+
 def main(argv: Sequence[str]) -> None:
   if len(argv) != 2:
     raise app.UsageError(
         'Usage: python -m neuralgcm.plus.train config.yaml'
-        ' [--override KEY=VALUE ...] [--remat YAML] [--z_shards N ...]'
+        ' [--override KEY=VALUE ...] [--remat all] [--z_shards N ...]'
     )
   if _TRACEBACK_EVERY.value > 0:
     faulthandler.dump_traceback_later(_TRACEBACK_EVERY.value, repeat=True)
   with open(argv[1]) as f:
     config = yaml.safe_load(f)
   config = TrainConfig.from_dict(apply_overrides(config, _OVERRIDES.value))
-  options = Parallelism(
-      z_shards=_Z_SHARDS.value,
-      x_shards=_X_SHARDS.value,
-      y_shards=_Y_SHARDS.value,
-      field_partitions=yaml.safe_load(_FIELD_PARTITIONS.value),
-      remat=dacite.from_dict(
-          training.RematConfig,
-          yaml.safe_load(_REMAT.value),
-          config=dacite.Config(strict=True),
-      ),
-  )
+  options = parallelism_from_flags()
   if _FREE_RUN_ONLY.value:
     logging.info(
         'Free runs on %d devices with %s.', jax.device_count(), options

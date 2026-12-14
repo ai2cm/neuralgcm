@@ -105,7 +105,7 @@ if [[ -n "$PUSHFORWARD" ]]; then
   done
   OVERRIDES+=("stages.${PUSHFORWARD_STAGES[0]}.pushforward_ramp_steps=$RAMP_STEPS")
 fi
-OVERRIDE_FLAGS=(--remat "{step_policy: remat, observe_policy: remat, process_policy: remat}")
+OVERRIDE_FLAGS=(--remat all)
 if [[ "${SMOKE:-0}" == 1 ]]; then
   # Python tracebacks of every thread every 10 minutes, to locate a hang.
   OVERRIDE_FLAGS+=(--traceback_every 600)
