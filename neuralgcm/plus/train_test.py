@@ -7,6 +7,7 @@ import shutil
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import flagsaver
 import coordax as cx
 import dacite
 from flax import nnx
@@ -18,6 +19,7 @@ from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
 from neuralgcm.plus import train
+from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 import numpy as np
@@ -627,6 +629,15 @@ class ParallelismTest(absltest.TestCase):
       with self.subTest(message):
         with self.assertRaisesRegex(ValueError, message):
           train.Parallelism(**kwargs)
+
+  def test_flags_set_rematerialization(self):
+    with self.subTest('default'):
+      self.assertEqual(train.parallelism_from_flags(), train.Parallelism())
+    with flagsaver.flagsaver(remat_step='offload', remat_process='remat'):
+      self.assertEqual(
+          train.parallelism_from_flags().remat,
+          training.RematConfig(step_policy='offload', process_policy='remat'),
+      )
 
   def test_batch_size_per_device(self):
     mesh = train.Parallelism().build(2)
