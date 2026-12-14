@@ -605,7 +605,7 @@ class ModelConfig:
       shared_randomness: dict[str, shared_values_lib.SharedRandomProcess],
   ) -> _ModelComponents:
     features = features_lib.build_features(self.features, feature_parts)
-    operators = {
+    operators: dict[str, typing.ObservationOperator] = {
         k: op.build(k, features, feature_parts)
         for k, op in self.operators.items()
     }
@@ -693,7 +693,9 @@ class ModelConfig:
         initializer=initializer,
         physics_step=physics_step,
         operators={
-            k: nnx_adapter.NnxAdapter(op) for k, op in operators.items()
+            # Built operators are nnx modules; their Protocol type omits it.
+            k: nnx_adapter.NnxAdapter(op)  # pyrefly: ignore[bad-argument-type]
+            for k, op in operators.items()
         },
         timesteps=parts.timesteps,
         units=parts.units,
