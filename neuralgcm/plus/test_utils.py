@@ -38,11 +38,9 @@ def small_grids_config(separate_dycore: bool) -> grids_lib.GridsConfig:
     The grids configuration.
   """
   return grids_lib.GridsConfig(
-      truncation=31,
+      model=grids_lib.ModelGridConfig(truncation=31),
       levels=grids_lib.SigmaLevelsConfig(n_levels=8),
-      dycore=grids_lib.DycoreGridConfig(
-          longitude_nodes=96, latitude_nodes=48, truncation=30
-      )
+      dycore=grids_lib.DycoreGridConfig(truncation=30)
       if separate_dycore
       else None,
   )
@@ -55,8 +53,8 @@ def small_grids(separate_dycore: bool) -> grids_lib.ModelGrids:
 
 def orography_dataset(lon_lat_grid: coordinates.LonLatGrid) -> xarray.Dataset:
   """Smooth, non-zero synthetic orography in meters on `lon_lat_grid`."""
-  lon = np.deg2rad(lon_lat_grid.fields['longitude'].data)
-  lat = np.deg2rad(lon_lat_grid.fields['latitude'].data)
+  lon = np.deg2rad(np.asarray(lon_lat_grid.fields['longitude'].data))
+  lat = np.deg2rad(np.asarray(lon_lat_grid.fields['latitude'].data))
   lon, lat = np.meshgrid(lon, lat, indexing='ij')
   values = 1500.0 * np.cos(lat) ** 2 * (1 + np.sin(2 * lon) * np.cos(3 * lat))
   orography = cx.field(values, lon_lat_grid).to_xarray()

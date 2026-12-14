@@ -48,7 +48,7 @@ class OrographyConfigTest(parameterized.TestCase):
           sim_units=test_utils.SIM_UNITS,
           data_ylm_map=grids.model,
       )
-      actual_values = module.modal_orography.data
+      actual_values = np.asarray(module.modal_orography.data)
       self.assertGreater(np.abs(actual_values).max(), 0.0)
       np.testing.assert_array_equal(
           actual_values, expected.modal_orography.data
