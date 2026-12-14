@@ -145,9 +145,8 @@ class FluxForcing(NamedTuple):
     volume.
 
     Use it without FESOM's sea ice. Fluxes from a model with its own sea ice are fine, since under its ice they
-    already include the ice's effect. With FESOM's sea ice, the ice thermodynamics need the fluxes over the ice and
-    over open water separately, which mode F's :class:`fesom_jax.coupled.flux.CplForcing` gives, so ``step``
-    refuses a ``FluxForcing`` with ``ice_cfg``."""
+    already include the ice's effect. With FESOM's sea ice, use mode F's :class:`fesom_jax.coupled.flux.CplForcing`,
+    which gives the fluxes over the ice and over open water separately."""
     tau_x: jnp.ndarray              # surface stress on the ocean, model-frame x [N/m²]
     tau_y: jnp.ndarray              # model-frame y [N/m²]
     heat_nonsolar: jnp.ndarray      # non-solar heat flux into the ocean [W/m²]
@@ -348,7 +347,7 @@ def compute_flux_forcing(mesh: Mesh, state: State, ff: FluxForcing, *, dt: float
     """The surface boundary conditions for fluxes given directly (:class:`FluxForcing`).
 
     This is :func:`compute_surface_fluxes` without the bulk formulae, the runoff and the static sea-ice mask. It is
-    single-device only, since its global means are plain sums.
+    single-device only, since its global means are plain sums, and it has not been tested sharded.
 
     * Stress: ``stress_node_surf`` is the stress given; ``stress_surf`` averages each element's three nodes.
     * Heat: ``heat_flux = −(heat_nonsolar + shortwave_net)`` (positive up). 54 % of the net shortwave penetrates
@@ -362,9 +361,8 @@ def compute_flux_forcing(mesh: Mesh, state: State, ff: FluxForcing, *, dt: float
       Under zstar, ``bc_S = dt·relax_salt``, since the fresh water acts through ``water_flux``. ``relax_salt``
       restores toward ``sss_target`` at the bulk path's rate, less its global mean, and is 0 with no target.
 
-    Cavity nodes (``ulevels_nod2D > 1``, under an ice shelf) take no stress, heat or fresh water, and an SSS target
-    does not restore them. The ice-shelf melt fluxes (``step``'s ``cavity_cfg``) are not added: they are computed only
-    in the sea-ice step, which a ``FluxForcing`` runs without."""
+    Cavity nodes (``ulevels_nod2D > 1``, under an ice shelf) take no stress, heat, fresh water or restoring. The
+    ice-shelf melt fluxes are not added, since only the sea-ice step computes them."""
     open_water = mesh.ulevels_nod2D <= 1
 
     def on_open(x):

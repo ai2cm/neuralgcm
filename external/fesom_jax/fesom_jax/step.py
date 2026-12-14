@@ -992,12 +992,7 @@ def _apply_forcing_adj(step_forcing, adj):
 
 def _check_flux_forcing(params, *, forcing_static, ice_cfg, halo_ctx, recom_cfg):
     """Raise for what a step with a :class:`~fesom_jax.surface_forcing.FluxForcing` does not support, before
-    anything reads the forcing.
-
-    * Sea ice: a ``FluxForcing`` gives the fluxes into the ocean, but with sea ice the ice thermodynamics compute
-      those from the fluxes over the ice and over open water, which mode F's ``CplForcing`` gives.
-    * Multi-device runs: :func:`~fesom_jax.surface_forcing.compute_flux_forcing` takes its global means as plain
-      sums, and it has not been tested sharded (``Params.surface_adj`` is single-device only too)."""
+    anything reads the forcing."""
     if ice_cfg is not None:
         raise NotImplementedError("FluxForcing holds the fluxes into the ocean and runs without sea ice "
                                   "(ice_cfg=None); with sea ice, give the fluxes over the ice and the open water as "
