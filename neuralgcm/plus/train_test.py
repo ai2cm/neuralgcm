@@ -39,7 +39,7 @@ data:
     era5:surface: surface.zarr
     era5:precip: precip.zarr
     era5:ocean_surface: surface.zarr
-  time_slice: ['1979', '2023']
+  time_slice: {start: '1979', end: '2023'}
   time_sample_offset: 6h
   batch_size: 1
   shuffle_buffer_size: 21474836480
@@ -349,6 +349,13 @@ class ConfigTest(absltest.TestCase):
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
 
+  def test_invalid_time_slice_raises(self):
+    for name in ('start', 'end'):
+      with self.subTest(name=name):
+        time_slice = {'start': '2020', 'end': '2021'} | {name: 'soon'}
+        data = dict(self.config['data'], time_slice=time_slice)
+        self._assert_raises(f'{name} must be a time', data=data)
+
   def test_targets_without_dataset_raise(self):
     data = dict(self.config['data'], datasets={})
     self._assert_raises('no dataset', data=data)
@@ -516,7 +523,9 @@ class DemoParityTest(absltest.TestCase):
         self.assertEqual(
             data.shuffle_buffer_size, demo_stage.shuffle_buffer_size
         )
-        self.assertEqual(tuple(data.time_slice), demo_stage.train_time_slice)
+        self.assertEqual(
+            data.time_slice.as_tuple(), demo_stage.train_time_slice
+        )
 
 
 class DemoCalibrationTest(absltest.TestCase):

@@ -34,6 +34,7 @@ from neuralgcm.plus import training
 import numpy as np
 import optax
 import orbax.checkpoint as ocp
+import pandas as pd
 from terrax.core import coordinates
 from terrax.core import field_utils
 from terrax.core import module_utils
@@ -105,6 +106,34 @@ def _levels(
 
 
 @dataclasses.dataclass
+class TimeSlice:
+  """Range of times of a dataset, which includes both of its ends.
+
+  Times are dates or datetimes as pandas reads them, such as '1979',
+  '2005-01-30' or '2020-01-01T06'. A time that names a whole period includes all
+  of it, so that '1979' to '2023' is from the start of 1979 to the end of 2023.
+
+  Parameters:
+    start: First time of the range.
+    end: Last time of the range.
+  """
+
+  start: str
+  end: str
+
+  def __post_init__(self):
+    for name, time in (('start', self.start), ('end', self.end)):
+      try:
+        pd.Timestamp(time)
+      except ValueError as e:
+        raise ValueError(f'{name} must be a time, got {time!r}.') from e
+
+  def as_tuple(self) -> tuple[str, str]:
+    """Returns the start and end, as terrax's data loaders take a slice."""
+    return (self.start, self.end)
+
+
+@dataclasses.dataclass
 class DataConfig:
   """Datasets read in training.
 
@@ -120,17 +149,13 @@ class DataConfig:
   """
 
   datasets: dict[str, str]
-  time_slice: list[str] | None = None
+  time_slice: TimeSlice | None = None
   time_sample_offset: str = '6h'
   batch_size: int = 1
   shuffle_buffer_size: int = 2**30
   seed: int = 0
 
   def __post_init__(self):
-    if self.time_slice is not None and len(self.time_slice) != 2:
-      raise ValueError(
-          f'time_slice must be [start, end], got {self.time_slice}.'
-      )
     if self.batch_size < 1:
       raise ValueError(f'batch_size must be positive, got {self.batch_size}.')
 
@@ -153,7 +178,9 @@ class DataConfig:
         time_sample_offset=timesteps_lib.parse_timedelta(
             self.time_sample_offset
         ),
-        dataset_time_slice=tuple(self.time_slice) if self.time_slice else None,
+        dataset_time_slice=(
+            self.time_slice.as_tuple() if self.time_slice else None
+        ),
     )
 
 
