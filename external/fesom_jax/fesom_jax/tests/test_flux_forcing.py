@@ -1,16 +1,10 @@
-"""Surface fluxes given directly (``surface_forcing.FluxForcing``, ``compute_flux_forcing``) on pi, from a start spun
-up under the analytical wind.
+"""Tests for surface fluxes given directly, ``FluxForcing``, on pi from a start spun up under the analytical wind.
 
-The fluxes given are the fluxes applied: in one step uniform non-solar heat or net shortwave changes the heat content
-by ``Q·dt·(ocean area)``; under the linear free surface fresh water changes each column's salt by the virtual salt
-flux it implies (``−S_top·freshwater``, less its global mean) and an SSS target restores at the forced path's rate;
-under zstar, whose tracer content the step conserves, several steps gain the heat and the volume given and no salt.
-The net shortwave penetrates through the forced path's profile, and the conditions applied do not depend on the
-state. A stress alone gives the analytical path's flow for the same element stress, ``Params.surface_adj`` adds to
-the fluxes as they do, ``integrate`` runs a stack of them step by step, KPP and TKE (which refuse the analytical
-path) run on them, a single-precision step has no implicit float32/float64 promotion, and the unsupported
-combinations raise.
-"""
+The main checks: the fluxes given are the fluxes applied, and they do not follow the state. Uniform heat changes the
+heat content by ``Q·dt·area`` in one step, fresh water changes each column's salt by the virtual salt flux it
+implies, and zstar steps gain the heat and volume given and no salt. The shortwave profile, a stress alone and
+``Params.surface_adj`` match the model's forced and analytical paths. KPP and TKE run on the fluxes, and
+single-precision steps stay float32."""
 
 from __future__ import annotations
 
