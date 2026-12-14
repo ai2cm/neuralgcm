@@ -152,3 +152,16 @@ be saved with a checkpoint so that loading the model needs no data files.
 
 **Scale table**: the physical scale of each output variable, a scalar or a
 vertical profile, which maps network outputs of unit scale to physical values.
+
+**Selector**: YAML that chooses one of several config types by name, as in
+`{type: epd, config: {hidden_size: 384}}`, where `config` holds that type's
+options. Each kind of config has a `registry.Registry` of its types.
+
+**Feature names**: a model declares each feature once, by name, under
+`features:`, and each learned component lists the names of the features it
+reads. A feature read by several components is one module, so its parameters
+are shared.
+
+**Feature parts** (`FeatureParts`): what a model's features are built from:
+grids, model data, units, and modules that several features share, such as
+the land/sea mask, each built once.
