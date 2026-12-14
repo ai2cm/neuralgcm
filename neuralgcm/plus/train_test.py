@@ -1,6 +1,7 @@
 """Tests of training a model from a YAML configuration."""
 
 import dataclasses
+import inspect
 import os
 import shutil
 from unittest import mock
@@ -94,6 +95,11 @@ def _canonical(spec):
   )
 
 
+def _demo_mesh() -> parallelism.Mesh:
+  """Returns the mesh train.py derives for the demo on the test's devices."""
+  return train.Parallelism().build(DEMO_TRAINING['ensemble_size'])
+
+
 def _parse(cls, key: str):
   value = DEMO_TRAINING[key]
   config = dacite.Config(strict=True)
@@ -164,7 +170,16 @@ def _write_config(root: str) -> str:
       'experiment_dir': os.path.join(root, 'experiment'),
       'model': training_test_utils.tiny_model_config(),
       'model_data': {'surface_path': surface_path, 'scales': scales},
-      'data': {'datasets': datasets, 'time_sample_offset': '1h'},
+      # The data is too small to shuffle over the test's devices, whose
+      # shards of the batch would get no samples. Batches have a sample on
+      # each device of the batch axis of the test's 8 devices, the others
+      # sharding ensembles of 2.
+      'data': {
+          'datasets': datasets,
+          'time_sample_offset': '1h',
+          'batch_size': 4,
+          'shuffle_buffer_size': 0,
+      },
       'loss': {
           'targets': {
               'era5:pressure': {
@@ -468,11 +483,26 @@ class DemoParityTest(absltest.TestCase):
             timesteps.parse_timedelta(data.time_sample_offset),
             demo_stage.time_sample_offset,
         )
-        self.assertEqual(data.batch_size, demo_stage.batch_size_per_device)
+        self.assertEqual(
+            train.batch_size_per_device(data.batch_size, _demo_mesh()),
+            demo_stage.batch_size_per_device,
+        )
         self.assertEqual(
             data.shuffle_buffer_size, demo_stage.shuffle_buffer_size
         )
         self.assertEqual(tuple(data.time_slice), demo_stage.train_time_slice)
+
+  def test_parallelism(self):
+    # The demo shards ensembles over 2 devices by default, as train.py does on
+    # an even number of devices such as the test's 8. The demo's mesh above
+    # has one ensemble shard, so that it fits on any number of devices.
+    mesh = _demo_mesh()
+    demo_shards = (
+        inspect.signature(demo.get_config).parameters['ensemble_shards'].default
+    )
+    self.assertEqual(mesh.spmd_mesh.shape['ensemble'], demo_shards)
+    demo_mesh = self.demo['data_loader'].parallelism_mesh
+    self.assertEqual(mesh.field_partitions, demo_mesh.field_partitions)
 
 
 class DemoCalibrationTest(absltest.TestCase):
@@ -555,6 +585,61 @@ class DemoCalibrationTest(absltest.TestCase):
         )
         if isinstance(variable, normalizations.StreamingCounter):
           self.assertTrue((expected_field.data > 0).all(), msg=f'{path} {k}')
+
+
+class ParallelismTest(absltest.TestCase):
+
+  def test_shards_ensembles_over_devices_they_divide(self):
+    # The test's 8 devices.
+    cases = {
+        (2, 1): {'batch': 4, 'ensemble': 2, 'z': 1, 'x': 1, 'y': 1},
+        (3, 1): {'batch': 8, 'ensemble': 1, 'z': 1, 'x': 1, 'y': 1},
+        (4, 2): {'batch': 1, 'ensemble': 4, 'z': 1, 'x': 2, 'y': 1},
+    }
+    for (ensemble_size, x_shards), shape in cases.items():
+      with self.subTest(ensemble_size=ensemble_size, x_shards=x_shards):
+        mesh = train.Parallelism(x_shards=x_shards).build(ensemble_size)
+        self.assertEqual(dict(mesh.spmd_mesh.shape), shape)
+        self.assertEqual(
+            mesh.field_partitions['horizontal'],
+            {'batch': 'batch', 'ensemble': 'ensemble'},
+        )
+
+  def test_too_many_spatial_shards_raises(self):
+    with self.assertRaisesRegex(ValueError, 'cannot be divided'):
+      train.Parallelism(x_shards=3).build(2)
+
+  def test_invalid_options_raise(self):
+    cases = {
+        'positive': dict(z_shards=0),
+        'needs schemas': dict(field_partitions={'horizontal': {}}),
+        'cannot partition': dict(
+            field_partitions={'horizontal': {'batch': 'x'}, 'vertical': {}}
+        ),
+        'not a z, x or y': dict(
+            field_partitions={
+                'horizontal': {'longitude': 'w'},
+                'vertical': {},
+            }
+        ),
+    }
+    for message, kwargs in cases.items():
+      with self.subTest(message):
+        with self.assertRaisesRegex(ValueError, message):
+          train.Parallelism(**kwargs)
+
+  def test_batch_size_per_device(self):
+    mesh = train.Parallelism().build(2)
+    self.assertEqual(train.batch_size_per_device(8, mesh), 2)
+    with self.assertRaisesRegex(ValueError, 'not a multiple'):
+      train.batch_size_per_device(6, mesh)
+
+  def test_batch_size_must_divide_over_devices(self):
+    with open(_write_config(self.create_tempdir().full_path)) as f:
+      config = yaml.safe_load(f)
+    config['data']['batch_size'] = 6
+    with self.assertRaisesRegex(ValueError, 'not a multiple'):
+      train.TrainConfig.from_dict(config).build()
 
 
 if __name__ == '__main__':

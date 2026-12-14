@@ -7,6 +7,12 @@ Usage::
 Each override sets the entry of the configuration at dotted path KEY, such as
 ``experiment_dir`` or ``stages.0.steps``, to VALUE parsed as YAML.
 
+Sharding over devices and rematerialization depend on the devices of a
+launch, not the experiment, so they are flags rather than part of the
+configuration, see `Parallelism`: ``--z_shards``, ``--x_shards``,
+``--y_shards``, ``--field_partitions`` and ``--remat``. Ensembles are sharded
+over as many devices as their size allows, and batches over the rest.
+
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
 to the experiment directory, and resumes
@@ -19,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import copy
 import dataclasses
+import math
 import os
 import time
 from typing import Literal
@@ -64,6 +71,28 @@ _OVERRIDES = flags.DEFINE_multi_string(
     'KEY=VALUE setting the configuration entry at dotted path KEY, such as'
     ' stages.0.steps, to VALUE parsed as YAML (write floats in exponent form'
     ' with a decimal point, e.g. 1.0e-4). May be repeated.',
+)
+
+_Z_SHARDS = flags.DEFINE_integer(
+    'z_shards', 1, 'Devices sharding the z axis of the parallelism mesh.'
+)
+_X_SHARDS = flags.DEFINE_integer(
+    'x_shards', 1, 'Devices sharding the x axis of the parallelism mesh.'
+)
+_Y_SHARDS = flags.DEFINE_integer(
+    'y_shards', 1, 'Devices sharding the y axis of the parallelism mesh.'
+)
+_FIELD_PARTITIONS = flags.DEFINE_string(
+    'field_partitions',
+    '{horizontal: {}, vertical: {}}',
+    'YAML mapping of each schema to the mesh axis each dimension of fields is'
+    ' sharded over, e.g. "{horizontal: {longitude: x}, vertical: {}}".',
+)
+_REMAT = flags.DEFINE_string(
+    'remat',
+    '{}',
+    'YAML mapping of the fields of training.RematConfig, e.g.'
+    ' "{step_policy: remat}". Unset fields keep values for the backward pass.',
 )
 
 Specs = dict[str, dict[str, cx.Coordinate]]
@@ -127,7 +156,9 @@ class DataConfig:
     time_slice: First and last initial times of training samples, or all
       times if unset.
     time_sample_offset: Interval between candidate initial times.
-    batch_size: Number of samples in a batch.
+    batch_size: Number of samples in a batch, over all devices. A multiple
+      of the size of the batch axis of the parallelism mesh, see
+      `Parallelism`.
     shuffle_buffer_size: Bytes of data shuffled together.
     seed: Seed of the order of samples.
   """
@@ -160,7 +191,9 @@ class DataConfig:
     return loader.build_train_inputs(
         inputs_spec,
         forcings_spec,
-        batch_size_per_device=self.batch_size,
+        batch_size_per_device=batch_size_per_device(
+            self.batch_size, loader.parallelism_mesh
+        ),
         shuffle_buffer_size_in_bytes=self.shuffle_buffer_size,
         dataset_rng_seed=self.seed,
         time_sample_offset=timesteps_lib.parse_timedelta(
@@ -371,18 +404,29 @@ class LossConfig:
         default_evaluator=evaluators.Evaluator.empty(),
     )
 
-  def process_observations(self) -> training.ProcessObservations:
-    """Returns the transform adding spectral targets, see `spectral`."""
+  def process_observations(
+      self, mesh: parallelism.Mesh | None = None
+  ) -> training.ProcessObservations:
+    """Returns the transform adding spectral targets, see `spectral`.
+
+    Args:
+      mesh: Mesh sharding spectral targets by its 'horizontal' schema.
+        Defaults to an unsharded mesh.
+    """
     if not self.spectral:
       return transforms.Identity()
-    to_modal = transforms.ToModal(
-        spherical_harmonics.YlmMapper(
-            truncation_rule='linear',
-            mesh=parallelism.Mesh(),
-            radius=scales.RADIUS.m,
-            basis_as_jax_arrays=True,
-        )
-    )
+    mesh = mesh or parallelism.Mesh()
+    to_modal = transforms.Sequential([
+        transforms.ToModal(
+            spherical_harmonics.YlmMapper(
+                truncation_rule='linear',
+                mesh=mesh,
+                radius=scales.RADIUS.m,
+                basis_as_jax_arrays=True,
+            )
+        ),
+        transforms.ShardFields(mesh=mesh, schema='horizontal'),
+    ])
     process_map = {}
     for key in self.targets:
       process_map[key] = (key, transforms.Identity())
@@ -572,6 +616,97 @@ class CalibrationConfig:
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class Parallelism:
+  """Sharding and rematerialization of training on the devices of a launch.
+
+  These options trade memory for speed on particular devices, and change
+  results only by rounding, so they are set at launch rather than in
+  `TrainConfig`: one config runs on different systems.
+
+  Devices form a mesh of `batch`, `ensemble`, `z`, `x` and `y` axes, as
+  terrax's `RolloutTrainer` shards, see terrax's `create_spmd_mesh`. The
+  ensemble axis has the most devices that divide both the ensemble size and
+  the devices not on the z, x and y axes, and the batch axis has the rest.
+  Fields are sharded by schemas of partitions of their dimensions over axes of
+  the mesh: their `batch` and `ensemble` dimensions over the axes of the same
+  names, and other dimensions as `field_partitions` describes.
+
+  Parameters:
+    z_shards: Size of the z axis.
+    x_shards: Size of the x axis.
+    y_shards: Size of the y axis.
+    field_partitions: Mesh axis each dimension of fields is sharded over, by
+      dimension, for each schema. Training uses the 'horizontal' and
+      'vertical' schemas.
+    remat: Rematerialization of rollouts in the backward pass.
+  """
+
+  z_shards: int = 1
+  x_shards: int = 1
+  y_shards: int = 1
+  field_partitions: dict[str, dict[str, str]] = dataclasses.field(
+      default_factory=lambda: {'horizontal': {}, 'vertical': {}}
+  )
+  remat: training.RematConfig = dataclasses.field(
+      default_factory=training.RematConfig
+  )
+
+  def __post_init__(self):
+    for axis in ('z', 'x', 'y'):
+      if (count := getattr(self, f'{axis}_shards')) < 1:
+        raise ValueError(f'{axis}_shards must be positive, got {count}.')
+    if missing := {'horizontal', 'vertical'} - self.field_partitions.keys():
+      raise ValueError(f'field_partitions needs schemas {sorted(missing)}.')
+    for schema, partitions in self.field_partitions.items():
+      for dim, axis in partitions.items():
+        if dim in ('batch', 'ensemble'):
+          raise ValueError(
+              f'{dim} is sharded over the {dim} axis, so schema {schema!r}'
+              ' cannot partition it.'
+          )
+        if axis not in ('z', 'x', 'y'):
+          raise ValueError(
+              f'Schema {schema!r} partitions {dim} over {axis!r}, which is not'
+              ' a z, x or y axis.'
+          )
+
+  def build(self, ensemble_size: int) -> parallelism.Mesh:
+    """Returns the mesh of all devices, for ensembles of `ensemble_size`."""
+    spatial_shards = self.z_shards * self.x_shards * self.y_shards
+    devices, remainder = divmod(jax.device_count(), spatial_shards)
+    if remainder or not devices:
+      raise ValueError(
+          f'{jax.device_count()} devices cannot be divided into z, x and y'
+          f' axes of {self.z_shards}, {self.x_shards} and {self.y_shards}.'
+      )
+    spmd_mesh = terrax_trainer.create_spmd_mesh(
+        ensemble_shards=math.gcd(ensemble_size, devices),
+        z_shards=self.z_shards,
+        x_shards=self.x_shards,
+        y_shards=self.y_shards,
+    )
+    return terrax_trainer.create_training_mesh(spmd_mesh, self.field_partitions)
+
+
+def batch_size_per_device(batch_size: int, mesh: parallelism.Mesh) -> int:
+  """Returns the share of `batch_size` samples of each device of a batch axis.
+
+  Args:
+    batch_size: Number of samples in a batch, over all devices.
+    mesh: Mesh whose `batch` axis shards batches.
+  """
+  shape = mesh.spmd_mesh.shape if mesh.spmd_mesh is not None else {}
+  devices = shape.get('batch', 1)
+  per_device, remainder = divmod(batch_size, devices)
+  if remainder:
+    raise ValueError(
+        f'Batch size {batch_size} is not a multiple of the {devices} devices'
+        ' of the batch axis of the parallelism mesh.'
+    )
+  return per_device
+
+
 @dataclasses.dataclass
 class TrainConfig:
   """Configuration of training a model.
@@ -628,12 +763,20 @@ class TrainConfig:
   def from_dict(cls, config: dict) -> TrainConfig:
     return dacite.from_dict(cls, config, config=dacite.Config(strict=True))
 
-  def build(self) -> Training:
-    """Returns the training this config describes."""
+  def build(self, options: Parallelism | None = None) -> Training:
+    """Returns the training this config describes.
+
+    Args:
+      options: Sharding and rematerialization on the devices of this launch.
+        Defaults to sharding batches and ensembles only, without
+        rematerialization.
+    """
+    options = options or Parallelism()
+    mesh = options.build(self.ensemble_size)
+    # Checks that batches divide over the devices before loading anything.
+    batch_size_per_device(self.data.batch_size, mesh)
     model_data = self.model_data.load()
-    model = self.model.build(
-        parallelism.Mesh(), model_data, nnx.Rngs(self.seed)
-    )
+    model = self.model.build(mesh, model_data, nnx.Rngs(self.seed))
     datasets = self.data.open()
     targets = {
         key: list(targets.variables)
@@ -647,9 +790,13 @@ class TrainConfig:
         ensemble_axis=cx.SizedAxis('ensemble', self.ensemble_size),
         ema_num_steps=self.ema_num_steps,
         random_process_rng_seed=self.seed,
-        process_observations=self.loss.process_observations(),
+        process_observations=self.loss.process_observations(mesh),
+        mesh=mesh,
+        remat=options.remat,
     )
-    loader = data_loading.DataLoader(datasets)
+    loader = data_loading.DataLoader(
+        datasets, parallelism_mesh=mesh, loading_partition_schema='horizontal'
+    )
     stages = [stage.build() for stage in self.stages]
 
     def batches(timedelta):
@@ -685,16 +832,20 @@ class TrainConfig:
         checkpoint_every=self.checkpoint_every,
     )
 
-  def run(self) -> training.TrainState:
+  def run(self, options: Parallelism | None = None) -> training.TrainState:
     """Trains the model, returning the training state after the last step.
 
     Writes this config to `config.yaml` in the experiment directory, replacing
     the config of an earlier run there.
+
+    Args:
+      options: Sharding and rematerialization on the devices of this launch,
+        see `build`.
     """
     os.makedirs(self.experiment_dir, exist_ok=True)
     with open(os.path.join(self.experiment_dir, 'config.yaml'), 'w') as f:
       yaml.safe_dump(dataclasses.asdict(self), f, sort_keys=False)
-    return self.build().run()
+    return self.build(options).run()
 
 
 def rollout_specs(
@@ -879,12 +1030,24 @@ def main(argv: Sequence[str]) -> None:
   if len(argv) != 2:
     raise app.UsageError(
         'Usage: python -m neuralgcm.plus.train config.yaml'
-        ' [--override KEY=VALUE ...]'
+        ' [--override KEY=VALUE ...] [--remat YAML] [--z_shards N ...]'
     )
   with open(argv[1]) as f:
     config = yaml.safe_load(f)
   config = TrainConfig.from_dict(apply_overrides(config, _OVERRIDES.value))
-  config.run()
+  options = Parallelism(
+      z_shards=_Z_SHARDS.value,
+      x_shards=_X_SHARDS.value,
+      y_shards=_Y_SHARDS.value,
+      field_partitions=yaml.safe_load(_FIELD_PARTITIONS.value),
+      remat=dacite.from_dict(
+          training.RematConfig,
+          yaml.safe_load(_REMAT.value),
+          config=dacite.Config(strict=True),
+      ),
+  )
+  logging.info('Training on %d devices with %s.', jax.device_count(), options)
+  config.run(options)
 
 
 if __name__ == '__main__':
