@@ -362,8 +362,9 @@ def compute_flux_forcing(mesh: Mesh, state: State, ff: FluxForcing, *, dt: float
       Under zstar, ``bc_S = dt·relax_salt``, since the fresh water acts through ``water_flux``. ``relax_salt``
       restores toward ``sss_target`` at the bulk path's rate, less its global mean, and is 0 with no target.
 
-    Cavity nodes (``ulevels_nod2D > 1``, under an ice shelf) take no stress, heat or fresh water, as on the bulk
-    path. An SSS target still restores them, as the bulk path's SSS climatology does."""
+    Cavity nodes (``ulevels_nod2D > 1``, under an ice shelf) take no stress, heat or fresh water, and an SSS target
+    does not restore them. The ice-shelf melt fluxes (``step``'s ``cavity_cfg``) are not added: they are computed only
+    in the sea-ice step, which a ``FluxForcing`` runs without."""
     open_water = mesh.ulevels_nod2D <= 1
 
     def on_open(x):
@@ -381,7 +382,8 @@ def compute_flux_forcing(mesh: Mesh, state: State, ff: FluxForcing, *, dt: float
 
     water_flux = -on_open(ff.freshwater)
     S_top = state.S[:, 0]
-    target = S_top if ff.sss_target is None else ff.sss_target      # (no target: its restoring is not used)
+    # no target: its restoring is not used. Cavity nodes get their own surface salinity as the target, so no restoring
+    target = S_top if ff.sss_target is None else jnp.where(open_water, ff.sss_target, S_top)
     sss = sss_runoff.sss_runoff_fluxes(S_top, water_flux, target, None, mesh.areasvol[:, 0], mesh.ocean_area,
                                        open_water, balance_water_flux=False)
     virtual_salt = sss.virtual_salt if use_virt_salt else jnp.zeros_like(S_top)

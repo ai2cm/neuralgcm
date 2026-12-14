@@ -182,6 +182,35 @@ def test_under_zstar_steps_gain_the_heat_and_volume_given_and_no_salt(setup, fre
     assert abs(heat - given) <= bound, (heat, given, bound)
 
 
+def test_under_zstar_fresh_water_gives_no_salt_flux(setup):
+    """Under zstar the fresh water enters as volume, so with no SSS target it gives no salt boundary condition at
+    all. (The budget test above cannot see this: the virtual salt flux has no global mean, so the total salt would
+    not move either way.) Under the linear free surface the same fresh water does give a salt flux."""
+    fluxes = _fluxes(setup, freshwater=setup.fields["freshwater"])
+    state = _refreshed(setup, setup.state)
+    zstar = compute_flux_forcing(setup.mesh, state, fluxes, dt=DT, use_virt_salt=False)
+    linfs = compute_flux_forcing(setup.mesh, state, fluxes, dt=DT, use_virt_salt=True)
+    np.testing.assert_array_equal(np.asarray(zstar.bc_S), 0.0)
+    np.testing.assert_array_equal(np.asarray(zstar.water_flux), -np.asarray(setup.fields["freshwater"]))
+    assert float(jnp.abs(linfs.bc_S).max()) > 0.0, "the linear free surface must give a salt flux"
+
+
+def test_cavity_nodes_take_no_flux_or_restoring(setup):
+    """Nodes under an ice shelf (a first wet layer below the top) take none of the fluxes given, and an SSS target
+    does not restore them. pi has no cavities, so some deep southern nodes are marked as cavities."""
+    mesh = setup.mesh
+    lat = np.asarray(mesh.geo_coord_nod2D)[:, 1]
+    cavity = (lat < np.deg2rad(-60.0)) & setup.wet[:, 2]
+    assert cavity.sum() >= 10, "too few deep southern nodes on pi; the test has no power"
+    shelf = dataclasses.replace(mesh, ulevels_nod2D=jnp.where(jnp.asarray(cavity), 2, mesh.ulevels_nod2D))
+    surface = np.asarray(setup.state.S[:, 0])
+    fluxes = _fluxes(setup, **setup.fields, sss_target=jnp.asarray(surface + 0.5))
+    bcs = compute_flux_forcing(shelf, _refreshed(setup, setup.state), fluxes, dt=DT)
+    for name in ("bc_T", "bc_S", "heat_flux", "water_flux", "stress_node_surf"):
+        np.testing.assert_array_equal(np.asarray(getattr(bcs, name))[cavity], 0.0, name)
+    assert np.all(np.asarray(bcs.relax_salt)[~cavity] != 0.0), "the target must restore the open water"
+
+
 def _refreshed(setup, state):
     """``state`` with its surface current refreshed from its velocity, as the step does before the surface fluxes."""
     return dataclasses.replace(state, uvnode=pp.compute_vel_nodes(setup.mesh, state.uv))
@@ -192,10 +221,11 @@ def test_net_shortwave_penetrates_as_on_the_forced_path(setup):
     the open-water albedo, so 54 % of the net enters below the surface and the rest stays in the surface heat flux.
     (Mode F hands the net shortwave to the same profile as if downward, so 48.6 % of it penetrates there.)"""
     mesh, net = setup.mesh, setup.fields["shortwave_net"]
+    chl = 0.5 + 0.3 * np.cos(np.asarray(mesh.geo_coord_nod2D)[:, 1])     # not the default 0.1, so it must be read
     state = _refreshed(setup, setup.state)
-    given = compute_flux_forcing(mesh, state, _fluxes(setup, shortwave_net=net), dt=DT)
+    given = compute_flux_forcing(mesh, state, _fluxes(setup, shortwave_net=net, chl=jnp.asarray(chl)), dt=DT)
     zero = np.zeros(int(mesh.nod2D))
-    air = constant_air(setup.state, tair=np.asarray(setup.state.T[:, 0]), shortwave=0.0, longwave=0.0)
+    air = constant_air(setup.state, tair=np.asarray(setup.state.T[:, 0]), shortwave=0.0, longwave=0.0, chl=chl)
     air = air._replace(shortwave=net / (1.0 - BULK_ALBW))
     forced = compute_surface_fluxes(mesh, state, air, _static_from_mesh(mesh, runoff_node=zero, a_ice=zero), dt=DT)
     # the same function of the same values on both paths, so to the last few roundings
@@ -252,20 +282,26 @@ def test_surface_adj_adds_to_the_given_fluxes(setup):
     assert_same_change(through_adj, given, _run(setup, _fluxes(setup)), ("T",), "Params.surface_adj's heat")
 
 
-@pytest.mark.parametrize("configs", [{"kpp_cfg": KppConfig()}, {"tke_cfg": TkeConfig()}], ids=["kpp", "tke"])
-def test_kpp_and_tke_run_on_the_given_fluxes(setup, configs):
+@pytest.mark.parametrize("configs, read, mixing", [({"kpp_cfg": KppConfig()}, "heat", "Kv"),
+                                                   ({"tke_cfg": TkeConfig()}, "stress", "tke")], ids=["kpp", "tke"])
+def test_kpp_and_tke_run_on_the_given_fluxes(setup, configs, read, mixing):
+    """KPP and TKE need surface forcing (they refuse the analytical path), run on the given fluxes, and read them:
+    KPP the heat flux, TKE the stress, its only surface forcing."""
     element = jnp.zeros((setup.mesh.elem2D, 2))
     with pytest.raises(ValueError, match="requires surface forcing"):
         _run(setup, None, stress=element, **configs)
-    warming = _run(setup, _fluxes(setup, **setup.fields), STEPS, **configs)
-    cooling = _run(setup, _fluxes(setup, **{**setup.fields, "heat_nonsolar": setup.fields["heat_nonsolar"] - 2 * HEAT}),
-                   STEPS, **configs)
-    for state in (warming, cooling):
-        for name in ("T", "S", "uv", "Kv"):
-            assert bool(jnp.all(jnp.isfinite(getattr(state, name)))), name
-    # the scheme reads the heat flux: cooling mixes the surface layers differently, not only cools them
-    wet = setup.mesh.node_layer_mask[:, 1]
-    assert float(jnp.abs(jnp.where(wet, cooling.Kv[:, 1] - warming.Kv[:, 1], 0.0)).max()) > 0.0
+    given = _fluxes(setup, **setup.fields)
+    run = _run(setup, given, STEPS, **configs)
+    for name in ("T", "S", "uv", "Kv"):
+        assert bool(jnp.all(jnp.isfinite(getattr(run, name)))), name
+    if read == "heat":
+        changed = given._replace(heat_nonsolar=given.heat_nonsolar - 2 * HEAT)
+    else:
+        changed = given._replace(tau_x=jnp.zeros_like(given.tau_x), tau_y=jnp.zeros_like(given.tau_y))
+    # one step from the same state, so a difference comes from the forcing the scheme reads, not from runs that have
+    # drifted apart: KPP's diffusivity, and TKE's turbulent kinetic energy (its diffusivity follows a step later)
+    first, second = (getattr(_run(setup, fluxes, **configs), mixing) for fluxes in (given, changed))
+    assert float(jnp.abs(jnp.where(setup.wet, second - first, 0.0)).max()) > 0.0, f"{mixing} must read the {read}"
 
 
 @pytest.mark.parametrize("configs", [{}, {"tke_cfg": TkeConfig()}, {"ale_cfg": AleConfig()}],
