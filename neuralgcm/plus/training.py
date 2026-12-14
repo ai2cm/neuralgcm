@@ -16,10 +16,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import dataclasses
+from typing import Any
 
 import coordax as cx
 from flax import nnx
 import jax
+import jax.numpy as jnp
 from neuralgcm.plus import model as model_lib
 import numpy as np
 import optax
@@ -58,8 +60,8 @@ TrainStepFn = Callable[
 
 
 def _vectorized(
-    fn: Callable[..., object], axes: cx.Coordinate
-) -> Callable[..., object]:
+    fn: Callable[..., Any], axes: cx.Coordinate
+) -> Callable[..., Any]:
   """Returns `fn(model, *args)` mapped over `axes` of the fields in `args`."""
   return module_utils.vectorize_module_fn(
       fn, {}, axes, allow_non_vector_axes=True
@@ -201,7 +203,7 @@ def rollout_loss(
   (_, agg_states), _ = nnx.scan(
       scan_body, in_axes=(None, nnx.Carry, 0), out_axes=(nnx.Carry, 0)
   )(model, (state, agg_states), xs)
-  return loss.evaluate_total({}, {}, agg_states).data
+  return jnp.asarray(loss.evaluate_total({}, {}, agg_states).data)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -240,7 +242,8 @@ class Trainer:
     keys = train_utils.batch_and_ensemble_parallel_rng_key(
         batch_size=batch_axis.shape[0],
         ensemble_size=self.ensemble_axis.size,
-        seeds=(self.random_process_rng_seed, step),
+        # Typed as ints, but traced steps are folded into the keys the same way.
+        seeds=(self.random_process_rng_seed, step),  # pyrefly: ignore[bad-argument-type]
         mesh=None,
     )
     return cx.field(keys, batch_axis, self.ensemble_axis)
@@ -282,7 +285,8 @@ class Trainer:
       ema_params = jax.tree.map(
           lambda e, p: decay * e + (1 - decay) * p, state.ema_params, params
       )
-      return TrainState(params, opt_state, ema_params), loss
+      # optax types the updated params as a generic pytree of `params`' type.
+      return TrainState(params, opt_state, ema_params), loss  # pyrefly: ignore[bad-argument-type]
 
     def train_step(state, step, inputs, forcings):
       return jitted_step(state, step, inputs, forcings, non_params)
