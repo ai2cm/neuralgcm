@@ -43,15 +43,16 @@ from terrax.core import transforms
 from terrax.core import typing
 from terrax.core import units
 
-_SPEED = 'meter / second'
 # The units of the ocean's interface, beside NeuralGCM's defaults.
+# TODO(adam-subel): have each stepper declare the units of its own values,
+# forcing included, once a stepper's names or units differ from these.
 UNITS = {
     'temperature': 'kelvin',
     # practical salinity (psu) is a ratio; 'gram / kilogram' would be scaled by
     # 1e-3 on its way into SI units
     'salinity': 'dimensionless',
-    'u_velocity': _SPEED,
-    'v_velocity': _SPEED,
+    'u_velocity': 'meter / second',
+    'v_velocity': 'meter / second',
     'sea_surface_temperature': 'kelvin',
     'sea_surface_salinity': 'dimensionless',
     'sea_surface_height': 'meter',
