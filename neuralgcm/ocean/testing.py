@@ -139,9 +139,9 @@ def air_inputs(
 
 def ocean_model(
     stepper: stepper_lib.OceanStepper, timestep_hours: int = 1
-) -> model_lib.OceanModel:
+) -> model_lib.PhysicsOceanModel:
   """An ocean on `stepper`, forced by the dynamic inputs under `AIR_KEY`."""
-  return model_lib.OceanModel(
+  return model_lib.PhysicsOceanModel(
       stepper=stepper,
       forcing=model_lib.forcing_from_dynamic_inputs(stepper, AIR_KEY),
       timestep_hours=timestep_hours,
@@ -175,19 +175,20 @@ def check_interval_contract(
 
   A cold start gives a state of the same fields, coordinates and dtypes
   whether it is given the inputs it can do without or not, and whatever the
-  inputs' dtype; it observes each input on the input's coordinate.
+  inputs' dtype; its prognostic values include each input, on the input's
+  coordinate.
 
-  From a cold start on `inputs`, under `forcing` or `other_forcing`, with
-  `tendencies` held (in their dtype or another) or zero, and taking the first
-  step or continuing:
+  From a cold start on `inputs`, or from the state an interval later, under
+  `forcing` or `other_forcing`, with `tendencies` held (in their dtype or
+  another) or zero:
 
     every interval gives a finite state of the start's fields, coordinates and
-      dtypes, as one jitted program, with the flag and tendencies traced;
+      dtypes, as one jitted program, with the state and tendencies traced;
     each held tendency moves what it is a tendency of;
     the forcing acts: the other forcing gives another state;
-    the first step starts afresh: from a state an interval in, an interval
-      taking it differs from one continuing;
-    the observed values are differentiable with respect to the tendencies,
+    the state carries its history: two intervals give the state one interval
+      of their steps gives, to rounding;
+    the prognostic values are differentiable with respect to the tendencies,
       with finite gradients not all zero;
     an interval refuses a forcing lacking a field, a tendency of something
       it holds no tendency of, and either on another coordinate.
@@ -216,7 +217,7 @@ def check_interval_contract(
   for start_name, given in starts.items():
     with test.subTest(start_name):
       _assert_like(test, stepper.cold_start(given), start)
-  observed = stepper.observe(start)
+  observed = stepper.prognostic_values(start)
   for name, coordinate in stepper.input_coordinates.items():
     with test.subTest(f'observes_{name}'):
       test.assertIn(name, observed)
@@ -224,22 +225,18 @@ def check_interval_contract(
   no_tendencies = jax.tree.map(jnp.zeros_like, dict(tendencies))
 
   @jax.jit
-  def run(state, forcing, first, tendencies):
-    return stepper.interval(
-        state, forcing, first=first, steps=steps, tendencies=tendencies
-    )
+  def run(state, forcing, tendencies):
+    return stepper.interval(state, forcing, steps=steps, tendencies=tendencies)
 
-  first, then = jnp.asarray(True), jnp.asarray(False)
-  stepped = run(start, forcing, first, no_tendencies)
+  stepped = run(start, forcing, no_tendencies)
   runs = {
       'stepped': stepped,
-      'held': run(start, forcing, first, tendencies),
+      'held': run(start, forcing, tendencies),
       'held_in_another_dtype': run(
-          start, forcing, first, _in_another_dtype(tendencies)
+          start, forcing, _in_another_dtype(tendencies)
       ),
-      'continued': run(stepped, forcing, then, no_tendencies),
-      'afresh': run(stepped, forcing, first, no_tendencies),
-      'under_other_forcing': run(start, other_forcing, first, no_tendencies),
+      'continued': run(stepped, forcing, no_tendencies),
+      'under_other_forcing': run(start, other_forcing, no_tendencies),
   }
   for run_name, state in runs.items():
     with test.subTest(run_name):
@@ -248,7 +245,8 @@ def check_interval_contract(
         test.assertTrue(np.all(np.isfinite(field.data)), msg=name)
 
   def differ(one, other, names=None):
-    one, other = stepper.observe(one), stepper.observe(other)
+    one = stepper.prognostic_values(one)
+    other = stepper.prognostic_values(other)
     return any(
         not np.array_equal(
             np.asarray(one[name].data), np.asarray(other[name].data)
@@ -259,15 +257,18 @@ def check_interval_contract(
   for name in tendencies:
     test.assertTrue(differ(runs['held'], stepped, [name]), msg=name)
   test.assertTrue(differ(runs['under_other_forcing'], stepped))
-  test.assertTrue(differ(runs['afresh'], runs['continued']))
+  unbroken = jax.jit(
+      lambda state, forcing: stepper.interval(state, forcing, steps=2 * steps)
+  )(start, forcing)
+  for name, field in runs['continued'].items():
+    with test.subTest(f'carries_the_history_of_{name}'):
+      _assert_close(test, field, unbroken[name], steps=2 * steps)
 
   def observed_mean(tendencies):
-    state = stepper.interval(
-        start, forcing, first=first, steps=steps, tendencies=tendencies
-    )
+    state = stepper.interval(start, forcing, steps=steps, tendencies=tendencies)
     return sum(
         jnp.mean(jnp.asarray(field.data))
-        for field in stepper.observe(state).values()
+        for field in stepper.prognostic_values(state).values()
     )
 
   gradients = jax.jit(jax.grad(observed_mean))(dict(tendencies))
@@ -280,14 +281,12 @@ def check_interval_contract(
     stepper.interval(
         start,
         {name: field for name, field in forcing.items() if name != dropped},
-        first=first,
         steps=steps,
     )
   with test.assertRaisesRegex(ValueError, 'no tendency of'):
     stepper.interval(
         start,
         forcing,
-        first=first,
         steps=steps,
         tendencies={'not_an_input': next(iter(tendencies.values()))},
     )
@@ -304,7 +303,6 @@ def check_interval_contract(
         stepper.interval(
             start,
             given_forcing,
-            first=first,
             steps=steps,
             tendencies=given_tendencies,
         )
@@ -318,6 +316,30 @@ def _in_another_dtype(fields: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
       )
       for name, field in fields.items()
   }
+
+
+def _assert_close(
+    test: unittest.TestCase, field: cx.Field, expected: cx.Field, steps: int
+) -> None:
+  """Asserts `field` is `expected` to the rounding of `steps` steps.
+
+  Programs compiled apart may round each step's few operations differently, by
+  an ulp or so of the field's dtype; this allows four per step, of the field's
+  largest value. Other dtypes, such as a flag's, must be equal.
+
+  Args:
+    test: the test case to assert with.
+    field: the field to check.
+    expected: the field it should be.
+    steps: the steps that made each.
+  """
+  actual, wanted = np.asarray(field.data), np.asarray(expected.data)
+  if np.issubdtype(actual.dtype, np.floating):
+    rounding = 4 * steps * float(np.finfo(actual.dtype).eps)
+    largest = float(np.max(np.abs(wanted), initial=0.0))
+    np.testing.assert_allclose(actual, wanted, rtol=0, atol=rounding * largest)
+  else:
+    test.assertTrue(np.array_equal(actual, wanted))
 
 
 def _assert_like(

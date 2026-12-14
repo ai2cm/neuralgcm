@@ -1,12 +1,14 @@
 """The physics of an ocean model, as a stepper with no state of its own.
 
-`OceanModel` (`neuralgcm.ocean.model`) holds an ocean's state and steps it with
-an `OceanStepper`. The state belongs to the stepper: a dict of labelled fields
-whose names and coordinates only the stepper knows, which the model holds as
-they are, so that terrax's trainer can batch them. A stepper starts a state
-from the model's inputs (`cold_start`), steps it under a surface forcing
-(`interval`), and shows it as the model's values (`observe`). Everything
-crossing the interface is in SI units, with temperatures in kelvin.
+`PhysicsOceanModel` (`neuralgcm.ocean.model`) holds an ocean's state and steps
+it with an `OceanStepper`. The state belongs to the stepper: a dict of labelled
+fields whose names and coordinates only the stepper knows, which the model
+holds as they are, so that terrax's trainer can batch them. The state carries
+all the history a step reads, including whether the next step is the first
+after a cold start, so an interval split in two steps as one does. A stepper
+starts a state from the model's inputs (`cold_start`), steps it under a surface
+forcing (`interval`), and shows it as the model's values (`prognostic_values`).
+Everything crossing the interface is in SI units, with temperatures in kelvin.
 """
 
 from __future__ import annotations
@@ -16,7 +18,6 @@ from collections.abc import Mapping
 
 import coordax as cx
 from flax import nnx
-import jax
 
 
 class OceanStepper(nnx.Module, abc.ABC):
@@ -54,6 +55,8 @@ class OceanStepper(nnx.Module, abc.ABC):
   def cold_start(self, inputs: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
     """The state starting from `inputs`, with no history of earlier steps.
 
+    The first step from it starts afresh, reading no such history.
+
     Args:
       inputs: each required input and any of the others, on the coordinates
         of `input_coordinates`.
@@ -68,26 +71,24 @@ class OceanStepper(nnx.Module, abc.ABC):
       state: Mapping[str, cx.Field],
       forcing: Mapping[str, cx.Field],
       *,
-      first: jax.Array,
       steps: int,
       tendencies: Mapping[str, cx.Field] | None = None,
   ) -> dict[str, cx.Field]:
     """`steps` steps from `state`, held under one record of `forcing`.
 
-    Pure: jit-, scan- and grad-safe, with `first` and the tendencies traced.
+    Pure: jit-, scan- and grad-safe, with the state and tendencies traced, so
+    one compiled program steps a cold start and a state already stepped.
 
     Args:
       state: the state to step from.
       forcing: each field of `forcing_coordinates`, held over every step.
-      first: a boolean; where true, the first step starts afresh, reading no
-        history of earlier steps, as after a cold start.
       steps: the number of steps.
       tendencies: tendencies held over every step, by name, some of
         `tendency_coordinates`; None for none.
 
     Returns:
       The state after `steps` steps, of the same fields, coordinates and
-      dtypes as `state`.
+      dtypes as `state`; stepping it on steps as one longer interval would.
 
     Raises:
       ValueError: `forcing` lacks a field, a tendency is of something
@@ -96,7 +97,9 @@ class OceanStepper(nnx.Module, abc.ABC):
     """
 
   @abc.abstractmethod
-  def observe(self, state: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
+  def prognostic_values(
+      self, state: Mapping[str, cx.Field]
+  ) -> dict[str, cx.Field]:
     """The values `state` shows, by name, among them each input."""
 
 

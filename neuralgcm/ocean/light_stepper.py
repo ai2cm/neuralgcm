@@ -28,6 +28,9 @@ DRAG = 1e-5
 # Adams-Bashforth step reads its history.
 MEMORY = 0.1
 
+# The state's flag, true until the first step after a cold start is taken.
+FIRST_STEP = 'first_step'
+
 _TRACERS = ('temperature', 'salinity')
 _VELOCITY = ('u_velocity', 'v_velocity')
 # the state's record of each tracer before the last step
@@ -50,8 +53,9 @@ class LightStepper(stepper_lib.OceanStepper):
     slows every layer's velocity by drag (`DRAG`);
     carries on part of the tracers' last change (`MEMORY`).
 
-  A step that starts afresh takes neither the drag nor the tracers' history.
-  The sea-surface height is held.
+  The first step after a cold start takes neither the drag nor the tracers'
+  history; the state's `FIRST_STEP` flag says whether it is next. The
+  sea-surface height is held.
   """
 
   def __init__(
@@ -120,20 +124,20 @@ class LightStepper(stepper_lib.OceanStepper):
     state['sea_surface_height'] = height
     # no step before: the tracers' history is the start itself
     state |= {_PREVIOUS[name]: inputs[name] for name in _TRACERS}
-    return {
+    state = {
         name: cx.field(
             jnp.asarray(field.data, self.dtype),
             coordinates_of[_PREVIOUS_OF.get(name, name)],
         )
         for name, field in state.items()
     }
+    return state | {FIRST_STEP: cx.field(jnp.asarray(True))}
 
   def interval(
       self,
       state: Mapping[str, cx.Field],
       forcing: Mapping[str, cx.Field],
       *,
-      first: jax.Array,
       steps: int,
       tendencies: Mapping[str, cx.Field] | None = None,
   ) -> dict[str, cx.Field]:
@@ -156,9 +160,10 @@ class LightStepper(stepper_lib.OceanStepper):
     }
     values = {name: field.data for name, field in state.items()}
 
-    def one_step(carry, index):
-      fresh = jnp.logical_and(first, index == 0)
+    def one_step(carry, _):
+      fresh = carry[FIRST_STEP]
       moved = dict(carry)
+      moved[FIRST_STEP] = jnp.zeros_like(fresh)
       warming = (
           rates['temperature']
           .at[:, 0]
@@ -189,13 +194,15 @@ class LightStepper(stepper_lib.OceanStepper):
           for name, moved_values in moved.items()
       }, None
 
-    values, _ = jax.lax.scan(one_step, values, jnp.arange(steps))
+    values, _ = jax.lax.scan(one_step, values, length=steps)
     return {
         name: cx.field(values[name], cx.get_coordinate(field))
         for name, field in state.items()
     }
 
-  def observe(self, state: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
+  def prognostic_values(
+      self, state: Mapping[str, cx.Field]
+  ) -> dict[str, cx.Field]:
     observed = {
         name: state[name]
         for name in _TRACERS + _VELOCITY + ('sea_surface_height',)

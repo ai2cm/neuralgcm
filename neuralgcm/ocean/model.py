@@ -1,6 +1,9 @@
-"""An ocean as a NeuralGCM model, stepped by an `OceanStepper`.
+"""An ocean's physics as a NeuralGCM model, stepped by an `OceanStepper`.
 
-`OceanModel` holds the stepper's state and steps it one `interval` per advance.
+`PhysicsOceanModel` holds the stepper's state and steps it one `interval` per
+advance, whichever stepper it holds; a stepper is the one part specific to an
+ocean. "Physics" sets it apart from oceans learned outright, which NeuralGCM's
+other models (such as `neuralgcm.ml.learned_update.LearnedUpdateModel`) cover.
 Each advance covers `timestep_hours`: it reads the surface forcing at the
 advance's start and holds it over the advance's steps. The forcing is a terrax
 transform given the time under "time", such as `forcing_from_dynamic_inputs`.
@@ -13,8 +16,9 @@ lead, as NeuralGCM's models do. Inputs the stepper does not take are ignored;
 absent ones it can do without take the stepper's defaults, with a warning.
 
 Every prognostic is a labelled field, as terrax's trainer needs to batch the
-model: the stepper's state, the first-step flag and the time. The prognostic
-values are what the stepper observes of its state, and the time.
+model: the stepper's state, which carries its own history, and the time. The
+prognostic values are the stepper's prognostic values of its state, and the
+time.
 """
 
 from __future__ import annotations
@@ -81,7 +85,7 @@ def forcing_from_dynamic_inputs(
 
 
 @nnx.dataclass(kw_only=True)
-class OceanModel(model.Model):
+class PhysicsOceanModel(model.Model):
   """An ocean, stepped by a stepper under a surface forcing (module docstring).
 
   Attributes:
@@ -99,7 +103,6 @@ class OceanModel(model.Model):
   timestep_hours: int = nnx.static(default=1)
   data_key: str = nnx.static(default='ocean')
   state: typing.Prognostic = nnx.data(init=False)
-  first: typing.Prognostic = nnx.data(init=False)
   time: typing.Prognostic = nnx.data(init=False)
 
   def __post_init__(self):
@@ -115,7 +118,8 @@ class OceanModel(model.Model):
     assert self.sim_units is not None  # set by Model.__post_init__
     if self.sim_units.scale != units.SI_UNITS.scale:
       raise ValueError(
-          'OceanModel runs in SI units: its stepper steps physical values'
+          'PhysicsOceanModel runs in SI units: its stepper steps physical'
+          ' values'
       )
     if self.timestep_hours < 1:
       raise ValueError(
@@ -136,12 +140,11 @@ class OceanModel(model.Model):
         if name in self.stepper.required_inputs
     }
     placeholder = self.stepper.cold_start(unset)
-    observed = jax.eval_shape(self.stepper.observe, placeholder)
+    observed = jax.eval_shape(self.stepper.prognostic_values, placeholder)
     named = set(self.stepper.input_coordinates) | set(observed)
     if lacking := sorted(named - set(self.units_mapping)):
       raise ValueError(f'units_mapping gives no units of {lacking}')
     self.state = typing.Prognostic(placeholder)
-    self.first = typing.Prognostic(cx.field(jnp.asarray(True)))
     # coordax's annotation of cx.field leaves out the jax_datetime values it
     # takes, as neuralgcm.classical.primitive_equations notes too
     epoch = cx.field(jdt.to_datetime('1970-01-01T00'))  # pyrefly: ignore[bad-argument-type]
@@ -201,7 +204,6 @@ class OceanModel(model.Model):
         )
     time = given.pop('time')
     self.state.set_value(self.stepper.cold_start(given))
-    self.first.set_value(cx.field(jnp.asarray(True)))
     self.time.set_value(time)
 
   def forcing_at_time(self) -> dict[str, cx.Field]:
@@ -228,14 +230,12 @@ class OceanModel(model.Model):
     state = self.stepper.interval(
         self.state.get_value(),
         self.forcing_at_time(),
-        first=self.first.get_value().data,
         steps=self.steps_per_advance,
     )
     self.state.set_value(state)
-    self.first.set_value(cx.field(jnp.zeros_like(self.first.get_value().data)))
     self.time.set_value(self.time.get_value() + self.timestep)
 
   def prognostic_values(self) -> dict[str, cx.Field]:
-    return self.stepper.observe(self.state.get_value()) | {
+    return self.stepper.prognostic_values(self.state.get_value()) | {
         'time': self.time.get_value()
     }

@@ -23,7 +23,7 @@ from terrax.core import typing
 from terrax.core import units
 
 
-def _started(stepper, **inputs) -> model_lib.OceanModel:
+def _started(stepper, **inputs) -> model_lib.PhysicsOceanModel:
   """An ocean on `stepper` under the hourly air, started from `inputs`."""
   ocean = testing.ocean_model(stepper)
   ocean.update_dynamic_inputs(testing.air_inputs(stepper))
@@ -31,7 +31,7 @@ def _started(stepper, **inputs) -> model_lib.OceanModel:
   return ocean
 
 
-def _observed(ocean: model_lib.OceanModel, name: str) -> np.ndarray:
+def _observed(ocean: model_lib.PhysicsOceanModel, name: str) -> np.ndarray:
   """The ocean's `name` as its data key's operator serves it."""
   coordinate = cx.get_coordinate(ocean.prognostic_values()[name])
   query: typing.Queries = {testing.OCEAN_KEY: {name: coordinate}}
@@ -50,7 +50,7 @@ def _surface_temperatures(trajectory) -> np.ndarray:
   )
 
 
-def _rounding(ocean: model_lib.OceanModel, advances: int) -> float:
+def _rounding(ocean: model_lib.PhysicsOceanModel, advances: int) -> float:
   """The relative difference rounding allows between programs compiled apart.
 
   Each step's few operations may round apart by an ulp or so; this allows four
@@ -189,35 +189,28 @@ class AssimilateTest(absltest.TestCase):
 
 class AdvanceTest(absltest.TestCase):
 
-  def test_steps_under_the_air_of_each_hour_taking_the_first_step_once(self):
-    # the first advance after assimilate starts afresh, and the next
-    # continues; each holds the air of the hour it starts at
+  def test_steps_under_the_air_of_each_hour_from_the_state_it_holds(self):
+    # each advance is one interval from the state the last one left, which
+    # carries the stepper's history, under the air of the hour it starts at
     stepper = testing.light_stepper()
     ocean = _started(stepper)
-    steps = ocean.steps_per_advance
 
-    def interval(state, hour, first):
+    def interval(state, hour):
       return stepper.interval(
           state,
           testing.forcing_of_hour(stepper, hour),
-          first=jnp.asarray(first),
-          steps=steps,
+          steps=ocean.steps_per_advance,
       )
 
-    start = ocean.state.get_value()
-    first_hour = interval(start, 0, first=True)
+    first_hour = interval(ocean.state.get_value(), 0)
     ocean.advance()
     np.testing.assert_array_equal(
         _observed(ocean, 'temperature'), first_hour['temperature'].data
     )
-    second_hour = interval(first_hour, 1, first=False)
-    first_again = interval(first_hour, 1, first=True)
+    second_hour = interval(first_hour, 1)
     ocean.advance()
-    advanced = _observed(ocean, 'temperature')
-    np.testing.assert_array_equal(advanced, second_hour['temperature'].data)
-    # the flag matters: taking the first step again would differ
-    self.assertFalse(
-        np.array_equal(advanced, np.asarray(first_again['temperature'].data))
+    np.testing.assert_array_equal(
+        _observed(ocean, 'temperature'), second_hour['temperature'].data
     )
     expected_time = testing.start_time(2).data
     self.assertEqual(ocean.prognostic_values()['time'].data, expected_time)
@@ -269,7 +262,7 @@ class AdvanceTest(absltest.TestCase):
     }
     for message, served in cases.items():
       with self.subTest(message):
-        ocean = model_lib.OceanModel(
+        ocean = model_lib.PhysicsOceanModel(
             stepper=stepper,
             forcing=transforms.PrescribedFields(served),
             data_key=testing.OCEAN_KEY,
@@ -307,8 +300,8 @@ class InferenceTest(absltest.TestCase):
     )
 
   def test_a_warm_restart_continues_the_forecast(self):
-    # the simulation state carries the first-step flag and the tracers'
-    # history, so a forecast resumed from it continues as one unbroken; a
+    # the simulation state carries the stepper's history, its first-step flag
+    # among it, so a forecast resumed from it continues as one unbroken; a
     # cold start from the values it shows would not
     stepper = testing.light_stepper()
     inference = api.InferenceModel.from_model_api(testing.ocean_model(stepper))
@@ -359,7 +352,7 @@ class ConfigurationTest(absltest.TestCase):
   def test_refuses_units_other_than_si(self):
     stepper = testing.light_stepper()
     with self.assertRaisesRegex(ValueError, 'SI units'):
-      model_lib.OceanModel(
+      model_lib.PhysicsOceanModel(
           stepper=stepper,
           forcing=model_lib.forcing_from_dynamic_inputs(
               stepper, testing.AIR_KEY
@@ -370,7 +363,7 @@ class ConfigurationTest(absltest.TestCase):
   def test_refuses_values_without_units(self):
     stepper = testing.light_stepper()
     with self.assertRaisesRegex(ValueError, 'no units of'):
-      model_lib.OceanModel(
+      model_lib.PhysicsOceanModel(
           stepper=stepper,
           forcing=model_lib.forcing_from_dynamic_inputs(
               stepper, testing.AIR_KEY
