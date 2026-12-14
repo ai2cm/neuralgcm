@@ -145,3 +145,10 @@ start with `nondim_` are in sim units instead.
 samples of shared random processes and tendency diagnostics. Components
 wrapped by separate NNX adapters cannot share state, so the model passes
 these values to them with the forcings.
+
+**Model data** (`ModelData`): values read from data files that a model is
+built from: orography, the land/sea mask and scale tables. They are meant to
+be saved with a checkpoint so that loading the model needs no data files.
+
+**Scale table**: the physical scale of each output variable, a scalar or a
+vertical profile, which maps network outputs of unit scale to physical values.
