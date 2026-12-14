@@ -1,15 +1,20 @@
 """Restoring a neuralgcm.plus training checkpoint's model."""
 
 import dataclasses
+import functools
 import os
 import tempfile
 
 from absl.testing import absltest
+import coordax as cx
 from flax import nnx
 import jax
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import train
 from neuralgcm.plus import train_test
+from terrax.core import coordinates
+from terrax.core import parallelism
+from terrax.training import data_loading
 import numpy as np
 import yaml
 
@@ -133,6 +138,67 @@ class ModelFromPlusCheckpointTest(absltest.TestCase):
         yaml.safe_dump(config, f)
       with self.assertRaisesRegex(ValueError, 'not that of any dealiasing'):
         plus_forecasts.run_config(os.path.join(directory, 'checkpoints'))
+
+  def test_rollout_observes_the_start_and_each_output_as_stepping_does(self):
+    config = plus_forecasts.run_config(self.checkpoints)
+    model = plus_forecasts.model_from_plus_checkpoint(
+        self.checkpoints, self.step, config
+    )
+    datasets = config.data.open()
+    loader = data_loading.DataLoader(
+        datasets,
+        parallelism_mesh=parallelism.Mesh(),
+        loading_partition_schema='horizontal',
+    )
+    hour = np.timedelta64(1, 'h')
+    outputs = 2
+    timedelta = coordinates.TimeDelta(hour * np.arange(outputs + 1))
+    specs = train.rollout_specs(
+        timedelta, model.inputs_spec, model.forcings_spec, {}, datasets
+    )
+    first = datasets['era5:pressure'].time.values[0]
+    (sample,) = list(
+        loader.build_eval_inputs(
+            *specs,
+            dataset_time_slice=(str(first), str(first + outputs * hour)),
+            batch_size_per_device=None,
+            time_sample_offset=hour,
+            batch_count=1,
+        )
+    )
+    inputs, forcings = sample
+    queries = {
+        'era5:pressure': {
+            'temperature': train._coordinate(  # pylint: disable=protected-access
+                datasets['era5:pressure'], 'temperature'
+            )
+        }
+    }
+    rng = cx.field(jax.random.key(7))
+    initial, later = nnx.jit(
+        functools.partial(
+            plus_forecasts._rollout,  # pylint: disable=protected-access
+            queries=queries,
+            steps_per_output=1,
+            outputs=outputs,
+        )
+    )(model, inputs, forcings, rng)
+
+    state = model.initial_state(
+        data_loading.sel_init_fields(inputs), forcings, rng
+    )
+    expected = [model.observe(state, queries, forcings)]
+    for _ in range(outputs):
+      state = model.step(state, forcings)
+      expected.append(model.observe(state, queries, forcings))
+    actual = [initial['era5:pressure']['temperature'].data] + list(
+        later['era5:pressure']['temperature']
+    )
+    self.assertLen(actual, outputs + 1)
+    for a, e in zip(actual, expected, strict=True):
+      np.testing.assert_allclose(
+          a, e['era5:pressure']['temperature'].data, rtol=1e-4, atol=1e-3
+      )
 
   def test_refuses_a_step_without_a_checkpoint(self):
     config = plus_forecasts.run_config(self.checkpoints)

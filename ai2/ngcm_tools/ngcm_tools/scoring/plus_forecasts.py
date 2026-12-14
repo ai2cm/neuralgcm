@@ -1,35 +1,58 @@
-"""7-day forecasts from neuralgcm.plus training checkpoints, run as the scorer runs demo-config checkpoints.
+"""7-day forecasts from neuralgcm.plus training checkpoints, scored as the demo-config checkpoints are.
 
 A plus training run (`python -m neuralgcm.plus.train`, launched through ai2/scripts/plus/run_patched.py) keeps its
 `TrainConfig` as `config.yaml` in its experiment directory and saves orbax checkpoints of the leaves of its training
 state and the model's normalization statistics in `checkpoints/`. `model_from_plus_checkpoint` rebuilds the model
 from that config, unsharded as the trainer's evaluations roll it out, and restores a checkpoint's moving average of
 parameters (`TrainState.ema_params`, which the trainer's evaluations and free runs use) and its statistics.
-`PlusCheckpointForecaster` wraps it in plus's terrax adapter (`neuralgcm.plus.terrax_model.TerraxModel`) and
-forecasts through `forecasts.InferenceModelForecaster`, so the inputs, dynamic inputs, observations, layout and
-regridding are those of the demo-config checkpoints' scores.
+
+`PlusCheckpointForecaster` rolls the model out through plus's own API, as the trainer's free run does
+(`neuralgcm.plus.free_run`): `Model.initial_state` from the start's inputs, `Model.step` to each 6-hourly lead, and
+`Model.observe` there and at the start, with the query the demo-config checkpoints are scored on
+(`forecasts.observation_queries`). Its inputs and forcings are read by terrax's data loader from the run's ERA5 stores,
+which must be the scorer's, as the free run reads them. The demo-config forecaster instead runs terrax's inference
+API (`terrax.core.api.forecast_steps`), which cannot run plus's terrax adapter: the adapter's forcings and key are
+left as shapes there. The forecast's layout, regridding check and lead-0 accumulations are `forecasts.scored_layout`'s.
 
 The trainer runs with dinosaur's Fourier transforms as matmuls (`ngcm_tools.fourier_matmul`, applied by
 run_patched.py); `PlusCheckpointForecaster` applies the same patch before it builds the model.
 """
 
+import functools
 import typing
 
+import coordax as cx
 from etils import epath
 from flax import nnx
+import jax
 import jax.numpy as jnp
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import nnx_adapter
-from neuralgcm.plus import terrax_model
 from neuralgcm.plus import train
 from neuralgcm.plus import training
+from ngcm_tools import era5
 from ngcm_tools import fourier_matmul
+from ngcm_tools.scoring import fields
 from ngcm_tools.scoring import forecasts
+import numpy as np
 import orbax.checkpoint as ocp
+import pandas as pd
+from terrax.core import coordinates
 from terrax.core import parallelism
+from terrax.core import xarray_utils
+from terrax.training import data_loading
+import xarray
 import yaml
 
+_SIX_HOURS = np.timedelta64(6, 'h')
+# the data keys of a plus run's ERA5 stores, by the key of the scorer's store (`ngcm_tools.era5.STORES`) each must be
+_DATA_KEYS = {
+    'era5:pressure': 'pressure_era5_path',
+    'era5:surface': 'surface_era5_path',
+    'era5:precip': 'precip_era5_path',
+    'era5:ocean_surface': 'surface_era5_path',
+}
 # the file a plus training run keeps its `TrainConfig` in, in its experiment directory (`train.TrainConfig.run`)
 CONFIG_FILE = 'config.yaml'
 
@@ -118,7 +141,40 @@ def model_from_plus_checkpoint(
   return model
 
 
-class PlusCheckpointForecaster(forecasts.InferenceModelForecaster):
+def _rollout(
+    model: model_lib.Model,
+    inputs: dict,
+    forcings: dict,
+    rng: cx.Field,
+    queries: dict,
+    steps_per_output: int,
+    outputs: int,
+):
+  """The observations of `model` from `inputs` at the start and after each of `outputs` outputs.
+
+  Returns:
+    The observations at the start, as fields, and those after each output, as arrays along a leading axis.
+  """
+  state = model.initial_state(
+      data_loading.sel_init_fields(inputs), forcings, rng
+  )
+  initial = model.observe(state, queries, forcings)
+
+  def body(model, state, _):
+    for _ in range(steps_per_output):
+      state = model.step(state, forcings)
+    observation = model.observe(state, queries, forcings)
+    return state, jax.tree.map(
+        lambda f: f.data, observation, is_leaf=cx.is_field
+    )
+
+  _, later = nnx.scan(
+      body, in_axes=(None, nnx.Carry, 0), out_axes=(nnx.Carry, 0)
+  )(model, state, jnp.arange(outputs))
+  return initial, later
+
+
+class PlusCheckpointForecaster(forecasts.Forecaster):
   """A neuralgcm.plus model restored from a training checkpoint, with its moving average of parameters.
 
   Attributes:
@@ -126,8 +182,92 @@ class PlusCheckpointForecaster(forecasts.InferenceModelForecaster):
   """
 
   def __init__(self, checkpoints_dir: str, step: int, data: forecasts.Era5):
-    """Restores `step` from `checkpoints_dir`, a plus training run's `checkpoints`."""
+    """Restores `step` from `checkpoints_dir`, a plus training run's `checkpoints`.
+
+    Raises:
+      ValueError: the run's ERA5 stores are not the scorer's (`ngcm_tools.era5.STORES`).
+    """
     fourier_matmul.use_matmul_fourier_transforms()
     self.config = run_config(checkpoints_dir)
-    model = model_from_plus_checkpoint(checkpoints_dir, step, self.config)
-    super().__init__(terrax_model.TerraxModel(model), data)
+    stores = self.config.data.datasets
+    for key, scored in _DATA_KEYS.items():
+      if stores.get(key) != era5.STORES[scored]:
+        raise ValueError(
+            f"the run's {key} is {stores.get(key)}, not the scorer's"
+            f' {era5.STORES[scored]}'
+        )
+    self._data = data
+    self._model = model_from_plus_checkpoint(checkpoints_dir, step, self.config)
+    datasets = self.config.data.open()
+    self._loader = data_loading.DataLoader(
+        datasets,
+        parallelism_mesh=parallelism.Mesh(),
+        loading_partition_schema='horizontal',
+    )
+    self._timedelta = coordinates.TimeDelta(
+        _SIX_HOURS * np.arange(len(fields.LEAD_HOURS))
+    )
+    self._specs = train.rollout_specs(
+        self._timedelta,
+        self._model.inputs_spec,
+        self._model.forcings_spec,
+        {},
+        datasets,
+    )
+    steps, remainder = divmod(_SIX_HOURS, self._model.timestep)
+    if remainder:
+      raise ValueError(
+          f'the model timestep {self._model.timestep} does not divide 6 h'
+      )
+    self._rollout = nnx.jit(
+        functools.partial(
+            _rollout,
+            queries=forecasts.observation_queries(),
+            steps_per_output=int(steps),
+            outputs=len(fields.LEAD_HOURS) - 1,
+        )
+    )
+
+  @property
+  def variables(self) -> tuple[str, ...]:
+    return fields.PRESSURE_VARIABLES + fields.SURFACE_VARIABLES
+
+  def _inputs(self, start: pd.Timestamp):
+    """The inputs at `start` and the forcings over the forecast, of one sample without a batch dimension."""
+    end = start + pd.Timedelta(hours=fields.LEAD_HOURS[-1])
+    (sample,) = list(
+        self._loader.build_eval_inputs(
+            *self._specs,
+            dataset_time_slice=(str(start), str(end)),
+            batch_size_per_device=None,
+            time_sample_offset=_SIX_HOURS,
+            batch_count=1,
+        )
+    )
+    return sample
+
+  def forecast(self, start: pd.Timestamp, seed: int) -> xarray.Dataset:
+    inputs, forcings = self._inputs(start)
+    initial, later = self._rollout(
+        self._model, inputs, forcings, cx.field(jax.random.key(seed))
+    )
+    initial, later = jax.device_get((initial, later))
+    observed = []
+    for key in forecasts.OPERATORS:
+      at_start = xarray_utils.to_xarray(initial[key])
+      variables = {}
+      for name, field in initial[key].items():
+        if at_start[name].dims != field.dims:
+          raise ValueError(
+              f'{key} {name}: {at_start[name].dims} is not {field.dims}'
+          )
+        values = np.concatenate(
+            [np.asarray(field.data)[None], np.asarray(later[key][name])]
+        )
+        variables[name] = (('timedelta',) + field.dims, values)
+      observed.append(
+          xarray.Dataset(variables, coords=at_start.coords).assign_coords(
+              timedelta=self._timedelta.deltas
+          )
+      )
+    return forecasts.scored_layout(xarray.merge(observed), start, self._data)
