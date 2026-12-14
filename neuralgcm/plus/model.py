@@ -569,6 +569,8 @@ class ModelConfig:
 
     Components read the values of other components through `readers`, which
     build the shared random processes they read, see `shared_random_features`.
+    Each shared random process is read once before the components are built,
+    so that parameters are initialized in the order of `build`.
 
     Args:
       mesh: Mesh for the model grids.
@@ -580,6 +582,8 @@ class ModelConfig:
       The pieces.
     """
     parts = self._build_parts(mesh, data, rngs, readers=readers)
+    for name in self.shared_randomness:
+      readers.shared_randomness(name, parts.feature_parts)
     components = self._build_components_from_feature_parts(
         parts.feature_parts, shared_randomness={}
     )

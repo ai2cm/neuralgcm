@@ -93,16 +93,19 @@ class ModuleReaders(features_lib.ValueReaders):
 
   def shared_random_processes(
       self,
-  ) -> list[random_processes.RandomProcessModule | None]:
+  ) -> list[random_processes.RandomProcessModule]:
     """The shared random processes, in the order of their builders.
 
-    A process no component has read is not built and is None.
+    Raises:
+      ValueError: If a process has not been read, and so not built.
     """
+    if unread := [
+        k for k in self._shared_random_features if k not in self._randomness
+    ]:
+      raise ValueError(f'Shared random processes {unread} were not read.')
     return [
-        None if t is None else t.random_process
-        for t in (
-            self._randomness.get(name) for name in self._shared_random_features
-        )
+        self._randomness[name].random_process
+        for name in self._shared_random_features
     ]
 
   def _p_plus_e_name(self) -> str:
@@ -169,9 +172,7 @@ def build(
 
 def assemble(
     pieces: model_lib.ModelPieces,
-    shared_random_processes: Sequence[
-        random_processes.RandomProcessModule | None
-    ],
+    shared_random_processes: Sequence[random_processes.RandomProcessModule],
 ) -> atmosphere.LearnedParameterizationSpectralDycore:
   """Assembles the reference hybrid model from the pieces of a model.
 
@@ -282,24 +283,22 @@ class PlusKeyedSpectralDycore(atmosphere.LearnedParameterizationSpectralDycore):
   def __init__(
       self,
       *,
-      shared_random_processes: Sequence[
-          random_processes.RandomProcessModule | None
-      ],
+      shared_random_processes: Sequence[random_processes.RandomProcessModule],
       **kwargs: Any,
   ):
     """Initializes the model.
 
     Args:
       shared_random_processes: Random processes of the plus model's shared
-        randomness, in its order, or None for those no component reads. They
-        are held by the components reading them.
+        randomness, in its order. They are held by the components reading
+        them.
       **kwargs: Arguments of `LearnedParameterizationSpectralDycore`.
     """
     super().__init__(**kwargs)
     self.shared_random_processes = nnx.data(list(shared_random_processes))
 
   def initialize_random_processes(self, rng: cx.Field) -> None:
-    shared = [p for p in self.shared_random_processes if p is not None]
+    shared = self.shared_random_processes
     physics_rng, operators_rng, initializer_rng, shared_rng = _split(rng, 4)
     _sample([self.learned_physics], physics_rng, shared)
     for operator, key in zip(
