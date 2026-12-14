@@ -16,6 +16,8 @@
 #   ... demo-batch2-seed42-step17000 gs://ngcm-intermediate/baseline/scoring/demo-batch2-seed42-step17000 -- \
 #       --checkpoints-dir gs://ngcm-intermediate/baseline/2026-11-30-NeuralGCM-demo-batch2/demo-batch2-seed42/checkpoints \
 #       --step 17000 --group demo-batch2-seed42
+#   ... plus-muon5e-4-pf0-clipramp-step25000 gs://ngcm-intermediate/baseline/scoring/plus-muon5e-4-pf0-clipramp-step25000 -- \
+#       --plus-checkpoints-dir gs://ngcm-intermediate/plus/runs/plus-muon5e-4-pf0-clipramp/checkpoints --step 25000
 #   ... google-stochastic_precip_2_8_deg gs://ngcm-intermediate/baseline/scoring/google-stochastic_precip_2_8_deg -- \
 #       --released gs://neuralgcm/models/v1_precip/stochastic_precip_2_8_deg.pkl
 #

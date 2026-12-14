@@ -2,7 +2,8 @@
 they are scored against.
 
 Each forecaster gives one 6-hourly forecast from a start date and a random seed, laid out as `fields` describes:
-`TrainingCheckpointForecaster` restores a demo-config training checkpoint (ai2cm/neuralgcm_ocean_temp's
+`InferenceModelForecaster` runs a model of terrax's API, observed by its own ERA5 operators (`plus_forecasts` runs
+neuralgcm.plus checkpoints with it); `TrainingCheckpointForecaster` restores a demo-config training checkpoint (ai2cm/neuralgcm_ocean_temp's
 `scripts/atmosphere/run_demo_config.py`)
 with its EMA weights, through terrax's model API, building the model from the config the run keeps beside its
 checkpoints or, where the run has lost it, from a stored one (`model_config_source`) once that is checked to be the
@@ -294,14 +295,12 @@ def model_from_training_checkpoint(
   return _restore_ema_params(model, checkpoints_dir, step), source, check
 
 
-class TrainingCheckpointForecaster(Forecaster):
-  """A demo-config model restored from a training checkpoint, with its EMA weights.
+class InferenceModelForecaster(Forecaster):
+  """A model of terrax's API, observed every 6 h by its own ERA5 observation operators.
 
-  The model is rebuilt from the config the trainer stores beside its checkpoints, or the one `model_config_source`
-  falls back to where the run has lost it once `check_fallback` passes it, and run through terrax's inference API
-  (`terrax.core.api.forecast_steps`): it assimilates the pressure-level ERA5 at the start, takes ERA5's sea surface
-  temperature and sea ice as dynamic inputs, and is observed every 6 h by its own ERA5 observation operators, as the
-  trainer's evaluation observes it.
+  Run through terrax's inference API (`terrax.core.api.forecast_steps`): it assimilates the pressure-level ERA5 at
+  the start, takes ERA5's sea surface temperature and sea ice as dynamic inputs, and is observed every 6 h by the
+  operators `_OPERATORS` names, as the trainer's evaluation observes it.
   """
 
   # its observation operators' keys, as the demo config names them, and the variables each gives
@@ -311,26 +310,8 @@ class TrainingCheckpointForecaster(Forecaster):
       'era5:precip': (fields.PRECIPITATION,),
   }
 
-  def __init__(
-      self,
-      checkpoints_dir: str,
-      step: int,
-      data: Era5,
-      check_fallback: FallbackCheck,
-      model_config: str | None = None,
-  ):
-    """Restores the EMA weights at `step` from `checkpoints_dir`, a training run's `checkpoints`.
-
-    `model_config` is the config to build the model from if the run has lost its own, once `check_fallback` passes
-    it (`model_from_training_checkpoint`). The attributes `model_config_source` and `model_config_check` name the
-    config the model was built from and the outcome of its check.
-    """
+  def __init__(self, model: api.Model, data: Era5):
     self._data = data
-    model, self.model_config_source, self.model_config_check = (
-        model_from_training_checkpoint(
-            checkpoints_dir, step, check_fallback, model_config
-        )
-    )
     self._model = api.InferenceModel.from_model_api(model)
     grid = coordinates.LonLatGrid.TL63()
     levels = coordinates.PressureLevels.with_era5_levels()
@@ -388,6 +369,36 @@ class TrainingCheckpointForecaster(Forecaster):
         fields.LEAD_DIM, 'level', 'longitude', 'latitude'
     )
     return _without_accumulation_at_start(self._data.on_grid(forecast))
+
+
+class TrainingCheckpointForecaster(InferenceModelForecaster):
+  """A demo-config model restored from a training checkpoint, with its EMA weights.
+
+  The model is rebuilt from the config the trainer stores beside its checkpoints, or the one `model_config_source`
+  falls back to where the run has lost it once `check_fallback` passes it, and forecasts as
+  `InferenceModelForecaster` runs it.
+  """
+
+  def __init__(
+      self,
+      checkpoints_dir: str,
+      step: int,
+      data: Era5,
+      check_fallback: FallbackCheck,
+      model_config: str | None = None,
+  ):
+    """Restores the EMA weights at `step` from `checkpoints_dir`, a training run's `checkpoints`.
+
+    `model_config` is the config to build the model from if the run has lost its own, once `check_fallback` passes
+    it (`model_from_training_checkpoint`). The attributes `model_config_source` and `model_config_check` name the
+    config the model was built from and the outcome of its check.
+    """
+    model, self.model_config_source, self.model_config_check = (
+        model_from_training_checkpoint(
+            checkpoints_dir, step, check_fallback, model_config
+        )
+    )
+    super().__init__(model, data)
 
 
 class ReleasedModelForecaster(Forecaster):
