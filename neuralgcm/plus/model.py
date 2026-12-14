@@ -378,8 +378,8 @@ class ModelComponents:
   tendency_diagnostics: dict[str, diagnostics.DiagnosticModule] = (
       dataclasses.field(default_factory=dict)
   )
-  operators: dict[str, typing.ObservationOperator] = dataclasses.field(
-      default_factory=dict
+  operators: dict[str, observation_operators.ObservationOperatorABC] = (
+      dataclasses.field(default_factory=dict)
   )
   assimilation_corrections: dict[str, nnx.Module] = dataclasses.field(
       default_factory=dict
