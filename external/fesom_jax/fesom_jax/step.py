@@ -57,7 +57,8 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
          halo_ctx=None, boundary_node=None, adjoint_cfg=None,
          remat_blocks: bool = False, bulk_uvnode_lag: bool = False, ice_update=None,
          recom_cfg=None, legacy_k33_weights: bool = False, legacy_sw_depth: bool = False,
-         pgf_batches: int = 1, cavity_cfg=None, legacy_fct_bounds: bool = False) -> State:
+         pgf_batches: int = 1, cavity_cfg=None, legacy_fct_bounds: bool = False,
+         uv_tendency=None) -> State:
     """Advance ``state`` one ocean timestep. ``op`` is the static linfs SSH operator
     (:func:`ssh.build_ssh_operator`, built once outside the loop); ``stress_surf`` is
     the element wind stress (:func:`forcing.surface_stress`, static analytical, or
@@ -142,7 +143,14 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     physics reads them. ``recom_cfg=None`` ⇒ **byte-identical** (a dead branch — no trace). Full REcoM
     (``recom_cfg.mode == "full"``) adds stage 1 (FESOM2's ``recom()``) and REcoM's own tracer-loop terms
     (:func:`fesom_jax.recom.wiring.full_bgc_step`); it needs zstar, the forced path with ``press_air`` and REcoM's
-    per-step inputs, and ``forcing_static`` from :func:`fesom_jax.recom.wiring.with_recom_static`."""
+    per-step inputs, and ``forcing_static`` from :func:`fesom_jax.recom.wiring.with_recom_static`.
+
+    **Held momentum tendency.** ``uv_tendency`` (an ``[elem2D, nl, 2]`` field in m/s², model frame, like
+    ``state.uv``; a traced input like ``step_forcing``) adds ``dt·uv_tendency`` to the explicit momentum RHS after the
+    horizontal viscosity (substep 6a), so the implicit vertical viscosity, the SSH solve and the velocity update treat
+    it like the other horizontal terms. It is a value held over the step, not a function of the state: a caller that
+    evaluates a learned correction once per interval passes the same field to every step of the interval. Dense runs
+    only (:func:`_uv_tendency_field`). ``None`` ⇒ a dead branch (byte-identical)."""
     st = state
     if params is None:
         params = PR.wp_tree(Params.defaults(gm_cfg))       # WP leaves in single precision (identity in double)
@@ -498,6 +506,13 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     uv_rhs = _ckpt(lambda: momentum.horizontal_viscosity(mesh, st.uv, uv_rhs, dt=dt, exch=_exch,
                                                          visc_cfg=visc_cfg))()
     uv_rhs = _exch(uv_rhs, "elem")
+
+    # 6a — held momentum tendency (uv_tendency), explicit like the viscosity above; the implicit
+    #      vertical viscosity, the SSH solve and the velocity update below treat it like every other
+    #      horizontal term. None ⇒ a dead branch.
+    uv_tendency = _uv_tendency_field(uv_tendency, st.uv.shape, halo_ctx=halo_ctx)
+    if uv_tendency is not None:
+        uv_rhs = uv_rhs + _uv_increment(mesh, uv_tendency, uv_rhs, dt=dt)
 
     # w_split config (static; ale_cfg=None ⇒ off ⇒ byte-identical). Used at substeps 7 + 13.
     _use_wsplit = ale_cfg.use_wsplit if ale_cfg is not None else False
@@ -924,6 +939,28 @@ def _apply_surface_adj(mesh, adj, *, bc_T, heat_flux, stress_surf, stress_node_s
         ev = mesh.elem_nodes
         stress_surf = stress_surf + (dsn[ev[:, 0]] + dsn[ev[:, 1]] + dsn[ev[:, 2]]) / 3.0
     return bc_T, heat_flux, stress_surf, stress_node_surf
+
+
+def _uv_tendency_field(tendency, shape, *, halo_ctx):
+    """``step``'s held momentum tendency ``uv_tendency``, checked: an ``[elem2D, nl, 2]`` array like ``state.uv``, or
+    ``None``. Dense only (raises under a halo context, whose local element lanes the caller's field does not follow);
+    anything without the shape of ``state.uv`` raises rather than being broadcast."""
+    if tendency is None:
+        return None
+    if halo_ctx is not None:
+        raise NotImplementedError("step's uv_tendency is supported on the dense (single-device) path only; "
+                                  "halo_ctx is set")
+    if not hasattr(tendency, "shape"):
+        raise TypeError(f"step's uv_tendency must be an array, got {type(tendency).__name__}")
+    if tendency.shape != tuple(shape):
+        raise ValueError(f"step's uv_tendency has shape {tendency.shape}; expected {tuple(shape)} = (elem2D, nl, 2)")
+    return tendency
+
+
+def _uv_increment(mesh, acceleration, like, *, dt):
+    """``dt·acceleration`` zeroed outside each element's wet layers (``elem_layer_mask``) and cast to ``like``'s
+    dtype, so that a single-precision step stays single."""
+    return dt * jnp.where(mesh.elem_layer_mask[..., None], acceleration.astype(like.dtype), 0.0)
 
 
 # ``mesh``/``op``/``state``/``stress_surf`` are pytree args; ``dt``/``is_first_step``
