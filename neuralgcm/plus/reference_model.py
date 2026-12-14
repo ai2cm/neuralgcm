@@ -18,7 +18,7 @@ tendency diagnostics.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import final
 
 from flax import nnx
@@ -30,6 +30,7 @@ from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import tendency_diagnostics as tendency_diagnostics_lib
 from terrax.atmosphere import transforms as atm_transforms
+from terrax.core import diagnostics
 from terrax.core import feature_transforms
 from terrax.core import observation_operators
 from terrax.core import parallelism
@@ -48,48 +49,60 @@ class ModuleReaders(features_lib.ValueReaders):
   """Reads of values by sharing the modules that compute them.
 
   Each shared random process is one module, held by every component reading
-  it. The precipitation plus evaporation rate is read from the configured
-  `precipitation_plus_evaporation` tendency diagnostic, which is built when a
+  it. The precipitation plus evaporation rate is read from the one
+  precipitation plus evaporation tendency diagnostic, which is built when a
   water budget constraint first reads it.
+
+  Args:
+    shared_random_features: Builders of the features of each shared random
+      process, by name, see `ModelConfig.shared_random_features`.
+    precipitation_plus_evaporation: Builders of the precipitation plus
+      evaporation tendency diagnostics, by name, see
+      `ModelConfig.precipitation_plus_evaporation`.
   """
 
-  def __init__(self, config: model_lib.ModelConfig):
-    self._config = config
+  def __init__(
+      self,
+      shared_random_features: Mapping[
+          str, Callable[[features_lib.FeatureParts], features_lib.Feature]
+      ],
+      precipitation_plus_evaporation: Mapping[
+          str,
+          Callable[[features_lib.FeatureParts], diagnostics.DiagnosticModule],
+      ],
+  ):
+    self._shared_random_features = dict(shared_random_features)
+    self._p_plus_e = dict(precipitation_plus_evaporation)
     self._randomness: dict[str, transforms.TransformABC] = {}
     self._diagnostics: dict[str, nnx.Module] = {}
 
   def shared_randomness(self, name, parts):
-    if name not in self._config.shared_randomness:
+    if name not in self._shared_random_features:
       raise ValueError(
           f'No shared random process {name!r}, available:'
-          f' {sorted(self._config.shared_randomness)}.'
+          f' {sorted(self._shared_random_features)}.'
       )
     if name not in self._randomness:
-      config = self._config.shared_randomness[name]
-      self._randomness[name] = config.build_feature(name, parts).transform
+      feature = self._shared_random_features[name](parts)
+      self._randomness[name] = feature.transform
     return self._randomness[name]
 
   def _p_plus_e_name(self) -> str:
-    names = [
-        name
-        for name, selector in self._config.tendency_diagnostics.items()
-        if selector.type == 'precipitation_plus_evaporation'
-    ]
-    if len(names) != 1:
+    if len(self._p_plus_e) != 1:
       raise ValueError(
           'A water budget constraint needs one precipitation_plus_evaporation'
-          f' tendency diagnostic, got {names}.'
+          f' tendency diagnostic, got {sorted(self._p_plus_e)}.'
       )
-    return names[0]
+    [name] = self._p_plus_e
+    return name
 
   def water_budget(
       self, parts, *, var_to_constrain, precipitation_key, evaporation_key
   ):
     name = self._p_plus_e_name()
     if name not in self._diagnostics:
-      selector = self._config.tendency_diagnostics[name]
       # The diagnostic reads no operators, which are not yet built.
-      self._diagnostics[name] = selector.build(parts, {})
+      self._diagnostics[name] = self._p_plus_e[name](parts)
     return atm_transforms.ConstrainWaterBudget(
         p_plus_e_diagnostic=self._diagnostics[name],
         var_to_constrain=var_to_constrain,
@@ -129,34 +142,49 @@ def build(
   Returns:
     The model, whose random processes advance every physics step.
   """
-  parts = config._build_parts(  # pylint: disable=protected-access
-      mesh, data, rngs, readers=ModuleReaders(config)
+  readers = ModuleReaders(
+      config.shared_random_features(), config.precipitation_plus_evaporation()
   )
-  components = config._build_components_from_feature_parts(  # pylint: disable=protected-access
-      parts.feature_parts, shared_randomness={}
-  )
+  return assemble(config.build_pieces(mesh, data, rngs, readers))
+
+
+def assemble(
+    pieces: model_lib.ModelPieces,
+) -> atmosphere.LearnedParameterizationSpectralDycore:
+  """Assembles the reference hybrid model from the pieces of a model.
+
+  Args:
+    pieces: Pieces of the model, built with `ModuleReaders`, see
+      `ModelConfig.build_pieces`.
+
+  Returns:
+    The model, whose random processes advance every physics step.
+  """
+  parts = pieces.parts
+  components = pieces.components
   grids = parts.grids
   timesteps = parts.timesteps
   dycore = parts.dycore
-  corrections = components.assimilation_corrections
-  assimilation_sources = {}
-  for name, source in config.assimilation_sources.items():
-    correction = corrections.get(name)
-    assimilation_sources[name] = atmosphere.AssimilationSource(
-        levels=source.levels(),
-        correction=None if correction is None else correction.module,
-        correction_timedelta=(
-            None if correction is None else correction.timedelta
-        ),
-        data_key=source.data_key,
-    )
+  assimilation_sources = {
+      name: atmosphere.AssimilationSource(
+          levels=source.levels,
+          correction=(
+              None if source.correction is None else source.correction.module
+          ),
+          correction_timedelta=(
+              None if source.correction is None else source.correction.timedelta
+          ),
+          data_key=source.data_key,
+      )
+      for name, source in pieces.assimilation_sources.items()
+  }
   remat = {
-      field: field == _REMAT_FIELDS[config.remat]
+      field: field == _REMAT_FIELDS[pieces.remat]
       for field in _REMAT_FIELDS.values()
       if field is not None
   }
   operators = {
-      config.prognostics_data_key: (
+      pieces.prognostics_data_key: (
           operator_utils.primitive_equations_state_operator(grids.model)
       )
   } | components.operators
@@ -176,8 +204,8 @@ def build(
       learned_physics=components.learned_physics,
       tendency_diagnostics=components.tendency_diagnostics,
       assimilation_sources=assimilation_sources,
-      assimilation_source_preference_order=list(config.assimilation_sources),
-      prognostics_data_key=config.prognostics_data_key,
+      assimilation_source_preference_order=list(assimilation_sources),
+      prognostics_data_key=pieces.prognostics_data_key,
       operators=operators,
       units_mapping=defaults.DEFAULT_UNITS_MAPPING,
       sim_units=parts.sim_units,

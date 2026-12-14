@@ -158,6 +158,11 @@ class TendencyDiagnosticSelector:
     return self._diagnostic.build(parts, operators)
 
   @property
+  def is_precipitation_plus_evaporation(self) -> bool:
+    """Whether the diagnostic is of the precipitation plus evaporation rate."""
+    return self.type == 'precipitation_plus_evaporation'
+
+  @property
   def operator_keys(self) -> tuple[str, ...]:
     """Keys of the operators observing the diagnostic's values."""
     return () if self.observed_as is None else (self.observed_as,)

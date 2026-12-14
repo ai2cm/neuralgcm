@@ -270,7 +270,7 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
     precip_features = feature_transforms.DiagnosticValueFeatures(
         precip_and_evap
     )
-  return model_lib._ModelComponents(
+  return model_lib.ModelComponents(
       learned_physics=_LearnedPhysics(
           grids.model, dt, sim_units, nnx.Rngs(seed)
       ),
@@ -314,7 +314,7 @@ def _components(
         ),
         _timedelta_coord(correction_timedelta),
     )
-  return model_lib._ModelComponents(
+  return model_lib.ModelComponents(
       learned_physics=_LearnedPhysics(
           grids.model,
           model_timesteps.physics_timestep,

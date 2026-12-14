@@ -30,7 +30,7 @@ import math
 import os
 import secrets
 import time
-from typing import Literal
+from typing import Literal, final
 
 from absl import app
 from absl import flags
@@ -43,6 +43,7 @@ from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import nnx_adapter
+from neuralgcm.plus import reference_model
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus import training
@@ -105,6 +106,9 @@ Specs = dict[str, dict[str, cx.Coordinate]]
 
 # File of the experiment directory holding the id of its wandb run.
 WANDB_RUN_ID_FILE = 'wandb_run_id'
+
+# Key of the config in the metadata of checkpoints of the reference model.
+REFERENCE_CONFIG_METADATA_KEY = 'plus_train_config'
 
 _LOSS_DIMS = (
     'ensemble',
@@ -190,6 +194,50 @@ class DataConfig:
   def open(self) -> dict[str, xarray.Dataset]:
     return {k: _open(path) for k, path in self.datasets.items()}
 
+  @property
+  def sample_offset(self) -> np.timedelta64:
+    """Interval between candidate initial times."""
+    return timesteps_lib.parse_timedelta(self.time_sample_offset)
+
+  @property
+  def sample_time_slice(self) -> tuple[str, str] | None:
+    """First and last initial times of training samples, if limited."""
+    return tuple(self.time_slice) if self.time_slice else None
+
+  def build_train_stage(
+      self,
+      *,
+      steps: int,
+      loss: evaluators.NestedEvaluators,
+      mesh: parallelism.Mesh,
+      eval_time_slice: tuple[str, str],
+      random_process_rng_seed: int,
+      specs: Mapping[str, Specs],
+  ) -> terrax_trainer.TrainStage:
+    """Returns a stage of terrax's `RolloutTrainer` on these datasets.
+
+    Args:
+      steps: Number of optimizer steps.
+      loss: Loss of rollouts.
+      mesh: Mesh the batches are sharded over.
+      eval_time_slice: Initial times of samples the loss is evaluated on.
+      random_process_rng_seed: Seed of the keys of ensemble members.
+      specs: Inputs, dynamic inputs and queries of rollouts, by the names of
+        the stage's fields.
+    """
+    return terrax_trainer.TrainStage(
+        duration=steps,
+        loss=loss,
+        time_sample_offset=self.sample_offset,
+        train_time_slice=self.sample_time_slice,
+        eval_time_slice=eval_time_slice,
+        batch_size_per_device=batch_size_per_device(self.batch_size, mesh),
+        shuffle_buffer_size=self.shuffle_buffer_size,
+        dataset_rng_seed=self.seed,
+        random_process_rng_seed=random_process_rng_seed,
+        **specs,
+    )
+
   def batches(
       self,
       loader: data_loading.DataLoader,
@@ -242,6 +290,10 @@ class TargetsConfig:
       raise ValueError('Targets need at least one variable.')
     if self.min_level is not None and self.scales is None:
       raise ValueError('min_level needs scales.')
+
+  def variable_names(self) -> list[str]:
+    """Names of the target variables."""
+    return list(self.variables)
 
   def _scales(
       self,
@@ -386,6 +438,10 @@ class LossConfig:
     spectral_only = self.wavenumber_weighting, self.wavenumber_scaling_power
     if not self.spectral and any(x is not None for x in spectral_only):
       raise ValueError('Wavenumber weights and scales need spectral losses.')
+
+  def target_variables(self) -> dict[str, list[str]]:
+    """Names of the target variables, by data key."""
+    return {key: t.variable_names() for key, t in self.targets.items()}
 
   def build(
       self, coords: Specs, model_data: model_data_lib.ModelData
@@ -610,18 +666,21 @@ class CalibrationConfig:
         train_time_slice=None,
         eval_time_slice=None,
     )
+    self.build_calibrator()(
+        terrax_model.TerraxModel(model),
+        loader,
+        terrax_trainer.TrainSchedule([stage]),
+    )
+
+  def build_calibrator(self) -> model_calibrators.CollectNormalizationStats:
+    """Returns terrax's calibrator, on samples of the first stage."""
     start, end = self.time_slice
-    calibrator = model_calibrators.CollectNormalizationStats(
+    return model_calibrators.CollectNormalizationStats(
         train_stage_idx=0,
         rng_seed=self.seed,
         time_start=start,
         time_end=end,
         batch_count=self.batch_count,
-    )
-    calibrator(
-        terrax_model.TerraxModel(model),
-        loader,
-        terrax_trainer.TrainSchedule([stage]),
     )
 
 
@@ -847,6 +906,45 @@ class EvalConfig:
     return evaluators.NestedEvaluators(
         {key: m.build() for key, m in self.metrics.items()},
         default_evaluator=evaluators.Evaluator.empty(),
+    )
+
+  def targets(self) -> dict[str, list[str]]:
+    """Names of the evaluated variables, by data key."""
+    return {key: m.variables for key, m in self.metrics.items()}
+
+  @property
+  def sample_time_slice(self) -> tuple[str, str]:
+    """First and last initial times of evaluation samples."""
+    start, end = self.time_slice
+    return start, end
+
+  def build_schema(
+      self,
+      *,
+      mesh: parallelism.Mesh,
+      time_sample_offset: np.timedelta64,
+      train_time_slice: tuple[str, str] | None,
+      specs: Mapping[str, Specs],
+  ) -> terrax_trainer.EvalSchema:
+    """Returns the evaluation of terrax's `RolloutTrainer`.
+
+    Args:
+      mesh: Mesh the batches are sharded over.
+      time_sample_offset: Interval between candidate initial times.
+      train_time_slice: Initial times of training samples, if limited.
+      specs: Inputs, dynamic inputs and queries of rollouts, by the names of
+        the schema's fields.
+    """
+    return terrax_trainer.EvalSchema(
+        cadence=self.cadence,
+        metrics_evaluator=self.build(),
+        batch_size_per_device=batch_size_per_device(self.batch_size, mesh),
+        num_batches=self.batches,
+        time_sample_offset=time_sample_offset,
+        train_time_slice=train_time_slice,
+        eval_time_slice=self.sample_time_slice,
+        name=self.name,
+        **specs,
     )
 
 
@@ -1155,6 +1253,142 @@ class TrainConfig:
     os.makedirs(self.experiment_dir, exist_ok=True)
     with open(os.path.join(self.experiment_dir, 'config.yaml'), 'w') as f:
       yaml.safe_dump(dataclasses.asdict(self), f, sort_keys=False)
+
+  def build_reference_trainer(
+      self,
+      options: Parallelism | None = None,
+      online_metrics_saver: metrics_lib.OnlineMetricsSaver | None = None,
+  ) -> terrax_trainer.RolloutTrainer:
+    """Returns terrax's trainer of the reference model of this config.
+
+    The model is built by `reference_model.build`, see
+    `neuralgcm.plus.reference_train` for how its training differs.
+
+    Args:
+      options: Sharding and rematerialization on the devices of this launch,
+        see `build`.
+      online_metrics_saver: Saver of the metrics of evaluations. Defaults to
+        JSON files in the `metrics` directory of the experiment directory.
+    """
+    if not self.evals:
+      raise ValueError(
+          'Training the reference model needs an evaluation, on whose batches'
+          ' the loss is evaluated.'
+      )
+    options = options or Parallelism()
+    mesh = options.build(self.ensemble_size)
+    model_data = self.model_data.load()
+    model = reference_model.build(
+        self.model, mesh, model_data, nnx.Rngs(self.seed)
+    )
+    datasets = self.data.open()
+    targets = self.loss.target_variables()
+
+    def specs(timedelta, targets: Mapping[str, Sequence[str]]):
+      inputs_spec, dynamic_inputs_spec = rollout_specs(
+          timedelta,
+          model.inputs_spec,
+          model.dynamic_inputs_spec,
+          targets,
+          datasets,
+      )
+      return dict(
+          inputs_spec=inputs_spec,
+          dynamic_inputs_spec=dynamic_inputs_spec,
+          queries_spec=target_coords(datasets, targets),
+      )
+
+    loss = self.loss.build(target_coords(datasets, targets), model_data)
+    # As in `build`, the loss is evaluated on samples of the most frequent
+    # evaluation.
+    frequent = min(self.evals, key=lambda e: e.cadence)
+    stages = [
+        self.data.build_train_stage(
+            steps=stage.steps,
+            loss=loss,
+            mesh=mesh,
+            eval_time_slice=frequent.sample_time_slice,
+            random_process_rng_seed=self.seed,
+            specs=specs(stage.timedelta, targets),
+        )
+        for stage in (s.build() for s in self.stages)
+    ]
+    evals = [
+        e.build_schema(
+            mesh=mesh,
+            time_sample_offset=self.data.sample_offset,
+            train_time_slice=self.data.sample_time_slice,
+            specs=specs(e.timedelta(), e.targets()),
+        )
+        for e in self.evals
+    ]
+    calibrators = None
+    if self.calibration is not None:
+      calibrators = [self.calibration.build_calibrator()]
+    if online_metrics_saver is None:
+      online_metrics_saver = metrics_lib.JsonMetricsSaver(
+          os.path.join(self.experiment_dir, 'metrics')
+      )
+    return terrax_trainer.RolloutTrainer(
+        experiment_dir=self.experiment_dir,
+        model=model,
+        data_loader=data_loading.DataLoader(
+            datasets,
+            parallelism_mesh=mesh,
+            loading_partition_schema='horizontal',
+        ),
+        process_observations=self.loss.process_observations(mesh),
+        calibration_modules=calibrators,
+        train_schedule=terrax_trainer.TrainSchedule(stages),
+        eval_schedule=terrax_trainer.EvalSchedule(evals),
+        optimization_config=terrax_trainer.OptimizationConfig(
+            optimizer=self.optimizer.build(),
+            ema_num_steps=self.ema_num_steps,
+        ),
+        initial_checkpoint=terrax_trainer.InitialCheckpoint(),
+        checkpoint_config=terrax_trainer.CheckpointConfig(
+            save_interval_steps=self.checkpoint_every,
+            keep_every_n_steps=sum(stage.duration for stage in stages),
+            model_config_str='{}',
+            metadata={REFERENCE_CONFIG_METADATA_KEY: dataclasses.asdict(self)},
+        ),
+        auto_restart_config=terrax_trainer.AutoRestartConfig(),
+        remat_config=terrax_trainer.RematConfig(
+            **dataclasses.asdict(options.remat)
+        ),
+        ensemble_axis=cx.SizedAxis('ensemble', self.ensemble_size),
+        online_metrics_saver=online_metrics_saver,
+    )
+
+  def run_reference(self, options: Parallelism | None = None) -> None:
+    """Trains the reference model, see `build_reference_trainer`.
+
+    Writes this config to `config.yaml` in the experiment directory, and saves
+    metrics as `run` does.
+
+    Args:
+      options: Sharding and rematerialization on the devices of this launch.
+    """
+    options = options or Parallelism()
+    self.save()
+    savers, wandb_saver = self.savers_for(options)
+    try:
+      self.build_reference_trainer(options, _FanOutSaver(savers)).run_training()
+    finally:
+      if wandb_saver is not None:
+        wandb_saver.finish()
+
+
+@final
+@dataclasses.dataclass
+class _FanOutSaver(metrics_lib.OnlineMetricsSaver):
+  """Saves metrics with each of `savers`."""
+
+  savers: Sequence[metrics_lib.OnlineMetricsSaver]
+
+  def save(self, step, online_metrics):
+    for saver in self.savers:
+      saver.save(step, online_metrics)
 
 
 def rollout_specs(

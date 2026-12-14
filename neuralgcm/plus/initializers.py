@@ -389,6 +389,21 @@ class AssimilationCorrection:
   timedelta: coordinates.TimeDelta | None = None
 
 
+@dataclasses.dataclass(frozen=True)
+class AssimilationSourcePieces:
+  """Built pieces of an assimilation source, for models assembling their own.
+
+  Attributes:
+    data_key: Key of the dataset holding the source data.
+    levels: Pressure levels of the source.
+    correction: Learned correction, if any.
+  """
+
+  data_key: str
+  levels: coordinates.PressureLevels
+  correction: AssimilationCorrection | None
+
+
 @dataclasses.dataclass
 class AssimilationSourceConfig:
   """Configuration of initialization from data on pressure levels.
@@ -432,6 +447,16 @@ class AssimilationSourceConfig:
         self.correction.build(features, parts, self.levels()),
         self.correction.timedelta_coord(),
     )
+
+  def build_pieces(
+      self, correction: AssimilationCorrection | None
+  ) -> AssimilationSourcePieces:
+    """Returns the pieces of the source.
+
+    Args:
+      correction: Learned correction, see `build_correction`.
+    """
+    return AssimilationSourcePieces(self.data_key, self.levels(), correction)
 
   def build(
       self,

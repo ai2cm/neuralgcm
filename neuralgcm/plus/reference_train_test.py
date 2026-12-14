@@ -1,11 +1,10 @@
-"""Tests for `reference_train`."""
+"""Tests for training with the reference backend."""
 
 import dataclasses
 import json
 import os
 
 from absl.testing import absltest
-from neuralgcm.plus import reference_train
 from neuralgcm.plus import train
 from neuralgcm.plus import train_test
 import numpy as np
@@ -23,7 +22,7 @@ class ReferenceTrainTest(absltest.TestCase):
 
   def test_trains(self):
     config = _config(self.create_tempdir().full_path)
-    reference_train.run(config)
+    config.run_reference()
 
     checkpoints = os.path.join(config.experiment_dir, 'checkpoints')
     manager = checkpointing.read_only_manager(checkpoints)
@@ -31,7 +30,7 @@ class ReferenceTrainTest(absltest.TestCase):
     with self.subTest('saves_config_in_checkpoints'):
       metadata = manager.metadata().custom_metadata
       self.assertEqual(
-          metadata[reference_train.CONFIG_METADATA_KEY],
+          metadata[train.REFERENCE_CONFIG_METADATA_KEY],
           dataclasses.asdict(config),
       )
     with self.subTest('saves_metrics'):
@@ -56,7 +55,7 @@ class ReferenceTrainTest(absltest.TestCase):
         _config(self.create_tempdir().full_path), evals=[]
     )
     with self.assertRaisesRegex(ValueError, 'evaluation'):
-      reference_train.build_trainer(config)
+      config.build_reference_trainer()
 
 
 if __name__ == '__main__':

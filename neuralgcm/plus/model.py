@@ -391,7 +391,7 @@ class Model(nnx.Module):
 
 
 @dataclasses.dataclass(frozen=True)
-class _ModelParts:
+class ModelParts:
   """Built pieces of a model that its components are built from.
 
   Attributes:
@@ -421,7 +421,7 @@ class _ModelParts:
 
 
 @dataclasses.dataclass
-class _ModelComponents:
+class ModelComponents:
   """Learned and diagnostic components of a model, see `ModelConfig._assemble`.
 
   Attributes:
@@ -449,6 +449,27 @@ class _ModelComponents:
   shared_randomness: dict[str, shared_values_lib.SharedRandomProcess] = (
       dataclasses.field(default_factory=dict)
   )
+
+
+@dataclasses.dataclass(frozen=True)
+class ModelPieces:
+  """Built pieces of a model, for models that assemble their own.
+
+  Attributes:
+    parts: Parts that components are built from.
+    components: Learned and diagnostic components.
+    assimilation_sources: Assimilation sources, keyed by name in order of
+      preference.
+    prognostics_data_key: Key of the prognostics dataset read at
+      initialization and of the operator observing prognostics.
+    remat: Granularity of rematerialization in a model step.
+  """
+
+  parts: ModelParts
+  components: ModelComponents
+  assimilation_sources: dict[str, initializers_lib.AssimilationSourcePieces]
+  prognostics_data_key: str
+  remat: Remat
 
 
 @dataclasses.dataclass
@@ -537,13 +558,76 @@ class ModelConfig:
     parts = self._build_parts(mesh, data, rngs)
     return self._assemble(parts, self._build_components(parts))
 
+  def build_pieces(
+      self,
+      mesh: parallelism.Mesh,
+      data: model_data_lib.ModelData,
+      rngs: nnx.Rngs,
+      readers: features_lib.ValueReaders,
+  ) -> ModelPieces:
+    """Builds the pieces of the model, for models that assemble their own.
+
+    Components read the values of other components through `readers`, which
+    build the shared random processes they read, see `shared_random_features`.
+
+    Args:
+      mesh: Mesh for the model grids.
+      data: Values derived from data, on the model's grids.
+      rngs: Random number generators for parameter initialization.
+      readers: Reads by components of values other components compute.
+
+    Returns:
+      The pieces.
+    """
+    parts = self._build_parts(mesh, data, rngs, readers=readers)
+    components = self._build_components_from_feature_parts(
+        parts.feature_parts, shared_randomness={}
+    )
+    corrections = components.assimilation_corrections
+    return ModelPieces(
+        parts=parts,
+        components=components,
+        assimilation_sources={
+            name: source.build_pieces(corrections.get(name))
+            for name, source in self.assimilation_sources.items()
+        },
+        prognostics_data_key=self.prognostics_data_key,
+        remat=self.remat,
+    )
+
+  def shared_random_features(
+      self,
+  ) -> dict[str, Callable[[features_lib.FeatureParts], features_lib.Feature]]:
+    """Builders of the features of each shared random process, by name."""
+    return {
+        name: functools.partial(config.build_feature, name)
+        for name, config in self.shared_randomness.items()
+    }
+
+  def precipitation_plus_evaporation(
+      self,
+  ) -> dict[
+      str,
+      Callable[[features_lib.FeatureParts], diagnostics.DiagnosticModule],
+  ]:
+    """Builders of the precipitation plus evaporation diagnostics, by name.
+
+    The diagnostics are those of `tendency_diagnostics`, built without the
+    operators they could read.
+    """
+    return {
+        name: functools.partial(_build_without_operators, selector)
+        for name, selector in self.tendency_diagnostics.items()
+        if selector.is_precipitation_plus_evaporation
+    }
+
   def _build_parts(
       self,
       mesh: parallelism.Mesh,
       data: model_data_lib.ModelData,
       rngs: nnx.Rngs,
       readers: features_lib.ValueReaders | None = None,
-  ) -> _ModelParts:
+  ) -> ModelParts:
     """Builds the pieces of the model that components are built from.
 
     Args:
@@ -575,14 +659,14 @@ class ModelConfig:
         rngs=rngs,
         readers=readers,
     )
-    return _ModelParts(
+    return ModelParts(
         feature_parts=feature_parts,
         timesteps=timesteps,
         units=model_units_lib.ModelUnits.create(sim_units, tracers),
         dycore=dycore,
     )
 
-  def _build_components(self, parts: _ModelParts) -> _ModelComponents:
+  def _build_components(self, parts: ModelParts) -> ModelComponents:
     """Builds the configured learned and diagnostic components.
 
     Args:
@@ -608,7 +692,7 @@ class ModelConfig:
       self,
       feature_parts: features_lib.FeatureParts,
       shared_randomness: dict[str, shared_values_lib.SharedRandomProcess],
-  ) -> _ModelComponents:
+  ) -> ModelComponents:
     features = features_lib.build_features(self.features, feature_parts)
     operators = {
         k: op.build(k, features, feature_parts)
@@ -621,7 +705,7 @@ class ModelConfig:
       )
       tendency_diagnostics[name] = diagnostic
       operators |= selector.build_observers(diagnostic, feature_parts)
-    return _ModelComponents(
+    return ModelComponents(
         learned_physics=self.learned_physics.build(features, feature_parts),
         tendency_diagnostics=tendency_diagnostics,
         operators=operators,
@@ -634,9 +718,7 @@ class ModelConfig:
         shared_randomness=shared_randomness,
     )
 
-  def _assemble(
-      self, parts: _ModelParts, components: _ModelComponents
-  ) -> Model:
+  def _assemble(self, parts: ModelParts, components: ModelComponents) -> Model:
     """Builds the model from its parts and components.
 
     Args:
@@ -706,6 +788,13 @@ class ModelConfig:
         shared_randomness=components.shared_randomness,
         remat=self.remat,
     )
+
+
+def _build_without_operators(
+    selector: tendency_diagnostics_lib.TendencyDiagnosticSelector,
+    parts: features_lib.FeatureParts,
+) -> diagnostics.DiagnosticModule:
+  return selector.build(parts, {})
 
 
 def _prognostics_template(
