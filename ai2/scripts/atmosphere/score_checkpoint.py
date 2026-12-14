@@ -36,77 +36,18 @@ import json
 import logging
 import os
 import pathlib
-import tempfile
 import time
 
-from etils import epath
 import jax
 import numpy as np
+from ngcm_tools import jobs
 from ngcm_tools import provenance
-from ngcm_tools import tracking
 from ngcm_tools.scoring import fields
 from ngcm_tools.scoring import forecasts
 from ngcm_tools.scoring import metrics
 from ngcm_tools.scoring import model_config_check
 from ngcm_tools.scoring import wandb_logging
 import pandas as pd
-import wandb
-import xarray
-
-RELEASED_GROUP = 'google-released'
-
-
-def _log_progress() -> None:
-  logging.basicConfig(
-      level=logging.INFO,
-      format='%(asctime)s %(levelname)s %(name)s: %(message)s',
-      force=True,
-  )
-  for name in (
-      'absl',
-      'orbax',
-      'jax',
-      'fsspec',
-      'gcsfs',
-      'google',
-      'urllib3',
-      'asyncio',
-  ):
-    logging.getLogger(name).setLevel(logging.WARNING)
-
-
-def _write_netcdf(dataset: xarray.Dataset, path: str) -> None:
-  """Writes `dataset` to `path`, local or gs://, through a local file."""
-  with tempfile.TemporaryDirectory() as directory:
-    local = pathlib.Path(directory, 'out.nc')
-    dataset.to_netcdf(local)
-    target = epath.Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(local.read_bytes())
-
-
-def _training_run_id(checkpoints_dir: str) -> str | None:
-  """The wandb run id the training run directory (`checkpoints_dir`'s parent) keeps, if it keeps one."""
-  path = epath.Path(checkpoints_dir.rstrip('/')).parent / tracking.RUN_ID_FILE
-  return path.read_text().strip() if path.exists() else None
-
-
-def _group(
-    args: argparse.Namespace,
-    training_run_id: str | None,
-    entity: str,
-    project: str,
-) -> str:
-  if args.group:
-    return args.group
-  if args.released:
-    return RELEASED_GROUP
-  if training_run_id is None:
-    raise ValueError(
-        f'{args.checkpoints_dir} keeps no wandb run id beside it: give the'
-        " training run's name with --group"
-    )
-  return wandb.Api().run(f'{entity}/{project}/{training_run_id}').name
 
 
 def _start_dates(args: argparse.Namespace) -> list[pd.Timestamp]:
@@ -208,7 +149,7 @@ def main() -> None:
         ' --checkpoints-dir'
     )
 
-  _log_progress()
+  jobs.log_progress()
   # On GPUs jax's default lets float32 matmuls run in TF32, which adds a lead-independent error to the released
   # model's encode/decode; every model is scored at the same precision, 'highest' unless told otherwise.
   jax.config.update('jax_default_matmul_precision', args.matmul_precision)
@@ -218,10 +159,12 @@ def main() -> None:
       args.allow_unreproducible or args.no_wandb
   )
   training_run_id = (
-      _training_run_id(args.checkpoints_dir) if args.checkpoints_dir else None
+      jobs.training_run_id(args.checkpoints_dir)
+      if args.checkpoints_dir
+      else None
   )
   group = (
-      _group(args, training_run_id, entity, project)
+      jobs.wandb_group(args, training_run_id, entity, project)
       if not args.no_wandb
       else args.group
   )
@@ -326,9 +269,9 @@ def main() -> None:
     )
 
   skill, bias_maps = scores.skill(), scores.bias_maps()
-  _write_netcdf(skill, paths['skill'])
-  _write_netcdf(scores.per_start(), paths['scores_per_start'])
-  _write_netcdf(bias_maps, paths['bias_maps'])
+  jobs.write_netcdf(skill, paths['skill'])
+  jobs.write_netcdf(scores.per_start(), paths['scores_per_start'])
+  jobs.write_netcdf(bias_maps, paths['bias_maps'])
   logging.info('wrote %s', paths)
   if args.no_wandb:
     return
