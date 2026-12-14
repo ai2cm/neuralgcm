@@ -6,6 +6,7 @@ import os
 import shutil
 from unittest import mock
 
+from absl import flags
 from absl.testing import absltest
 from absl.testing import flagsaver
 import coordax as cx
@@ -633,11 +634,20 @@ class ParallelismTest(absltest.TestCase):
   def test_flags_set_rematerialization(self):
     with self.subTest('default'):
       self.assertEqual(train.parallelism_from_flags(), train.Parallelism())
-    with flagsaver.flagsaver(remat_step='offload', remat_process='remat'):
-      self.assertEqual(
-          train.parallelism_from_flags().remat,
-          training.RematConfig(step_policy='offload', process_policy='remat'),
-      )
+    # Flag values as parsed from e.g. `--remat process,step`.
+    cases = {
+        ('all',): training.RematConfig('remat', 'remat', 'remat'),
+        ('step',): training.RematConfig(step_policy='remat'),
+        ('process', 'step'): training.RematConfig(
+            step_policy='remat', process_policy='remat'
+        ),
+    }
+    for parts, expected in cases.items():
+      with self.subTest(parts), flagsaver.flagsaver(remat=list(parts)):
+        self.assertEqual(train.parallelism_from_flags().remat, expected)
+    with self.assertRaisesRegex(flags.IllegalFlagValueError, 'must be "all"'):
+      with flagsaver.flagsaver(remat=['recompute']):
+        pass
 
   def test_batch_size_per_device(self):
     mesh = train.Parallelism().build(2)

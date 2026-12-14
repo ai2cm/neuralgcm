@@ -36,7 +36,7 @@ if [[ -n "$TIMING" ]]; then
   BATCH_GPUS=$((N_GPUS % 2 ? N_GPUS : N_GPUS / 2))
   OVERRIDES+=(stages.{0,1,2,3}.steps=100 data.shuffle_buffer_size=4294967296 data.batch_size=$BATCH_GPUS)
 fi
-OVERRIDE_FLAGS=(--remat_step remat --remat_observe remat --remat_process remat)
+OVERRIDE_FLAGS=(--remat all)
 for override in "${OVERRIDES[@]}"; do
   OVERRIDE_FLAGS+=(--override "$override")
 done

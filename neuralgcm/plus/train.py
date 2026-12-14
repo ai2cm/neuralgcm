@@ -10,9 +10,9 @@ Each override sets the entry of the configuration at dotted path KEY, such as
 Sharding over devices and rematerialization depend on the devices of a
 launch, not the experiment, so they are flags rather than part of the
 configuration, see `Parallelism`: ``--z_shards``, ``--x_shards``,
-``--y_shards``, ``--field_partitions``, ``--remat_step``, ``--remat_observe``
-and ``--remat_process``. Ensembles are sharded over as many devices as their
-size allows, and batches over the rest.
+``--y_shards``, ``--field_partitions`` and ``--remat``, e.g. ``--remat all``
+or ``--remat step,observe``. Ensembles are sharded over as many devices as
+their size allows, and batches over the rest.
 
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
@@ -29,7 +29,7 @@ import dataclasses
 import math
 import os
 import time
-from typing import Literal, get_args
+from typing import Literal
 
 from absl import app
 from absl import flags
@@ -89,31 +89,21 @@ _FIELD_PARTITIONS = flags.DEFINE_string(
     'YAML mapping of each schema to the mesh axis each dimension of fields is'
     ' sharded over, e.g. "{horizontal: {longitude: x}, vertical: {}}".',
 )
-_REMAT_HELP = (
-    ' "remat" saves memory by computing its intermediate values again in the'
-    ' backward pass, and "offload" also moves its outputs to host memory.'
-    ' If unset, its values are kept in device memory, which is fastest. See'
-    ' training.RematConfig.'
+_REMAT_PARTS = ('step', 'observe', 'process')
+_REMAT = flags.DEFINE_list(
+    'remat',
+    [],
+    'Parts of a rollout to rematerialize, which saves memory by computing'
+    ' their intermediate values again in the backward pass: "all", or a'
+    ' comma-separated list of "step" (each model step), "observe" (each'
+    ' observation of model states) and "process" (each processing of'
+    ' predictions and targets). Other parts keep their values in device'
+    ' memory, which is fastest. See training.RematConfig.',
 )
-_REMAT_POLICIES = get_args(training.RematPolicy)
-_REMAT_STEP = flags.DEFINE_enum(
-    'remat_step',
-    None,
-    _REMAT_POLICIES,
-    'Rematerialization of each model step of a rollout.' + _REMAT_HELP,
-)
-_REMAT_OBSERVE = flags.DEFINE_enum(
-    'remat_observe',
-    None,
-    _REMAT_POLICIES,
-    'Rematerialization of each observation of model states.' + _REMAT_HELP,
-)
-_REMAT_PROCESS = flags.DEFINE_enum(
-    'remat_process',
-    None,
-    _REMAT_POLICIES,
-    'Rematerialization of each processing of predictions and targets.'
-    + _REMAT_HELP,
+flags.register_validator(
+    'remat',
+    lambda parts: set(parts) <= {'all', *_REMAT_PARTS},
+    message=f'--remat must be "all" or a list of {", ".join(_REMAT_PARTS)}.',
 )
 
 Specs = dict[str, dict[str, cx.Coordinate]]
@@ -1049,15 +1039,14 @@ def apply_overrides(config: dict, overrides: Sequence[str]) -> dict:
 
 def parallelism_from_flags() -> Parallelism:
   """Returns the sharding and rematerialization the launch flags describe."""
+  parts = _REMAT_PARTS if 'all' in _REMAT.value else _REMAT.value
   return Parallelism(
       z_shards=_Z_SHARDS.value,
       x_shards=_X_SHARDS.value,
       y_shards=_Y_SHARDS.value,
       field_partitions=yaml.safe_load(_FIELD_PARTITIONS.value),
       remat=training.RematConfig(
-          step_policy=_REMAT_STEP.value,
-          observe_policy=_REMAT_OBSERVE.value,
-          process_policy=_REMAT_PROCESS.value,
+          **{f'{part}_policy': 'remat' for part in parts}
       ),
   )
 
@@ -1066,8 +1055,7 @@ def main(argv: Sequence[str]) -> None:
   if len(argv) != 2:
     raise app.UsageError(
         'Usage: python -m neuralgcm.plus.train config.yaml'
-        ' [--override KEY=VALUE ...] [--remat_step remat ...]'
-        ' [--z_shards N ...]'
+        ' [--override KEY=VALUE ...] [--remat all] [--z_shards N ...]'
     )
   with open(argv[1]) as f:
     config = yaml.safe_load(f)
