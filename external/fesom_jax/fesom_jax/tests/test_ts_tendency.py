@@ -33,7 +33,7 @@ DT = 1800.0
 STEPS = 4
 HEAT = 150.0               # W/m², into the ocean
 RATE_T = 2e-6              # K/s, a uniform heating rate: 0.0144 K over STEPS
-RATE_S = -3e-7             # 1/s
+RATE_S = -3e-7             # psu/s
 
 
 @pytest.fixture(scope="module")
@@ -72,8 +72,8 @@ def _content(pi, field):
 
 
 def test_a_top_layer_tendency_is_the_surface_heat_flux_it_spreads(pi):
-    """Q / (VCPW h_top) in the top layer, held over the steps, against Q through Params.surface_adj (which reaches
-    the tracer only through bc_T under PP mixing)."""
+    """A warming rate of Q / (VCPW·h_top) in the top layer must change the state as a surface heat flux Q does
+    (passed through ``Params.surface_adj``; under PP mixing, that flux enters only at the surface)."""
     nodes = int(pi.mesh.nod2D)
     stock = _run(pi)
     flux = _run(pi, params=dataclasses.replace(Params.defaults(), surface_adj={"heat": jnp.full(nodes, HEAT)}))
@@ -91,8 +91,8 @@ def test_a_uniform_tendency_changes_the_contents_by_rate_times_volume_in_a_step(
     for name, rate in (("T", RATE_T), ("S", RATE_S)):
         stock_field, held_field = np.asarray(getattr(stock, name)), np.asarray(getattr(held, name))
         added = float(np.sum(pi.volume * (held_field - stock_field)))
-        # each value leaves a column solve rounded by up to ~levels·eps of the column's largest, so each difference
-        # is off by up to that against rate·DT; the sum of the N differences rounds by up to ~N·eps of itself
+        # tolerance: each column solve rounds by up to ~levels·eps of the column's largest value, and summing the
+        # N differences adds up to ~N·eps
         rtol = levels * eps * np.abs(stock_field).max() / abs(rate * DT) + pi.wet.sum() * eps
         np.testing.assert_allclose(added, rate * DT * pi.volume.sum(), rtol=rtol, err_msg=name)
 
@@ -104,9 +104,9 @@ def test_a_zero_tendency_leaves_the_state_unchanged(pi):
 
 
 def test_the_gradient_reaches_the_tendency_and_agrees_with_central_differences(pi):
-    """d(mean cubed top-layer warming after the steps)/d(amplitude) of a smooth tendency field. Cubed: the warming is
-    nearly linear in the amplitude, and its cube gives the central differences a truncation error far above the
-    rounding (``assert_matches_central_differences``)."""
+    """The gradient of the mean cubed top-layer warming with respect to a tendency's amplitude must match central
+    differences. Cubed because the warming is nearly linear in the amplitude, which would leave the central
+    differences nothing to check (``assert_matches_central_differences``)."""
     lat = np.asarray(pi.mesh.geo_coord_nod2D)[:, 1]
     depth = np.exp(np.asarray(pi.mesh.Z)[None, :] / 200.0)                   # Z < 0: decays downward
     shape = np.where(pi.wet, np.cos(lat)[:, None] * np.concatenate([depth, depth[:, -1:]], axis=1), 0.0)
@@ -125,8 +125,8 @@ def test_the_gradient_reaches_the_tendency_and_agrees_with_central_differences(p
 
 # ---- single precision -------------------------------------------------------------------------------------------------
 def _single_steps(pi, tendency, check_mixing=False):
-    """Two single-precision steps with `tendency` (float32 fields); with `check_mixing`, the lines that mix float32
-    and float64 operands implicitly instead of the state."""
+    """Two single-precision steps with `tendency`. Returns the state, or with `check_mixing` the code lines that mix
+    float32 and float64 implicitly."""
     m32, fs, p = PR.cast_tree(pi.mesh), PR.cast_tree(pi.static), PR.cast_tree(Params.defaults())
     sf = PR.cast_tree(pi.sf)
     op = PR.cast_tree(ssh.build_ssh_operator(pi.mesh, dt=DT, precond_variant=1))
@@ -159,10 +159,9 @@ def test_single_precision_steps_stay_float32_and_finite(pi):
 
 
 def test_in_single_precision_the_carry_keeps_the_tendencys_content(pi):
-    """impl_vert_diff_one in single precision: the column in float64, T rounded to float32 once, the residual in the
-    carry. Against the same column without the tendency, each column's content sum(T·h) + carry gains
-    dt·sum(tendency·h) to float64 round-off (the diffusion moves content within the column only), while sum(T·h)
-    alone misses it by the float32 rounding."""
+    """In single precision, the diffusion solves each column in float64, rounds T to float32 once and keeps the
+    rounding error in a carry. Counting the carry, each column's content must gain exactly dt·sum(tendency·h), to
+    float64 rounding; without the carry, it would miss by the float32 rounding."""
     mesh, wet = pi.mesh, pi.wet
     T = np.where(wet, np.asarray(pi.s0.T), 0.0).astype(np.float32)
     Kv = np.where(wet, 1e-3, 0.0).astype(np.float32)
@@ -182,8 +181,8 @@ def test_in_single_precision_the_carry_keeps_the_tendencys_content(pi):
     in_column = lambda X, c: np.where(wet, np.asarray(X, np.float64) * hn + np.asarray(c, np.float64), 0.0).sum(1)  # noqa: E731
     expected = DT * np.where(wet, tendency.astype(np.float64) * hn, 0.0).sum(axis=1)
     error = np.abs(in_column(Tn, cn) - in_column(T0, c0) - expected).max()
-    # float64 round-off of a column's content: up to ~nl·eps of the largest content, far below the float32 rounding
-    # that the content would miss without the carry (checked next)
+    # float64 rounding of a column's content: ~nl·eps of the largest content, far below the float32 rounding checked
+    # next
     assert error <= wet.shape[1] * np.finfo(np.float64).eps * np.abs(in_column(T0, c0)).max()
     rounded_only = in_column(Tn, 0.0) - in_column(T0, 0.0)
     assert np.abs(rounded_only - expected).max() > 10 * error
@@ -209,7 +208,7 @@ def test_guards():
 
 
 def test_a_tendency_below_the_sea_floor_does_nothing(pi):
-    """The diffusion adds the tendency on the wet layers only, so what a caller puts below the sea floor is ignored."""
+    """Values a caller puts below the sea floor are ignored: the tendency is added on wet layers only."""
     T = np.where(pi.wet, np.asarray(pi.s0.T), 0.0)
     Kv = np.where(pi.wet, 1e-3, 0.0)
     hn = np.asarray(pi.s0.hnode)
