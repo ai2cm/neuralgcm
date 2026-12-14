@@ -7,6 +7,8 @@
 #   MEM_FRACTION=0.95 ai2/scripts/plus/train_demo.sh ...   (jax's GPU memory share; jax's default if unset)
 #   XLA_FLAGS=... NCCL_DEBUG=WARN ai2/scripts/plus/train_demo.sh ...   (forwarded to the job if set, to debug GPUs)
 #   NAME_SUFFIX=nocmdbuf ai2/scripts/plus/train_demo.sh ...   (appended to the job and wandb run name)
+#   WANDB_USERNAME=you ai2/scripts/plus/train_demo.sh ...   (the wandb user the run is attributed to; BEAKER_USERNAME if
+#                                                            unset, as in ace)
 #
 # --reference trains with neuralgcm/plus/reference_train.py, which builds terrax's LearnedParameterizationSpectralDycore
 # and RolloutTrainer from the same YAML, instead of train.py, to compare the two.
@@ -44,6 +46,8 @@ done
 source "$(dirname "${BASH_SOURCE[0]}")/gantry_common.sh"
 MEM_FRACTION="${MEM_FRACTION:-}"
 NAME_SUFFIX="${NAME_SUFFIX:-}"
+WANDB_USERNAME="${WANDB_USERNAME:-${BEAKER_USERNAME:-}}"
+: "${WANDB_USERNAME:?set WANDB_USERNAME (or BEAKER_USERNAME) to the wandb user the run is attributed to}"
 ENV_FLAGS=()
 for var in XLA_FLAGS NCCL_DEBUG; do
   if [[ -n "${!var:-}" ]]; then
@@ -73,6 +77,7 @@ gantry run "${GANTRY_ARGS[@]}" \
   --gpus "$N_GPUS" \
   --shared-memory 32GiB \
   --env-secret WANDB_API_KEY=wandb-api-key-ai2cm-sa \
+  --env "WANDB_USERNAME=$WANDB_USERNAME" \
   ${MEM_FRACTION:+--env XLA_PYTHON_CLIENT_MEM_FRACTION=$MEM_FRACTION} \
   "${ENV_FLAGS[@]}" \
   $DRY_RUN \
