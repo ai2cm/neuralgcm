@@ -52,7 +52,7 @@ class _LearnedPhysics(nnx.Module):
 
   def __call__(self, prognostics):
     noise = self.grf.state_values(self.ylm_map.ylm_grid)
-    noise = cx.field(noise.data.sum(axis=0), self.ylm_map.ylm_grid)
+    noise = cx.field(jnp.asarray(noise.data).sum(axis=0), self.ylm_map.ylm_grid)
     sst = self.forcing(prognostics['time'])['sea_surface_temperature']
     tendencies = {
         k: self.scale.get_value() * v
@@ -103,7 +103,7 @@ def _components(grids, model_timesteps, sim_units, seed=0):
   )
 
 
-def _config(separate_dycore, remat='none'):
+def _config(separate_dycore, remat: model_lib.Remat = 'none'):
   return model_lib.ModelConfig(
       timesteps=timesteps.TimestepsConfig(
           timestep='2h',
@@ -117,7 +117,7 @@ def _config(separate_dycore, remat='none'):
   )
 
 
-def _build(separate_dycore, remat='none'):
+def _build(separate_dycore, remat: model_lib.Remat = 'none'):
   return _config(separate_dycore, remat).build(
       parallelism.Mesh(),
       test_utils.orography_dataset(
@@ -128,7 +128,7 @@ def _build(separate_dycore, remat='none'):
   )
 
 
-def _reference_model(model, remat='none'):
+def _reference_model(model, remat: model_lib.Remat = 'none'):
   """The reference model with the same components and settings as `model`."""
   dycore = model.physics_step.dycore
   model_timesteps = model.timesteps
@@ -147,7 +147,8 @@ def _reference_model(model, remat='none'):
       model_orography=orographies.model,
       model_timestep=model_timesteps.timestep,
       modal_filter=dycore.modal_filter,
-      learned_physics=components.learned_physics,
+      # Typed as a Transform, but takes any module mapping inputs to outputs.
+      learned_physics=components.learned_physics,  # pyrefly: ignore[bad-argument-type]
       dycore_ylm_map=grids.dycore if separate else None,
       dycore_orography=orographies.dycore if separate else None,
       tracer_names=test_utils.TRACER_NAMES,
@@ -177,13 +178,13 @@ def _forcings(grids):
           'sea_surface_temperature': cx.field(
               sst, cx.coords.compose(timedelta, grid)
           ),
-          'time': cx.field(time, timedelta),
+          'time': cx.field(time, timedelta),  # pyrefly: ignore[bad-argument-type]
       }
   }
 
 
 def _inputs(grids):
-  time = cx.field(jdt.to_datetime(_START))
+  time = cx.field(jdt.to_datetime(_START))  # pyrefly: ignore[bad-argument-type]
   state = test_utils.initial_state(grids) | {'time': time}
   return {'nondim_atmosphere_prognostics': state}
 
@@ -256,13 +257,14 @@ class ModelTest(parameterized.TestCase):
     state = model.initial_state(inputs, rng)
     reference.assimilate(inputs)
     physics_rng, _ = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rng)
-    reference.initialize_random_processes(physics_rng)
+    # ensure_unchanged_state_structure hides the method's signature.
+    reference.initialize_random_processes(physics_rng)  # pyrefly: ignore[bad-argument-count]
     reference.update_dynamic_inputs(forcings)
     _assert_fields_equal(
         self, state.prognostics, reference.prognostics.get_value()
     )
 
-    queries = {
+    queries: typing.Queries = {
         'atmosphere_prognostics': {
             'temperature': cx.coords.compose(
                 grids.levels, grids.model.lon_lat_grid
@@ -303,7 +305,9 @@ class ModelTest(parameterized.TestCase):
     state = model.initial_state(_inputs(grids), cx.field(jax.random.key(0)))
     state = model.step(state, _forcings(grids))
     values = model.physics_step.diagnostic_values(state.context.physics_step)
-    self.assertGreater(np.abs(values['temperature_tendency'].data).max(), 0)
+    self.assertGreater(
+        np.abs(np.asarray(values['temperature_tendency'].data)).max(), 0
+    )
 
   def test_gradient_matches_reference_model(self):
     model = _build(separate_dycore=False)
@@ -315,7 +319,8 @@ class ModelTest(parameterized.TestCase):
     state = model.initial_state(inputs, rng)
     reference.assimilate(inputs)
     physics_rng, _ = cx.cmap(lambda k: tuple(jax.random.split(k, 2)))(rng)
-    reference.initialize_random_processes(physics_rng)
+    # ensure_unchanged_state_structure hides the method's signature.
+    reference.initialize_random_processes(physics_rng)  # pyrefly: ignore[bad-argument-count]
     reference.update_dynamic_inputs(forcings)
 
     def loss(model, state):
@@ -337,7 +342,8 @@ class ModelTest(parameterized.TestCase):
     )
     # Gradients do not mutate the model, whose context is explicit.
     np.testing.assert_array_equal(
-        model.physics_step.learned_physics.module.scale.get_value(),
+        # NnxAdapter.module is typed nnx.Module; here it is _LearnedPhysics.
+        model.physics_step.learned_physics.module.scale.get_value(),  # pyrefly: ignore[missing-attribute]
         np.float32(-1e-6),
     )
 
@@ -356,10 +362,10 @@ class ModelTest(parameterized.TestCase):
         self.assertEqual(jitted.prognostics[k], expected)
         continue
       np.testing.assert_allclose(
-          jitted.prognostics[k].data,
-          expected.data,
+          np.asarray(jitted.prognostics[k].data),
+          np.asarray(expected.data),
           rtol=0,
-          atol=1e-6 * np.abs(expected.data).max(),
+          atol=1e-6 * np.abs(np.asarray(expected.data)).max(),
           err_msg=k,
       )
 
@@ -409,7 +415,8 @@ class ModelTest(parameterized.TestCase):
 
   def test_invalid_remat_raises_at_config(self):
     with self.assertRaisesRegex(ValueError, 'remat'):
-      _config(separate_dycore=False, remat='bogus')
+      # An invalid value on purpose, so it is not of the Remat type.
+      _config(separate_dycore=False, remat='bogus')  # pyrefly: ignore[bad-argument-type]
 
   @parameterized.named_parameters(
       dict(testcase_name='diagnostics', key='diagnostics'),
