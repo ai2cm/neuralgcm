@@ -1,9 +1,9 @@
 # Ai2 fork-only development environment (never exported upstream).
 #
 # This is a virtual project: it is not installed itself, it only pins an
-# environment containing neuralgcm (this repository, editable) and the
-# coordax/dinosaur/terrax submodules under external/ (editable), plus test
-# tooling. Use it via the Makefile at the repository root, e.g. `make venv`.
+# environment containing neuralgcm (this repository) and the packages under
+# external/, all editable, plus test tooling. Use it via the Makefile at the
+# repository root, e.g. `make venv`.
 [project]
 name = "ai2-neuralgcm-dev"
 version = "0"
@@ -13,6 +13,7 @@ dependencies = [
     "coordax[complete,tests]",
     "dinosaur[tests]",
     "terrax[tests]",
+    "fesom-jax[dev]",
     "pytest-xdist",
     "scipy",
 ]
@@ -21,13 +22,18 @@ dependencies = [
 package = false
 # neuralgcm declares `terrax @ git+https://...`, which conflicts with a local
 # checkout. Override it so the source below is used instead.
-override-dependencies = ["terrax"]
+#
+# fesom-jax declares zarr<3, but terrax needs zarr>=3.1.4; the override
+# replaces both. fesom-jax uses zarr only to write output and restarts, which
+# neuralgcm does not use, so keep zarr 3 until fesom-jax supports it.
+override-dependencies = ["terrax", "zarr>=3.1.4"]
 
 [tool.uv.sources]
 neuralgcm = { path = "..", editable = true }
 coordax = { path = "../external/coordax", editable = true }
 dinosaur = { path = "../external/dinosaur", editable = true }
 terrax = { path = "../external/terrax", editable = true }
+fesom-jax = { path = "../external/fesom_jax", editable = true }
 
 [dependency-groups]
 # CUDA-enabled jax for the deps-only image (ai2/docker/Dockerfile). Not
