@@ -175,7 +175,7 @@ evals:
     cadence: 500
     rollout: 168h
     target_interval: 6h
-    time_slice: ['2024', '2025']
+    time_slice: {start: '2024', end: '2025'}
     batches: 1
     batch_size: 4
     metrics:

@@ -839,7 +839,7 @@ class EvalConfig:
   cadence: int
   rollout: str
   target_interval: str
-  time_slice: list[str]
+  time_slice: TimeSlice
   metrics: dict[str, EvalMetricsConfig]
   batches: int = 1
   batch_size: int = 1
@@ -849,10 +849,6 @@ class EvalConfig:
       raise ValueError('Evaluation name "loss" is the loss evaluation\'s.')
     if self.cadence < 1 or self.batches < 1 or self.batch_size < 1:
       raise ValueError('cadence, batches and batch_size must be positive.')
-    if len(self.time_slice) != 2:
-      raise ValueError(
-          f'time_slice must be [start, end], got {self.time_slice}.'
-      )
     if not self.metrics:
       raise ValueError('An evaluation needs metrics of at least one dataset.')
     # A lead time that is not a target time would weight no observation.
@@ -1038,11 +1034,11 @@ class TrainConfig:
       )
       evaluated = [e for e in (metrics, loss) if e is not None]
 
-      def data(time_slice):
+      def data(time_slice: TimeSlice | None):
         return loader.build_eval_inputs(
             inputs_spec,
             forcings_spec,
-            dataset_time_slice=tuple(time_slice) if time_slice else None,
+            dataset_time_slice=time_slice.as_tuple() if time_slice else None,
             batch_size_per_device=batch_size_per_device(
                 samples.batch_size, mesh
             ),

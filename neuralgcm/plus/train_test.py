@@ -209,7 +209,7 @@ def _write_config(root: str) -> str:
           'cadence': 1,
           'rollout': '2h',
           'target_interval': '1h',
-          'time_slice': ['2020-01-01T00', '2020-01-01T11'],
+          'time_slice': {'start': '2020-01-01T00', 'end': '2020-01-01T11'},
           'batch_size': 4,
           'metrics': {
               'era5:pressure': {
@@ -639,8 +639,10 @@ class DemoParityTest(absltest.TestCase):
         train.batch_size_per_device(eval_config.batch_size, _demo_mesh()),
         demo_eval.batch_size_per_device,
     )
-    self.assertEqual(tuple(eval_config.time_slice), demo_eval.eval_time_slice)
-    self.assertEqual(tuple(data.time_slice), demo_eval.train_time_slice)
+    self.assertEqual(
+        eval_config.time_slice.as_tuple(), demo_eval.eval_time_slice
+    )
+    self.assertEqual(data.time_slice.as_tuple(), demo_eval.train_time_slice)
     self.assertEqual(
         train.timesteps_lib.parse_timedelta(data.time_sample_offset),
         demo_eval.time_sample_offset,
@@ -851,7 +853,7 @@ class EvalConfigTest(absltest.TestCase):
         cadence=10,
         rollout='24h',
         target_interval='6h',
-        time_slice=['2024', '2025'],
+        time_slice=train.TimeSlice('2024', '2025'),
         metrics={
             'era5:pressure': train.EvalMetricsConfig(
                 variables=['temperature'],
@@ -881,7 +883,6 @@ class EvalConfigTest(absltest.TestCase):
     cases = {
         'is the loss evaluation': dict(name='loss'),
         'must be positive': dict(batches=0),
-        'start, end': dict(time_slice=['2024']),
         'at least one dataset': dict(metrics={}),
         r'\[48\] of era5:pressure are not target times': dict(
             metrics=leads(12, 48)
