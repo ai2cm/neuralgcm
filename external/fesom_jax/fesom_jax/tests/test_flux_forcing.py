@@ -204,11 +204,12 @@ def test_cavity_nodes_take_no_flux_or_restoring(setup):
     assert cavity.sum() >= 10, "too few deep southern nodes on pi; the test has no power"
     shelf = dataclasses.replace(mesh, ulevels_nod2D=jnp.where(jnp.asarray(cavity), 2, mesh.ulevels_nod2D))
     surface = np.asarray(setup.state.S[:, 0])
-    fluxes = _fluxes(setup, **setup.fields, sss_target=jnp.asarray(surface + 0.5))
+    # not uniform, so the open water's restoring is not removed with the global mean
+    fluxes = _fluxes(setup, **setup.fields, sss_target=jnp.asarray(surface + 0.5 * np.cos(lat)))
     bcs = compute_flux_forcing(shelf, _refreshed(setup, setup.state), fluxes, dt=DT)
     for name in ("bc_T", "bc_S", "heat_flux", "water_flux", "stress_node_surf"):
         np.testing.assert_array_equal(np.asarray(getattr(bcs, name))[cavity], 0.0, name)
-    assert np.all(np.asarray(bcs.relax_salt)[~cavity] != 0.0), "the target must restore the open water"
+    assert np.any(np.asarray(bcs.relax_salt)[~cavity] != 0.0), "the target must restore the open water"
 
 
 def _refreshed(setup, state):

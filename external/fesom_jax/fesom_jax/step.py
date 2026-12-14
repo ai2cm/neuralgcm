@@ -124,9 +124,9 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     air state that the bulk formulae turn into fluxes, a ``FluxForcing`` gives the stress, heat and fresh water into
     the ocean, and ``step`` applies them as given (:func:`~fesom_jax.surface_forcing.compute_flux_forcing`). The
     stress, averaged onto elements, replaces ``stress_surf``, and ``Params.surface_adj`` adds to the fluxes as on the
-    forced path. It reads no ``forcing_static``. It is refused with sea ice (``ice_cfg``; mode F's ``CplForcing``
-    gives fluxes with sea ice), multi-device runs (``halo_ctx``), ``Params.forcing_adj`` and REcoM
-    (:func:`_check_flux_forcing`).
+    forced path. It is refused with a ``forcing_static``, sea ice (``ice_cfg``; mode F's ``CplForcing`` gives
+    fluxes with sea ice), multi-device runs (``halo_ctx``), ``Params.forcing_adj`` and REcoM
+    (:func:`_check_flux_forcing`). With ``cavity_cfg``, the ice-shelf melt fluxes are not added.
 
     **GM/Redi (Phase 6B).** ``gm_cfg`` (a :class:`fesom_jax.gm.GMConfig`, static/hashable —
     the ``ice_cfg`` precedent) turns on the mesoscale eddy parameterization: after EOS the
@@ -300,7 +300,7 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     ice_out = None
     if step_forcing is not None:
         # A FluxForcing gives the fluxes directly. step branches on the forcing's type at trace time, as for mode F
-        # below, so a StepForcing step traces the same program as before
+        # below, so a StepForcing step traces the same program as before.
         _given_fluxes = getattr(type(step_forcing), "FLUX_FORCING", False)
         if _given_fluxes:
             _check_flux_forcing(params, forcing_static=forcing_static, ice_cfg=ice_cfg, halo_ctx=halo_ctx,
