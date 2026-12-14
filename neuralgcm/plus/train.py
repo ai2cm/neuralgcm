@@ -135,11 +135,11 @@ class TimeSlice:
   end: str
 
   def __post_init__(self):
-    for name, time in (('start', self.start), ('end', self.end)):
+    for name, value in (('start', self.start), ('end', self.end)):
       try:
-        pd.Timestamp(time)
+        pd.Timestamp(value)
       except ValueError as e:
-        raise ValueError(f'{name} must be a time, got {time!r}.') from e
+        raise ValueError(f'{name} must be a time, got {value!r}.') from e
 
   def as_tuple(self) -> tuple[str, str]:
     """Returns the start and end, as terrax's data loaders take a slice."""
