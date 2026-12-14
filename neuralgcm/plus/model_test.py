@@ -303,7 +303,7 @@ def _components(
     correction_cls=None,
 ):
   ylm_grid = grids.model.ylm_grid
-  corrections: dict[str, nnx.Module] = {}
+  corrections: dict[str, initializers.AssimilationCorrection] = {}
   if with_correction:
     corrections[_SOURCE] = initializers.AssimilationCorrection(
         (correction_cls or _Correction)(
@@ -433,7 +433,8 @@ def _reference_model(
   if source is not None:
     sources[_SOURCE] = hybrid_atmosphere.AssimilationSource(
         levels=coordinates.PressureLevels(source.pressure_levels),
-        correction=components.assimilation_corrections[_SOURCE].module,
+        # Typed as a Transform, but takes any module mapping inputs to outputs.
+        correction=components.assimilation_corrections[_SOURCE].module,  # pyrefly: ignore[bad-argument-type]
         correction_timedelta=_correction_timedelta(source),
         data_key=source.data_key,
     )
@@ -945,7 +946,8 @@ class AssimilationTest(parameterized.TestCase):
           grids, model_timesteps, sim_units, with_correction=True
       )
       correction = built.assimilation_corrections[_SOURCE].module
-      correction.grf = built.learned_physics.grf
+      # Both are typed nnx.Module; here they are _Correction and _LearnedPhysics.
+      correction.grf = built.learned_physics.grf  # pyrefly: ignore[missing-attribute]
       return built
 
     with self.assertRaisesRegex(ValueError, 'shares mutable state'):
@@ -1305,10 +1307,15 @@ class DemoConfigTest(absltest.TestCase):
   def test_matches_demo_model(self):
     reference = demo_test_utils.reference_model()
     data = demo_test_utils.model_data()
-    for module in module_utils.retrieve_subclass_modules(
-        reference,
-        (terrax_orographies.Orography, terrax_orographies.ModalOrography),
-    ):
+    orographies = [
+        *module_utils.retrieve_subclass_modules(
+            reference, terrax_orographies.Orography
+        ),
+        *module_utils.retrieve_subclass_modules(
+            reference, terrax_orographies.ModalOrography
+        ),
+    ]
+    for module in orographies:
       module.update_from_xarray(
           data.surface,
           sim_units=test_utils.SIM_UNITS,
@@ -1318,7 +1325,8 @@ class DemoConfigTest(absltest.TestCase):
     model = _demo_model(reference)
 
     grids = demo_test_utils.grids()
-    time = cx.field(jdt.to_datetime(demo_test_utils.START))
+    # coordax fields hold jax_datetime values, but its signature omits them.
+    time = cx.field(jdt.to_datetime(demo_test_utils.START))  # pyrefly: ignore[bad-argument-type]
     inputs = {
         'era5:pressure': test_utils.pressure_level_dataset(
             grids.model.lon_lat_grid,
@@ -1350,7 +1358,7 @@ class DemoConfigTest(absltest.TestCase):
     pressure = cx.coords.compose(
         coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS), grid
     )
-    queries = {
+    queries: typing.Queries = {
         'era5:pressure': {k: pressure for k in demo.CORE_PRESSURE_VARS},
         'era5:surface': {k: grid for k in demo.CORE_SURFACE_VARS},
         'era5:precip': {

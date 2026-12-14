@@ -36,7 +36,9 @@ class AssimilationCorrectionConfigTest(absltest.TestCase):
 
   def test_timedelta(self):
     self.assertIsNone(_correction().timedelta_coord())
-    deltas = _correction(timedelta=['-6h', '0h']).timedelta_coord().deltas
+    timedelta = _correction(timedelta=['-6h', '0h']).timedelta_coord()
+    assert timedelta is not None
+    deltas = timedelta.deltas
     np.testing.assert_array_equal(
         deltas, np.array([-6, 0], dtype='timedelta64[h]')
     )
