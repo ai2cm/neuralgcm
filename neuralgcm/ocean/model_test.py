@@ -23,7 +23,7 @@ from terrax.core import typing
 from terrax.core import units
 
 
-def _started(stepper, **inputs) -> model_lib.PhysicsOceanModel:
+def _started(stepper, **inputs) -> model_lib.OceanModel:
   """An ocean on `stepper` under the hourly air, started from `inputs`."""
   ocean = testing.ocean_model(stepper)
   ocean.update_dynamic_inputs(testing.air_inputs(stepper))
@@ -31,11 +31,14 @@ def _started(stepper, **inputs) -> model_lib.PhysicsOceanModel:
   return ocean
 
 
-def _observed(ocean: model_lib.PhysicsOceanModel, name: str) -> np.ndarray:
+def _observed(ocean: model_lib.OceanModel, name: str) -> np.ndarray:
   """The ocean's `name` as its data key's operator serves it."""
   coordinate = cx.get_coordinate(ocean.prognostic_values()[name])
   query: typing.Queries = {testing.OCEAN_KEY: {name: coordinate}}
   return np.asarray(ocean.observe(query)[testing.OCEAN_KEY][name].data)
+
+
+_HOUR = np.timedelta64(1, 'h')
 
 
 def _surface_query(stepper) -> typing.Queries:
@@ -50,7 +53,7 @@ def _surface_temperatures(trajectory) -> np.ndarray:
   )
 
 
-def _rounding(ocean: model_lib.PhysicsOceanModel, advances: int) -> float:
+def _rounding(ocean: model_lib.OceanModel, advances: int) -> float:
   """The relative difference rounding allows between programs compiled apart.
 
   Each step's few operations may round apart by an ulp or so; this allows four
@@ -262,8 +265,9 @@ class AdvanceTest(absltest.TestCase):
     }
     for message, served in cases.items():
       with self.subTest(message):
-        ocean = model_lib.PhysicsOceanModel(
+        ocean = model_lib.OceanModel(
             stepper=stepper,
+            model_timestep=_HOUR,
             forcing=transforms.PrescribedFields(served),
             data_key=testing.OCEAN_KEY,
         )
@@ -282,7 +286,7 @@ class InferenceTest(absltest.TestCase):
         inference,
         inputs=testing.ocean_inputs(stepper),
         queries=_surface_query(stepper),
-        timedelta=np.timedelta64(1, 'h'),
+        timedelta=_HOUR,
         steps=3,
         dynamic_inputs=testing.air_inputs(stepper),
     )
@@ -306,14 +310,13 @@ class InferenceTest(absltest.TestCase):
     stepper = testing.light_stepper()
     inference = api.InferenceModel.from_model_api(testing.ocean_model(stepper))
     air = testing.air_inputs(stepper)
-    hour = np.timedelta64(1, 'h')
 
     def forecast(inputs, steps):
       return api.forecast_steps(
           inference,
           inputs=inputs,
           queries=_surface_query(stepper),
-          timedelta=hour,
+          timedelta=_HOUR,
           steps=steps,
           dynamic_inputs=air,
       )
@@ -324,7 +327,7 @@ class InferenceTest(absltest.TestCase):
         inference,
         an_hour_in,
         _surface_query(stepper),
-        timedelta=hour,
+        timedelta=_HOUR,
         steps=2,
         dynamic_inputs=air,
     )
@@ -345,15 +348,22 @@ class ConfigurationTest(absltest.TestCase):
 
   def test_an_advance_is_a_whole_number_of_steps(self):
     stepper = testing.light_stepper()  # 600 s steps
-    self.assertEqual(testing.ocean_model(stepper, 2).steps_per_advance, 12)
-    with self.assertRaisesRegex(ValueError, 'at least one hour'):
-      testing.ocean_model(stepper, 0)
+    for minutes, steps in ((120, 12), (30, 3)):
+      with self.subTest(f'{minutes}_minutes'):
+        advance = np.timedelta64(minutes, 'm')
+        ocean = testing.ocean_model(stepper, advance)
+        self.assertEqual(ocean.steps_per_advance, steps)
+    for minutes in (0, 15):
+      with self.subTest(f'refuses_{minutes}_minutes'):
+        with self.assertRaisesRegex(ValueError, 'positive multiple'):
+          testing.ocean_model(stepper, np.timedelta64(minutes, 'm'))
 
   def test_refuses_units_other_than_si(self):
     stepper = testing.light_stepper()
     with self.assertRaisesRegex(ValueError, 'SI units'):
-      model_lib.PhysicsOceanModel(
+      model_lib.OceanModel(
           stepper=stepper,
+          model_timestep=_HOUR,
           forcing=model_lib.forcing_from_dynamic_inputs(
               stepper, testing.AIR_KEY
           ),
@@ -363,8 +373,9 @@ class ConfigurationTest(absltest.TestCase):
   def test_refuses_values_without_units(self):
     stepper = testing.light_stepper()
     with self.assertRaisesRegex(ValueError, 'no units of'):
-      model_lib.PhysicsOceanModel(
+      model_lib.OceanModel(
           stepper=stepper,
+          model_timestep=_HOUR,
           forcing=model_lib.forcing_from_dynamic_inputs(
               stepper, testing.AIR_KEY
           ),

@@ -1,12 +1,11 @@
-"""An ocean's physics as a NeuralGCM model, stepped by an `OceanStepper`.
+"""An ocean as a NeuralGCM model, stepped by an `OceanStepper`.
 
-`PhysicsOceanModel` holds the stepper's state and steps it one `interval` per
-advance, whichever stepper it holds; a stepper is the one part specific to an
-ocean. "Physics" sets it apart from oceans learned outright, which NeuralGCM's
-other models (such as `neuralgcm.ml.learned_update.LearnedUpdateModel`) cover.
-Each advance covers `timestep_hours`: it reads the surface forcing at the
+`OceanModel` holds the stepper's state and steps it one `interval` per advance,
+whichever stepper it holds; a stepper is the one part specific to an ocean.
+Each advance covers `model_timestep`: it reads the surface forcing at the
 advance's start and holds it over the advance's steps. The forcing is a terrax
-transform given the time under "time", such as `forcing_from_dynamic_inputs`.
+transform given the time under "time", such as `forcing_from_dynamic_inputs`;
+the model checks it serves each field the stepper takes, on its coordinate.
 
 The interface is in SI units, with temperatures in kelvin. `assimilate` starts
 the ocean cold from the inputs under `data_key`, as the stepper takes them
@@ -85,14 +84,15 @@ def forcing_from_dynamic_inputs(
 
 
 @nnx.dataclass(kw_only=True)
-class PhysicsOceanModel(model.Model):
+class OceanModel(model.Model):
   """An ocean, stepped by a stepper under a surface forcing (module docstring).
 
   Attributes:
     stepper: the ocean's physics.
     forcing: a transform that, given the time under "time", serves the
       stepper's `forcing_coordinates` fields.
-    timestep_hours: the length of one advance, a whole number of steps.
+    model_timestep: the time one advance covers, a whole number of the
+      stepper's steps, as NeuralGCM's models name it.
     data_key: the key of the ocean's inputs in `assimilate`, and of the
       operator serving its prognostic values as they are when `operators` is
       empty.
@@ -100,7 +100,7 @@ class PhysicsOceanModel(model.Model):
 
   stepper: stepper_lib.OceanStepper
   forcing: transforms.Transform
-  timestep_hours: int = nnx.static(default=1)
+  model_timestep: np.timedelta64 = nnx.static()
   data_key: str = nnx.static(default='ocean')
   state: typing.Prognostic = nnx.data(init=False)
   time: typing.Prognostic = nnx.data(init=False)
@@ -118,19 +118,12 @@ class PhysicsOceanModel(model.Model):
     assert self.sim_units is not None  # set by Model.__post_init__
     if self.sim_units.scale != units.SI_UNITS.scale:
       raise ValueError(
-          'PhysicsOceanModel runs in SI units: its stepper steps physical'
-          ' values'
+          'OceanModel runs in SI units: its stepper steps physical values'
       )
-    if self.timestep_hours < 1:
-      raise ValueError(
-          f'an advance must cover at least one hour, not {self.timestep_hours}'
-      )
-    if (self.timestep_hours * 3600) % self.stepper.dt:
-      raise ValueError(
-          f'{self.timestep_hours} h is not a whole number of'
-          f' {self.stepper.dt} s steps'
-      )
-    # placeholders of the state's structure, replaced by assimilate; an ocean
+    # raises unless an advance is a whole number of the stepper's steps
+    _ = (
+        self.steps_per_advance
+    )  # placeholders of the state's structure, replaced by assimilate; an ocean
     # advanced without it runs from NaN, so the omission shows
     unset = {
         name: cx.field(
@@ -140,8 +133,8 @@ class PhysicsOceanModel(model.Model):
         if name in self.stepper.required_inputs
     }
     placeholder = self.stepper.cold_start(unset)
-    observed = jax.eval_shape(self.stepper.prognostic_values, placeholder)
-    named = set(self.stepper.input_coordinates) | set(observed)
+    values = jax.eval_shape(self.stepper.prognostic_values, placeholder)
+    named = set(self.stepper.input_coordinates) | set(values)
     if lacking := sorted(named - set(self.units_mapping)):
       raise ValueError(f'units_mapping gives no units of {lacking}')
     self.state = typing.Prognostic(placeholder)
@@ -152,11 +145,17 @@ class PhysicsOceanModel(model.Model):
 
   @property
   def timestep(self) -> np.timedelta64:
-    return np.timedelta64(self.timestep_hours, 'h')
+    return self.model_timestep
 
   @property
   def steps_per_advance(self) -> int:
-    return int(self.timestep_hours * 3600 // self.stepper.dt)
+    """The stepper's steps in one advance (raises unless a positive whole number)."""
+    return time_utils.exact_timedelta_ratio(
+        self.model_timestep,
+        self.stepper.dt,
+        f'model_timestep ({self.model_timestep}) must be a positive multiple'
+        f' of the stepper step ({self.stepper.dt}).',
+    )
 
   @property
   def inputs_spec(

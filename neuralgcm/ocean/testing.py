@@ -1,7 +1,13 @@
-"""Helpers for the ocean's tests: a small mesh, inputs, and the stepper contract.
+"""Helpers for the ocean's tests: a light stepper, a small mesh, inputs, and
+the stepper contract.
 
-`check_interval_contract` is what every `OceanStepper` keeps, so that tests of
-the model's own logic hold on the light stepper and the real one alike.
+`LightStepper` is an `OceanStepper` for tests of what steps it rather than of
+physics. Its interval is a few array operations, so tests of the model's own
+logic (what it hands its stepper and when, how its state batches, how
+gradients flow through an advance) compile and run in moments, with no
+fesom-jax. `check_interval_contract` is what every `OceanStepper` keeps, so
+that tests of the model's own logic hold on the light stepper and a real one
+alike.
 """
 
 from __future__ import annotations
@@ -10,11 +16,11 @@ from collections.abc import Mapping, Sequence
 import unittest
 
 import coordax as cx
+from flax import nnx
 import jax
 import jax.numpy as jnp
 import jax_datetime as jdt
 from neuralgcm.ocean import coordinates
-from neuralgcm.ocean import light_stepper as light_stepper_lib
 from neuralgcm.ocean import model as model_lib
 from neuralgcm.ocean import stepper as stepper_lib
 import numpy as np
@@ -29,6 +35,202 @@ AIR_TEMPERATURES = (288.0, 278.0, 298.0)
 START = '2000-01-01T00'
 
 
+# The light stepper's rates (1/s) at which the top layer relaxes toward the air's temperature
+# and its velocity toward the wind averaged over the nodes.
+AIR_RATE = 1e-4
+WIND_RATE = 2e-5
+# The rate (1/s) at which drag slows every layer's velocity.
+DRAG = 1e-5
+# The part of the tracers' last change that the next step carries on, as an
+# Adams-Bashforth step reads its history.
+MEMORY = 0.1
+
+# The light stepper's flag, true until the first step after a cold start is taken.
+FIRST_STEP = 'first_step'
+
+_TRACERS = ('temperature', 'salinity')
+_VELOCITY = ('u_velocity', 'v_velocity')
+# the state's record of each tracer before the last step
+_PREVIOUS = {name: f'previous_{name}' for name in _TRACERS}
+# the input on whose coordinates each record of a tracer's history is
+_PREVIOUS_OF = {previous: name for name, previous in _PREVIOUS.items()}
+
+
+class LightStepper(stepper_lib.OceanStepper):
+  """An ocean stepper whose interval is a few array operations.
+
+  Its inputs are the temperature and salinity on the nodes' layers, the
+  eastward and northward velocity on the elements' layers, and optionally the
+  sea-surface height on the nodes, flat when absent. Its forcing is the air's
+  temperature and the wind on the nodes. Each step:
+
+    adds the held tendencies;
+    relaxes the top layer's temperature toward the air's (`AIR_RATE`) and its
+      velocity toward the wind averaged over the nodes (`WIND_RATE`);
+    slows every layer's velocity by drag (`DRAG`);
+    carries on part of the tracers' last change (`MEMORY`).
+
+  The first step after a cold start takes neither the drag nor the tracers'
+  history; the state's `FIRST_STEP` flag says whether it is next. The
+  sea-surface height is held.
+  """
+
+  def __init__(
+      self,
+      nodes: coordinates.MeshNodes,
+      *,
+      elements: int,
+      levels: int,
+      dt: np.timedelta64 = np.timedelta64(600, 's'),
+      dtype: jnp.dtype = jnp.float32,
+  ):
+    """Builds the stepper.
+
+    Args:
+      nodes: the mesh's nodes.
+      elements: the number of the mesh's triangles.
+      levels: the number of layers.
+      dt: the step, positive.
+      dtype: the dtype of the state.
+    """
+    if not dt > np.timedelta64(0, 's'):
+      raise ValueError(f'the step must be a positive time, not {dt}')
+    self.nodes = nnx.static(nodes)
+    self.elements = nnx.static(coordinates.elements(elements))
+    self.levels = nnx.static(coordinates.levels(levels))
+    self._dt = nnx.static(dt)
+    self.dtype = nnx.static(jnp.dtype(dtype))
+
+  @property
+  def dt(self) -> np.timedelta64:
+    return self._dt
+
+  @property
+  def input_coordinates(self) -> dict[str, cx.Coordinate]:
+    node_volume = cx.coords.compose(self.nodes, self.levels)
+    element_volume = cx.coords.compose(self.elements, self.levels)
+    return {
+        'temperature': node_volume,
+        'salinity': node_volume,
+        'u_velocity': element_volume,
+        'v_velocity': element_volume,
+        'sea_surface_height': self.nodes,
+    }
+
+  @property
+  def required_inputs(self) -> frozenset[str]:
+    return frozenset(_TRACERS + _VELOCITY)
+
+  @property
+  def forcing_coordinates(self) -> dict[str, cx.Coordinate]:
+    return {
+        name: self.nodes for name in ('air_temperature', 'u_wind', 'v_wind')
+    }
+
+  @property
+  def tendency_coordinates(self) -> dict[str, cx.Coordinate]:
+    inputs = self.input_coordinates
+    return {name: inputs[name] for name in _TRACERS + _VELOCITY}
+
+  def cold_start(self, inputs: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
+    coordinates_of = self.input_coordinates
+    height = inputs.get('sea_surface_height')
+    if height is None:
+      height = cx.field(jnp.zeros(self.nodes.shape), self.nodes)
+    state = {name: inputs[name] for name in _TRACERS + _VELOCITY}
+    state['sea_surface_height'] = height
+    # no step before: the tracers' history is the start itself
+    state |= {_PREVIOUS[name]: inputs[name] for name in _TRACERS}
+    state = {
+        name: cx.field(
+            jnp.asarray(field.data, self.dtype),
+            coordinates_of[_PREVIOUS_OF.get(name, name)],
+        )
+        for name, field in state.items()
+    }
+    return state | {FIRST_STEP: cx.field(jnp.asarray(True))}
+
+  def interval(
+      self,
+      state: Mapping[str, cx.Field],
+      forcing: Mapping[str, cx.Field],
+      *,
+      steps: int,
+      tendencies: Mapping[str, cx.Field] | None = None,
+  ) -> dict[str, cx.Field]:
+    seconds = float(self.dt / np.timedelta64(1, 's'))
+    held = {
+        name: (tendencies or {}).get(name) for name in self.tendency_coordinates
+    }
+    rates = {
+        name: (
+            jnp.zeros(state[name].shape, self.dtype)
+            if field is None
+            else jnp.asarray(field.data, self.dtype)
+        )
+        for name, field in held.items()
+    }
+    air = forcing['air_temperature'].data
+    wind = {
+        'u_velocity': jnp.mean(jnp.asarray(forcing['u_wind'].data)),
+        'v_velocity': jnp.mean(jnp.asarray(forcing['v_wind'].data)),
+    }
+    values = {name: field.data for name, field in state.items()}
+
+    def one_step(carry, _):
+      fresh = carry[FIRST_STEP]
+      moved = dict(carry)
+      moved[FIRST_STEP] = jnp.zeros_like(fresh)
+      warming = (
+          rates['temperature']
+          .at[:, 0]
+          .add(AIR_RATE * (air - carry['temperature'][:, 0]))
+      )
+      changes = {'temperature': warming, 'salinity': rates['salinity']}
+      memory = jnp.where(fresh, 0.0, MEMORY)
+      for name in _TRACERS:
+        previous = _PREVIOUS[name]
+        moved[name] = (
+            carry[name]
+            + seconds * changes[name]
+            + memory * (carry[name] - carry[previous])
+        )
+        moved[previous] = carry[name]
+      drag = jnp.where(fresh, 0.0, DRAG)
+      for name in _VELOCITY:
+        acceleration = (
+            rates[name]
+            .at[:, 0]
+            .add(WIND_RATE * (wind[name] - carry[name][:, 0]))
+        )
+        moved[name] = carry[name] + seconds * (
+            acceleration - drag * carry[name]
+        )
+      return {
+          name: moved_values.astype(carry[name].dtype)
+          for name, moved_values in moved.items()
+      }, None
+
+    values, _ = jax.lax.scan(one_step, values, length=steps)
+    return {
+        name: cx.field(values[name], cx.get_coordinate(field))
+        for name, field in state.items()
+    }
+
+  def prognostic_values(
+      self, state: Mapping[str, cx.Field]
+  ) -> dict[str, cx.Field]:
+    values = {
+        name: state[name]
+        for name in _TRACERS + _VELOCITY + ('sea_surface_height',)
+    }
+    for name in _TRACERS:
+      values[f'sea_surface_{name}'] = cx.field(
+          state[name].data[:, 0], self.nodes
+      )
+    return values
+
+
 def some_nodes(size: int = 6) -> coordinates.MeshNodes:
   """Nodes spread over the globe, at distinct positions."""
   return coordinates.MeshNodes(
@@ -36,9 +238,9 @@ def some_nodes(size: int = 6) -> coordinates.MeshNodes:
   )
 
 
-def light_stepper() -> light_stepper_lib.LightStepper:
+def light_stepper() -> LightStepper:
   """A light stepper on a small mesh of six nodes, eight triangles, 3 layers."""
-  return light_stepper_lib.LightStepper(some_nodes(), elements=8, levels=3)
+  return LightStepper(some_nodes(), elements=8, levels=3)
 
 
 def _time_field(times: jdt.Datetime, *axes: cx.Coordinate) -> cx.Field:
@@ -138,13 +340,14 @@ def air_inputs(
 
 
 def ocean_model(
-    stepper: stepper_lib.OceanStepper, timestep_hours: int = 1
-) -> model_lib.PhysicsOceanModel:
+    stepper: stepper_lib.OceanStepper,
+    model_timestep: np.timedelta64 = np.timedelta64(1, 'h'),
+) -> model_lib.OceanModel:
   """An ocean on `stepper`, forced by the dynamic inputs under `AIR_KEY`."""
-  return model_lib.PhysicsOceanModel(
+  return model_lib.OceanModel(
       stepper=stepper,
       forcing=model_lib.forcing_from_dynamic_inputs(stepper, AIR_KEY),
-      timestep_hours=timestep_hours,
+      model_timestep=model_timestep,
       data_key=OCEAN_KEY,
   )
 
@@ -189,9 +392,10 @@ def check_interval_contract(
     the state carries its history: two intervals give the state one interval
       of their steps gives, to rounding;
     the prognostic values are differentiable with respect to the tendencies,
-      with finite gradients not all zero;
-    an interval refuses a forcing lacking a field, a tendency of something
-      it holds no tendency of, and either on another coordinate.
+      with finite gradients not all zero.
+
+  What an interval is handed, the model checks (`OceanModel`), so this does
+  not ask the stepper to refuse anything.
 
   Args:
     test: the test case to assert with.
@@ -217,11 +421,11 @@ def check_interval_contract(
   for start_name, given in starts.items():
     with test.subTest(start_name):
       _assert_like(test, stepper.cold_start(given), start)
-  observed = stepper.prognostic_values(start)
+  values = stepper.prognostic_values(start)
   for name, coordinate in stepper.input_coordinates.items():
-    with test.subTest(f'observes_{name}'):
-      test.assertIn(name, observed)
-      test.assertEqual(cx.get_coordinate(observed[name]), coordinate)
+    with test.subTest(f'has_the_value_of_{name}'):
+      test.assertIn(name, values)
+      test.assertEqual(cx.get_coordinate(values[name]), coordinate)
   no_tendencies = jax.tree.map(jnp.zeros_like, dict(tendencies))
 
   @jax.jit
@@ -264,48 +468,17 @@ def check_interval_contract(
     with test.subTest(f'carries_the_history_of_{name}'):
       _assert_close(test, field, unbroken[name], steps=2 * steps)
 
-  def observed_mean(tendencies):
+  def mean_value(tendencies):
     state = stepper.interval(start, forcing, steps=steps, tendencies=tendencies)
     return sum(
         jnp.mean(jnp.asarray(field.data))
         for field in stepper.prognostic_values(state).values()
     )
 
-  gradients = jax.jit(jax.grad(observed_mean))(dict(tendencies))
+  gradients = jax.jit(jax.grad(mean_value))(dict(tendencies))
   leaves = jax.tree.leaves(gradients)
   test.assertTrue(all(np.all(np.isfinite(leaf)) for leaf in leaves))
   test.assertTrue(any(np.any(leaf != 0.0) for leaf in leaves))
-
-  dropped = sorted(forcing)[0]
-  with test.assertRaisesRegex(ValueError, dropped):
-    stepper.interval(
-        start,
-        {name: field for name, field in forcing.items() if name != dropped},
-        steps=steps,
-    )
-  with test.assertRaisesRegex(ValueError, 'no tendency of'):
-    stepper.interval(
-        start,
-        forcing,
-        steps=steps,
-        tendencies={'not_an_input': next(iter(tendencies.values()))},
-    )
-  elsewhere = cx.SizedAxis('elsewhere', 2)
-  misplaced = cx.field(jnp.zeros(elsewhere.shape), elsewhere)
-  held, forced = sorted(tendencies)[0], sorted(forcing)[0]
-  refused = {
-      'tendency': (forcing, {held: misplaced}),
-      'surface forcing': (dict(forcing) | {forced: misplaced}, None),
-  }
-  for kind, (given_forcing, given_tendencies) in refused.items():
-    with test.subTest(f'refuses_a_misplaced_{kind}'):
-      with test.assertRaisesRegex(ValueError, f'the {kind} of .* is on'):
-        stepper.interval(
-            start,
-            given_forcing,
-            steps=steps,
-            tendencies=given_tendencies,
-        )
 
 
 def _in_another_dtype(fields: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
