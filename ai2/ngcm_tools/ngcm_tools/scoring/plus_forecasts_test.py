@@ -78,6 +78,62 @@ class ModelFromPlusCheckpointTest(absltest.TestCase):
     ):
       np.testing.assert_array_equal(actual, expected)
 
+  def test_reads_a_config_written_before_the_grids_schema_changed(self):
+    with open(
+        os.path.join(
+            os.path.dirname(self.checkpoints), plus_forecasts.CONFIG_FILE
+        )
+    ) as f:
+      config = yaml.safe_load(f)
+    with tempfile.TemporaryDirectory() as directory:
+      for grids, dycore in [
+          # the demo's grids, as runs at cfe045f wrote them
+          (
+              {
+                  'truncation': 63,
+                  'levels': {'n_levels': 32},
+                  'dycore': {
+                      'longitude_nodes': 190,
+                      'latitude_nodes': 95,
+                      'truncation': 62,
+                  },
+              },
+              (190, 95),
+          ),
+          ({'truncation': 63, 'levels': {'n_levels': 32}}, None),
+      ]:
+        config['model']['grids'] = grids
+        with open(
+            os.path.join(directory, plus_forecasts.CONFIG_FILE), 'w'
+        ) as f:
+          yaml.safe_dump(config, f)
+        read = plus_forecasts.run_config(
+            os.path.join(directory, 'checkpoints')
+        ).model.grids
+        self.assertEqual(read.model.truncation, 63)
+        self.assertEqual(read.levels.n_levels, 32)
+        if dycore is None:
+          self.assertIsNone(read.dycore)
+        else:
+          self.assertEqual(
+              (read.dycore.longitude_nodes, read.dycore.latitude_nodes), dycore
+          )
+          self.assertEqual(read.dycore.truncation, 62)
+
+      config['model']['grids'] = {
+          'truncation': 63,
+          'levels': {'n_levels': 32},
+          'dycore': {
+              'longitude_nodes': 200,
+              'latitude_nodes': 100,
+              'truncation': 62,
+          },
+      }
+      with open(os.path.join(directory, plus_forecasts.CONFIG_FILE), 'w') as f:
+        yaml.safe_dump(config, f)
+      with self.assertRaisesRegex(ValueError, 'not that of any dealiasing'):
+        plus_forecasts.run_config(os.path.join(directory, 'checkpoints'))
+
   def test_refuses_a_step_without_a_checkpoint(self):
     config = plus_forecasts.run_config(self.checkpoints)
     with self.assertRaisesRegex(ValueError, 'no checkpoint of step 12345'):

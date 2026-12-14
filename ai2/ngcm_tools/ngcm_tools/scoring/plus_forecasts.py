@@ -13,9 +13,12 @@ The trainer runs with dinosaur's Fourier transforms as matmuls (`ngcm_tools.four
 run_patched.py); `PlusCheckpointForecaster` applies the same patch before it builds the model.
 """
 
+import typing
+
 from etils import epath
 from flax import nnx
 import jax.numpy as jnp
+from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import terrax_model
@@ -31,14 +34,52 @@ import yaml
 CONFIG_FILE = 'config.yaml'
 
 
+def _upgrade_grids(grids: dict) -> dict:
+  """`grids`, in the schema of `grids.GridsConfig` since ac88c7d if written in the one before it.
+
+  Before ac88c7d a run's model grid was `truncation` and its dycore grid named its nodes; since, the model grid is
+  `model: {truncation}` and the dycore grid's nodes follow from its truncation and `dealiasing`. The grids built are
+  the same, so a config written before is read as the one with the same grids written since.
+
+  Raises:
+    ValueError: the dycore grid's nodes are not those of any `dealiasing` at its truncation.
+  """
+  if 'truncation' not in grids:
+    return grids
+  upgraded = {key: value for key, value in grids.items() if key != 'truncation'}
+  upgraded['model'] = {'truncation': grids['truncation']}
+  dycore = grids.get('dycore')
+  if dycore is not None:
+    nodes = (dycore['longitude_nodes'], dycore['latitude_nodes'])
+    for dealiasing in typing.get_args(grids_lib.Dealiasing):
+      candidate = grids_lib.DycoreGridConfig(dycore['truncation'], dealiasing)
+      if (candidate.longitude_nodes, candidate.latitude_nodes) == nodes:
+        upgraded['dycore'] = {
+            'truncation': dycore['truncation'],
+            'dealiasing': dealiasing,
+        }
+        break
+    else:
+      raise ValueError(
+          f'the dycore grid {dycore} is not that of any dealiasing at its'
+          ' truncation'
+      )
+  return upgraded
+
+
 def run_config(checkpoints_dir: str) -> train.TrainConfig:
-  """The config of the plus training run whose `checkpoints` directory is `checkpoints_dir`."""
+  """The config of the plus training run whose `checkpoints` directory is `checkpoints_dir`.
+
+  A config written before the grids' schema changed (`_upgrade_grids`) is read in the current one.
+  """
   path = epath.Path(checkpoints_dir.rstrip('/')).parent / CONFIG_FILE
   if not path.exists():
     raise FileNotFoundError(
         f'no {CONFIG_FILE} beside {checkpoints_dir}: not a plus training run'
     )
-  return train.TrainConfig.from_dict(yaml.safe_load(path.read_text()))
+  config = yaml.safe_load(path.read_text())
+  config['model']['grids'] = _upgrade_grids(config['model']['grids'])
+  return train.TrainConfig.from_dict(config)
 
 
 def model_from_plus_checkpoint(
