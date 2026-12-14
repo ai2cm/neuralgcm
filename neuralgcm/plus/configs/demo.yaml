@@ -2,9 +2,9 @@
 # a TL63 hybrid atmosphere with 32 sigma levels, trained on ERA5.
 #
 #   python -m neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml \
-#     --remat_step remat --remat_observe remat --remat_process remat
+#     --remat all
 #
-# The --remat flags rematerialize each part of rollouts as the demo does, which saves memory in the backward pass, see
+# The --remat flag rematerializes all parts of rollouts as the demo does, which saves memory in the backward pass, see
 # training.RematConfig. The demo's other parallelism, ensembles sharded over 2 devices, is what train.py derives on an
 # even number of devices.
 #
