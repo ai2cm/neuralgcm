@@ -35,8 +35,8 @@ AIR_TEMPERATURES = (288.0, 278.0, 298.0)
 START = '2000-01-01T00'
 
 
-# The light stepper's rates (1/s) at which the top layer relaxes toward the air's temperature
-# and its velocity toward the wind averaged over the nodes.
+# The light stepper's rates (1/s) at which the top layer relaxes toward the
+# air's temperature and its velocity toward the wind averaged over the nodes.
 AIR_RATE = 1e-4
 WIND_RATE = 2e-5
 # The rate (1/s) at which drag slows every layer's velocity.
@@ -45,7 +45,7 @@ DRAG = 1e-5
 # Adams-Bashforth step reads its history.
 MEMORY = 0.1
 
-# The light stepper's flag, true until the first step after a cold start is taken.
+# The light stepper's flag, true until the first step after a cold start.
 FIRST_STEP = 'first_step'
 
 _TRACERS = ('temperature', 'salinity')
@@ -309,7 +309,10 @@ def air_inputs(
     stepper: stepper_lib.OceanStepper,
     temperatures: Sequence[float] = AIR_TEMPERATURES,
 ) -> dict[str, dict[str, cx.Field]]:
-  """Hourly air from `START`, at each of `temperatures` (K), as dynamic inputs.
+  """Hourly air from `START`, as dynamic inputs.
+
+  The air's temperature is each of `temperatures` (K) in turn, and its wind
+  blows south-east, strengthening by 1 m/s each hour.
 
   Args:
     stepper: the stepper the air forces, whose forcing is the air's
@@ -327,7 +330,8 @@ def air_inputs(
     per_hour = (
         np.asarray(temperatures)
         if name == 'air_temperature'
-        else np.full(len(temperatures), 5.0 if name == 'u_wind' else -2.0)
+        # a wind that strengthens by 1 m/s each hour, so each hour's differs
+        else (5.0 if name == 'u_wind' else -2.0) + np.arange(len(temperatures))
     )
     values = np.broadcast_to(
         per_hour.reshape((-1,) + (1,) * coordinate.ndim),
@@ -388,7 +392,8 @@ def check_interval_contract(
     every interval gives a finite state of the start's fields, coordinates and
       dtypes, as one jitted program, with the state and tendencies traced;
     each held tendency moves what it is a tendency of;
-    the forcing acts: the other forcing gives another state;
+    each field of the forcing acts: swapped for the other forcing's, it
+      gives another state;
     the state carries its history: two intervals give the state one interval
       of their steps gives, to rounding;
     the prognostic values are differentiable with respect to the tendencies,
@@ -403,7 +408,8 @@ def check_interval_contract(
     inputs: the inputs the state starts from, all the stepper takes; others
       are left out.
     forcing: one record of the stepper's forcing.
-    other_forcing: another record, different enough to change the state.
+    other_forcing: another record, differing from `forcing` in every field
+      enough to change the state.
     tendencies: a tendency of each of `stepper.tendency_coordinates`.
     steps: the steps of each interval.
   """
@@ -460,7 +466,10 @@ def check_interval_contract(
 
   for name in tendencies:
     test.assertTrue(differ(runs['held'], stepped, [name]), msg=name)
-  test.assertTrue(differ(runs['under_other_forcing'], stepped))
+  for name in forcing:
+    with test.subTest(f'the_forcing_of_{name}_acts'):
+      swapped = dict(forcing) | {name: other_forcing[name]}
+      test.assertTrue(differ(run(start, swapped, no_tendencies), stepped))
   unbroken = jax.jit(
       lambda state, forcing: stepper.interval(state, forcing, steps=2 * steps)
   )(start, forcing)
@@ -520,7 +529,7 @@ def _assert_like(
     state: Mapping[str, cx.Field],
     start: Mapping[str, cx.Field],
 ) -> None:
-  """Asserts `state` has the fields of `start`, on its coordinates and dtypes."""
+  """Asserts `state` has `start`'s fields, on its coordinates and dtypes."""
   test.assertEqual(set(state), set(start))
   for name, field in state.items():
     test.assertEqual(

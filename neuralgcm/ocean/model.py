@@ -122,9 +122,8 @@ class OceanModel(model.Model):
           'OceanModel runs in SI units: its stepper steps physical values'
       )
     # raises unless an advance is a whole number of the stepper's steps
-    _ = (
-        self.steps_per_advance
-    )  # placeholders of the state's structure, replaced by assimilate; an ocean
+    _ = self.steps_per_advance
+    # placeholders of the state's structure, replaced by assimilate; an ocean
     # advanced without it runs from NaN, so the omission shows
     unset = {
         name: cx.field(
@@ -150,7 +149,7 @@ class OceanModel(model.Model):
 
   @property
   def steps_per_advance(self) -> int:
-    """The stepper's steps in one advance (raises unless a positive whole number)."""
+    """The stepper's steps in one advance, a positive whole number."""
     return time_utils.exact_timedelta_ratio(
         self.model_timestep,
         self.stepper.dt,

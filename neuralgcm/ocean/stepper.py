@@ -23,7 +23,10 @@ import numpy as np
 
 
 class OceanStepper(nnx.Module, abc.ABC):
-  """An ocean's physics, stepping a state it does not hold (module docstring)."""
+  """An ocean's physics, which steps a state it does not hold.
+
+  The module docstring describes the state and the interface.
+  """
 
   @property
   @abc.abstractmethod
