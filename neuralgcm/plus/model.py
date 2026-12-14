@@ -189,7 +189,10 @@ class Model(nnx.Module):
   @property
   def inputs_spec(
       self,
-  ) -> dict[str, dict[str, data_specs.OptionalSpec[data_specs.CoordSpec]]]:
+  ) -> dict[
+      str,
+      dict[str, data_specs.OptionalSpec[cx.Coordinate | data_specs.CoordSpec]],
+  ]:
     """Specs of the inputs that `initial_state` reads.
 
     Every variable is optional, since only the datasets that select the
@@ -202,7 +205,9 @@ class Model(nnx.Module):
     )
 
   @property
-  def forcings_spec(self) -> dict[str, dict[str, data_specs.CoordLikeSpec]]:
+  def forcings_spec(
+      self,
+  ) -> dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]:
     """Specs of the forcings that the model's components read."""
     return operator_utils.merge_inputs_specs(*(
         module.inputs_spec

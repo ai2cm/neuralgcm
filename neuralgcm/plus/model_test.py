@@ -1036,7 +1036,8 @@ class CoupledTest(parameterized.TestCase):
     demo_test_utils.sample_random_processes(
         reference.learned_physics, demo_test_utils.model_rngs(rng).physics
     )
-    grf = components.operators['surface'].transform.randomness.random_process
+    # Typed as the operator protocol; here it is a TransformObservationOperator.
+    grf = components.operators['surface'].transform.randomness.random_process  # pyrefly: ignore[missing-attribute]
     [grf_rng] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(
         demo_test_utils.model_rngs(rng).shared
     )

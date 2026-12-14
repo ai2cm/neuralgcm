@@ -386,10 +386,15 @@ def calibrated_reference_model():
   """
   reference = nnx.clone(reference_model())
   data = model_data()
-  for module in module_utils.retrieve_subclass_modules(
-      reference,
-      (terrax_orographies.Orography, terrax_orographies.ModalOrography),
-  ):
+  orographies = [
+      *module_utils.retrieve_subclass_modules(
+          reference, terrax_orographies.Orography
+      ),
+      *module_utils.retrieve_subclass_modules(
+          reference, terrax_orographies.ModalOrography
+      ),
+  ]
+  for module in orographies:
     module.update_from_xarray(
         data.surface,
         sim_units=test_utils.SIM_UNITS,
