@@ -166,9 +166,9 @@ class _Surface(transforms.TransformABC):
 
   def __call__(self, inputs):
     grid = self.ylm_map.lon_lat_grid
-    noise = self.randomness(inputs)[_SHARED_GRF].data.sum(axis=0)
+    noise = jnp.asarray(self.randomness(inputs)[_SHARED_GRF].data).sum(axis=0)
     lsp = self.ylm_map.to_nodal(inputs['log_surface_pressure'])
-    normalized = self.norm({'lsp': lsp})['lsp'].data
+    normalized = jnp.asarray(self.norm({'lsp': lsp})['lsp'].data)
     evaporation = -self.scale.get_value() * (1.0 + normalized + noise)
     return self.constraint(
         {'mean_evaporation_rate': cx.field(evaporation, grid)}
@@ -216,8 +216,8 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
       precipitation_key='precipitation',
       evaporation_key='mean_evaporation_rate',
   )
+  values = shared_values.SharedValues()  # Used only if shared.
   if shared:
-    values = shared_values.SharedValues()
     randomness = shared_values.SharedValueFeatures(values, [_SHARED_GRF])
     constraint = shared_values.ConstrainWaterBudget(values, **constraint_keys)
   else:
@@ -415,7 +415,8 @@ def _reference_model(
       time_integrator_cls=time_integrators.ImexRk3Sil,
       step_filter=dycore.step_filter,
       tendency_diagnostics=components.tendency_diagnostics,
-      operators=components.operators,
+      # dict is invariant, and terrax types this with its operator Protocol.
+      operators=components.operators,  # pyrefly: ignore[bad-argument-type]
       remat_substep=(remat == 'physics_step'),
       remat_to_aggregate=(remat == 'aggregation'),
       remat_advance=(remat == 'timestep'),
@@ -972,7 +973,7 @@ class AssimilationTest(parameterized.TestCase):
       initializers.AssimilationSourceConfig(pressure_levels=[])
 
 
-def _build_coupled(remat='none', components=None):
+def _build_coupled(remat: model_lib.Remat = 'none', components=None):
   if components is None:
     components = functools.partial(_coupled_components, shared=True)
   grids = test_utils.small_grids(False)
@@ -984,7 +985,7 @@ def _build_coupled(remat='none', components=None):
   )
 
 
-def _coupled_queries(grids):
+def _coupled_queries(grids) -> typing.Queries:
   grid = grids.model.lon_lat_grid
   return {
       'nondim_surface': {'mean_evaporation_rate': grid, 'precipitation': grid},
@@ -1012,7 +1013,8 @@ class CoupledTest(parameterized.TestCase):
 
     state = model.initial_state(inputs, forcings, rng)
     _init_random_processes(reference.learned_physics, _rngs(rng).physics)
-    grf = components.operators['surface'].transform.randomness.random_process
+    # Typed as the operator ABC; here it is a TransformObservationOperator.
+    grf = components.operators['surface'].transform.randomness.random_process  # pyrefly: ignore[missing-attribute]
     [grf_rng] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(
         _rngs(rng).shared
     )
@@ -1046,17 +1048,22 @@ class CoupledTest(parameterized.TestCase):
     surface = model.observe(state, _coupled_queries(grids), forcings)[
         'nondim_surface'
     ]
-    p_plus_e = model.physics_step.diagnostic_values(state.context.physics_step)[
-        _P_PLUS_E
-    ].data
-    evaporation = surface['mean_evaporation_rate'].data
+    p_plus_e = np.asarray(
+        model.physics_step.diagnostic_values(state.context.physics_step)[
+            _P_PLUS_E
+        ].data
+    )
+    evaporation = np.asarray(surface['mean_evaporation_rate'].data)
     # Precipitation is computed as P+E minus evaporation, so the sum differs
     # from P+E only by float32 rounding, which scales with the larger terms
     # rather than with P+E itself.
     scale = max(np.abs(evaporation).max(), np.abs(p_plus_e).max())
     atol = 4 * np.finfo(np.float32).eps * scale
     np.testing.assert_allclose(
-        evaporation + surface['precipitation'].data, p_plus_e, rtol=0, atol=atol
+        evaporation + np.asarray(surface['precipitation'].data),
+        p_plus_e,
+        rtol=0,
+        atol=atol,
     )
     self.assertTrue((evaporation <= 0).all())
     # Both branches of the constraint occur.
@@ -1078,9 +1085,11 @@ class CoupledTest(parameterized.TestCase):
     # only through the tendency diagnostic calling the same operator, whose
     # parameter is listed once, under the first path to it.
     diagnostic = model.physics_step.tendency_diagnostics['precip_and_evap']
-    surface = model.operators['surface'].module.transform
+    # NnxAdapter.module is typed nnx.Module; these are the test's modules.
+    surface = model.operators['surface'].module.transform  # pyrefly: ignore[missing-attribute]
     self.assertIs(
-        diagnostic.module.extract.observation_operator.transform, surface
+        diagnostic.module.extract.observation_operator.transform,  # pyrefly: ignore[missing-attribute]
+        surface,
     )
     grads = nnx.grad(loss)(model)
     scale_grad = grads['operators']['surface']['module']['transform']['scale']
@@ -1101,7 +1110,9 @@ class CoupledTest(parameterized.TestCase):
       )
       [process] = built.shared_randomness.values()
       built.shared_randomness[_P_PLUS_E] = shared_values.SharedRandomProcess(
-          process.process.module, grids.model.lon_lat_grid
+          # NnxAdapter.module is typed nnx.Module; here it is a random process.
+          process.process.module,  # pyrefly: ignore[bad-argument-type]
+          grids.model.lon_lat_grid,
       )
       return built
 

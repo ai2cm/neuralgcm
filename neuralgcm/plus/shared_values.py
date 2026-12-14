@@ -23,6 +23,7 @@ import coordax as cx
 from flax import nnx
 import jax.numpy as jnp
 from neuralgcm.plus import nnx_adapter
+from terrax.core import data_specs
 from terrax.core import dynamic_io
 from terrax.core import module_utils
 from terrax.core import random_processes
@@ -90,9 +91,10 @@ def check_shared_keys(
     available: Names of the shared values available to `module` when called.
     component: Description of `module` used in errors.
   """
-  readers = module_utils.retrieve_subclass_modules(
-      module, (SharedValueFeatures, ConstrainWaterBudget)
-  )
+  readers = [
+      *module_utils.retrieve_subclass_modules(module, SharedValueFeatures),
+      *module_utils.retrieve_subclass_modules(module, ConstrainWaterBudget),
+  ]
   for reader in readers:
     if missing := [k for k in reader.shared_keys if k not in available]:
       raise ValueError(
@@ -145,7 +147,9 @@ class SharedValues(dynamic_io.DynamicInputModule):
     return {k: values[k] for k in keys}
 
   @property
-  def inputs_spec(self) -> dict[str, dict[str, cx.Coordinate]]:
+  def inputs_spec(
+      self,
+  ) -> dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]:
     """Returns no specification: shared values are computed by the model."""
     return {}
 
