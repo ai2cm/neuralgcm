@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 import dataclasses
 from typing import final
 
@@ -11,6 +11,7 @@ from flax import nnx
 import jax
 from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import nnx_adapter
+from neuralgcm.plus import shared_values as shared_values_lib
 import numpy as np
 
 State = dict[str, cx.Field]
@@ -45,6 +46,10 @@ class PhysicsStep(nnx.Module):
   updates the tendency diagnostics, integrates the tendencies with the
   dynamical core, advances `time`, advances diagnostic clocks and finally
   advances random processes, which therefore take one value per physics step.
+
+  Components read shared values, see `shared_values`: those given to the step,
+  and values of the tendency diagnostics updated earlier in the same step, in
+  order. Learned physics therefore reads only the shared values given.
   """
 
   def __init__(
@@ -93,10 +98,24 @@ class PhysicsStep(nnx.Module):
       prognostics: State,
       context: PhysicsStepContext,
       forcings: nnx_adapter.Forcings,
+      shared: State,
   ) -> tuple[State, PhysicsStepContext]:
-    """Returns prognostics and context advanced by one physics step."""
+    """Returns prognostics and context advanced by one physics step.
+
+    Args:
+      prognostics: Prognostics at the start of the step.
+      context: Context at the start of the step.
+      forcings: Dynamic inputs covering the step.
+      shared: Shared values at the start of the step, such as samples of
+        random processes shared with other components.
+
+    Returns:
+      Prognostics and context at the end of the step.
+    """
     tendencies, physics_context = self.learned_physics.apply(
-        context.learned_physics, forcings, lambda m: m(prognostics)
+        context.learned_physics,
+        shared_values_lib.with_shared_values(forcings, shared),
+        lambda m: m(prognostics),
     )
     expected_keys = set(prognostics) - {'time'}
     if set(tendencies) != expected_keys:
@@ -113,9 +132,11 @@ class PhysicsStep(nnx.Module):
     for name, diagnostic in self.tendency_diagnostics.items():
       _, diagnostics_context[name] = diagnostic.apply(
           context.tendency_diagnostics[name],
-          forcings,
+          shared_values_lib.with_shared_values(forcings, shared),
           lambda m: m(tendencies, prognostics=prognostics),
       )
+      values = diagnostic.diagnostic_values(diagnostics_context[name])
+      shared = shared_values_lib.merge_shared_values(shared, values, name)
 
     state = {k: v for k, v in prognostics.items() if k != 'time'}
     state = self.dycore.step(state, tendencies)
@@ -131,9 +152,35 @@ class PhysicsStep(nnx.Module):
         tendency_diagnostics=diagnostics_context,
     )
 
+  def check_shared_keys(self, given: Collection[str]) -> set[str]:
+    """Raises if a component reads shared values not available to it.
+
+    Args:
+      given: Names of the shared values given to the step.
+
+    Returns:
+      Names of the shared values given and of the tendency diagnostics' values.
+    """
+    available = set(given)
+    shared_values_lib.check_shared_keys(
+        self.learned_physics.module, available, 'Learned physics'
+    )
+    for name, diagnostic in self.tendency_diagnostics.items():
+      shared_values_lib.check_shared_keys(
+          diagnostic.module, available, f'Tendency diagnostic {name!r}'
+      )
+      available = shared_values_lib.add_shared_names(
+          available, diagnostic.diagnostic_value_names(), name
+      )
+    return available
+
   def diagnostic_values(self, context: PhysicsStepContext) -> State:
     """Returns nondimensional values of the tendency diagnostics."""
     values = {}
     for name, diagnostic in self.tendency_diagnostics.items():
-      values |= diagnostic.diagnostic_values(context.tendency_diagnostics[name])
+      values = shared_values_lib.merge_shared_values(
+          values,
+          diagnostic.diagnostic_values(context.tendency_diagnostics[name]),
+          name,
+      )
     return values
