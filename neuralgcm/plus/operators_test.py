@@ -29,8 +29,11 @@ class OperatorSelectorTest(absltest.TestCase):
         self.assertIsInstance(selector.operator, cls)
 
   def test_parses_water_budget(self):
+    operator = _surface().operator
+    # The selector types its operator as the base config; narrow to read it.
+    assert isinstance(operator, operators.SurfaceOperatorConfig)
     self.assertEqual(
-        _surface().operator.water_budget,
+        operator.water_budget,
         operators.WaterBudgetConfig('mean_evaporation_rate'),
     )
 
