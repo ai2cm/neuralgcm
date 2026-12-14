@@ -110,10 +110,11 @@ message), e.g. a duplicated block of code. It needs `.venv` (`make venv`). Set
 The `pyrefly-new-errors` pre-commit hook runs `make typecheck` (in `make lint`,
 and at each commit if you ran `pre-commit install`) when a Python file or
 `pyrefly.toml` changes, other than the excluded upstream files listed in
-`.pre-commit-config.yaml`; it takes a few seconds. (CI still checks the
-excluded files, and changes that trigger no hook, such as a lockfile change.) At commit time pre-commit
-stashes unstaged changes first, so it checks what you are committing, but
-untracked Python files under `neuralgcm/` are checked too. On a branch stacked
+`.pre-commit-config.yaml`; it takes a few seconds. (CI still catches errors in
+those files, or from changes that don't trigger the hook, such as a lockfile
+change.) At commit time pre-commit stashes unstaged changes first, so it checks
+what you are committing, but untracked Python files under `neuralgcm/` are
+checked too. On a branch stacked
 on another PR, errors from the PRs below yours also count as new unless you set
 `TYPECHECK_BASE` to the branch you are stacked on, e.g.
 `export TYPECHECK_BASE=origin/<parent-branch>`. To skip it for one commit, use
