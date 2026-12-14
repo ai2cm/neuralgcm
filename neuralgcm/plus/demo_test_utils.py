@@ -40,7 +40,7 @@ FEATURE_RENAMES = {
     'land_sea_ice_embedding': 'surface_embedding',
 }
 
-FEATURES = {
+FEATURES: dict[str, dict[str, Any]] = {
     'lon_lat': {'type': 'latitude'},
     'radiation': {'type': 'radiation'},
     'orography': {'type': 'orography'},
@@ -172,7 +172,7 @@ def feature_configs(names=None) -> dict[str, features_lib.FeatureSelector]:
   }
 
 
-def flat_state(module, renames: Mapping[str, str] = FEATURE_RENAMES):
+def flat_state(module, renames: Mapping[Any, str] = FEATURE_RENAMES):
   """State leaves keyed by path, with path keys renamed by `renames`."""
   return {
       tuple(renames.get(k, k) for k in path): value
@@ -255,8 +255,8 @@ def forcings() -> dict[str, dict[str, cx.Field]]:
   grid = grids().model.lon_lat_grid
   timedelta = coordinates.TimeDelta(np.arange(8, dtype='timedelta64[h]'))
   time = jdt.to_datetime(START) + jdt.to_timedelta(1, 'h') * np.arange(8)
-  lat = np.deg2rad(grid.fields['latitude'].data)
-  lon = np.deg2rad(grid.fields['longitude'].data)
+  lat = np.deg2rad(np.asarray(grid.fields['latitude'].data))
+  lon = np.deg2rad(np.asarray(grid.fields['longitude'].data))
   hours = np.arange(8)[:, None, None]
   land = (np.sin(lon)[:, None] * np.cos(2 * lat)[None, :] > 0.3)[None]
   sst = 280.0 + 15 * np.cos(lat)[None, None, :] + 0.1 * hours
@@ -270,7 +270,7 @@ def forcings() -> dict[str, dict[str, cx.Field]]:
       OCEAN_KEY: {
           'sea_surface_temperature': cx.field(sst, volume),
           'sea_ice_cover': cx.field(ice, volume),
-          'time': cx.field(time, timedelta),
+          'time': cx.field(time, timedelta),  # pyrefly: ignore[bad-argument-type]
       }
   }
 
@@ -286,4 +286,5 @@ def set_forcings(module, values=None):
 def prognostics(hours: int = 1) -> dict[str, cx.Field]:
   """Model prognostics with time, `hours` after the forcings start."""
   time = jdt.to_datetime(START) + jdt.to_timedelta(hours, 'h')
-  return test_utils.initial_state(grids()) | {'time': cx.field(time)}
+  time_field = cx.field(time)  # pyrefly: ignore[bad-argument-type]
+  return test_utils.initial_state(grids()) | {'time': time_field}
