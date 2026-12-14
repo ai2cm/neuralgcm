@@ -18,10 +18,12 @@ tendency diagnostics.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from typing import final
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any, final
 
+import coordax as cx
 from flax import nnx
+import jax
 from neuralgcm.base import defaults
 from neuralgcm.base import operator_utils
 from neuralgcm.hybrid import atmosphere
@@ -33,7 +35,9 @@ from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import diagnostics
 from terrax.core import feature_transforms
 from terrax.core import observation_operators
+from terrax.core import module_utils
 from terrax.core import parallelism
+from terrax.core import random_processes
 from terrax.core import transforms
 
 _REMAT_FIELDS = {
@@ -86,6 +90,20 @@ class ModuleReaders(features_lib.ValueReaders):
       feature = self._shared_random_features[name](parts)
       self._randomness[name] = feature.transform
     return self._randomness[name]
+
+  def shared_random_processes(
+      self,
+  ) -> list[random_processes.RandomProcessModule | None]:
+    """The shared random processes, in the order of their builders.
+
+    A process no component has read is not built and is None.
+    """
+    return [
+        None if t is None else t.random_process
+        for t in (
+            self._randomness.get(name) for name in self._shared_random_features
+        )
+    ]
 
   def _p_plus_e_name(self) -> str:
     if len(self._p_plus_e) != 1:
@@ -145,17 +163,23 @@ def build(
   readers = ModuleReaders(
       config.shared_random_features(), config.precipitation_plus_evaporation()
   )
-  return assemble(config.build_pieces(mesh, data, rngs, readers))
+  pieces = config.build_pieces(mesh, data, rngs, readers)
+  return assemble(pieces, readers.shared_random_processes())
 
 
 def assemble(
     pieces: model_lib.ModelPieces,
+    shared_random_processes: Sequence[
+        random_processes.RandomProcessModule | None
+    ],
 ) -> atmosphere.LearnedParameterizationSpectralDycore:
   """Assembles the reference hybrid model from the pieces of a model.
 
   Args:
     pieces: Pieces of the model, built with `ModuleReaders`, see
       `ModelConfig.build_pieces`.
+    shared_random_processes: The shared random processes of `pieces`, see
+      `ModuleReaders.shared_random_processes`.
 
   Returns:
     The model, whose random processes advance every physics step.
@@ -188,7 +212,8 @@ def assemble(
           operator_utils.primitive_equations_state_operator(grids.model)
       )
   } | components.operators
-  return atmosphere.LearnedParameterizationSpectralDycore(
+  return PlusKeyedSpectralDycore(
+      shared_random_processes=shared_random_processes,
       model_ylm_map=grids.model,
       dycore_ylm_map=grids.dycore,
       model_levels=grids.levels,
@@ -213,3 +238,80 @@ def assemble(
       mesh=grids.model.mesh,
       **remat,
   )
+
+
+def _split(rng: cx.Field, n: int) -> tuple[cx.Field, ...]:
+  return cx.cmap(lambda k: tuple(jax.random.split(k, n)))(rng)
+
+
+def _sample(
+    modules: Iterable[nnx.Module | None],
+    rng: cx.Field,
+    exclude: Sequence[random_processes.RandomProcessModule],
+) -> None:
+  """Samples the processes of `modules` from `rng` as `NnxAdapter` does.
+
+  `rng` is split across the processes in traversal order, skipping those in
+  `exclude`.
+  """
+  processes = [
+      process
+      for module in modules
+      if module is not None
+      for process in module_utils.retrieve_subclass_modules(
+          module, random_processes.RandomProcessModule
+      )
+      if not any(process is e for e in exclude)
+  ]
+  for process, key in zip(processes, _split(rng, len(processes))):
+    process.unconditional_sample(key)
+
+
+@final
+class PlusKeyedSpectralDycore(atmosphere.LearnedParameterizationSpectralDycore):
+  """The reference model, sampling random processes from keys as plus does.
+
+  Terrax's `initialize_random_processes` splits one key across every random
+  process of the model. A plus `Model.initial_state` splits it into keys of
+  the physics step, the operators, the initializer and the shared random
+  processes, in that order, and splits those of the operators and shared
+  processes again across them. This model samples its processes from the
+  same keys, so that both backends of a configuration draw the same samples.
+  """
+
+  def __init__(
+      self,
+      *,
+      shared_random_processes: Sequence[
+          random_processes.RandomProcessModule | None
+      ],
+      **kwargs: Any,
+  ):
+    """Initializes the model.
+
+    Args:
+      shared_random_processes: Random processes of the plus model's shared
+        randomness, in its order, or None for those no component reads. They
+        are held by the components reading them.
+      **kwargs: Arguments of `LearnedParameterizationSpectralDycore`.
+    """
+    super().__init__(**kwargs)
+    self.shared_random_processes = nnx.data(list(shared_random_processes))
+
+  def initialize_random_processes(self, rng: cx.Field) -> None:
+    shared = [p for p in self.shared_random_processes if p is not None]
+    physics_rng, operators_rng, initializer_rng, shared_rng = _split(rng, 4)
+    _sample([self.learned_physics], physics_rng, shared)
+    for operator, key in zip(
+        self.operators.values(), _split(operators_rng, len(self.operators))
+    ):
+      _sample([operator], key, shared)
+    # Plus samples the correction of the initializing source only. Each is
+    # sampled from the key, so whichever initializes the model matches.
+    for source in self.assimilation_sources.values():
+      _sample([source.correction], initializer_rng, shared)
+    for process, key in zip(
+        self.shared_random_processes,
+        _split(shared_rng, len(self.shared_random_processes)),
+    ):
+      _sample([process], key, [])
