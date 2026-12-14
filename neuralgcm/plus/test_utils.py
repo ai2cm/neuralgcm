@@ -112,8 +112,10 @@ def pressure_level_dataset(
   Returns:
     Fields keyed by ERA5 variable name, including `time`.
   """
-  lon = np.deg2rad(lon_lat_grid.fields['longitude'].data)[None, :, None]
-  lat = np.deg2rad(lon_lat_grid.fields['latitude'].data)[None, None, :]
+  lon = np.deg2rad(np.asarray(lon_lat_grid.fields['longitude'].data))
+  lon = lon[None, :, None]
+  lat = np.deg2rad(np.asarray(lon_lat_grid.fields['latitude'].data))
+  lat = lat[None, None, :]
   p = np.asarray(pressure_levels.centers, np.float64)[:, None, None]
   ones = np.ones((p.shape[0],) + lon_lat_grid.shape)
   values = {
@@ -140,5 +142,9 @@ def pressure_level_dataset(
       )
       for k, v in values.items()
   }
-  times = cx.field(time.data + jdt.to_timedelta(timedelta.deltas), timedelta)
+  # time.data is a jax_datetime Datetime, which the Field.data type omits.
+  times = cx.field(
+      time.data + jdt.to_timedelta(timedelta.deltas),  # pyrefly: ignore[unsupported-operation]
+      timedelta,
+  )
   return fields | {'time': times}

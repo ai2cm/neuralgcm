@@ -101,16 +101,18 @@ class _Correction(nnx.Module):
 
   def __call__(self, inputs):
     grid = self.ylm_map.lon_lat_grid
-    temperature = inputs['temperature'].data
+    temperature = jnp.asarray(inputs['temperature'].data)
     column_mean = temperature.mean(axis=tuple(range(temperature.ndim - 2)))
     ylm_grid = self.ylm_map.ylm_grid
     noise = self.grf.state_values(ylm_grid)
-    noise = self.ylm_map.to_nodal(cx.field(noise.data.sum(axis=0), ylm_grid))
+    noise = self.ylm_map.to_nodal(
+        cx.field(jnp.asarray(noise.data).sum(axis=0), ylm_grid)
+    )
     sst = self.forcing(inputs['time'])['sea_surface_temperature']
     base = (
         self.scale.get_value() * (column_mean - column_mean.mean())
         + 1e-3 * noise.data
-        + 1e-6 * (sst.data - 280.0)
+        + 1e-6 * (jnp.asarray(sst.data) - 280.0)
     )
     volume = cx.coords.compose(self.levels, grid)
     profile = jnp.linspace(0.5, 1.0, self.levels.shape[0])[:, None, None]
@@ -141,7 +143,7 @@ def _components(
     correction_cls=None,
 ):
   ylm_grid = grids.model.ylm_grid
-  corrections = {}
+  corrections: dict[str, nnx.Module] = {}
   if with_correction:
     corrections[_SOURCE] = (correction_cls or _Correction)(
         grids.model,
@@ -237,7 +239,8 @@ def _reference_model(model, remat: model_lib.Remat = 'none', source=None):
   if source is not None:
     sources[_SOURCE] = hybrid_atmosphere.AssimilationSource(
         levels=coordinates.PressureLevels(source.pressure_levels),
-        correction=components.assimilation_corrections[_SOURCE],
+        # Typed as a Transform, but takes any module mapping inputs to outputs.
+        correction=components.assimilation_corrections[_SOURCE],  # pyrefly: ignore[bad-argument-type]
         correction_timedelta=_correction_timedelta(source),
         data_key=source.data_key,
     )
@@ -290,7 +293,7 @@ def _init_random_processes(module, rng):
 
 
 def _source_inputs(grids, source):
-  time = cx.field(jdt.to_datetime(_START))
+  time = cx.field(jdt.to_datetime(_START))  # pyrefly: ignore[bad-argument-type]
   dataset = test_utils.pressure_level_dataset(
       grids.model.lon_lat_grid,
       coordinates.PressureLevels(_DATA_PRESSURE_LEVELS),
@@ -663,10 +666,11 @@ class AssimilationTest(parameterized.TestCase):
     ).initial_state(inputs, forcings, rng)
     for k in ('temperature', 'divergence', 'vorticity'):
       with self.subTest(k):
-        self.assertTrue(np.isfinite(corrected.prognostics[k].data).all())
+        corrected_data = np.asarray(corrected.prognostics[k].data)
+        self.assertTrue(np.isfinite(corrected_data).all())
         self.assertFalse(
             np.array_equal(
-                corrected.prognostics[k].data, uncorrected.prognostics[k].data
+                corrected_data, np.asarray(uncorrected.prognostics[k].data)
             )
         )
 
@@ -725,7 +729,8 @@ class AssimilationTest(parameterized.TestCase):
       built = _components(
           grids, model_timesteps, sim_units, with_correction=True
       )
-      built.assimilation_corrections[_SOURCE].grf = built.learned_physics.grf
+      # Both are typed nnx.Module; here they are _Correction and _LearnedPhysics.
+      built.assimilation_corrections[_SOURCE].grf = built.learned_physics.grf  # pyrefly: ignore[missing-attribute]
       return built
 
     with self.assertRaisesRegex(ValueError, 'shares mutable state'):
