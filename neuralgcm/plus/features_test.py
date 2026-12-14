@@ -89,7 +89,7 @@ class FeaturesTest(absltest.TestCase):
     )
     expected = data.surface['land_sea_mask'].transpose('longitude', 'latitude')
     np.testing.assert_allclose(
-        out['land_sea_mask'].data, expected.values, rtol=1e-6
+        np.asarray(out['land_sea_mask'].data), expected.values, rtol=1e-6
     )
 
   def test_nodal_orography_matches_calibrated_demo(self):
@@ -139,7 +139,8 @@ class FeaturesTest(absltest.TestCase):
   def test_shared_module_is_built_once(self):
     surface_embedding = self.features['surface_embedding'].transform
     self.assertIs(
-        surface_embedding.land_sea_mask_transform,
+        # Typed as a Transform; here it is a terrax embedding transform.
+        surface_embedding.land_sea_mask_transform,  # pyrefly: ignore[missing-attribute]
         self.features['surface_covariates'].transform,
     )
 
