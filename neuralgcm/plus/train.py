@@ -509,10 +509,11 @@ class OptimizerConfig:
       clipping. Muon's orthogonalized updates do not depend on the scale of
       the gradient, so with Muon clipping limits the updates of the Adam
       group and the weight of one large gradient in Muon's momentum.
-    skip_non_finite: Whether a step whose gradient has a non-finite global
-      norm is skipped: the parameters, the optimizer state and the moving
-      average of parameters stay as they were. Skipped steps are counted and
-      logged as `skipped_steps`.
+    skip_non_finite: Whether a step whose loss or gradient global norm is not
+      finite is skipped: the parameters, the optimizer state (and with it the
+      step count of the learning rate schedules) and the moving average of
+      parameters stay as they were. Skipped steps are counted and logged as
+      `skipped_steps`.
   """
 
   type: Literal['adam', 'muon'] = 'adam'

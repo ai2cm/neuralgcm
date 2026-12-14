@@ -125,8 +125,8 @@ class TrainState:
     params: The model's parameters.
     opt_state: State of the optimizer.
     ema_params: Exponential moving average of `params` over training steps.
-    skipped_steps: Number of training steps skipped because their gradient
-      was not finite, see `Trainer.skip_non_finite`.
+    skipped_steps: Number of training steps skipped because their loss or
+      gradient was not finite, see `Trainer.skip_non_finite`.
   """
 
   params: nnx.State
@@ -510,10 +510,11 @@ class Trainer:
       `create_training_mesh` makes. Parameters are replicated over its
       devices. Defaults to an unsharded mesh.
     remat: Rematerialization of rollouts.
-    skip_non_finite: Whether a step whose gradient has a non-finite global
-      norm leaves the parameters, the optimizer state and the moving average
-      unchanged, counting the step in `TrainState.skipped_steps`. Otherwise
-      its update is applied, so a NaN gradient makes the parameters NaN.
+    skip_non_finite: Whether a step whose loss or gradient global norm is not
+      finite leaves the parameters, the optimizer state and the moving
+      average unchanged, counting the step in `TrainState.skipped_steps`.
+      Otherwise its update is applied, so a NaN gradient makes the parameters
+      NaN.
   """
 
   optimizer: optax.GradientTransformation
@@ -652,7 +653,8 @@ class Trainer:
       )
       new_state = TrainState(params, opt_state, ema_params, state.skipped_steps)
       if self.skip_non_finite:
-        finite = jnp.isfinite(grad_norm)
+        # A NaN loss can have a finite gradient, e.g. from NaN targets.
+        finite = jnp.isfinite(grad_norm) & jnp.isfinite(loss)
         new_state = jax.tree.map(
             lambda new, old: jnp.where(finite, new, old), new_state, state
         )

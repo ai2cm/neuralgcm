@@ -153,6 +153,59 @@ class MuonOptimizerConfigTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'adam or muon'):
       self._config(type='sgd')
 
+  def test_max_grad_norm_clips_global_norm(self):
+    params = _params()
+    small = jax.tree.map(lambda x: 1e-3 * jnp.sin(3.0 * x + 1.0), params)
+    norm = float(optax.global_norm(small))
+    max_norm = 2 * norm
+    # A first gradient 10 times the clipping norm, then one under it.
+    grads = [jax.tree.map(lambda g: 20 * g, small), small]
+    for optimizer_type in ('muon', 'adam'):
+      with self.subTest(optimizer_type):
+        changes = {'type': optimizer_type}
+        if optimizer_type == 'adam':
+          changes['muon_learning_rate'] = None
+        clipped = self._config(max_grad_norm=max_norm, **changes).build()
+        base = self._config(**changes).build()
+        # Clipping keeps no state, so checkpoints of either restore into the
+        # other.
+        self.assertEqual(
+            jax.tree.structure(jax.tree.leaves(clipped.init(params))),
+            jax.tree.structure(jax.tree.leaves(base.init(params))),
+        )
+        state = clipped.init(params)
+        expected_state = unclipped_state = base.init(params)
+        for g in grads:
+          updates, state = clipped.update(g, state, params)
+          scale = min(1.0, max_norm / float(optax.global_norm(g)))
+          expected, expected_state = base.update(
+              jax.tree.map(lambda x, s=scale: s * x, g), expected_state, params
+          )
+          unclipped, unclipped_state = base.update(g, unclipped_state, params)
+          # The two ways of scaling the gradient round differently, which
+          # Muon's Newton-Schulz iterations amplify to 4e-6 of the update's
+          # norm, and up to 80% of single tiny elements.
+          difference = optax.global_norm(
+              jax.tree.map(lambda a, b: a - b, updates, expected)
+          )
+          self.assertLess(
+              float(difference), 1e-4 * float(optax.global_norm(expected))
+          )
+        # The clipped first gradient weighs less in the moving averages, so
+        # the second update differs from the unclipped optimizer's.
+        self.assertGreater(
+            float(
+                optax.global_norm(
+                    jax.tree.map(lambda a, b: a - b, updates, unclipped)
+                )
+            ),
+            0.1 * float(optax.global_norm(unclipped)),
+        )
+
+  def test_max_grad_norm_must_be_positive(self):
+    with self.assertRaisesRegex(ValueError, 'max_grad_norm'):
+      self._config(max_grad_norm=0.0)
+
 
 def _get(tree, path):
   for key in path:
