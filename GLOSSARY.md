@@ -136,3 +136,7 @@ over one physics timestep with those tendencies held fixed.
 
 **Tendency diagnostic**: a diagnostic computed from the tendencies of a
 physics step rather than from the state.
+
+**Model units** (`ModelUnits`): sim units together with the physical units of
+each variable entering or leaving the model. Datasets and queries whose keys
+start with `nondim_` are in sim units instead.
