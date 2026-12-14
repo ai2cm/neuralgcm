@@ -55,7 +55,9 @@ class TrainerTest(absltest.TestCase):
         random_process_rng_seed=stage.random_process_rng_seed,
     )
     initial = trainer.init(model)
-    state, loss = trainer.train_step_fn(model)(initial, step, inputs, forcings)
+    state, loss, _ = trainer.train_step_fn(model)(
+        initial, step, inputs, forcings
+    )
     initial = _flat(initial.params)
     params = _flat(state.params)
     ema = _flat(state.ema_params)

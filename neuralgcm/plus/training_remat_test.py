@@ -34,7 +34,9 @@ class RematTest(absltest.TestCase):
           remat=remat,
       )
       initial = trainer.init(model)
-      state, loss = trainer.train_step_fn(model)(initial, 0, inputs, forcings)
+      state, loss, _ = trainer.train_step_fn(model)(
+          initial, 0, inputs, forcings
+      )
       return jax.device_get((initial.params, state.params)), loss
 
     (initial, expected_params), expected_loss = params_after_step(

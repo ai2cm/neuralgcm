@@ -25,6 +25,7 @@ from flax import nnx
 import jax
 from jax import checkpoint_policies
 from jax.ad_checkpoint import checkpoint_name  # pylint: disable=g-importing-member
+import jax.numpy as jnp
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import per_device
 import numpy as np
@@ -124,16 +125,22 @@ class TrainState:
     params: The model's parameters.
     opt_state: State of the optimizer.
     ema_params: Exponential moving average of `params` over training steps.
+    skipped_steps: Number of training steps skipped because their gradient
+      was not finite, see `Trainer.skip_non_finite`.
   """
 
   params: nnx.State
   opt_state: optax.OptState
   ema_params: nnx.State
+  skipped_steps: jax.Array
 
 
+# Takes the training state, the step index and a batch's inputs and forcings,
+# and returns the training state after the step, the loss before it and the
+# global norm of the gradient of the loss, before any clipping.
 TrainStepFn = Callable[
     [TrainState, int | jax.Array, Datasets, Datasets],
-    tuple[TrainState, jax.Array],
+    tuple[TrainState, jax.Array, jax.Array],
 ]
 
 
@@ -237,6 +244,17 @@ def _after_pushforward(
     return field.order_as(axis, ...).untag(axis).tag(shifted, ...)
 
   return jax.tree.map(shift, after, is_leaf=cx.is_field)
+
+
+def _data_until(tree, end: np.timedelta64):
+  """Returns fields of `tree` at timedeltas up to `end`, others unchanged."""
+
+  def select(field):
+    if 'timedelta' not in field.dims:
+      return field
+    return data_loading.sel_timedelta_fields(field, slice(None, end))
+
+  return jax.tree.map(select, tree, is_leaf=cx.is_field)
 
 
 def _pushforward(
@@ -492,6 +510,10 @@ class Trainer:
       `create_training_mesh` makes. Parameters are replicated over its
       devices. Defaults to an unsharded mesh.
     remat: Rematerialization of rollouts.
+    skip_non_finite: Whether a step whose gradient has a non-finite global
+      norm leaves the parameters, the optimizer state and the moving average
+      unchanged, counting the step in `TrainState.skipped_steps`. Otherwise
+      its update is applied, so a NaN gradient makes the parameters NaN.
   """
 
   optimizer: optax.GradientTransformation
@@ -505,6 +527,7 @@ class Trainer:
   )
   mesh: parallelism.Mesh = dataclasses.field(default_factory=parallelism.Mesh)
   remat: RematConfig = dataclasses.field(default_factory=RematConfig)
+  skip_non_finite: bool = False
 
   def __post_init__(self):
     if self.ema_num_steps < 1:
@@ -549,7 +572,12 @@ class Trainer:
     """Returns the state of training starting from the parameters of `model`."""
     params = self._replicated(nnx.state(model, nnx.Param))
     return self._replicated(
-        TrainState(params, self.optimizer.init(params), params)
+        TrainState(
+            params,
+            self.optimizer.init(params),
+            params,
+            jnp.zeros((), jnp.int32),
+        )
     )
 
   def _rng(
@@ -567,13 +595,15 @@ class Trainer:
       self,
       model: model_lib.Model,
       pushforward: np.timedelta64 = _NO_PUSHFORWARD,
+      data_end: np.timedelta64 | None = None,
   ) -> TrainStepFn:
     """Returns a jitted function taking one optimizer step on `model`.
 
     The function takes the training state, the index of the step, from which
     the keys of the ensemble are drawn, and the inputs and forcings of a batch,
     see `rollout_loss`, with a batch axis named `batch`. It returns the
-    training state after the step and the loss before it.
+    training state after the step, the loss before it and the global norm of
+    the loss's gradient, before the optimizer clips it, if it does.
 
     Args:
       model: Model whose parameters are trained. Its parameters are replaced by
@@ -581,12 +611,18 @@ class Trainer:
         values when this is called.
       pushforward: Duration rollouts are stepped forward before they are
         scored, see `rollout_aggregations`. Defaults to none.
+      data_end: Last timedelta of the inputs and forcings that are used, or
+        all of them if unset. Data after it is dropped, so that data loaded
+        for a longer pushforward scores a rollout of the same length after
+        `pushforward`.
     """
     merge, states = self._split(model)
     decay = 1 - 2 / (self.ema_num_steps + 1)
 
     @jax.jit
     def jitted_step(state, step, inputs, forcings, states):
+      if data_end is not None:
+        inputs, forcings = _data_until((inputs, forcings), data_end)
       field = jax.tree.leaves(inputs, is_leaf=cx.is_field)[0]
       rng = self._rng(field.axes['batch'], self.random_process_rng_seed, step)
 
@@ -606,6 +642,7 @@ class Trainer:
         )
 
       loss, grads = jax.value_and_grad(loss_fn)(state.params)
+      grad_norm = optax.global_norm(grads)
       updates, opt_state = self.optimizer.update(
           grads, state.opt_state, state.params
       )
@@ -613,8 +650,18 @@ class Trainer:
       ema_params = jax.tree.map(
           lambda e, p: decay * e + (1 - decay) * p, state.ema_params, params
       )
-      state = TrainState(params, opt_state, ema_params)
-      return self._replicated(state), loss
+      new_state = TrainState(params, opt_state, ema_params, state.skipped_steps)
+      if self.skip_non_finite:
+        finite = jnp.isfinite(grad_norm)
+        new_state = jax.tree.map(
+            lambda new, old: jnp.where(finite, new, old), new_state, state
+        )
+        new_state = dataclasses.replace(
+            new_state,
+            skipped_steps=state.skipped_steps
+            + jnp.logical_not(finite).astype(jnp.int32),
+        )
+      return self._replicated(new_state), loss, grad_norm
 
     def train_step(state, step, inputs, forcings):
       return jitted_step(state, step, inputs, forcings, states)

@@ -504,6 +504,15 @@ class OptimizerConfig:
     decay: Decay of the learning rates, or unset for constant ones.
     muon_learning_rate: Initial learning rate of the parameters Muon updates,
       on Adam's scale. Only for Muon, which needs it.
+    max_grad_norm: Global norm the gradient is clipped to before the
+      optimizer sees it (`optax.clip_by_global_norm`), or unset for no
+      clipping. Muon's orthogonalized updates do not depend on the scale of
+      the gradient, so with Muon clipping limits the updates of the Adam
+      group and the weight of one large gradient in Muon's momentum.
+    skip_non_finite: Whether a step whose gradient has a non-finite global
+      norm is skipped: the parameters, the optimizer state and the moving
+      average of parameters stay as they were. Skipped steps are counted and
+      logged as `skipped_steps`.
   """
 
   type: Literal['adam', 'muon'] = 'adam'
@@ -513,12 +522,18 @@ class OptimizerConfig:
   eps: float = 1e-6
   decay: LearningRateDecayConfig | None = None
   muon_learning_rate: float | None = None
+  max_grad_norm: float | None = None
+  skip_non_finite: bool = False
 
   def __post_init__(self):
     if self.type not in ('adam', 'muon'):
       raise ValueError(f'type must be adam or muon, got {self.type!r}.')
     if (self.type == 'muon') != (self.muon_learning_rate is not None):
       raise ValueError('muon_learning_rate is needed by Muon, and only Muon.')
+    if self.max_grad_norm is not None and not self.max_grad_norm > 0:
+      raise ValueError(
+          f'max_grad_norm must be positive, got {self.max_grad_norm}.'
+      )
 
   def _schedule(self, learning_rate: float) -> optax.ScalarOrSchedule:
     if self.decay is None:
@@ -526,20 +541,29 @@ class OptimizerConfig:
     return self.decay.build(learning_rate)
 
   def build(self) -> optax.GradientTransformation:
+    """Returns the optimizer.
+
+    Clipping keeps no state, so the optimizer state has the same arrays with
+    and without it, and a checkpoint of one restores into the other.
+    """
     learning_rate = self._schedule(self.learning_rate)
     if self.type == 'muon':
       assert self.muon_learning_rate is not None
-      return optimizers.muon(
+      optimizer = optimizers.muon(
           learning_rate=self._schedule(self.muon_learning_rate),
           adam_learning_rate=learning_rate,
           b1=self.b1,
           b2=self.b2,
           eps=self.eps,
       )
-    return optax.chain(
-        optax.scale_by_adam(b1=self.b1, b2=self.b2, eps=self.eps),
-        optax.scale_by_learning_rate(learning_rate),
-    )
+    else:
+      optimizer = optax.chain(
+          optax.scale_by_adam(b1=self.b1, b2=self.b2, eps=self.eps),
+          optax.scale_by_learning_rate(learning_rate),
+      )
+    if self.max_grad_norm is None:
+      return optimizer
+    return optax.chain(optax.clip_by_global_norm(self.max_grad_norm), optimizer)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -552,11 +576,39 @@ class Stage:
       cover the pushforward and the scored rollout after it.
     pushforward: Duration rollouts are stepped forward before they are
       scored, see `training.rollout_aggregations`.
+    ramp_steps: Number of steps from the stage's start over which the
+      pushforward grows to `pushforward`, see `pushforward_at`.
+    ramp_levels: Most pushforwards of the ramp, `pushforward` excluded.
   """
 
   steps: int
   timedelta: coordinates.TimeDelta
   pushforward: np.timedelta64 = np.timedelta64(0, 's')
+  ramp_steps: int = 0
+  ramp_levels: int = 8
+
+  @property
+  def rollout(self) -> np.timedelta64:
+    """The length of the scored rollouts."""
+    return self.timedelta.deltas[-1] - self.pushforward
+
+  def pushforward_at(self, offset: int) -> np.timedelta64:
+    """Returns the pushforward of the step `offset` steps after the start.
+
+    Over the first `ramp_steps` steps the pushforward grows from 0 in
+    `ramp_levels` levels of equal numbers of steps, or as many as the
+    pushforward has target intervals if fewer. Each level's pushforward is
+    the stage's times the fraction of the ramp before the level, rounded down
+    to a multiple of the target interval. With as many levels as intervals,
+    that is the pushforward growing linearly over the ramp, rounded down.
+    """
+    if offset >= self.ramp_steps:
+      return self.pushforward
+    interval = self.timedelta.deltas[1] - self.timedelta.deltas[0]
+    intervals = int(self.pushforward // interval)
+    levels = min(self.ramp_levels, intervals)
+    level = offset * levels // self.ramp_steps
+    return interval * (level * intervals // levels)
 
 
 @dataclasses.dataclass
@@ -574,17 +626,42 @@ class StageConfig:
       `training.rollout_aggregations`. Targets are the data at the times
       after it. A non-negative multiple of `target_interval`, since data is
       loaded at evenly spaced times over the pushforward and the rollout.
+    pushforward_ramp_steps: Number of steps from the stage's start over which
+      the pushforward grows from 0 to `pushforward`, or 0 for the full
+      pushforward from the start. Each distinct pushforward compiles its own
+      training step, so the ramp has at most `pushforward_ramp_levels`
+      levels, see `Stage.pushforward_at`. Data covering the full pushforward
+      is loaded throughout, and each step uses the part up to its
+      pushforward plus the rollout. The `loss` evaluation uses the full
+      pushforward.
+    pushforward_ramp_levels: Most pushforwards of the ramp, the full
+      pushforward excluded.
   """
 
   steps: int
   rollout: str
   target_interval: str | None = None
   pushforward: str = '0h'
+  pushforward_ramp_steps: int = 0
+  pushforward_ramp_levels: int = 8
 
   def __post_init__(self):
     if self.steps < 1:
       raise ValueError(f'A stage needs at least one step, got {self.steps}.')
     self._timedelta()
+    ramp = self.pushforward_ramp_steps
+    if ramp < 0 or ramp > self.steps:
+      raise ValueError(
+          f'pushforward_ramp_steps must be in [0, steps {self.steps}], got'
+          f' {ramp}.'
+      )
+    if ramp and not self._pushforward():
+      raise ValueError('pushforward_ramp_steps needs a pushforward.')
+    if self.pushforward_ramp_levels < 1:
+      raise ValueError(
+          'pushforward_ramp_levels must be positive, got'
+          f' {self.pushforward_ramp_levels}.'
+      )
 
   def _timedelta(self) -> coordinates.TimeDelta:
     """Returns the initial time and target times of the data of rollouts."""
@@ -613,7 +690,13 @@ class StageConfig:
     return timesteps_lib.parse_timedelta(self.pushforward)
 
   def build(self) -> Stage:
-    return Stage(self.steps, self._timedelta(), self._pushforward())
+    return Stage(
+        self.steps,
+        self._timedelta(),
+        self._pushforward(),
+        self.pushforward_ramp_steps,
+        self.pushforward_ramp_levels,
+    )
 
 
 @dataclasses.dataclass
@@ -1104,6 +1187,30 @@ class WandbConfig:
 
 
 @dataclasses.dataclass
+class InitConfig:
+  """A checkpoint of another run that a new run starts from.
+
+  The run starts from the checkpoint's parameters, optimizer state, moving
+  average of parameters and normalization statistics, at its step: stages,
+  learning rates and evaluations continue from there, as in a resumed run.
+  Only a run with no checkpoint of its own starts from it; a run with one,
+  e.g. restarted after preemption, resumes from that.
+
+  Parameters:
+    checkpoint_dir: Directory of the other run's checkpoints, the
+      `checkpoints` directory of its experiment directory.
+    step: Step of the checkpoint.
+  """
+
+  checkpoint_dir: str
+  step: int
+
+  def __post_init__(self):
+    if self.step < 1:
+      raise ValueError(f'step must be positive, got {self.step}.')
+
+
+@dataclasses.dataclass
 class TrainConfig:
   """Configuration of training a model.
 
@@ -1132,6 +1239,7 @@ class TrainConfig:
     keep_checkpoint_every: Interval in steps between checkpoints kept for
       good, a multiple of `checkpoint_every`. The two latest checkpoints are
       always kept as well. Defaults to keeping only those.
+    init_from: Checkpoint of another run this run starts from, if any.
   """
 
   experiment_dir: str
@@ -1155,6 +1263,7 @@ class TrainConfig:
   log_every: int = 10
   checkpoint_every: int = 1000
   keep_checkpoint_every: int | None = None
+  init_from: InitConfig | None = None
 
   def __post_init__(self):
     if not self.stages:
@@ -1256,6 +1365,7 @@ class TrainConfig:
         process_observations=self.loss.process_observations(mesh),
         mesh=mesh,
         remat=options.remat,
+        skip_non_finite=self.optimizer.skip_non_finite,
     )
     loader = data_loading.DataLoader(
         datasets, parallelism_mesh=mesh, loading_partition_schema='horizontal'
@@ -1476,6 +1586,7 @@ class TrainConfig:
         log_every=self.log_every,
         checkpoint_every=self.checkpoint_every,
         keep_checkpoint_every=self.keep_checkpoint_every,
+        init_from=self.init_from,
         evaluations=evaluations,
         loss_evaluation=loss_evaluation,
         savers=functools.partial(self._savers, options),
@@ -1730,6 +1841,8 @@ class Training:
       also saved after the last step.
     keep_checkpoint_every: Interval in steps between checkpoints kept besides
       the two latest, if any.
+    init_from: Checkpoint of another run that a run without checkpoints of
+      its own starts from, if any, see `InitConfig`.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
@@ -1748,6 +1861,7 @@ class Training:
   log_every: int
   checkpoint_every: int
   keep_checkpoint_every: int | None = None
+  init_from: InitConfig | None = None
   evaluations: Callable[[], Sequence[_Evaluation | _FreeRunEvaluation]] = list
   loss_evaluation: Callable[[Stage], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
@@ -1811,8 +1925,6 @@ class Training:
       wandb_saver: metrics_lib.WandbMetricsSaver | None,
   ) -> training.TrainState:
     state = self.trainer.init(self.model)
-    # Checkpoints hold the training state and the normalization statistics.
-    treedef = jax.tree.structure((state, self.statistics()))
     total_steps = sum(stage.steps for stage in self.stages)
     with ocp.CheckpointManager(
         self.checkpoint_dir,
@@ -1823,13 +1935,22 @@ class Training:
       start = checkpoints.latest_step() or 0
       if start:
         logging.info('Resuming from the checkpoint of step %d.', start)
-        leaves = checkpoints.restore(
-            start,
-            args=ocp.args.StandardRestore(
-                jax.tree.leaves((state, self.statistics()))
-            ),
+        state, statistics = _restore(
+            checkpoints, start, state, self.statistics()
         )
-        state, statistics = jax.tree.unflatten(treedef, leaves)
+        nnx.update(self.model, statistics)
+      elif self.init_from is not None:
+        start = self.init_from.step
+        logging.info(
+            'Starting from the checkpoint of step %d in %s.',
+            start,
+            self.init_from.checkpoint_dir,
+        )
+        with ocp.CheckpointManager(
+            self.init_from.checkpoint_dir,
+            options=ocp.CheckpointManagerOptions(read_only=True),
+        ) as source:
+          state, statistics = _restore(source, start, state, self.statistics())
         nnx.update(self.model, statistics)
       else:
         self._start()
@@ -1873,7 +1994,7 @@ class Training:
             stage_evaluations.insert(0, self.loss_evaluation(stage))
           min_cadence = min((e.cadence for e in stage_evaluations), default=0)
           batches = self.batches(stage.timedelta)
-          train_step = self.trainer.train_step_fn(self.model, stage.pushforward)
+          pushforward, train_step = None, None
           for step in range(max(start, stage_start), stage_end):
             # `state` is the state after `step` training steps.
             if due := [e for e in stage_evaluations if e.is_due(step)]:
@@ -1886,17 +2007,39 @@ class Training:
             # evaluated its step.
             if step > start and step % self.checkpoint_every == 0:
               save_checkpoint(step)
+            if pushforward != (
+                step_pushforward := stage.pushforward_at(step - stage_start)
+            ):
+              # A ramp's pushforwards each compile a training step, on data
+              # cut to the pushforward and the rollout.
+              pushforward = step_pushforward
+              logging.info('Pushforward %s from step %d.', pushforward, step)
+              train_step = self.trainer.train_step_fn(
+                  self.model,
+                  pushforward,
+                  data_end=None
+                  if pushforward == stage.pushforward
+                  else pushforward + stage.rollout,
+              )
             begin = time.time()
             inputs, forcings = next(batches)
-            state, loss = train_step(state, step, inputs, forcings)
+            state, loss, grad_norm = train_step(state, step, inputs, forcings)
             train_seconds += time.time() - begin
             train_steps += 1
             if (step + 1) % self.log_every == 0 or step + 1 == total_steps:
-              # Converting the loss waits for the step to finish.
-              loss = float(loss)
-              logging.info('step %d loss %.6g', step, loss)
+              # Converting the values waits for the step to finish.
+              values = {
+                  'loss': float(loss),
+                  'grad_norm': float(grad_norm),
+                  'skipped_steps': int(state.skipped_steps),
+              }
+              logging.info(
+                  'step %d loss %.6g grad_norm %.6g skipped_steps %d',
+                  step,
+                  *values.values(),
+              )
               if wandb_saver is not None:
-                wandb_saver.log_loss(step + 1, loss)
+                wandb_saver.log_train(step + 1, values)
         stage_start = stage_end
       state = jax.block_until_ready(state)
       train_seconds, train_steps = 0.0, 0
@@ -1904,6 +2047,52 @@ class Training:
       save_checkpoint(total_steps)
       checkpoints.wait_until_finished()
     return state
+
+
+def _restore(
+    checkpoints: ocp.CheckpointManager,
+    step: int,
+    state: training.TrainState,
+    statistics: nnx.State,
+) -> tuple[training.TrainState, nnx.State]:
+  """Returns the training state and statistics of checkpoint `step`.
+
+  Checkpoints hold the leaves of the training state and of the normalization
+  statistics, restored into the structure of `state` and `statistics`.
+  Checkpoints from before `TrainState.skipped_steps` restore with none
+  skipped.
+
+  Args:
+    checkpoints: Manager of the checkpoints.
+    step: Step of the checkpoint.
+    state: Training state of the structure and shardings to restore.
+    statistics: Normalization statistics of the structure and shardings to
+      restore.
+  """
+  path = epath.Path(checkpoints.directory) / str(step) / 'default'
+  saved = len(ocp.StandardCheckpointer().metadata(path).item_metadata.tree)
+  current = (state, statistics)
+  without_skipped = (
+      (state.params, state.opt_state, state.ema_params),
+      statistics,
+  )
+  for tree in (current, without_skipped):
+    template = jax.tree.leaves(tree)
+    if len(template) == saved:
+      leaves = checkpoints.restore(
+          step, args=ocp.args.StandardRestore(template)
+      )
+      restored, statistics = jax.tree.unflatten(
+          jax.tree.structure(tree), leaves
+      )
+      if tree is without_skipped:
+        restored = training.TrainState(*restored, state.skipped_steps)
+      return restored, statistics
+  raise ValueError(
+      f'The checkpoint {path} has {saved} arrays, which do not match the'
+      f' {len(jax.tree.leaves(current))} of the training state and'
+      ' normalization statistics.'
+  )
 
 
 def apply_overrides(config: dict, overrides: Sequence[str]) -> dict:
