@@ -109,7 +109,7 @@ data:
     era5:surface: &surface gs://ngcm-intermediate/datasets/era5_surface/1979-to-20260303_128x64_gauss_surface_stride6h.zarr
     era5:precip: gs://ngcm-intermediate/datasets/era5_surface/1979-to-20260303_128x64_gauss_total-precip-6h_stride6h.zarr
     era5:ocean_surface: *surface
-  time_slice: ['1979', '2023']
+  time_slice: {start: '1979', end: '2023'}
   time_sample_offset: 6h
   # 4 is smallest required for 8 devices, thanks to ensemble size of 2
   batch_size: 4
@@ -168,7 +168,7 @@ stages:
   - {steps: 7500, rollout: 48h, target_interval: 6h}
   - {steps: 10000, rollout: 72h, target_interval: 6h}
 calibration:
-  time_slice: ['2005-01-01', '2005-01-30']
+  time_slice: {start: '2005-01-01', end: '2005-01-30'}
   batch_count: 10
 evals:
   - name: eval

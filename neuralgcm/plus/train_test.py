@@ -201,7 +201,7 @@ def _write_config(root: str) -> str:
       # Two stages, so that a run can resume between them.
       'stages': [{'steps': 1, 'rollout': '2h'}, {'steps': 1, 'rollout': '2h'}],
       'calibration': {
-          'time_slice': ['2020-01-01T00', '2020-01-01T11'],
+          'time_slice': {'start': '2020-01-01T00', 'end': '2020-01-01T11'},
           'batch_count': 2,
       },
       'evals': [{
@@ -356,6 +356,13 @@ class ConfigTest(absltest.TestCase):
     self._assert_raises('checkpoint_every', checkpoint_every=0)
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
+
+  def test_invalid_time_slice_raises(self):
+    for name in ('start', 'end'):
+      with self.subTest(name=name):
+        time_slice = {'start': '2020', 'end': '2021'} | {name: 'soon'}
+        data = dict(self.config['data'], time_slice=time_slice)
+        self._assert_raises(f'{name} must be a time', data=data)
 
   def test_targets_without_dataset_raise(self):
     data = dict(self.config['data'], datasets={})
@@ -578,7 +585,9 @@ class DemoParityTest(absltest.TestCase):
         self.assertEqual(
             data.shuffle_buffer_size, demo_stage.shuffle_buffer_size
         )
-        self.assertEqual(tuple(data.time_slice), demo_stage.train_time_slice)
+        self.assertEqual(
+            data.time_slice.as_tuple(), demo_stage.train_time_slice
+        )
 
   def test_parallelism(self):
     # The demo shards ensembles over 2 devices by default, as train.py does on
@@ -688,13 +697,14 @@ class DemoCalibrationTest(absltest.TestCase):
         if isinstance(c, model_calibrators.CollectNormalizationStats)
     ]
     calibration = _parse(train.CalibrationConfig, 'calibration')
+    start, end = calibration.time_slice.as_tuple()
     self.assertEqual(
         demo_calibrator,
         model_calibrators.CollectNormalizationStats(
             train_stage_idx=0,
             rng_seed=calibration.seed,
-            time_start=calibration.time_slice[0],
-            time_end=calibration.time_slice[1],
+            time_start=start,
+            time_end=end,
             batch_count=calibration.batch_count,
         ),
     )
@@ -704,7 +714,9 @@ class DemoCalibrationTest(absltest.TestCase):
         demo_calibrator, time_end='2005-01-02', batch_count=1
     )
     calibration = dataclasses.replace(
-        calibration, time_slice=['2005-01-01', '2005-01-02'], batch_count=1
+        calibration,
+        time_slice=train.TimeSlice('2005-01-01', '2005-01-02'),
+        batch_count=1,
     )
     schedule = kwargs['train_schedule']
     datasets = _calibration_datasets(schedule.stages[0], days=2)
