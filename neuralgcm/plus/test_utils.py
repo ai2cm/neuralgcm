@@ -64,8 +64,8 @@ def orography_dataset(lon_lat_grid: coordinates.LonLatGrid) -> xarray.Dataset:
 
 def land_sea_mask(lon_lat_grid: coordinates.LonLatGrid) -> xarray.DataArray:
   """Smooth land fraction between 0 and 1 on `lon_lat_grid`."""
-  lon = np.deg2rad(lon_lat_grid.fields['longitude'].data)
-  lat = np.deg2rad(lon_lat_grid.fields['latitude'].data)
+  lon = np.deg2rad(np.asarray(lon_lat_grid.fields['longitude'].data))
+  lat = np.deg2rad(np.asarray(lon_lat_grid.fields['latitude'].data))
   lon, lat = np.meshgrid(lon, lat, indexing='ij')
   values = 0.5 + 0.5 * np.sin(lon) * np.cos(2 * lat)
   mask = cx.field(values, lon_lat_grid).to_xarray()
