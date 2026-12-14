@@ -526,15 +526,11 @@ class CalibrationConfig:
     seed: Seed of the keys of the model's random processes.
   """
 
-  time_slice: list[str]
+  time_slice: TimeSlice
   batch_count: int = 10
   seed: int = 0
 
   def __post_init__(self):
-    if len(self.time_slice) != 2:
-      raise ValueError(
-          f'time_slice must be [start, end], got {self.time_slice}'
-      )
     if self.batch_count < 1:
       raise ValueError(f'batch_count must be positive, got {self.batch_count}.')
 
@@ -571,7 +567,7 @@ class CalibrationConfig:
         train_time_slice=None,
         eval_time_slice=None,
     )
-    start, end = self.time_slice
+    start, end = self.time_slice.as_tuple()
     calibrator = model_calibrators.CollectNormalizationStats(
         train_stage_idx=0,
         rng_seed=self.seed,

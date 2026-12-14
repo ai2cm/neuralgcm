@@ -97,7 +97,7 @@ stages:
   - {steps: 7500, rollout: 48h, target_interval: 6h}
   - {steps: 10000, rollout: 72h, target_interval: 6h}
 calibration:
-  time_slice: ['2005-01-01', '2005-01-30']
+  time_slice: {start: '2005-01-01', end: '2005-01-30'}
   batch_count: 10
 ensemble_size: 2
 ema_num_steps: 100
@@ -263,7 +263,7 @@ def _write_config(root: str) -> str:
       # Two stages, so that a run can resume between them.
       'stages': [{'steps': 1, 'rollout': '2h'}, {'steps': 1, 'rollout': '2h'}],
       'calibration': {
-          'time_slice': ['2020-01-01T00', '2020-01-01T11'],
+          'time_slice': {'start': '2020-01-01T00', 'end': '2020-01-01T11'},
           'batch_count': 2,
       },
       'log_every': 1,
@@ -540,13 +540,14 @@ class DemoCalibrationTest(absltest.TestCase):
         if isinstance(c, model_calibrators.CollectNormalizationStats)
     ]
     calibration = _parse(train.CalibrationConfig, 'calibration')
+    start, end = calibration.time_slice.as_tuple()
     self.assertEqual(
         demo_calibrator,
         model_calibrators.CollectNormalizationStats(
             train_stage_idx=0,
             rng_seed=calibration.seed,
-            time_start=calibration.time_slice[0],
-            time_end=calibration.time_slice[1],
+            time_start=start,
+            time_end=end,
             batch_count=calibration.batch_count,
         ),
     )
@@ -556,7 +557,9 @@ class DemoCalibrationTest(absltest.TestCase):
         demo_calibrator, time_end='2005-01-02', batch_count=1
     )
     calibration = dataclasses.replace(
-        calibration, time_slice=['2005-01-01', '2005-01-02'], batch_count=1
+        calibration,
+        time_slice=train.TimeSlice('2005-01-01', '2005-01-02'),
+        batch_count=1,
     )
     schedule = kwargs['train_schedule']
     datasets = _calibration_datasets(schedule.stages[0], days=2)
