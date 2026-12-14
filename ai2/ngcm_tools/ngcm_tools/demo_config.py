@@ -31,6 +31,14 @@ overridden and these extra keys (`EXTRA_KEYS`):
                         the config is the demo's.
   flux_loss_weight      the flux loss's weight, in nodal and in spectral space
                         each; needs flux_era5_path.
+  frozen_core_checkpoint
+                        [DIR, STEP]: trains only the flux heads (needs
+                        flux_era5_path), on the model of training checkpoint
+                        STEP in DIR (a run's checkpoints/ directory, of this
+                        config without the fluxes), frozen: its EMA parameters
+                        and other persistent variables are this model's, and
+                        stay bitwise unchanged
+                        (`flux_diagnostics.freeze_all_but_flux_heads`).
 """
 
 import copy
@@ -52,6 +60,7 @@ EXTRA_KEYS = {
     'lr_final_decay_steps': None,
     'flux_era5_path': None,
     'flux_loss_weight': 1.0,
+    'frozen_core_checkpoint': None,
 }
 
 
@@ -168,6 +177,12 @@ def split_overrides(
       and extras['flux_loss_weight'] != EXTRA_KEYS['flux_loss_weight']
   ):
     raise ValueError('flux_loss_weight needs flux_era5_path')
+  frozen = extras['frozen_core_checkpoint']
+  if frozen is not None:
+    if extras['flux_era5_path'] is None:
+      raise ValueError('frozen_core_checkpoint needs flux_era5_path')
+    if len(frozen) != 2:
+      raise ValueError(f'frozen_core_checkpoint is [DIR, STEP], got {frozen}')
   if fixed := set(overrides) & set(era5.STORES):
     raise ValueError(f'{sorted(fixed)} are fixed to era5.STORES')
   return overrides, extras
@@ -195,10 +210,17 @@ def build_config(
     _use_muon(config, extras['muon_learning_rate'])
   if extras['lr_final_decay_steps'] is not None:
     _add_lr_final_decay(config, *extras['lr_final_decay_steps'])
+  frozen = extras['frozen_core_checkpoint']
   if extras['flux_era5_path'] is not None:
     flux_diagnostics.add_flux_diagnostics(
         config,
         extras['flux_era5_path'],
         loss_weight=extras['flux_loss_weight'],
+        stop_gradient_inputs=frozen is not None,
+    )
+  if frozen is not None:
+    checkpoints_dir, step = frozen
+    flux_diagnostics.freeze_all_but_flux_heads(
+        config, checkpoints_dir, int(step)
     )
   return config

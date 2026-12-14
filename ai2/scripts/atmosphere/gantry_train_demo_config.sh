@@ -8,14 +8,14 @@
 #   DRY_RUN=1 ...                                     print gantry's spec without submitting
 #   PRIORITY=normal MIN_RUNTIME=4h ...                beaker priority (default low) and the runtime guaranteed
 #                                                     before preemption (default 2h)
-#   HOSTNAME_CONSTRAINT=deb-l4x4-flex-group-... ...    run only on that node, e.g. ai2/cm-cloud's L4 node (`beaker
-#                                                     cluster nodes ai2/cm-cloud` lists them); N_GPUS must fit it
+#   HOSTNAME_CONSTRAINT=h100-3d-b-... ...              run only on that node of ai2/cm-nimbus (`beaker cluster nodes
+#                                                     ai2/cm-nimbus` lists them); N_GPUS must fit it
 #
 # NAME names the beaker experiment and the wandb run (ai2cm/ngcm-era5, or WANDB_ENTITY/WANDB_PROJECT); WANDB_USERNAME
 # attributes the run to you, since the key (wandb-api-key-ai2cm-sa) is a service account's. GCS_DIR is the
 # experiment directory: re-submitting with the same GCS_DIR resumes from its latest checkpoint and continues the same
 # wandb run. N_GPUS defaults to 8. Arguments after -- go to train_demo_config.py, e.g. --overrides '{...}'.
-# Always ai2/cm-cloud (CUDA 12 image: its nodes run driver 570), workspace ai2/ngcm.
+# Always ai2/cm-nimbus, the former ai2/cm-cloud (CUDA 12 image: its nodes run driver 570), workspace ai2/ngcm.
 set -euo pipefail
 USAGE="usage: gantry_train_demo_config.sh NAME GCS_DIR [N_GPUS] [-- ARGS...]"
 NAME="${1:?$USAGE}"
@@ -57,10 +57,10 @@ args=(
 )
 # gantry takes a node or a cluster, not both
 if [[ -n "${HOSTNAME_CONSTRAINT:-}" ]]; then
-  [[ "$HOSTNAME_CONSTRAINT" == *.ngcm-plus.internal ]] || { echo "ERROR: $HOSTNAME_CONSTRAINT is not an ai2/cm-cloud node" >&2; exit 1; }
+  [[ "$HOSTNAME_CONSTRAINT" == *.ngcm-plus.internal ]] || { echo "ERROR: $HOSTNAME_CONSTRAINT is not an ai2/cm-nimbus node" >&2; exit 1; }
   args+=(--hostname "$HOSTNAME_CONSTRAINT")
 else
-  args+=(--cluster ai2/cm-cloud)
+  args+=(--cluster ai2/cm-nimbus)
 fi
 if [[ -n "${DRY_RUN:-}" ]]; then args+=(--dry-run); fi
 gantry run "${args[@]}" -- \

@@ -24,10 +24,24 @@ masked, since a 6-hour diagnostic has no value at initialization), with each
 flux scaled by the inverse of its standard deviation (`FLUX_STATS`), weighted
 by `loss_weight` in nodal and in spectral space. The online evaluation adds the
 fluxes' RMSE at the evaluation lead times.
+
+Frozen core (`freeze_all_but_flux_heads`): trains only the head, on top of a
+model trained without it, so the rest of the model stays bitwise that model's.
+At a fresh start `LoadFrozenCore` sets every persistent variable but the head's
+(parameters, normalization statistics, orography, ...) from the EMA parameters
+and other persistent variables of a training checkpoint of that model, and the
+normalization statistics are collected for the head alone. The trainer
+optimizes, and averages (EMA), only the head's parameters
+(`is_flux_head_variable`); everything else is in its `non_params`, which no
+step changes. The head reads the model state through a `StopGradient`
+(`add_flux_diagnostics(..., stop_gradient_inputs=True)`), so its gradients stop
+at its inputs. The other losses are kept: they do not depend on the head's
+parameters, so they add nothing to its gradient.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from typing import Any
 
@@ -35,6 +49,7 @@ import coordax as cx
 import fiddle as fdl
 from fiddle import selectors
 from flax import nnx
+import jax
 from neuralgcm.base import defaults
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 import numpy as np
@@ -43,13 +58,17 @@ from terrax.core import diagnostics
 from terrax.core import feature_transforms as f_tx
 from terrax.core import learned_transforms
 from terrax.core import observation_operators
+from terrax.core import parallelism
 from terrax.core import transforms as tx
+from terrax.core import typing
 from terrax.metrics import aggregation
 from terrax.metrics import deterministic_metrics
 from terrax.metrics import evaluators
 from terrax.metrics import probabilistic_losses
 from terrax.metrics import scaling
 from terrax.metrics import weighting
+from terrax.training import checkpointing as training_checkpointing
+from terrax.training import model_calibrators
 import xarray
 
 # nnx names a module shared by several parents after the first of them in key
@@ -155,12 +174,19 @@ def _surface_tower(model: fdl.Config) -> fdl.Config:
   )
 
 
-def _flux_head(model: fdl.Config, rng_seed: int) -> fdl.Config:
+def _flux_head(
+    model: fdl.Config, rng_seed: int, stop_gradient_inputs: bool
+) -> fdl.Config:
   """Config of the flux head's `IntervalDiagnostic`."""
   surface = _surface_tower(model)
   raw_features, stream_norm, *post_norm = (
       surface.inputs_transform.__arguments__[0]
   )
+  if stop_gradient_inputs:
+    # the features are computed by modules the head shares with the model
+    raw_features = fdl.Config(
+        tx.Sequential, [raw_features, fdl.Config(tx.StopGradient)]
+    )
   grid = fdl.Config(coordinates.LonLatGrid.TL63)
   tower = demo._build_normalized_forward_tower.as_buildable(  # pylint: disable=protected-access
       input_shapes=surface.input_shapes,
@@ -202,7 +228,9 @@ def _flux_head(model: fdl.Config, rng_seed: int) -> fdl.Config:
   )
 
 
-def _add_to_model(model: fdl.Config, rng_seed: int) -> None:
+def _add_to_model(
+    model: fdl.Config, rng_seed: int, stop_gradient_inputs: bool
+) -> None:
   if FLUX_HEAD_KEY in model.tendency_diagnostics:
     raise ValueError(f'the model already has {FLUX_HEAD_KEY!r}')
   step = model.parameterization_timestep
@@ -211,7 +239,7 @@ def _add_to_model(model: fdl.Config, rng_seed: int) -> None:
     raise ValueError(
         f'the head assumes 1-hour parameterization steps, not {step}'
     )
-  head = _flux_head(model, rng_seed)
+  head = _flux_head(model, rng_seed, stop_gradient_inputs)
   model.tendency_diagnostics = {
       **model.tendency_diagnostics,
       FLUX_HEAD_KEY: head,
@@ -365,6 +393,7 @@ def add_flux_diagnostics(
     flux_era5_path: str,
     loss_weight: float = 1.0,
     rng_seed: int | None = None,
+    stop_gradient_inputs: bool = False,
 ) -> None:
   """Adds the learned flux diagnostics to the demo trainer `config`, in place.
 
@@ -376,6 +405,8 @@ def add_flux_diagnostics(
       (the demo weighs the other targets' losses 1, precipitation's 2).
     rng_seed: seed of the head's initialization; defaults to one more than the
       model's, so the other parameters initialize as without the head.
+    stop_gradient_inputs: stops the gradient at the head's input features, so
+      the head's loss trains only the head.
   """
   model = config.model
   if rng_seed is None:
@@ -383,9 +414,115 @@ def add_flux_diagnostics(
         id(r): r for r in selectors.select(model, nnx.Rngs)
     }.values()
     rng_seed = model_rngs.__arguments__[0] + 1
-  _add_to_model(model, rng_seed)
+  _add_to_model(model, rng_seed, stop_gradient_inputs)
   _add_to_training(config, loss_weight)
   _add_to_evaluation(config)
   config.data_loader.all_data = config.data_loader.all_data | {
       FLUX_DATA_KEY: fdl.Config(open_flux_targets, flux_era5_path)
   }
+
+
+def is_flux_head_variable(path: tuple[Any, ...], variable: Any) -> bool:
+  """An nnx filter selecting the flux head's variables, by their path."""
+  del variable  # unused
+  return FLUX_DATA_KEY in path or FLUX_HEAD_KEY in path
+
+
+# the variables training checkpoints save, as `params` and `non_params`
+PERSISTENT = nnx.Not(nnx.Any(typing.SimulationVariable, typing.DynamicInput))
+_CORE = nnx.All(PERSISTENT, nnx.Not(is_flux_head_variable))
+
+
+def copy_core(source: nnx.Module, target: nnx.Module) -> None:
+  """Sets every persistent variable of `target` but the flux head's from `source`.
+
+  Args:
+    source: the model without the flux head.
+    target: the same model with it (`add_flux_diagnostics`).
+
+  Raises:
+    ValueError: `source` does not have exactly `target`'s variables outside the
+      head, with the same types and shapes.
+  """
+  loaded = dict(nnx.to_flat_state(nnx.state(source, PERSISTENT)))
+  current = dict(nnx.to_flat_state(nnx.state(target, _CORE)))
+  if set(loaded) != set(current):
+    show = lambda paths: sorted('/'.join(map(str, p)) for p in paths)
+    raise ValueError(
+        'the checkpoint is not of the model without the flux head: only in'
+        f' the checkpoint {show(set(loaded) - set(current))}, only in the'
+        f' model {show(set(current) - set(loaded))}'
+    )
+
+  def struct(variable):
+    leaves, treedef = jax.tree.flatten(variable.get_value())
+    return type(variable), treedef, [np.shape(x) for x in leaves]
+
+  for path, variable in current.items():
+    if struct(loaded[path]) != struct(variable):
+      raise ValueError(
+          f'{"/".join(map(str, path))}: {loaded[path]!r} in the checkpoint,'
+          f' {variable!r} in the model'
+      )
+  values = nnx.to_pure_dict(nnx.state(source, PERSISTENT))
+  like = nnx.to_pure_dict(nnx.state(target, _CORE))
+  nnx.update(target, parallelism.shard_like(values, like))
+
+
+@dataclasses.dataclass
+class LoadFrozenCore(model_calibrators.ModelCalibrator):
+  """Sets all but the flux head from a training checkpoint (`copy_core`).
+
+  The parameters are the checkpoint's EMA parameters, as scoring and free runs
+  use them.
+
+  Attributes:
+    checkpoints_dir: the source run's `checkpoints/` directory; its model is
+      this one without the flux head.
+    step: the checkpoint's step.
+  """
+
+  checkpoints_dir: str
+  step: int
+
+  def __call__(self, model, data_loader, train_schedule):
+    del data_loader, train_schedule  # unused
+    source = training_checkpointing.model_from_training_checkpoint(
+        self.checkpoints_dir,
+        step=self.step,
+        use_ema_params=True,
+        mesh=model.mesh,
+    )
+    copy_core(source, model)
+    return model
+
+
+def freeze_all_but_flux_heads(
+    config: fdl.Config, checkpoints_dir: str, step: int
+) -> None:
+  """Trains only the flux head, on a frozen model from a checkpoint, in place.
+
+  Args:
+    config: the demo trainer `config` with the flux head added
+      (`add_flux_diagnostics`, best with `stop_gradient_inputs=True`).
+    checkpoints_dir: the frozen model's run's `checkpoints/` directory; the
+      model is `config`'s without the flux head.
+    step: the checkpoint's step.
+  """
+  if FLUX_HEAD_KEY not in config.model.tendency_diagnostics:
+    raise ValueError('add the flux head first (add_flux_diagnostics)')
+  config.trainable_parameters_filter = is_flux_head_variable
+  calibrators = list(config.calibration_modules)
+  [stats] = [
+      c
+      for c in calibrators
+      if fdl.get_callable(c) is model_calibrators.CollectNormalizationStats
+  ]
+  # only the head's statistics; the others are the checkpoint's
+  stats.component_key = f'operators.{FLUX_DATA_KEY}'
+  stats.skip_initialized = True
+  calibrators.insert(
+      calibrators.index(stats),
+      fdl.Config(LoadFrozenCore, checkpoints_dir=checkpoints_dir, step=step),
+  )
+  config.calibration_modules = calibrators

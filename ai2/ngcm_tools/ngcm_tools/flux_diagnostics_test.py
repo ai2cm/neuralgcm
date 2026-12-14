@@ -7,6 +7,7 @@ import coordax as cx
 import fiddle as fdl
 from fiddle.experimental import serialization
 from flax import nnx
+import jax
 import jax_datetime as jdt
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 from ngcm_tools import demo_config
@@ -14,10 +15,13 @@ from ngcm_tools import era5
 from ngcm_tools import flux_diagnostics as fd
 import numpy as np
 from terrax.core import coordinates
+from terrax.core import transforms as tx
+from terrax.training import model_calibrators
 import xarray
 
 _KEY = fd.FLUX_DATA_KEY
 _PATH = 'gs://bucket/fluxes.zarr'
+_FROZEN = ['gs://bucket/run/checkpoints', 10000]
 
 
 def _config(**extras):
@@ -148,6 +152,38 @@ class ConfigTest(absltest.TestCase):
     )
 
 
+class FrozenCoreConfigTest(absltest.TestCase):
+
+  def test_needs_flux_path_and_dir_and_step(self):
+    with self.assertRaisesRegex(ValueError, 'flux_era5_path'):
+      demo_config.split_overrides({'frozen_core_checkpoint': _FROZEN})
+    with self.assertRaisesRegex(ValueError, r'\[DIR, STEP\]'):
+      demo_config.split_overrides(
+          {'flux_era5_path': _PATH, 'frozen_core_checkpoint': _FROZEN[:1]}
+      )
+
+  def test_trains_only_the_head_from_the_checkpoint(self):
+    plain = _config(flux_era5_path=_PATH)
+    config = _config(flux_era5_path=_PATH, frozen_core_checkpoint=_FROZEN)
+    serialization.dump_json(config)
+    self.assertIs(config.trainable_parameters_filter, fd.is_flux_head_variable)
+    self.assertEqual(
+        [fdl.get_callable(c) for c in config.calibration_modules],
+        [
+            model_calibrators.UpdateSubmodulesFromXarray,
+            fd.LoadFrozenCore,
+            model_calibrators.CollectNormalizationStats,
+        ],
+    )
+    _, load, stats = config.calibration_modules
+    self.assertEqual((load.checkpoints_dir, load.step), tuple(_FROZEN))
+    self.assertEqual(stats.component_key, f'operators.{_KEY}')
+    self.assertTrue(stats.skip_initialized)
+    # the rest of the trainer is the joint one's
+    for name in ('optimization_config', 'train_schedule', 'eval_schedule'):
+      self.assertEqual(getattr(config, name), getattr(plain, name), name)
+
+
 class ModelTest(absltest.TestCase):
 
   @classmethod
@@ -155,6 +191,9 @@ class ModelTest(absltest.TestCase):
     super().setUpClass()
     cls.plain = fdl.build(_config().model)
     cls.model = fdl.build(_config(flux_era5_path=_PATH).model)
+    cls.frozen = fdl.build(
+        _config(flux_era5_path=_PATH, frozen_core_checkpoint=_FROZEN).model
+    )
 
   def test_head_adds_only_new_parameters(self):
     plain, with_head = _params(self.plain), _params(self.model)
@@ -165,6 +204,49 @@ class ModelTest(absltest.TestCase):
     self.assertNotEmpty(new)
     for name in new:
       self.assertStartsWith(name, f'operators/{_KEY}/')
+
+  def test_flux_head_filter_selects_the_new_parameters(self):
+    new = set(_params(self.model)) - set(_params(self.plain))
+    for model in (self.model, self.frozen):
+      selected = {
+          '/'.join(map(str, path))
+          for path, _ in nnx.to_flat_state(
+              nnx.state(model, nnx.All(nnx.Param, fd.is_flux_head_variable))
+          )
+      }
+      self.assertEqual(selected, new)
+
+  def test_frozen_head_stops_the_gradient_at_its_features(self):
+    # the same parameters, initialized the same
+    frozen, joint = _params(self.frozen), _params(self.model)
+    self.assertEqual(set(frozen), set(joint))
+    for name, value in joint.items():
+      np.testing.assert_array_equal(frozen[name], value, err_msg=name)
+    head = self.frozen.tendency_diagnostics[fd.FLUX_HEAD_KEY]
+    tower = head.extract.observation_operator.transform.transforms[0]
+    features = tower.inputs_transform.transforms[0]
+    self.assertIsInstance(features.transforms[-1], tx.StopGradient)
+
+  def test_copy_core_sets_all_but_the_head(self):
+    model = fdl.build(_config(flux_era5_path=_PATH).model)
+    source = fdl.build(_config().model)
+    params = nnx.state(source, nnx.Param)
+    nnx.update(source, jax.tree.map(lambda x: x + 1.0, params))
+    head_before = {
+        k: v
+        for k, v in _params(model).items()
+        if k.startswith('operators/era5:surface_and')
+    }
+    fd.copy_core(source, model)
+    copied = _params(model)
+    for name, value in _params(source).items():
+      np.testing.assert_array_equal(copied[name], value, err_msg=name)
+    for name, value in head_before.items():
+      np.testing.assert_array_equal(copied[name], value, err_msg=name)
+
+  def test_copy_core_refuses_another_model(self):
+    with self.assertRaisesRegex(ValueError, 'not of the model without'):
+      fd.copy_core(self.model, fdl.build(_config(flux_era5_path=_PATH).model))
 
   def test_head_averages_its_hourly_values_over_6_hours(self):
     # its own model, since this replaces the head's operator
