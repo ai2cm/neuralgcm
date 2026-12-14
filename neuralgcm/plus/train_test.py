@@ -8,7 +8,9 @@ import os
 import shutil
 from unittest import mock
 
+from absl import flags
 from absl.testing import absltest
+from absl.testing import flagsaver
 import coordax as cx
 import dacite
 from flax import nnx
@@ -21,6 +23,7 @@ from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
 from neuralgcm.plus import train
+from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 import numpy as np
@@ -198,7 +201,7 @@ def write_config(root: str) -> str:
       # Two stages, so that a run can resume between them.
       'stages': [{'steps': 1, 'rollout': '2h'}, {'steps': 1, 'rollout': '2h'}],
       'calibration': {
-          'time_slice': ['2020-01-01T00', '2020-01-01T11'],
+          'time_slice': {'start': '2020-01-01T00', 'end': '2020-01-01T11'},
           'batch_count': 2,
       },
       'evals': [{
@@ -206,7 +209,7 @@ def write_config(root: str) -> str:
           'cadence': 1,
           'rollout': '2h',
           'target_interval': '1h',
-          'time_slice': ['2020-01-01T00', '2020-01-01T11'],
+          'time_slice': {'start': '2020-01-01T00', 'end': '2020-01-01T11'},
           'batch_size': 4,
           'metrics': {
               'era5:pressure': {
@@ -365,6 +368,13 @@ class ConfigTest(absltest.TestCase):
     self._assert_raises('checkpoint_every', checkpoint_every=0)
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
+
+  def test_invalid_time_slice_raises(self):
+    for name in ('start', 'end'):
+      with self.subTest(name=name):
+        time_slice = {'start': '2020', 'end': '2021'} | {name: 'soon'}
+        data = dict(self.config['data'], time_slice=time_slice)
+        self._assert_raises(f'{name} must be a time', data=data)
 
   def test_targets_without_dataset_raise(self):
     data = dict(self.config['data'], datasets={})
@@ -587,7 +597,9 @@ class DemoParityTest(absltest.TestCase):
         self.assertEqual(
             data.shuffle_buffer_size, demo_stage.shuffle_buffer_size
         )
-        self.assertEqual(tuple(data.time_slice), demo_stage.train_time_slice)
+        self.assertEqual(
+            data.time_slice.as_tuple(), demo_stage.train_time_slice
+        )
 
   def test_parallelism(self):
     # The demo shards ensembles over 2 devices by default, as train.py does on
@@ -639,8 +651,10 @@ class DemoParityTest(absltest.TestCase):
         train.batch_size_per_device(eval_config.batch_size, _demo_mesh()),
         demo_eval.batch_size_per_device,
     )
-    self.assertEqual(tuple(eval_config.time_slice), demo_eval.eval_time_slice)
-    self.assertEqual(tuple(data.time_slice), demo_eval.train_time_slice)
+    self.assertEqual(
+        eval_config.time_slice.as_tuple(), demo_eval.eval_time_slice
+    )
+    self.assertEqual(data.time_slice.as_tuple(), demo_eval.train_time_slice)
     self.assertEqual(
         train.timesteps_lib.parse_timedelta(data.time_sample_offset),
         demo_eval.time_sample_offset,
@@ -697,13 +711,14 @@ class DemoCalibrationTest(absltest.TestCase):
         if isinstance(c, model_calibrators.CollectNormalizationStats)
     ]
     calibration = _parse(train.CalibrationConfig, 'calibration')
+    start, end = calibration.time_slice.as_tuple()
     self.assertEqual(
         demo_calibrator,
         model_calibrators.CollectNormalizationStats(
             train_stage_idx=0,
             rng_seed=calibration.seed,
-            time_start=calibration.time_slice[0],
-            time_end=calibration.time_slice[1],
+            time_start=start,
+            time_end=end,
             batch_count=calibration.batch_count,
         ),
     )
@@ -713,7 +728,9 @@ class DemoCalibrationTest(absltest.TestCase):
         demo_calibrator, time_end='2005-01-02', batch_count=1
     )
     calibration = dataclasses.replace(
-        calibration, time_slice=['2005-01-01', '2005-01-02'], batch_count=1
+        calibration,
+        time_slice=train.TimeSlice('2005-01-01', '2005-01-02'),
+        batch_count=1,
     )
     schedule = kwargs['train_schedule']
     datasets = _calibration_datasets(schedule.stages[0], days=2)
@@ -808,6 +825,24 @@ class ParallelismTest(absltest.TestCase):
         with self.assertRaisesRegex(ValueError, message):
           train.Parallelism(**kwargs)
 
+  def test_flags_set_rematerialization(self):
+    with self.subTest('default'):
+      self.assertEqual(train.parallelism_from_flags(), train.Parallelism())
+    # Flag values as parsed from e.g. `--remat process,step`.
+    cases = {
+        ('all',): training.RematConfig('remat', 'remat', 'remat'),
+        ('step',): training.RematConfig(step_policy='remat'),
+        ('process', 'step'): training.RematConfig(
+            step_policy='remat', process_policy='remat'
+        ),
+    }
+    for parts, expected in cases.items():
+      with self.subTest(parts), flagsaver.flagsaver(remat=list(parts)):
+        self.assertEqual(train.parallelism_from_flags().remat, expected)
+    with self.assertRaisesRegex(flags.IllegalFlagValueError, 'must be "all"'):
+      with flagsaver.flagsaver(remat=['recompute']):
+        pass
+
   def test_batch_size_per_device(self):
     mesh = train.Parallelism().build(2)
     self.assertEqual(train.batch_size_per_device(8, mesh), 2)
@@ -830,7 +865,7 @@ class EvalConfigTest(absltest.TestCase):
         cadence=10,
         rollout='24h',
         target_interval='6h',
-        time_slice=['2024', '2025'],
+        time_slice=train.TimeSlice('2024', '2025'),
         metrics={
             'era5:pressure': train.EvalMetricsConfig(
                 variables=['temperature'],
@@ -860,7 +895,6 @@ class EvalConfigTest(absltest.TestCase):
     cases = {
         'is the loss evaluation': dict(name='loss'),
         'must be positive': dict(batches=0),
-        'start, end': dict(time_slice=['2024']),
         'at least one dataset': dict(metrics={}),
         r'\[48\] of era5:pressure are not target times': dict(
             metrics=leads(12, 48)

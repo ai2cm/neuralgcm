@@ -37,7 +37,7 @@ def main(argv: Sequence[str]) -> None:
   if len(argv) != 2:
     raise app.UsageError(
         'Usage: python -m neuralgcm.plus.reference_train config.yaml'
-        ' [--override KEY=VALUE ...] [--remat YAML] [--z_shards N ...]'
+        ' [--override KEY=VALUE ...] [--remat all] [--z_shards N ...]'
     )
   config = train.load_config(argv[1])
   options = train.parallelism_from_flags()

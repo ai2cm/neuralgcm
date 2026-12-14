@@ -2,13 +2,14 @@
 # a TL63 hybrid atmosphere with 32 sigma levels, trained on ERA5.
 #
 #   python -m neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml \
-#     --remat '{step_policy: remat, observe_policy: remat, process_policy: remat}'
+#     --remat all
 #
 # reference_train.py, with the same arguments, trains instead with terrax's LearnedParameterizationSpectralDycore
 # and RolloutTrainer, to compare the two; its docstring lists how it differs.
 #
-# The --remat flag rematerializes rollouts as the demo does. The demo's other parallelism, ensembles sharded over 2
-# devices, is what train.py derives on an even number of devices.
+# The --remat flag rematerializes all parts of rollouts as the demo does, which saves memory in the backward pass, see
+# training.RematConfig. The demo's other parallelism, ensembles sharded over 2 devices, is what train.py derives on an
+# even number of devices.
 #
 # Model data is written by `python -m neuralgcm.plus.scripts.make_demo_model_data`.
 # demo_test_utils.py checks this model against the demo's at test resolution,
@@ -111,10 +112,9 @@ data:
     era5:surface: &surface gs://ngcm-intermediate/datasets/era5_surface/1979-to-20260303_128x64_gauss_surface_stride6h.zarr
     era5:precip: gs://ngcm-intermediate/datasets/era5_surface/1979-to-20260303_128x64_gauss_total-precip-6h_stride6h.zarr
     era5:ocean_surface: *surface
-  time_slice: ['1979', '2023']
+  time_slice: {start: '1979', end: '2023'}
   time_sample_offset: 6h
-  # The demo's batches of 1 sample on each device of the batch axis, on 8 devices: its ensembles of 2 are sharded over 2
-  # devices, leaving a batch axis of 4.
+  # 4 is smallest required for 8 devices, thanks to ensemble size of 2
   batch_size: 4
   shuffle_buffer_size: 21474836480
 loss:
@@ -171,14 +171,14 @@ stages:
   - {steps: 7500, rollout: 48h, target_interval: 6h}
   - {steps: 10000, rollout: 72h, target_interval: 6h}
 calibration:
-  time_slice: ['2005-01-01', '2005-01-30']
+  time_slice: {start: '2005-01-01', end: '2005-01-30'}
   batch_count: 10
 evals:
   - name: eval
     cadence: 500
     rollout: 168h
     target_interval: 6h
-    time_slice: ['2024', '2025']
+    time_slice: {start: '2024', end: '2025'}
     batches: 1
     batch_size: 4
     metrics:
