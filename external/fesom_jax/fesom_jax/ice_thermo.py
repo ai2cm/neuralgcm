@@ -267,7 +267,7 @@ def therm_ice_cell(cfg: IceConfig, h, hsn, A, fsh, flo, Ta, qa, rain, snow, runo
 # Per-node cutoff — fesom_ice_cut_off (fesom_ice_thermo.c:48-75)
 # --------------------------------------------------------------------------
 def cut_by_cut_off(a_ice, m_ice):
-    """Where :func:`cut_off` zeroes the ice: a_ice<1e-9 OR m_ice<1e-9."""
+    """Where :func:`cut_off` removes the ice: concentration or volume below 1e-9."""
     return (a_ice < 1.0e-9) | (m_ice < 1.0e-9)
 
 
@@ -309,8 +309,8 @@ class ThermoState(NamedTuple):
 
 
 def lead_closing(cfg: IceConfig, geo_lat):
-    """``lid_clo`` [m], the thickness with which open-water growth closes leads (its cover is growth/``lid_clo``):
-    ``h0`` in the northern hemisphere, ``h0_s`` in the southern."""
+    """``lid_clo`` [m], the thickness of ice that freezes in open water, which sets its concentration (volume /
+    ``lid_clo``): ``h0`` in the northern hemisphere, ``h0_s`` in the southern."""
     return jnp.where(geo_lat > 0.0, cfg.h0, cfg.h0_s)
 
 

@@ -19,10 +19,10 @@ from fesom_jax.tests._identity_gates import FWD_FRACTION_OF_PROBE, GRAD_FRACTION
 # Two routes to the same change agree to this fraction of it: rounding is ~1e-13 of a change, a misplaced term O(1).
 FRACTION_OF_CHANGE = GRAD_FRACTION_OF_SIGNAL
 
+
 def assert_state_unchanged(ref, alt, what, *, probe):
-    """``alt`` is the State ``ref``: every field bit for bit on CPU. On GPU, whose scatter-adds are unordered, each
-    float field may move by at most ``FWD_FRACTION_OF_PROBE`` of what ``probe()``, a run with a negligible change,
-    moves it."""
+    """``alt`` equals ``ref``, bit for bit on CPU. On GPU, where scatter-adds run in no fixed order, each float field
+    may differ by at most ``FWD_FRACTION_OF_PROBE`` of how far ``probe()``, a run with a negligible change, moves it."""
     probed = None if on_cpu() else probe()
     for field in dataclasses.fields(ref):
         x, y = getattr(alt, field.name), getattr(ref, field.name)
@@ -50,11 +50,10 @@ def assert_same_change(got, want, base, names, what):
 
 
 def assert_matches_central_differences(gradient, loss, x, h):
-    """``gradient``, d loss/dx at ``x``, agrees with the central difference of step ``h/2`` to within the gap between it
-    and the step-``h`` one: by Richardson, the step-``h/2`` difference's truncation error is a third of that gap. This
-    holds only where truncation, set by the loss's third derivative, stands far above the rounding of the loss values;
-    for a loss nearly linear in ``x`` the gap is rounding, which can cancel, so cube it (the cube's third derivative
-    is known and large)."""
+    """``gradient`` (d loss/dx at ``x``) matches the central difference with step ``h/2`` to within that difference's
+    gap from the step-``h`` one. By Richardson extrapolation, the step-``h/2`` difference's error is about a third of
+    that gap. This needs the truncation error to stand well above the rounding of the loss values; for a loss nearly
+    linear in ``x`` it does not, so cube the loss."""
     f = {step: float(loss(jnp.asarray(x + step))) for step in (-h, -h / 2, h / 2, h)}
     coarse, fine = (f[h] - f[-h]) / (2 * h), (f[h / 2] - f[-h / 2]) / h
     gap = abs(coarse - fine)

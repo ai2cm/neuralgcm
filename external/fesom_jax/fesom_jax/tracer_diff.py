@@ -28,10 +28,9 @@ and, for the temperature tracer, a shortwave-penetration flux divergence per lay
   valid layer's RHS. ``None`` ⇒ skip (the pi path: ``USE_SW_PENE`` is gated on
   ``use_jra``, off under analytical forcing ⇒ ``sw_3d=0``).
 
-* ``tendency`` — a held tracer tendency ``[nod2D, nl]`` per second (``step``'s
-  ``ts_tendency``, e.g. a learned correction evaluated once per interval), added to
-  every valid layer's RHS as its content increment ``dt·tendency·hnode_new``, so it is
-  integrated as the surface flux and the shortwave are. ``None`` ⇒ skip.
+* ``tendency`` — a tracer tendency ``[nod2D, nl]`` in the tracer's units per second
+  (``step``'s ``ts_tendency``), added on each wet layer as ``dt·tendency·hnode_new``, the
+  same way as the surface flux and the shortwave. ``None`` ⇒ skip.
 
 With ``bc_surf=None``, ``sw_3d=None`` and ``tendency=None`` the result is **bit-identical** to the
 Phase-2 path (the 313 pi gates must not move). ``sw_3d`` is a per-step forcing
@@ -79,8 +78,8 @@ def impl_vert_diff_one(mesh: Mesh, T, Kv, hnode_new, *, dt: float = DT_DEFAULT,
     ``bc_surf`` (``[nod2D]`` or ``None``) is the surface forcing increment added to the
     surface layer's RHS (``bc_surface``, ``:290``). ``sw_3d`` (``[nod2D, nl]`` or
     ``None``) is the shortwave flux whose per-layer divergence is added to every valid
-    layer's RHS (T tracer only, ``:298-308``). ``tendency`` (``[nod2D, nl]`` per second or ``None``) is a
-    held tendency whose content increment ``dt·tendency·hnode_new`` is added to every valid layer's RHS.
+    layer's RHS (T tracer only, ``:298-308``). ``tendency`` (``[nod2D, nl]`` in the tracer's units per
+    second, or ``None``) is added on each wet layer as ``dt·tendency·hnode_new``.
     All ``None`` ⇒ the Phase-2 path.
 
     ``carry`` (single precision, FESOM2 #1206): the column — coefficients, rhs and the Thomas sweep — runs in
@@ -145,7 +144,7 @@ def impl_vert_diff_one(mesh: Mesh, T, Kv, hnode_new, *, dt: float = DT_DEFAULT,
         sw_div = (sw_3d - _shift_up(sw_3d) * (_shift_up(area) / safe_av)) * dt
         rhs = rhs + jnp.where(valid, sw_div, 0.0)
 
-    # Held tendency (step's ts_tendency): its content increment over the step on every valid layer.
+    # the tracer tendency (step's ts_tendency), on each wet layer
     if tendency is not None:
         rhs = rhs + jnp.where(valid, dt * tendency * hnode_new, 0.0)
 
@@ -168,7 +167,7 @@ def impl_vert_diff(mesh: Mesh, T, S, Kv, hnode_new, *, dt: float = DT_DEFAULT,
     is the shortwave flux applied to **T only** (``None`` ⇒ off). All ``None`` ⇒ the
     Phase-2 pi path (bit-identical). ``Z3d`` (zstar live mid-depths from ``hnode_new``;
     ``None`` ⇒ static, byte-identical) re-points the layer-center spacings (JZ.6). ``tendency_T`` /
-    ``tendency_S`` are the held tendencies of each tracer (``None`` ⇒ none)."""
+    ``tendency_S`` are each tracer's tendency, or ``None``."""
     if carry_T is not None:        # single precision: ((T', carry_T), (S', carry_S))
         return (impl_vert_diff_one(mesh, T, Kv, hnode_new, dt=dt, bc_surf=bc_T, sw_3d=sw_3d, Z3d=Z3d,
                                    carry=carry_T, tendency=tendency_T),

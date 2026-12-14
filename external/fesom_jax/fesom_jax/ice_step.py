@@ -258,12 +258,13 @@ def init_ice_avg(state: State, cfg, *, xp=None) -> State:
 
 
 def _add_ice_tendency(cfg: IceConfig, tendency, a_ice, m_ice, m_snow, lid_clo):
-    """``step``'s held ice tendency added to the advected ice tracers. Where there is ice (where the cut-off keeps
-    it), each tracer with an entry gains ``ice_dt·tendency``, floored at zero. Where there is none, nothing changes
-    (the cut-off then clears what is left), unless ``cfg.tendency_creates_ice``: then the ice starts from none, and a
-    positive ice-volume tendency makes new ice of volume ``ice_dt·tendency`` and cover ``volume/lid_clo``, as the
-    thermodynamics closes leads with open-water growth (:func:`ice_thermo.lead_closing`), with no snow; the cut-off
-    clamps that cover to 1."""
+    """Add ``step``'s ice tendency to the advected ice.
+
+    Where there is ice, each field with an entry changes by ``ice_dt·tendency``, kept at zero or above. Where the
+    cut-off would remove the ice, nothing changes, so the cut-off clears it as usual. With
+    ``cfg.tendency_creates_ice``, a positive ice-volume tendency there creates ice instead: volume
+    ``ice_dt·tendency``, no snow, and concentration ``volume / lid_clo``, as when the thermodynamics freezes open
+    water (:func:`ice_thermo.lead_closing`). The cut-off then caps the concentration at 1."""
     holds = ~ice_thermo.cut_by_cut_off(a_ice, m_ice)
 
     def added(key, x):
@@ -304,8 +305,8 @@ def ice_surface_step(cfg: IceConfig, mesh: Mesh, state: State, sf, fs, *,
     ``mevp_wide`` (a :class:`fesom_jax.ice_wide.MevpWide`, sharded mEVP only; ``None`` ⇒
     unchanged): the mEVP subcycles run on K-ring ice lanes with one exchange every K subcycles.
 
-    ``ice_tendency`` (``step``'s, checked there; ``None`` ⇒ unchanged): a held tendency of the ice tracers, added
-    after the FCT advection, before the cut-off and the thermodynamics, on update steps (:func:`_add_ice_tendency`).
+    ``ice_tendency``: ``step``'s ice tendency, already checked there, or ``None``. On steps that update the ice, it
+    is added after the advection and before the cut-off and the thermodynamics (:func:`_add_ice_tendency`).
 
     **Sea ice every N ocean steps** (``cfg.ice_ave_steps = N > 1``, opt-in; plan Task 12),
     FESOM2's scheme (``fesom_module.F90:1100-1166``, e96a2b13; the same in 4ccdd35a, the R2
@@ -489,7 +490,7 @@ def ice_surface_step(cfg: IceConfig, mesh: Mesh, state: State, sf, fs, *,
             freeze_bounds_at=(None if "fct_bound_coast" not in _cuts
                               else ice_adv.coast_ring(mesh, _bn)))
         _th_u, _th_v = _cut(("advect",), u_ice, v_ice)
-        if ice_tendency is not None:            # step's held ice tendency, bounded by the cut-off below
+        if ice_tendency is not None:            # the cut-off below keeps the result in bounds
             a_adv, m_adv, ms_adv = _add_ice_tendency(cfg, ice_tendency, a_adv, m_adv, ms_adv,
                                                      ice_thermo.lead_closing(cfg, geo_lat))
         a_co, m_co, ms_co = ice_thermo.cut_off(a_adv, m_adv, ms_adv)

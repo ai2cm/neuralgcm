@@ -137,24 +137,24 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     (``dh/dt=0``), **byte-identical** to the pre-Phase-9 model (a dead branch — no trace).
     Validated at the seam (the C ``fesom_ale_mode_init`` abort parity).
 
-    **Held tracer tendency.** ``ts_tendency`` (a dict with optional ``"T"`` [°C/s] and ``"S"`` [1/s]
-    entries, each ``[nod2D, nl]`` like ``state.T``; a traced input like ``step_forcing``) adds
-    ``dt·tendency·hnode_new`` to the right-hand side of the implicit vertical diffusion of every wet
-    layer (substep 15), where the surface flux ``bc_T``/``bc_S`` and the shortwave enter, so the
-    tracer step integrates it as it does them; in single precision it joins that column's float64
-    arithmetic and the rounding carry. It is a value, not a function of the state: a caller that
-    evaluates a learned correction once per interval passes the same fields to every step of the
-    interval, as NeuralGCM holds its learned tendencies over the dycore's substeps. Dense runs only
-    (:func:`_ts_tendency_fields`). ``None`` ⇒ a dead branch (byte-identical).
+    **Tendency hooks** (``uv_tendency``, ``ts_tendency``, ``ice_tendency``). Optional extra rates of change, such as a
+    learned correction. Each is a fixed field for the whole step, not a function of the state, so a caller that
+    computes a correction once per interval passes the same fields to every step in it. ``None``, the default, adds
+    nothing to the program. All three need a single-device run (no ``halo_ctx``).
 
-    **Held sea-ice tendency.** ``ice_tendency`` (optional ``"a_ice"`` [1/s], ``"m_ice"`` and ``"m_snow"`` [m/s]
-    entries, each ``[nod2D]`` like ``state.a_ice``; a traced input held over the interval like ``ts_tendency``) is
-    added to the ice tracers after their advection, before the cut-off and the thermodynamics
-    (:func:`ice_step._add_ice_tendency`, which also describes ``IceConfig.tendency_creates_ice``). With
-    ``ice_ave_steps`` > 1 only the update steps' tendency acts. It does not conserve: the ice it adds or removes is not
-    exchanged with the ocean. Its gradient reaches the ice state under ``IceConfig.adjoint_mode`` "exact" and
-    "rheology" only. Needs ``ice_cfg`` with a forcing and the standalone ice step; dense runs only
-    (:func:`_ice_tendency_fields`). ``None`` ⇒ a dead branch (byte-identical).
+    * ``uv_tendency``: an ``[elem2D, nl, 2]`` acceleration in m/s², in the model frame like ``state.uv``. It is added
+      next to the horizontal viscosity (substep 6a), so the vertical viscosity and the sea-surface-height solve treat
+      it like any other horizontal force.
+    * ``ts_tendency``: a dict with optional ``"T"`` (°C/s) and ``"S"`` (psu/s) entries, each ``[nod2D, nl]`` like
+      ``state.T``. It is added in the vertical diffusion (substep 15), where the surface heat and salt fluxes enter.
+    * ``ice_tendency``: a dict with optional ``"a_ice"`` (concentration, 1/s), ``"m_ice"`` and ``"m_snow"`` (ice and
+      snow volume per area, m/s) entries, each ``[nod2D]``. It is added after the ice is advected and before the
+      cut-off that removes negligible ice, so the cut-off still keeps the ice within bounds
+      (:func:`ice_step._add_ice_tendency`). It needs ``ice_cfg``, a ``step_forcing`` and the standalone (not
+      coupled) ice step. It does not conserve: ice it adds or removes is not taken from or given to the ocean. With
+      ``IceConfig.ice_ave_steps`` = N > 1, the ice updates every N steps, over ``ice_dt`` = N·``dt``, so only those
+      steps' ``ice_tendency`` is used. Its gradient reaches the ice state only with ``IceConfig.adjoint_mode``
+      "exact" or "rheology".
 
     **REcoM (plan 20261025-recom-port).** ``recom_cfg`` (a :class:`fesom_jax.recom.config.RecomConfig`,
     static/hashable) runs the BGC tracers ``State.bgc`` through FESOM2's tracer loop for the IDs > 2 right after
@@ -162,14 +162,7 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     physics reads them. ``recom_cfg=None`` ⇒ **byte-identical** (a dead branch — no trace). Full REcoM
     (``recom_cfg.mode == "full"``) adds stage 1 (FESOM2's ``recom()``) and REcoM's own tracer-loop terms
     (:func:`fesom_jax.recom.wiring.full_bgc_step`); it needs zstar, the forced path with ``press_air`` and REcoM's
-    per-step inputs, and ``forcing_static`` from :func:`fesom_jax.recom.wiring.with_recom_static`.
-
-    **Held momentum tendency.** ``uv_tendency`` (an ``[elem2D, nl, 2]`` field in m/s², model frame, like
-    ``state.uv``; a traced input like ``step_forcing``) adds ``dt·uv_tendency`` to the explicit momentum RHS after the
-    horizontal viscosity (substep 6a), so the implicit vertical viscosity, the SSH solve and the velocity update treat
-    it like the other horizontal terms. It is a value held over the step, not a function of the state: a caller that
-    evaluates a learned correction once per interval passes the same field to every step of the interval. Dense runs
-    only (:func:`_uv_tendency_field`). ``None`` ⇒ a dead branch (byte-identical)."""
+    per-step inputs, and ``forcing_static`` from :func:`fesom_jax.recom.wiring.with_recom_static`."""
     st = state
     if params is None:
         params = PR.wp_tree(Params.defaults(gm_cfg))       # WP leaves in single precision (identity in double)
@@ -528,9 +521,7 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
                                                          visc_cfg=visc_cfg))()
     uv_rhs = _exch(uv_rhs, "elem")
 
-    # 6a — held momentum tendency (uv_tendency), explicit like the viscosity above; the implicit
-    #      vertical viscosity, the SSH solve and the velocity update below treat it like every other
-    #      horizontal term. None ⇒ a dead branch.
+    # 6a — the momentum tendency hook (uv_tendency), added like the viscosity above
     uv_tendency = _uv_tendency_field(uv_tendency, st.uv.shape, halo_ctx=halo_ctx)
     if uv_tendency is not None:
         uv_rhs = uv_rhs + _uv_increment(mesh, uv_tendency, uv_rhs, dt=dt)
@@ -712,7 +703,7 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     # zstar: the impl vert diff layer-center spacings come from the NEW (about-to-commit)
     # thickness hnode_new (Z3d_new, hoisted after vert_vel above) — the dual-geometry's "new"
     # side (vs QR4C on the committed st.hnode). linfs ⇒ None (static).
-    # held tracer tendency (ts_tendency): content increments on the same right-hand side. None ⇒ (None, None).
+    # the tracer tendency hook (ts_tendency), added in the vertical diffusion below
     tend_T, tend_S = _ts_tendency_fields(ts_tendency, st.T.shape, halo_ctx=halo_ctx)
     if _sp:
         (T_new, carry_T), (S_new, carry_S) = _ckpt(lambda: tracer_diff.impl_vert_diff(
@@ -876,15 +867,15 @@ def _tracers_advect_sp(mesh, st, uv_adv, w_e_adv, hnode_new, h_wp, Kv, gm_diag, 
     return T_adv, S_adv, T_old, S_old, carry_T, carry_S, Kv_eff
 
 
-#: ``step``'s ``ts_tendency`` keys: the temperature and the salinity tendency, each optional
+#: The keys ``step``'s ``ts_tendency`` accepts, each optional
 TS_TENDENCY_KEYS = ("T", "S")
 
 
 def _ts_tendency_fields(tendency, shape, *, halo_ctx):
-    """``step``'s held tracer tendency ``ts_tendency`` as the pair (T, S) of ``[nod2D, nl]`` fields, ``None`` for an
-    entry it lacks; ``(None, None)`` for ``None``. The diffusion masks them to the wet layers. Dense only (raises
-    under a halo context, whose local node lanes the caller's fields do not follow); an unknown key, a ``None`` entry
-    or a field of the wrong shape raises rather than being dropped or broadcast."""
+    """Check ``step``'s ``ts_tendency`` and return it as a ``(T, S)`` pair, ``None`` for a missing entry.
+
+    Raises, rather than dropping or broadcasting, on a multi-device run, an unknown key, a ``None`` entry or a field
+    of the wrong shape."""
     if tendency is None:
         return None, None
     if halo_ctx is not None:
@@ -909,16 +900,16 @@ def _ts_tendency_fields(tendency, shape, *, halo_ctx):
     return tuple(fields)
 
 
-#: ``step``'s ``ice_tendency`` keys: the ice tracers' tendencies, each optional
+#: The keys ``step``'s ``ice_tendency`` accepts, each optional
 ICE_TENDENCY_KEYS = ("a_ice", "m_ice", "m_snow")
 
 
 def _ice_tendency_fields(tendency, ice_cfg, shape, step_forcing, *, halo_ctx):
-    """``step``'s held sea-ice tendency ``ice_tendency``, checked: a dict of ``[nod2D]`` fields under
-    :data:`ICE_TENDENCY_KEYS`, or ``None``. It needs the sea ice (``ice_cfg``) with a forcing, whose path alone runs
-    the prognostic ice step, and the standalone ice step, and is dense only; an unknown key, a ``None`` entry, a
-    field of the wrong shape or ``IceConfig.tendency_creates_ice`` without an ``"m_ice"`` entry raises rather than
-    being dropped or broadcast."""
+    """Check ``step``'s ``ice_tendency`` and return it as a dict.
+
+    Raises, rather than dropping or broadcasting, when the run has no sea ice, no forcing (without one the ice step
+    does not run), the coupled ice step or several devices, and on an unknown key, a ``None`` entry, a field of the
+    wrong shape, or ``IceConfig.tendency_creates_ice`` without an ``"m_ice"`` entry."""
     if tendency is None:
         return None
     if ice_cfg is None:
@@ -1039,9 +1030,8 @@ def _apply_surface_adj(mesh, adj, *, bc_T, heat_flux, stress_surf, stress_node_s
 
 
 def _uv_tendency_field(tendency, shape, *, halo_ctx):
-    """``step``'s held momentum tendency ``uv_tendency``, checked: an ``[elem2D, nl, 2]`` array like ``state.uv``, or
-    ``None``. Dense only (raises under a halo context, whose local element lanes the caller's field does not follow);
-    anything without the shape of ``state.uv`` raises rather than being broadcast."""
+    """Check ``step``'s ``uv_tendency``. Raises on a multi-device run, or on anything that is not an array shaped like
+    ``state.uv``, rather than broadcasting it."""
     if tendency is None:
         return None
     if halo_ctx is not None:
@@ -1055,8 +1045,8 @@ def _uv_tendency_field(tendency, shape, *, halo_ctx):
 
 
 def _uv_increment(mesh, acceleration, like, *, dt):
-    """``dt·acceleration`` zeroed outside each element's wet layers (``elem_layer_mask``) and cast to ``like``'s
-    dtype, so that a single-precision step stays single."""
+    """The velocity change ``dt·acceleration``, zero on dry layers and in ``like``'s dtype, so that a
+    single-precision step stays single."""
     return dt * jnp.where(mesh.elem_layer_mask[..., None], acceleration.astype(like.dtype), 0.0)
 
 

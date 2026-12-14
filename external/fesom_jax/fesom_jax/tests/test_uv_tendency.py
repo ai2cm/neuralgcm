@@ -71,8 +71,7 @@ def _run(setup, held=None, visc_cfg=ViscConfig(), n_steps=STEPS):
 
 
 def _harmonic_at_start(setup, nu):
-    """The held field that stands in for ``gamma0_h = nu`` over the first step: the extra viscosity on the start
-    state."""
+    """The field that stands in for ``gamma0_h = nu`` over one step: the extra viscosity on the start state."""
     return harmonic_acceleration(setup.mesh, setup.state.uv, nu)
 
 
@@ -90,9 +89,9 @@ def test_a_zero_tendency_leaves_the_state_unchanged(setup):
 
 
 def test_the_gradient_reaches_the_tendency_and_agrees_with_central_differences(setup):
-    """d(cubed change of the kinetic energy)/d(amplitude) of the held field. Cubed: the held field moves the kinetic
-    energy nearly linearly, and the cube gives the central differences a truncation error far above the rounding
-    (``assert_matches_central_differences``)."""
+    """The gradient of the cubed change in kinetic energy with respect to the field's amplitude must match central
+    differences. Cubed because the kinetic energy is nearly linear in the amplitude, which would leave the central
+    differences nothing to check (``assert_matches_central_differences``)."""
     mesh = setup.mesh
     vol = jnp.where(mesh.elem_layer_mask, setup.state.helem, 0.0) * mesh.elem_area[:, None]
     unit = _harmonic_at_start(setup, 1.0)
@@ -110,8 +109,8 @@ def test_the_gradient_reaches_the_tendency_and_agrees_with_central_differences(s
 
 # ---- single precision -------------------------------------------------------------------------------------------------
 def _single_steps(setup, held, check_mixing=False):
-    """Two single-precision steps with the held field `held` on the forced path of a constant air state (PP mixing,
-    no sea ice); with `check_mixing`, the lines that mix float32 and float64 operands implicitly instead."""
+    """Two single-precision steps with the field `held`, forced by a constant atmosphere (PP mixing, no sea ice).
+    Returns the state, or with `check_mixing` the code lines that mix float32 and float64 implicitly."""
     mesh, nodes = setup.mesh, int(setup.mesh.nod2D)
     s0 = cold_start_state(mesh, PACKAGED_PI_IC_DIR, xp=np, seed_sea_ice=False)
     static = _static_from_mesh(mesh, runoff_node=np.zeros(nodes), a_ice=np.zeros(nodes))

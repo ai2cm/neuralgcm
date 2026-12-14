@@ -208,9 +208,9 @@ def test_tdma_gradient_vs_finite_difference():
         assert abs(fb - gb[ent, lev]) <= 1e-6 * (1 + abs(fb)), (ent, lev, fb, gb[ent, lev])
 
 
-# The unrolled and scanned forms sum the same K <= 48 terms per column in different orders, which moves a sum by up to
-# ~K·eps (1e-14) of its largest terms: so a gradient is compared to its array's largest magnitude, not element by
-# element, where a small element of a large array can differ by more than 1e-13 of itself.
+# The unrolled and scanned forms add the same K <= 48 terms per column in a different order, which changes a sum by up
+# to ~K·eps (~1e-14) of its largest term. So each gradient is compared against its array's largest value, not element
+# by element: a small element of a large array can differ by more than 1e-13 of itself.
 ROUNDING = 1e-13
 
 

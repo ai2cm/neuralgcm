@@ -72,8 +72,7 @@ def test_a_zero_tendency_leaves_the_state_unchanged(pi):
 
 
 def _varying(pi, rate):
-    """`rate` scaled from node to node, between a quarter and the whole of it, so that a field added at the wrong
-    nodes shows."""
+    """`rate` varied from node to node (0.25 to 1 times it), so a tendency added at the wrong nodes would show."""
     lon = np.asarray(pi.mesh.geo_coord_nod2D)[:, 0]
     return rate * (0.625 + 0.375 * np.cos(3.0 * lon))
 
@@ -84,17 +83,18 @@ def test_a_volume_tendency_adds_ice_dt_times_its_rate(pi, key):
     rate = _varying(pi, RATE_M)
     held = _run(pi, {key: jnp.asarray(rate)})
     added = np.asarray(getattr(held, key)) - np.asarray(getattr(stock, key))
-    # thick, full ice: its growth, under 1 mm a step and inversely proportional to the thickness, changes by under
-    # 0.2 % of the 3.6 mm added (1 mm · 3.6 mm / 0.5 m), well within 1 %
+    # on thick ice with cover above 0.5, the extra 3.6 mm changes the ice's own growth (under 1 mm a step, inversely
+    # proportional to thickness) by under 0.2 % of what was added, well inside the 1 % tolerance
     thick = (pi.a0 > 0.5) & (pi.m0 > 0.5)
     assert thick.sum() >= 10, "too little thick ice on pi's start; the test has no power"
     np.testing.assert_allclose(added[thick], rate[thick] * DT, rtol=0.01)
-    # and none where there was no ice, which the cut-off clears again (no cover)
+    # where there was no ice, the tendency adds nothing (tendency_creates_ice is off)
     np.testing.assert_array_equal(added[(pi.a0 == 0) & (np.asarray(stock.a_ice) == 0)], 0.0)
 
 
 def test_a_negative_snow_tendency_is_floored_at_zero(pi):
-    # the cut-off zeroes snow only where the ice goes, so on ice the floor alone keeps the snow from going negative
+    # on ice, the cut-off leaves the snow alone. The thermodynamics also floors snow at zero, so the check that bites
+    # is the last: without the floor, negative snow going into the thermodynamics melts the ice
     cleared = _run(pi, {"m_snow": _on_nodes(pi, CLEAR)})
     snow = np.asarray(cleared.m_snow)
     assert snow.min() == 0.0
@@ -109,8 +109,9 @@ def test_a_cover_tendency_is_bounded_by_the_cut_off(pi):
     a_stock, a_filled, a_cleared = (np.asarray(state.a_ice) for state in (pi.stock, filled, cleared))
     for a in (a_filled, a_cleared):
         assert np.all((a >= 0.0) & (a <= 1.0))
-    # against the step without it: filling only raises the cover, clearing only lowers the cover and the ice (the
-    # cut-off takes all of it; the cold air may freeze a little new ice after it) and leaves no snow
+    # compared with the step without it: filling only raises the cover; clearing only lowers the cover and the ice
+    # volume and removes the snow. The volume can only be lower because the cold air refreezes a little of what was
+    # cleared
     assert np.all(a_filled[iced] >= a_stock[iced]) and np.any(a_filled[iced] > a_stock[iced])
     assert np.all(a_cleared[iced] <= a_stock[iced]) and np.any(a_cleared[iced] < a_stock[iced])
     assert np.all(np.asarray(cleared.m_ice)[iced] <= np.asarray(pi.stock.m_ice)[iced])
@@ -118,9 +119,9 @@ def test_a_cover_tendency_is_bounded_by_the_cut_off(pi):
 
 
 def _beyond_reach_of_the_ice(pi):
-    """The nodes more than two rings of elements from pi's starting ice, beyond its advection's reach in one step,
-    and without ice after the stock step. Two rings by the FCT scheme (``ice_adv._fem_fct``): the low-order solution
-    spreads one ring, and the limiter bounds each node by the values over its elements' vertices, one ring more."""
+    """Nodes more than two rings of elements from the starting ice, which the ice advection cannot reach in one step,
+    and with no ice after the stock step. Two rings because of the FCT scheme (``ice_adv._fem_fct``): the low-order
+    solution spreads one ring, and the limiter, which bounds each node by its elements' vertices, one more."""
     elements = np.asarray(pi.mesh.elem_nodes)
     near = pi.a0 > 0
     for _ in range(2):
@@ -139,8 +140,8 @@ def test_only_tendency_creates_ice_makes_ice_beyond_the_ice(pi):
 
 
 def test_new_ice_has_the_tendency_volume_and_the_lead_closing_cover():
-    """``_add_ice_tendency`` alone, on four nodes: ice, and below the cut-off (leftovers of the advection it would
-    clear) under a positive, a negative and a zero tendency."""
+    """``_add_ice_tendency`` alone, on four nodes: one with ice, and three with leftovers below the cut-off under a
+    positive, a negative and a zero ice-volume tendency."""
     a = jnp.asarray([0.5, 3e-4, 3e-4, 3e-4])
     m = jnp.asarray([1.0, 5e-10, 5e-10, 5e-10])
     snow = jnp.asarray([0.0, 5e-4, 5e-4, 5e-4])
@@ -156,15 +157,15 @@ def test_new_ice_has_the_tendency_volume_and_the_lead_closing_cover():
             for new, old in ((a1, a), (m1, m), (s1, snow)):
                 np.testing.assert_array_equal(np.asarray(new)[1:], np.asarray(old)[1:])
             continue
-        # from none: only a positive ice-volume tendency makes ice, of its volume and lead-closing cover, no snow
+        # only the positive ice-volume tendency creates ice: its volume, concentration volume / lid_clo, no snow
         np.testing.assert_allclose([a1[1], m1[1]], [DT * 1e-5 / 0.25, DT * 1e-5])
         np.testing.assert_array_equal(np.concatenate([a1[2:], m1[2:], s1[1:]]), 0.0)
 
 
 def test_the_gradient_reaches_the_tendency_and_agrees_with_central_differences(pi):
-    """d(mean cubed ice volume after two steps)/d(amplitude) of a uniform ice-volume tendency. Cubed: the volume is
-    nearly linear in the amplitude, and its cube gives the central differences a truncation error far above the
-    rounding (``assert_matches_central_differences``)."""
+    """The gradient of the mean cubed ice volume after two steps with respect to a tendency's amplitude must match
+    central differences. Cubed because the volume is nearly linear in the amplitude, which would leave the central
+    differences nothing to check (``assert_matches_central_differences``)."""
     area = np.asarray(pi.mesh.areasvol)[:, 0]
 
     def loss(amplitude):
