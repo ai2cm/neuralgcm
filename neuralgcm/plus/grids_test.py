@@ -2,6 +2,7 @@
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from dinosaur import spherical_harmonic
 from neuralgcm.plus import grids
 from terrax.core import coordinates
 from terrax.core import parallelism
@@ -15,11 +16,9 @@ class GridsConfigTest(parameterized.TestCase):
     # Grids of neuralgcm/training/ngcm_2_0/demo_hybrid_atmosphere_config.py.
     mesh = parallelism.Mesh()
     config = grids.GridsConfig(
-        truncation=63,
+        model=grids.ModelGridConfig(truncation=63),
         levels=grids.SigmaLevelsConfig(n_levels=32),
-        dycore=grids.DycoreGridConfig(
-            longitude_nodes=190, latitude_nodes=95, truncation=62
-        ),
+        dycore=grids.DycoreGridConfig(truncation=62),
     )
     built = config.build(mesh)
 
@@ -55,7 +54,8 @@ class GridsConfigTest(parameterized.TestCase):
 
   def test_shared_dycore_grid(self):
     config = grids.GridsConfig(
-        truncation=31, levels=grids.SigmaLevelsConfig(n_levels=8)
+        model=grids.ModelGridConfig(truncation=31),
+        levels=grids.SigmaLevelsConfig(n_levels=8),
     )
     built = config.build(parallelism.Mesh())
     self.assertIs(built.dycore, built.model)
@@ -95,36 +95,42 @@ class GridsConfigTest(parameterized.TestCase):
 
   def test_even_truncation_raises(self):
     with self.assertRaisesRegex(ValueError, 'odd truncation'):
-      grids.GridsConfig(truncation=62, levels=grids.SigmaLevelsConfig(8))
+      grids.ModelGridConfig(truncation=62)
 
   @parameterized.named_parameters(
-      dict(testcase_name='longitude', nodes=(62, 32), message='too coarse'),
-      dict(testcase_name='latitude', nodes=(64, 31), message='too coarse'),
+      dict(testcase_name='linear', dealiasing='linear', nodes=(63, 32)),
+      dict(testcase_name='quadratic', dealiasing='quadratic', nodes=(94, 47)),
+      dict(testcase_name='cubic', dealiasing='cubic', nodes=(125, 63)),
   )
-  def test_dycore_grid_too_coarse_raises_when_loaded(self, nodes, message):
-    longitude_nodes, latitude_nodes = nodes
-    with self.assertRaisesRegex(ValueError, message):
-      grids.DycoreGridConfig(
-          longitude_nodes=longitude_nodes,
-          latitude_nodes=latitude_nodes,
-          truncation=31,
-      )
-
-  def test_dycore_grid_at_resolution_limit_builds(self):
-    config = grids.GridsConfig(
-        truncation=31,
-        levels=grids.SigmaLevelsConfig(n_levels=8),
-        dycore=grids.DycoreGridConfig(
-            longitude_nodes=63, latitude_nodes=32, truncation=31
+  def test_dycore_nodes_follow_dealiasing(self, dealiasing, nodes):
+    config = grids.DycoreGridConfig(truncation=30, dealiasing=dealiasing)
+    lon_lat_grid = config.build_lon_lat_grid()
+    self.assertEqual(lon_lat_grid.shape, nodes)
+    self.assertEqual(
+        lon_lat_grid.shape,
+        (
+            spherical_harmonic.Grid.with_wavenumbers(
+                31, dealiasing=dealiasing
+            ).nodal_shape
         ),
     )
-    config.build(parallelism.Mesh())
+    # Each grid resolves the truncation, so the model grids validate it.
+    grids.GridsConfig(
+        model=grids.ModelGridConfig(truncation=31),
+        levels=grids.SigmaLevelsConfig(n_levels=8),
+        dycore=config,
+    ).build(parallelism.Mesh())
+
+  def test_unknown_dealiasing_raises(self):
+    with self.assertRaisesRegex(ValueError, 'Dealiasing must be one of'):
+      grids.DycoreGridConfig(
+          truncation=30,
+          dealiasing='quartic',  # pyrefly: ignore[bad-argument-type]
+      )
 
   def test_negative_dycore_truncation_raises(self):
     with self.assertRaisesRegex(ValueError, 'non-negative'):
-      grids.DycoreGridConfig(
-          longitude_nodes=64, latitude_nodes=32, truncation=-1
-      )
+      grids.DycoreGridConfig(truncation=-1)
 
   def test_mismatched_radius_raises(self):
     mesh = parallelism.Mesh()

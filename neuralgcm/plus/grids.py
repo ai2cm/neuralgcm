@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from typing import Literal
 
 from terrax.core import coordinates
 from terrax.core import interpolators
@@ -149,33 +150,77 @@ class SigmaLevelsConfig:
 
 
 @dataclasses.dataclass
+class ModelGridConfig:
+  """The model grid: a linear Gaussian ("TL") grid.
+
+  Parameters:
+    truncation: Maximum resolved wavenumber, e.g. 63 for TL63. The nodal grid
+      follows from it: 2(T+1) longitudes by T+1 Gaussian latitudes (128x64 for
+      TL63), which requires an odd truncation.
+  """
+
+  truncation: int
+
+  def __post_init__(self):
+    if (self.truncation + 1) % 2 != 0:
+      raise ValueError(
+          'Linear Gaussian grids require an odd truncation (e.g. 63), got'
+          f' {self.truncation}.'
+      )
+
+  def build_lon_lat_grid(self) -> coordinates.LonLatGrid:
+    return coordinates.LonLatGrid.construct(
+        gaussian_nodes=(self.truncation + 1) // 2
+    )
+
+  def build_ylm_grid(self) -> coordinates.SphericalHarmonicGrid:
+    return coordinates.SphericalHarmonicGrid.construct(
+        max_wavenumber=self.truncation
+    )
+
+
+Dealiasing = Literal['linear', 'quadratic', 'cubic']
+# Order of the products a nodal grid resolves without aliasing, as in
+# dinosaur's `spherical_harmonic.Grid.with_wavenumbers`.
+_DEALIASING_ORDERS: dict[str, int] = {'linear': 2, 'quadratic': 3, 'cubic': 4}
+
+
+@dataclasses.dataclass
 class DycoreGridConfig:
   """A Gaussian grid for the dynamical core, distinct from the model grid.
 
   Parameters:
-    longitude_nodes: Number of longitude nodes.
-    latitude_nodes: Number of Gaussian latitude nodes.
-    truncation: Maximum resolved wavenumber, as in `GridsConfig.truncation`.
+    truncation: Maximum resolved wavenumber, as in `ModelGridConfig.truncation`.
+    dealiasing: Highest order of products of fields the nodal grid resolves
+      without aliasing. The grid has p(T+1)+1 longitudes for order p (2, 3 and
+      4 for linear, quadratic and cubic), and half as many Gaussian latitudes,
+      rounded up. This is dinosaur's `Grid.with_wavenumbers` rule for the T+1
+      wavenumbers 0..T, which is p nodes more than truncation T strictly needs.
+      For example, quadratic at truncation 62 gives the demo's 190x95 grid.
   """
 
-  longitude_nodes: int
-  latitude_nodes: int
   truncation: int
+  dealiasing: Dealiasing = 'quadratic'
 
   def __post_init__(self):
-    # Same check as `_validate_resolves`, so bad configs fail when loaded.
     if self.truncation < 0:
       raise ValueError(
           f'Dycore truncation must be non-negative, got {self.truncation}.'
       )
-    if self.longitude_nodes < 2 * self.truncation + 1 or (
-        self.latitude_nodes < self.truncation + 1
-    ):
+    if self.dealiasing not in _DEALIASING_ORDERS:
       raise ValueError(
-          f'Dycore nodal grid ({self.longitude_nodes}x{self.latitude_nodes})'
-          ' is too coarse for spectral truncation at wavenumber'
-          f' {self.truncation}.'
+          f'Dealiasing must be one of {sorted(_DEALIASING_ORDERS)}, got'
+          f' {self.dealiasing!r}.'
       )
+
+  @property
+  def longitude_nodes(self) -> int:
+    order = _DEALIASING_ORDERS[self.dealiasing]
+    return order * (self.truncation + 1) + 1
+
+  @property
+  def latitude_nodes(self) -> int:
+    return -(-self.longitude_nodes // 2)
 
   def build_lon_lat_grid(self) -> coordinates.LonLatGrid:
     return coordinates.LonLatGrid.construct(
@@ -196,23 +241,15 @@ class GridsConfig:
   """Configuration of model and dynamical core grids.
 
   Parameters:
-    truncation: Spectral truncation of the model grid, which uses the
-      matching linear Gaussian grid (e.g. 63 for TL63, a 128x64 grid).
+    model: The model grid.
     levels: Vertical levels.
     dycore: Separate dynamical core grid, or None to integrate the dynamics
       on the model grid.
   """
 
-  truncation: int
+  model: ModelGridConfig
   levels: SigmaLevelsConfig
   dycore: DycoreGridConfig | None = None
-
-  def __post_init__(self):
-    if (self.truncation + 1) % 2 != 0:
-      raise ValueError(
-          'Linear Gaussian grids require an odd truncation (e.g. 63), got'
-          f' {self.truncation}.'
-      )
 
   def build(self, mesh: parallelism.Mesh) -> ModelGrids:
     if self.dycore is None:
@@ -222,12 +259,8 @@ class GridsConfig:
       dycore_lon_lat_grid = self.dycore.build_lon_lat_grid()
       dycore_ylm_grid = self.dycore.build_ylm_grid()
     return ModelGrids.create(
-        lon_lat_grid=coordinates.LonLatGrid.construct(
-            gaussian_nodes=(self.truncation + 1) // 2
-        ),
-        ylm_grid=coordinates.SphericalHarmonicGrid.construct(
-            max_wavenumber=self.truncation
-        ),
+        lon_lat_grid=self.model.build_lon_lat_grid(),
+        ylm_grid=self.model.build_ylm_grid(),
         levels=self.levels.build(),
         mesh=mesh,
         radius=scales.RADIUS.m,

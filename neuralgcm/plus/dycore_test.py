@@ -13,6 +13,7 @@ from neuralgcm.plus import orography
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
 from terrax.core import spatial_filters
+from terrax.core import orographies as terrax_orographies
 from terrax.core import step_filters
 from terrax.core import time_integrators
 from terrax.core import transforms
@@ -77,6 +78,7 @@ def _build_orographies(grids):
   # Non-zero learned corrections, as after training.
   unique_modules = {id(m): m for m in (built.model, built.dycore)}.values()
   for i, module in enumerate(unique_modules):
+    assert isinstance(module, terrax_orographies.ModalOrographyWithCorrection)
     shape = module.correction.get_value().shape
     module.correction.set_value(
         1e-3 * jax.random.normal(jax.random.key(i + 1), shape)
@@ -130,7 +132,7 @@ class SpectralDycoreTest(parameterized.TestCase):
     tendencies = test_utils.tendencies(grids)
 
     reference = _reference_model(grids, orographies, tendencies)
-    time = cx.field(jdt.to_datetime('2020-01-01T00:00'))
+    time = cx.field(jdt.to_datetime('2020-01-01T00:00'))  # pyrefly: ignore[bad-argument-type]
     reference.prognostics.set_value(state | {'time': time})
     reference.advance()
     expected = reference.prognostics.get_value()
@@ -167,15 +169,19 @@ class SpectralDycoreTest(parameterized.TestCase):
     spectral_dycore = _build_dycore(grids, orographies.dycore)
     params = jax.tree.leaves(nnx.state(spectral_dycore, nnx.Param))
     self.assertLen(params, 1)
+    dycore_orography = orographies.dycore
+    assert isinstance(
+        dycore_orography, terrax_orographies.ModalOrographyWithCorrection
+    )
     self.assertEqual(
-        params[0].shape, orographies.dycore.correction.get_value().shape
+        params[0].shape, dycore_orography.correction.get_value().shape
     )
 
   def test_state_with_time_raises(self):
     grids = test_utils.small_grids(separate_dycore=False)
     spectral_dycore = _build_dycore(grids, _build_orographies(grids).dycore)
     state = test_utils.initial_state(grids)
-    time = cx.field(jdt.to_datetime('2020-01-01T00:00'))
+    time = cx.field(jdt.to_datetime('2020-01-01T00:00'))  # pyrefly: ignore[bad-argument-type]
     with self.assertRaisesRegex(ValueError, 'exclude time'):
       spectral_dycore.step(state | {'time': time}, test_utils.tendencies(grids))
 
@@ -197,7 +203,7 @@ class DycoreConfigTest(parameterized.TestCase):
 
   def test_filters_are_required(self):
     with self.assertRaisesRegex(TypeError, 'filters'):
-      dycore.DycoreConfig()  # pytype: disable=missing-parameter
+      dycore.DycoreConfig()  # pyrefly: ignore[missing-argument]
 
   def test_filter_timescale_parsed_like_timesteps(self):
     grids = test_utils.small_grids(separate_dycore=False)
