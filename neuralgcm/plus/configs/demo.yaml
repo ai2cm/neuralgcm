@@ -15,7 +15,9 @@
 # and train_test.py checks the training sections against the demo's trainer.
 experiment_dir: experiments/demo
 model:
-  timesteps: {timestep: 1h, dycore_substeps: 3}
+  timesteps:
+    timestep: 1h
+    dycore_substeps: 3
   grids:
     model: {truncation: 63}  # TL63, a 128x64 Gaussian grid.
     levels: {n_levels: 32}
