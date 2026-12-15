@@ -212,11 +212,13 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     # identity in double precision, so the double-precision trace is unchanged.
     _sp = PR.sp()
     h_wp = PR.wp(st.hnode)
-    if _sp and (tke_cfg is None or kpp_cfg is not None or ice_cfg is None
-                or ice_cfg.whichEVP != 1 or (ale_cfg is not None and ale_cfg.use_wsplit)):
+    # PP mixing and no sea ice are accepted too: like linfs, they were scope limits of the single-precision plan, and
+    # neither adds a float64 site (fesom_jax/tests/test_precision.py checks their steps for implicit promotion).
+    if _sp and (kpp_cfg is not None or (ice_cfg is not None and ice_cfg.whichEVP != 1)
+                or (ale_cfg is not None and ale_cfg.use_wsplit)):
         raise NotImplementedError(
-            "single precision supports the CORE2 production physics only (zstar without w_split or linfs, "
-            "classical TKE, mEVP sea ice); got ale/tke/kpp/ice = "
+            "single precision supports PP or classical TKE mixing, mEVP sea ice or none, and zstar "
+            "without w_split or linfs; got ale/tke/kpp/ice = "
             f"{ale_cfg}/{tke_cfg}/{kpp_cfg}/{ice_cfg}")
     zbar3_live = Z3d_live = elem_geo_live = None
     # linfs with partial cells (fesom_jax.partial_cells): FESOM2's kernels read the init_ale geometry, whose bottom
