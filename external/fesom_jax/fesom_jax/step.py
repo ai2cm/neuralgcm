@@ -897,7 +897,8 @@ def _checked_tendencies(tendencies, st, *, halo_ctx, ice_cfg, step_forcing):
 
     Raises, rather than dropping or broadcasting, on a multi-device run and on a field not shaped like the ``State``
     field of its name. The sea-ice fields also raise when the run has no sea ice, no forcing (without one the ice
-    step does not run) or the coupled ice step. ``IceConfig.tendency_creates_ice`` raises without ``m_ice``."""
+    step does not run) or the coupled ice step, and with ``IceConfig.tendency_creates_ice`` when ``m_ice`` is not one
+    of them."""
     if tendencies is None:
         return HeldTendencies()
     held = {field.name: getattr(tendencies, field.name) for field in dataclasses.fields(HeldTendencies)}

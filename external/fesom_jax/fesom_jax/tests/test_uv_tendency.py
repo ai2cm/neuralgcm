@@ -162,6 +162,15 @@ def test_the_increment_is_masked_to_the_wet_layers_and_takes_the_right_hand_side
     assert single.dtype == jnp.float32
 
 
+def test_step_refuses_a_field_it_could_broadcast(setup):
+    """``step`` itself must run the guards: without them, a field with one velocity component would be broadcast to
+    both."""
+    one_component = HeldTendencies(uv=jnp.zeros(setup.state.uv.shape[:2] + (1,)))
+    with pytest.raises(ValueError, match="tendencies.uv has shape"):
+        stepmod.step(setup.state, setup.mesh, setup.op, setup.stress, Params.defaults(), dt=DT,
+                     tendencies=one_component)
+
+
 def test_guards():
     field = jnp.zeros((2, 3, 2))
     state = SimpleNamespace(uv=field)

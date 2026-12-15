@@ -161,6 +161,24 @@ def test_single_precision_steps_stay_float32_and_finite(pi):
     assert_single_state(_single_steps(pi, _uniform(pi)))
 
 
+def test_in_single_precision_a_tendency_changes_the_mean_as_in_double_precision(pi):
+    """Over two steps, a uniform tendency must change the volume-mean temperature and salinity in single precision as
+    it does in double precision, to float32 rounding."""
+    single, single_stock = _single_steps(pi, _uniform(pi)), _single_steps(pi, None)
+    double, double_stock = _run(pi, _uniform(pi), n_steps=2), _run(pi, n_steps=2)
+
+    def mean_change(held, stock, name):
+        change = np.asarray(getattr(held, name), np.float64) - np.asarray(getattr(stock, name), np.float64)
+        return float(np.sum(pi.volume * change) / pi.volume.sum())
+
+    for name in ("T", "S"):
+        expected = mean_change(double, double_stock, name)
+        # each of the two single-precision runs rounds every value by up to half of eps·|value| in each of two steps
+        rounding = 2 * np.finfo(np.float32).eps * float(np.abs(np.asarray(getattr(double, name))).max())
+        assert abs(expected) > 10 * rounding, f"{name}: the tendency's change is too small to tell from rounding"
+        assert abs(mean_change(single, single_stock, name) - expected) <= rounding, name
+
+
 def test_in_single_precision_the_carry_keeps_the_tendencys_content(pi):
     """In single precision, the diffusion solves each column in float64, rounds T to float32 once and keeps the
     rounding error in a carry. Counting the carry, each column's content must gain exactly dt·sum(tendency·h), to
