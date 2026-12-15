@@ -17,7 +17,8 @@ their size allows, and batches over the rest.
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
 to the experiment directory, and resumes
-from the latest checkpoint there if there is one. A resumed stage draws batches
+from the latest checkpoint there if there is one. The two latest checkpoints
+are kept, and those every ``keep_checkpoint_every`` steps if that is set. A resumed stage draws batches
 from the start of its sample order, as terrax's `RolloutTrainer` does.
 """
 
@@ -40,6 +41,7 @@ import coordax as cx
 import dacite
 from flax import nnx
 import jax
+from neuralgcm.plus import checkpointing
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
@@ -932,6 +934,9 @@ class TrainConfig:
     log_every: Interval in steps between logs of the loss.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
       also saved after the last step.
+    keep_checkpoint_every: Interval in steps between checkpoints kept for
+      good, a multiple of `checkpoint_every`. The two latest checkpoints are
+      always kept as well. If unset, only those are kept.
   """
 
   experiment_dir: str
@@ -951,6 +956,7 @@ class TrainConfig:
   seed: int = 0
   log_every: int = 10
   checkpoint_every: int = 1000
+  keep_checkpoint_every: int | None = None
 
   def __post_init__(self):
     if not self.stages:
@@ -963,6 +969,12 @@ class TrainConfig:
     for name in ('ema_num_steps', 'log_every', 'checkpoint_every'):
       if getattr(self, name) < 1:
         raise ValueError(f'{name} must be positive, got {getattr(self, name)}.')
+    keep = self.keep_checkpoint_every
+    if keep is not None and (keep < 1 or keep % self.checkpoint_every):
+      raise ValueError(
+          'keep_checkpoint_every must be a positive multiple of'
+          f' checkpoint_every {self.checkpoint_every}, got {keep}.'
+      )
     if missing := sorted(set(self.loss.targets) - set(self.data.datasets)):
       raise ValueError(f'Loss targets {missing} have no dataset in data.')
     names = [e.name for e in self.evals]
@@ -1130,6 +1142,7 @@ class TrainConfig:
         checkpoint_dir=os.path.join(self.experiment_dir, 'checkpoints'),
         log_every=self.log_every,
         checkpoint_every=self.checkpoint_every,
+        keep_checkpoint_every=self.keep_checkpoint_every,
         evaluations=evaluations,
         loss_evaluation=loss_evaluation,
         savers=functools.partial(self._savers, options),
@@ -1318,6 +1331,8 @@ class Training:
     log_every: Interval in steps between logs of the loss.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
       also saved after the last step.
+    keep_checkpoint_every: Interval in steps between checkpoints kept besides
+      the two latest, if any.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
@@ -1335,6 +1350,7 @@ class Training:
   checkpoint_dir: str
   log_every: int
   checkpoint_every: int
+  keep_checkpoint_every: int | None = None
   evaluations: Callable[[], Sequence[_Evaluation]] = list
   loss_evaluation: Callable[[coordinates.TimeDelta], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
@@ -1382,10 +1398,10 @@ class Training:
     # Checkpoints hold the training state and the normalization statistics.
     treedef = jax.tree.structure((state, self.statistics()))
     total_steps = sum(stage.steps for stage in self.stages)
-    with ocp.CheckpointManager(
-        self.checkpoint_dir,
-        options=ocp.CheckpointManagerOptions(max_to_keep=2),
-    ) as checkpoints:
+    schedule = checkpointing.CheckpointSchedule(
+        save_every=self.checkpoint_every, keep_every=self.keep_checkpoint_every
+    )
+    with schedule.manager(self.checkpoint_dir) as checkpoints:
       start = checkpoints.latest_step() or 0
       if start:
         logging.info('Resuming from the checkpoint of step %d.', start)
@@ -1402,9 +1418,10 @@ class Training:
       if start >= total_steps:
         return state
 
-      def save_checkpoint(step):
+      def save_checkpoint(step, force=False):
+        # Saves at the steps of the schedule only, unless forced.
         leaves = jax.tree.leaves((state, self.statistics()))
-        checkpoints.save(step, args=ocp.args.StandardSave(leaves))
+        checkpoints.save(step, args=ocp.args.StandardSave(leaves), force=force)
 
       def evaluate(step, evaluations):
         nonlocal train_seconds, train_steps
@@ -1447,7 +1464,7 @@ class Training:
               evaluate(step, due)
             # Checkpoints follow evaluations, so a run resumed from one has
             # evaluated its step.
-            if step > start and step % self.checkpoint_every == 0:
+            if step > start:
               save_checkpoint(step)
             begin = time.time()
             inputs, forcings = next(batches)
@@ -1464,7 +1481,8 @@ class Training:
       state = jax.block_until_ready(state)
       train_seconds, train_steps = 0.0, 0
       evaluate(total_steps, stage_evaluations)
-      save_checkpoint(total_steps)
+      # The last step need not be one of the schedule's.
+      save_checkpoint(total_steps, force=True)
       checkpoints.wait_until_finished()
     return state
 

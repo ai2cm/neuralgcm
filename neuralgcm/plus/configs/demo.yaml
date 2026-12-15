@@ -191,3 +191,4 @@ evals:
 ensemble_size: 2
 ema_num_steps: 100
 checkpoint_every: 500
+keep_checkpoint_every: 1000
