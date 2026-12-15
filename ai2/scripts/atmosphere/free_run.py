@@ -2,7 +2,7 @@
 forced by ERA5's observed sea surface, to test its stability; and logs it to Weights & Biases as an inference run.
 
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
-      [--model-config CONFIG.json] [--allow-model-config-mismatch]
+      [--model-config CONFIG.json] [--allow-model-config-mismatch] [--save-state-before-failure DAYS]
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --released CKPT.pkl
       [--name NAME] [--start 2020-01-01T00] [--days 366] [--seeds 0,1,2,3,4,5] [--chunk-days 61]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
@@ -20,6 +20,13 @@ Written to OUTPUT_DIR (local or gs://): `seed{N}/timeseries.nc` (6-hourly area-w
 and whether each output was finite), `seed{N}/monthly_maps.nc` (monthly means of T850, Z500, U850 and precipitation
 over the finite outputs), the same of ERA5 at the same times in `era5/`, and `summary.json` (per seed, the hours run
 and the first hour not finite, null if none), rewritten as each seed ends.
+
+With --save-state-before-failure DAYS (training checkpoints only), each seed that goes non-finite also writes
+`seed{N}/pre_failure.nc`: its last DAYS of 6-hourly outputs up to and including the first that is not finite, with
+every field it is observed in (geopotential, temperature, winds and specific humidity on all 37 pressure levels,
+2 m temperature, 6 h precipitation) and its modal prognostics (`modal_*`, on its sigma levels, in its spectral
+layout). The window is kept on the host, about 10 MB per output at TL63; the model's outputs grow by the same on the
+device, per output of a chunk.
 
 The wandb run (job type inference; in a beaker job, noted with the experiment's page) is named and grouped as
 score_checkpoint.py's, keeps each seed's `days_finite/seed{N}` and their `min_days_finite` in its summary, and logs
@@ -118,6 +125,16 @@ def main() -> None:
       help="jax's float32 matmul precision (jax_default_matmul_precision)",
   )
   parser.add_argument(
+      '--save-state-before-failure',
+      type=float,
+      default=0,
+      metavar='DAYS',
+      help=(
+          "write each failing seed's last DAYS of full outputs to"
+          ' seed{N}/pre_failure.nc (with --checkpoints-dir); default off'
+      ),
+  )
+  parser.add_argument(
       '--wandb-entity', help='wandb user or team; default WANDB_ENTITY'
   )
   parser.add_argument(
@@ -147,6 +164,15 @@ def main() -> None:
     )
   if args.days < 1 or args.chunk_days < 1:
     parser.error('--days and --chunk-days must be at least 1')
+  recent_steps = round(
+      args.save_state_before_failure * 24 / free_run.OUTPUT_HOURS
+  )
+  if args.save_state_before_failure < 0 or (
+      args.save_state_before_failure and recent_steps < 1
+  ):
+    parser.error('--save-state-before-failure must be at least 6 h')
+  if recent_steps and args.released:
+    parser.error('--save-state-before-failure is for --checkpoints-dir')
 
   jobs.log_progress()
   jax.config.update('jax_default_matmul_precision', args.matmul_precision)
@@ -190,7 +216,9 @@ def main() -> None:
             args.checkpoints_dir, args.step, check_fallback, args.model_config
         )
     )
-    runner = free_run.training_runner(model, data, surface)
+    runner = free_run.training_runner(
+        model, data, surface, full_outputs=bool(recent_steps)
+    )
     name = (
         args.name
         or f'{group or pathlib.PurePath(args.checkpoints_dir.rstrip("/")).parent.name}-step{args.step}'
@@ -208,6 +236,7 @@ def main() -> None:
       'seeds': args.seeds,
       'chunk_days': args.chunk_days,
       'matmul_precision': args.matmul_precision,
+      'save_state_before_failure_days': args.save_state_before_failure,
       'fields': list(runner.names),
       'experiment_dir': output_dir,
       'sources': sources,
@@ -226,6 +255,7 @@ def main() -> None:
   )
   for seed in args.seeds:
     diagnostics = free_run.Diagnostics(longitude, latitude, runner.names)
+    recent = free_run.RecentOutputs(recent_steps) if recent_steps else None
     outcome = free_run.run_seed(
         runner,
         start,
@@ -234,8 +264,17 @@ def main() -> None:
         chunk_steps,
         diagnostics,
         on_chunk=free_run.log_seed_progress(seed),
+        recent=recent,
     )
     outcomes.append(outcome)
+    if recent is not None and outcome.first_non_finite_hour is not None:
+      pre_failure = recent.dataset(longitude, latitude)
+      pre_failure.attrs.update(
+          seed=seed,
+          start=start.isoformat(),
+          first_non_finite_hour=outcome.first_non_finite_hour,
+      )
+      jobs.write_netcdf(pre_failure, f'{output_dir}/seed{seed}/pre_failure.nc')
     series[f'seed{seed}'] = diagnostics.series()
     jobs.write_netcdf(
         series[f'seed{seed}'], f'{output_dir}/seed{seed}/timeseries.nc'

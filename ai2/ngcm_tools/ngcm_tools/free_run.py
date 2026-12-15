@@ -7,6 +7,10 @@ carrying its state from chunk to chunk: `TrainingCheckpointRunner` a demo-config
 inference API; `ReleasedRunner` Google's released NeuralGCM, through neuralgcm's legacy API. Each gives at every
 6-hourly output whether every field it observed is finite, and the maps of `FIELDS` it has.
 
+A `TrainingCheckpointRunner` made with `full_outputs` also gives every field it observed at every output (`Chunk.full`),
+and its modal prognostics; `RecentOutputs` keeps the last days of them on the host, to write the state a run was in
+before it went non-finite (`run_seed`'s `recent`).
+
 `Diagnostics` reduces those maps to the run's time series, area-weighted global means of `SERIES_FIELDS` and the
 mean 850 hPa zonal wind over `TRADE_WIND_BOX`, and to monthly-mean maps of `MAP_FIELDS`. `era5_diagnostics` gives
 the same of ERA5 over the same times, to read the run's drift against.
@@ -67,18 +71,30 @@ class Chunk:
   Attributes:
     finite: (steps,) whether every field the model observed at each output is finite.
     maps: each field's maps, (steps, longitude, latitude), by its name in `FIELDS`.
+    full: if the runner gives them, every field it observed at each output, by its ERA5 variable name: pressure-level
+      ones (steps, pressure, longitude, latitude), on ERA5's 37 levels, surface ones (steps, longitude, latitude);
+      and its modal prognostics, by `MODAL_PREFIX` and their name: (steps, sigma, m, l) or (steps, m, l).
   """
 
   finite: np.ndarray
   maps: Mapping[str, np.ndarray]
+  full: Mapping[str, np.ndarray] = dataclasses.field(default_factory=dict)
 
   def __post_init__(self):
-    for name, values in self.maps.items():
+    for name, values in {**self.maps, **self.full}.items():
       if values.shape[0] != self.finite.shape[0]:
         raise ValueError(
             f'{name} has {values.shape[0]} outputs, the finite flags'
             f' {self.finite.shape[0]}'
         )
+
+  def head(self, count: int) -> 'Chunk':
+    """The chunk's first `count` outputs."""
+    return Chunk(
+        self.finite[:count],
+        {name: values[:count] for name, values in self.maps.items()},
+        {name: values[:count] for name, values in self.full.items()},
+    )
 
 
 class FreeRunner(abc.ABC):
@@ -286,6 +302,77 @@ class Diagnostics:
     return xarray.Dataset(data, coords=coords)
 
 
+MODAL_PREFIX = 'modal_'
+_PRESSURE_DIMS = ('pressure', 'longitude', 'latitude')
+_SURFACE_DIMS = ('longitude', 'latitude')
+_MODAL_DIMS = ('sigma', 'm', 'l')
+
+
+class RecentOutputs:
+  """The full fields (`Chunk.full`) of a run's last `steps` outputs, kept on the host."""
+
+  def __init__(self, steps: int):
+    if steps < 1:
+      raise ValueError(f'steps must be at least 1, got {steps}')
+    self.steps = steps
+    self._times = np.array([], 'datetime64[ns]')
+    self._finite = np.array([], bool)
+    self._full: dict[str, np.ndarray] = {}
+
+  def add(self, times: pd.DatetimeIndex, chunk: Chunk) -> None:
+    """Adds `chunk`'s outputs, at `times`, dropping all but the last `steps`."""
+    if not chunk.full:
+      raise ValueError('the chunk has no full fields; run with full_outputs')
+    if len(times) != len(chunk.finite):
+      raise ValueError(f'{len(times)} times for {len(chunk.finite)} outputs')
+    if self._full and set(chunk.full) != set(self._full):
+      raise ValueError(
+          f'the chunk has {sorted(chunk.full)}, earlier ones'
+          f' {sorted(self._full)}'
+      )
+    self._times = np.concatenate([self._times, np.asarray(times.values)])[
+        -self.steps :
+    ]
+    self._finite = np.concatenate([self._finite, chunk.finite])[-self.steps :]
+    self._full = {
+        name: (
+            np.concatenate([self._full[name], values])
+            if name in self._full
+            else np.asarray(values)
+        )[-self.steps :]
+        for name, values in chunk.full.items()
+    }
+
+  def __len__(self) -> int:
+    return len(self._times)
+
+  def dataset(
+      self, longitude: np.ndarray, latitude: np.ndarray
+  ) -> xarray.Dataset:
+    """The outputs kept, on ERA5's 37 pressure levels (hPa) and the grid of `longitude` and `latitude`, with
+    `FINITE`.
+
+    The modal prognostics keep the model's spectral layout: `m` indexes its zonal wavenumbers' cosine and sine
+    coefficients, `l` the total wavenumber.
+    """
+    data = {FINITE: ((TIME_DIM,), self._finite.copy())}
+    for name, values in self._full.items():
+      if name.startswith(MODAL_PREFIX):
+        dims = _MODAL_DIMS[-(values.ndim - 1) :]
+      else:
+        dims = _PRESSURE_DIMS if values.ndim == 4 else _SURFACE_DIMS
+      data[name] = ((TIME_DIM, *dims), values)
+    return xarray.Dataset(
+        data,
+        coords={
+            TIME_DIM: self._times.copy(),
+            'pressure': coordinates.PressureLevels.with_era5_levels().centers,
+            'longitude': np.asarray(longitude),
+            'latitude': np.asarray(latitude),
+        },
+    )
+
+
 def output_times(chunk_start: pd.Timestamp, steps: int) -> pd.DatetimeIndex:
   """The times of a chunk's outputs: every 6 h after `chunk_start`, `steps` of them."""
   return pd.date_range(
@@ -303,6 +390,7 @@ def run_seed(
     chunk_steps: int,
     diagnostics: Diagnostics,
     on_chunk: Callable[[int, float], None] | None = None,
+    recent: RecentOutputs | None = None,
 ) -> SeedOutcome:
   """Runs `runner` from ERA5 at `start` for `steps` outputs of 6 h, or to the first that is not finite.
 
@@ -314,6 +402,7 @@ def run_seed(
     chunk_steps: the outputs per chunk, each one jitted call.
     diagnostics: what the outputs are added to, up to and including the first that is not finite.
     on_chunk: called after each chunk with its number of outputs and its wall time, in seconds.
+    recent: what the outputs' full fields (`Chunk.full`) are added to, as `diagnostics`.
 
   Returns:
     How far the run got.
@@ -335,16 +424,15 @@ def run_seed(
     bad = np.flatnonzero(~np.asarray(chunk.finite, dtype=bool))
     if bad.size:
       kept = int(bad[0]) + 1
-      diagnostics.add(
-          times[:kept],
-          Chunk(
-              chunk.finite[:kept],
-              {name: values[:kept] for name, values in chunk.maps.items()},
-          ),
-      )
+      chunk = chunk.head(kept)
+      diagnostics.add(times[:kept], chunk)
+      if recent is not None:
+        recent.add(times[:kept], chunk)
       hour = OUTPUT_HOURS * (done + kept)
       return SeedOutcome(seed, hours_run=hour, first_non_finite_hour=hour)
     diagnostics.add(times, chunk)
+    if recent is not None:
+      recent.add(times, chunk)
     done += count
   return SeedOutcome(
       seed, hours_run=OUTPUT_HOURS * steps, first_non_finite_hour=None
@@ -382,6 +470,25 @@ def _all_finite(leaves: Sequence[jax.Array]) -> jax.Array:
   )
 
 
+_FULL = 'full'
+
+
+def _modal_prognostics(state: Any) -> dict[str, jax.Array]:
+  """A terrax simulation state's floating-point prognostics of at least 2 dimensions, by `MODAL_PREFIX` and the
+  name of the variable each is."""
+  outputs = {}
+  for path, leaf in jax.tree_util.tree_leaves_with_path(state.prognostics):
+    if not (jnp.issubdtype(leaf.dtype, jnp.floating) and leaf.ndim >= 2):
+      continue
+    [name, *_] = [
+        key.key
+        for key in reversed(path)
+        if isinstance(key, jax.tree_util.DictKey)
+    ]
+    outputs[MODAL_PREFIX + str(name)] = leaf
+  return outputs
+
+
 def _level_index(levels: np.ndarray, level: int) -> int:
   [index] = np.flatnonzero(np.isclose(np.asarray(levels), level))
   return int(index)
@@ -400,9 +507,11 @@ class TrainingCheckpointRunner(FreeRunner):
       model: api.InferenceModel,
       data: forecasts.Era5,
       surface: xarray.Dataset,
+      full_outputs: bool = False,
   ):
-    """`surface` is `sea_surface` over the whole run."""
+    """`surface` is `sea_surface` over the whole run; with `full_outputs` its chunks hold `Chunk.full`."""
     self._model = model
+    self._full_outputs = full_outputs
     self._data = data
     self._surface = surface
     substeps = _OUTPUT_INTERVAL / np.timedelta64(model.timestep)
@@ -441,6 +550,17 @@ class TrainingCheckpointRunner(FreeRunner):
         outputs[name] = values
       return outputs
 
+    def full(observation, state) -> dict[str, jax.Array]:
+      outputs = {
+          variable: field.order_as(*pressure_dims).data
+          for variable, field in observation['era5:pressure'].items()
+      }
+      for operator in ('era5:surface', 'era5:precip'):
+        for variable, field in observation[operator].items():
+          outputs[variable] = field.order_as(*surface_dims).data
+      outputs.update(_modal_prognostics(state))
+      return outputs
+
     def unroll(model, state, dynamic_inputs, steps):
       def output_step(state, _):
         def substep(state, _):
@@ -448,7 +568,10 @@ class TrainingCheckpointRunner(FreeRunner):
 
         state, _ = jax.lax.scan(substep, state, length=self._substeps)
         observation = model.observe(state, queries, dynamic_inputs)
-        return state, reduce(observation)
+        outputs = reduce(observation)
+        if self._full_outputs:
+          outputs[_FULL] = full(observation, state)
+        return state, outputs
 
       return jax.lax.scan(output_step, state, length=steps)
 
@@ -488,9 +611,11 @@ class TrainingCheckpointRunner(FreeRunner):
         self._model, state, self._dynamic_inputs(chunk_start, steps), steps
     )
     outputs = jax.device_get(outputs)
+    full = outputs.pop(_FULL, {})
     return state, Chunk(
         np.asarray(outputs.pop(FINITE)),
         {name: np.asarray(values) for name, values in outputs.items()},
+        {name: np.asarray(values) for name, values in full.items()},
     )
 
 
@@ -628,7 +753,10 @@ def check_grid(
 
 
 def training_runner(
-    model: api.Model, data: forecasts.Era5, surface: xarray.Dataset
+    model: api.Model,
+    data: forecasts.Era5,
+    surface: xarray.Dataset,
+    full_outputs: bool = False,
 ) -> TrainingCheckpointRunner:
   """A `TrainingCheckpointRunner` of `model`, whose observations are on ERA5's grid."""
   grid = coordinates.LonLatGrid.TL63()
@@ -636,7 +764,7 @@ def training_runner(
       (grid.fields['longitude'].data, grid.fields['latitude'].data), data
   )
   return TrainingCheckpointRunner(
-      api.InferenceModel.from_model_api(model), data, surface
+      api.InferenceModel.from_model_api(model), data, surface, full_outputs
   )
 
 

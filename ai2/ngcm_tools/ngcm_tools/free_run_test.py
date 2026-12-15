@@ -8,21 +8,28 @@ import pandas as pd
 
 from ngcm_tools import free_run
 from ngcm_tools.scoring import wandb_logging
+from terrax.core import coordinates
 
 _LONGITUDES = np.arange(0.0, 360.0, 30.0)
 _LATITUDES = np.array([-60.0, -2.0, 2.0, 60.0])
 _START = pd.Timestamp('2020-01-30T00')
+_PRESSURE = coordinates.PressureLevels.with_era5_levels().centers
 
 
 class _FakeRunner(free_run.FreeRunner):
   """Gives, at the output `h` hours after the start, every field equal to `seed + h` everywhere, and NaN in t850 from
-  `fail_hour` on; records the chunks it was asked for."""
+  `fail_hour` on; records the chunks it was asked for. With `full`, its chunks' full fields are the same values: a
+  pressure-level temperature, a 2 m temperature and a modal temperature."""
 
   def __init__(
-      self, fail_hour: int | None = None, names=tuple(free_run.FIELDS)
+      self,
+      fail_hour: int | None = None,
+      names=tuple(free_run.FIELDS),
+      full: bool = False,
   ):
     self.fail_hour = fail_hour
     self._names = names
+    self._full = full
     self.chunks = []
 
   @property
@@ -51,7 +58,17 @@ class _FakeRunner(free_run.FreeRunner):
         [np.isfinite(values).all(axis=(1, 2)) for values in maps.values()],
         axis=0,
     )
-    return state, free_run.Chunk(finite, maps)
+    full = {}
+    if self._full:
+      level = values[:, None]
+      full = {
+          'temperature': np.repeat(level, len(_PRESSURE), axis=1),
+          '2m_temperature': values,
+          'modal_temperature': np.broadcast_to(
+              (seed + hours)[:, None, None, None], (steps, 2, 4, 3)
+          ),
+      }
+    return state, free_run.Chunk(finite, maps, full)
 
 
 def _diagnostics(names=tuple(free_run.FIELDS)) -> free_run.Diagnostics:
@@ -116,6 +133,61 @@ class RunSeedTest(absltest.TestCase):
         on_chunk=lambda count, seconds: sizes.append(count),
     )
     self.assertEqual(sizes, [2, 2, 1])
+
+
+class RecentOutputsTest(absltest.TestCase):
+
+  def test_keeps_the_last_outputs_to_the_first_that_is_not_finite(self):
+    recent = free_run.RecentOutputs(steps=6)
+    outcome = free_run.run_seed(
+        _FakeRunner(fail_hour=60, full=True),
+        _START,
+        seed=0,
+        steps=40,
+        chunk_steps=4,
+        diagnostics=_diagnostics(),
+        recent=recent,
+    )
+    self.assertEqual(outcome.first_non_finite_hour, 60)
+    dataset = recent.dataset(_LONGITUDES, _LATITUDES)
+    # hours 30..60, across the chunks of 24-48 h and 48-72 h; t850 fails, the full fields stay finite
+    hours = (dataset.time.values - np.datetime64(_START)) / np.timedelta64(
+        1, 'h'
+    )
+    np.testing.assert_array_equal(hours, [30, 36, 42, 48, 54, 60])
+    self.assertEqual(list(dataset.finite.values), [True] * 5 + [False])
+    np.testing.assert_array_equal(
+        dataset.temperature.isel(pressure=0, longitude=0, latitude=0), hours
+    )
+    self.assertEqual(
+        dataset.temperature.dims, ('time', 'pressure', 'longitude', 'latitude')
+    )
+    self.assertEqual(
+        dataset['2m_temperature'].dims, ('time', 'longitude', 'latitude')
+    )
+    self.assertEqual(
+        dataset.modal_temperature.dims, ('time', 'sigma', 'm', 'l')
+    )
+    np.testing.assert_array_equal(dataset.pressure.values, _PRESSURE)
+
+  def test_keeps_fewer_outputs_than_it_was_given_room_for(self):
+    recent = free_run.RecentOutputs(steps=100)
+    free_run.run_seed(
+        _FakeRunner(full=True), _START, 0, 10, 4, _diagnostics(), recent=recent
+    )
+    self.assertLen(recent, 10)
+
+  def test_needs_full_fields(self):
+    with self.assertRaisesRegex(ValueError, 'full_outputs'):
+      free_run.run_seed(
+          _FakeRunner(),
+          _START,
+          0,
+          4,
+          4,
+          _diagnostics(),
+          recent=free_run.RecentOutputs(4),
+      )
 
 
 class MonthlyMapsTest(absltest.TestCase):
