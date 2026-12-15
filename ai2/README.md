@@ -100,10 +100,11 @@ make typecheck
 ```
 
 It needs `.venv` (`make venv`), because pyrefly resolves imports against the
-locked environment. Fix an error where the cause is in this repository. Where
-it comes from a dependency's annotations, suppress it on the reported line with
-`# pyrefly: ignore[<code>]`, as upstream does. Warnings are printed but do not
-fail the check.
+locked environment. Fix an error in fork-only code. In upstream files, where
+edits conflict with upstream merges, or where the error comes from a
+dependency's annotations, suppress it on the reported line with
+`# pyrefly: ignore[<code>]`, as upstream does, unless a small annotation change
+fixes many errors at once. Warnings are printed but do not fail the check.
 
 `neuralgcm/legacy/` is excluded: it has about 530 errors in this environment,
 many from dependencies we don't install.

@@ -48,7 +48,6 @@ class TrainerTest(absltest.TestCase):
 
     trainer = training.Trainer(
         optimizer=optimizer,
-        # Typed to allow nested evaluators; this stage's loss is not nested.
         loss=stage.loss,
         queries_spec=stage.queries_spec,
         ensemble_axis=training_test_utils.ENSEMBLE,

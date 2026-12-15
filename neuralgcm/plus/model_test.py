@@ -456,7 +456,6 @@ def _reference_model(
       time_integrator_cls=time_integrators.ImexRk3Sil,
       step_filter=dycore.step_filter,
       tendency_diagnostics=components.tendency_diagnostics,
-      # dict is invariant, and terrax types this with its operator Protocol.
       operators=components.operators,
       remat_substep=(remat == 'physics_step'),
       remat_to_aggregate=(remat == 'aggregation'),
@@ -671,7 +670,6 @@ class ModelTest(parameterized.TestCase):
     )
     # Gradients do not mutate the model, whose context is explicit.
     np.testing.assert_array_equal(
-        # NnxAdapter.module is typed nnx.Module; here it is _LearnedPhysics.
         model.physics_step.learned_physics.module.scale.get_value(),
         np.float32(-1e-6),
     )
@@ -1110,7 +1108,6 @@ class CoupledTest(parameterized.TestCase):
     # only through the tendency diagnostic calling the same operator, whose
     # parameter is listed once, under the first path to it.
     diagnostic = model.physics_step.tendency_diagnostics['precip_and_evap']
-    # NnxAdapter.module is typed nnx.Module; these are the test's modules.
     surface = model.operators['surface'].module.transform
     self.assertIs(
         diagnostic.module.extract.observation_operator.transform,

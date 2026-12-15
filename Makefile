@@ -90,7 +90,7 @@ lint:
 
 # Fail on any pyrefly type error in the files pyrefly.toml includes. Needs .venv.
 typecheck:
-	@test -x .venv/bin/python || { echo ".venv not found; run 'make venv' first."; exit 1; }
+	@test -x .venv/bin/python || { echo ".venv not found; run 'make venv' first." >&2; exit 1; }
 	$(PYREFLY) check
 
 # Build export/<BRANCH> for an upstream PR from fork branch BRANCH.
