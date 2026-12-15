@@ -15,10 +15,13 @@ review), not as our original commit. We therefore merge upstream into our
 | Path | What |
 | --- | --- |
 | `neuralgcm/`, `docs/`, ... | Upstream code. Changes here are exported upstream. |
+| `neuralgcm/ocean/` | Fork-only: the ocean model, built on fesom-jax, which upstream does not depend on. Code tied to fesom-jax goes in `fesom/`; code that could apply to other data or models stays at the top. |
 | `external/{coordax,dinosaur,terrax}` | Submodules of the [ai2cm](https://github.com/ai2cm) forks of NeuralGCM's dependencies. |
+| `external/fesom_jax` | A copy of [fesom-jax](https://github.com/koldunovn/fesom_jax), synced with it (see [Directories synced with other repositories](#directories-synced-with-other-repositories)). |
 | `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
 | `Makefile` | Fork-only entry point for common tasks. |
-| `.pre-commit-config.yaml` | Fork-only formatting and lint hooks (see [Linting](#linting)). |
+| `.pre-commit-config.yaml`, `pyrefly.toml` | Fork-only formatting, lint and type-checking configuration (see [Linting](#linting)). |
+| `ai2/synced_directories.toml` | Directories in `external/` that hold a copy of another repository rather than a submodule (see [Directories synced with other repositories](#directories-synced-with-other-repositories)). |
 | `ai2/docker/`, `ai2/latest_deps_only_image.txt` | The deps-only Beaker image and the name of its current build. |
 | `.github/fork-only-paths` | Paths never exported upstream (see below). |
 
@@ -44,8 +47,8 @@ The last line matters once an `upstream` remote exists (the export script adds
 one): without it, `gh pr create` and similar commands may target
 `neuralgcm/neuralgcm` instead of this fork.
 
-`.venv` contains neuralgcm and the three submodules as editable installs, so
-edits under `external/` take effect immediately.
+`.venv` contains neuralgcm and the packages in `external/` as editable
+installs, so edits under `external/` take effect immediately.
 
 After pulling, run `make venv` again (it also updates submodules). After
 bumping a submodule or changing any `pyproject.toml`, run `make lock` and
@@ -54,20 +57,31 @@ commit the updated `ai2/uv.lock`.
 ## Testing
 
 ```bash
-make test        # neuralgcm tests (pytest -n auto)
-make test_deps   # coordax, dinosaur and terrax test suites
+make test        # neuralgcm tests (pytest -n auto), except slow ones
+make test_deps   # coordax, dinosaur, terrax and fesom-jax test suites
 make test_all    # both
 ```
 
 Choose tests with `TEST_PATH` and pass extra pytest arguments with
 `PYTEST_ARGS`, e.g. `make test TEST_PATH=neuralgcm/base PYTEST_ARGS=-x`.
 Tests run in parallel (`pytest -n auto`); set `PYTEST_XDIST=` to run serially.
+Tests marked `@pytest.mark.slow` (e.g. the end-to-end training run of the demo
+config) are skipped by default: run only them with `make test
+PYTEST_MARKERS=slow`, or everything with `make test PYTEST_MARKERS=`. CI runs
+them in a separate job.
+
+CI enforces the marker: its main test job passes `--enforce-fast-timeout`,
+which fails any test not marked slow that takes over 60 s
+(`FAST_TEST_TIMEOUT_SECONDS` in `conftest.py`). Speed such a test up or mark
+it slow. The limit is off locally, where wall-clock time depends on machine
+load.
 
 ## Linting
 
 [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) formats Python with
 [pyink](https://github.com/google/pyink) (Google's fork of black) using the
-settings closest to upstream's, and runs some basic file checks.
+settings closest to upstream's, runs some basic file checks, and checks for
+new pyrefly errors (see [Type checking](#type-checking)).
 
 ```bash
 make lint   # runs every hook on all files
@@ -75,7 +89,8 @@ make lint   # runs every hook on all files
 
 `make lint` fixes what it can; review and commit the changes. With
 `pre-commit install` (see [Setup](#setup)) the hooks also run on staged files
-at each commit. CI (`ai2-pre-commit`) runs `make lint` on every PR.
+at each commit. CI (`ai2-pre-commit`) runs `make lint` on every PR, skipping
+the pyrefly hook, which has its own CI job.
 
 Upstream's code doesn't all pass these hooks, and reformatting it here would
 conflict with upstream merges and add noise to upstream PRs. So the config
@@ -85,14 +100,48 @@ you edit them. If an upstream sync PR fails the check, add the new failing
 files to that list in the sync PR rather than reformatting them; if upstream
 later fixes a file, remove it from the list.
 
+### Type checking
+
+Upstream annotates code for [pyrefly](https://pyrefly.org/), but in our
+environment `neuralgcm/` (excluding `legacy/`) still has a couple of hundred
+pyrefly errors. So we only fail on new ones:
+
+```bash
+make typecheck   # pyrefly errors not present at the merge base with origin/main
+```
+
+[`ai2/scripts/typecheck.sh`](scripts/typecheck.sh) checks out the merge base
+in a temporary worktree, records its errors as a baseline (using the current
+[`pyrefly.toml`](../pyrefly.toml)), and checks your working tree against it.
+Baseline matching ignores line numbers, so moving code doesn't count as a new
+error; but nor does a copy of an existing error (same file, column, code and
+message), e.g. a duplicated block of code. It needs `.venv` (`make venv`). Set
+`TYPECHECK_BASE` to compare against another ref.
+
+The `pyrefly-new-errors` pre-commit hook runs `make typecheck` (in `make lint`,
+and at each commit if you ran `pre-commit install`) when a Python file or
+`pyrefly.toml` changes, other than the excluded upstream files listed in
+`.pre-commit-config.yaml`; it takes a few seconds. (CI still catches errors in
+those files, or from changes that don't trigger the hook, such as a lockfile
+change.) At commit time pre-commit stashes unstaged changes first, so it checks
+what you are committing, but untracked Python files under `neuralgcm/` are
+checked too. On a branch stacked
+on another PR, errors from the PRs below yours also count as new unless you set
+`TYPECHECK_BASE` to the branch you are stacked on, e.g.
+`export TYPECHECK_BASE=origin/<parent-branch>`. To skip it for one commit, use
+`SKIP=pyrefly-new-errors git commit ...`.
+
+CI (`ai2-pre-commit`) runs it on each PR against the PR's base branch, except
+on upstream sync PRs.
+
 ## Running on Beaker
 
 [`ai2/docker/Dockerfile`](docker/Dockerfile) builds a *deps-only* image (as in
 [ai2cm/ace](https://github.com/ai2cm/ace)): every third-party dependency pinned
-by `ai2/uv.lock`, with CUDA 12 jax, but not neuralgcm or the submodules. Jobs
-install those from their git checkout, so the image only changes when
-third-party dependencies do, and a job is fully pinned by one commit of this
-repository. The current image is named in
+by `ai2/uv.lock`, with CUDA 12 jax, but not neuralgcm or the packages in
+`external/`. Jobs install those from their git checkout, so the image only
+changes when third-party dependencies do, and a job is fully pinned by one
+commit of this repository. The current image is named in
 [`ai2/latest_deps_only_image.txt`](latest_deps_only_image.txt).
 
 With [gantry](https://github.com/allenai/beaker-gantry) (which checks out
@@ -102,10 +151,15 @@ submodules), from a pushed commit:
 gantry run \
   --beaker-image "$(cat ai2/latest_deps_only_image.txt)" \
   --system-python \
-  --install "uv pip install --system --no-deps -e external/coordax -e external/dinosaur -e external/terrax -e ." \
+  --install "uv pip install --system --no-deps -e external/coordax -e external/dinosaur -e external/terrax -e external/fesom_jax -e ." \
   --workspace ai2/ngcm --budget ai2/atec-climate --gpus 1 \
   -- python -m <your.module> ...
 ```
+
+[`ai2/scripts/plus/`](scripts/plus/) launches such jobs for the demo
+configuration of `neuralgcm/plus` (`neuralgcm/plus/configs/demo.yaml`) on
+ai2/cm-cloud: `make_demo_model_data.sh` writes its model data to GCS once, and
+`train_demo.sh` trains it.
 
 When `ai2/uv.lock` or the Dockerfile changes, CI fails until the image is
 rebuilt: run `make build_deps_only_image` (needs docker and the beaker CLI; set
@@ -158,3 +212,36 @@ feature's commits, then replays the hand-made commits on top. Pushes use
 
 Each PR's CI summary (the "fork tooling" job) lists which changed files would be
 exported and which are fork-only.
+
+## Directories synced with other repositories
+
+A dependency we change faster than its upstream can review can be kept as a
+plain copy in `external/<name>/` rather than a submodule, as
+`external/fesom_jax/` is. We change the copy here in ordinary PRs, and offer
+each change upstream from a branch on the repository's ai2cm fork.
+[`ai2/synced_directories.toml`](synced_directories.toml) records each copy's
+upstream, fork and the upstream commit it is based on; the copy is always that
+commit plus our changes.
+
+```bash
+make sync_directory SYNC_NAME=fesom_jax REV=d7e4e5d    # import, or move onto another upstream commit
+make export_directory SYNC_NAME=fesom_jax EXPORT_ARGS="--pr 25 --push"  # PR #25 as ai2cm:export/pr-25
+gh pr create --repo koldunovn/fesom_jax --base main --head ai2cm:export/pr-25
+make check_directories                                 # the changes each copy carries (CI runs this)
+```
+
+- To add a repository, add a table to `synced_directories.toml` with
+  `commit = ""` (its comments list the keys) and sync it. To install and test
+  it like the others, also add it to `ai2/pyproject.toml` as an editable
+  source, add a `make test_<name>` target to `test_deps` and the CI
+  `dependencies` matrix, and add `-e external/<name>` to the gantry
+  `--install` lines here and in `ai2/docker/Dockerfile`.
+- Put changes to a copy in commits of their own, with messages written for
+  upstream. `export_directory` replays them onto upstream's `main` with
+  `git format-patch --relative` and `git am`, keeping authors and messages,
+  also after the PR here has been squash-merged.
+- `sync_directory` reapplies our changes to the new upstream commit with a
+  3-way merge and stages the result; changes upstream has merged drop out. In
+  a conflict, `ours` is upstream's text and `theirs` is our change.
+- `sync_directory`, and `export_directory` with `--push`, push to the ai2cm
+  fork, whose `main` only mirrors upstream, so they need push access to it.
