@@ -39,7 +39,7 @@ from terrax.training import data_loading
 from terrax.training import train_utils
 from terrax.training import trainer as terrax_trainer
 
-Datasets = dict[str, dict[str, cx.Field]]
+Datasets = model_api.Datasets
 LossEvaluator = (
     evaluators.Evaluator
     | evaluators.FlattenedEvaluator
