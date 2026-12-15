@@ -171,6 +171,11 @@ datasets of a training config are keyed by it.
 one length. Training runs its stages in order, usually with longer rollouts in
 later stages.
 
+**Rematerialization** (remat, `training.RematConfig`): computing the
+intermediate values of a part of a rollout again in the backward pass, rather
+than keeping them in memory from the forward pass. It trades computation for
+memory, so that longer rollouts fit on a device.
+
 **Selector**: YAML that chooses one of several config types by name, as in
 `{type: epd, config: {hidden_size: 384}}`, where `config` holds that type's
 options. Each kind of config has a `registry.Registry` of its types.
