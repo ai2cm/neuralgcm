@@ -9,8 +9,9 @@
 # --timing runs 100 steps of each stage, with a 4 GiB shuffle buffer, an evaluation every 50 steps and batches of 1
 # sample per GPU of the batch axis, to time the stages and evaluations.
 #
-# train.py shards the demo's ensembles of 2 over 2 GPUs if N_GPUS is even, and batches over the rest of the GPUs, so
-# the config's batches of 4 samples need N_GPUS of 1, 2, 4 or 8. Rollouts are rematerialized, as in the demo.
+# train.py keeps the demo's ensembles of 2 on one GPU when the batches divide over all GPUs, and otherwise shards them
+# over 2 GPUs, so the config's batches of 4 samples need N_GPUS of 1, 2, 4 or 8, and only 8 shard ensembles.
+# Rollouts are rematerialized, as in the demo.
 #
 # Losses and evaluations are logged to the wandb project ai2cm/ngcm-plus, in a run named like the job.
 #

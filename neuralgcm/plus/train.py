@@ -13,6 +13,9 @@ configuration, see `Parallelism`: ``--z_shards``, ``--x_shards``,
 ``--y_shards``, ``--field_partitions`` and ``--remat``, e.g. ``--remat all``
 or ``--remat step,observe``. Each ensemble stays on one device when the
 batch sizes allow it, and is otherwise split over as few devices as they need.
+The layout of the batch axis sets the order and grouping of training samples,
+so a launch whose layout differs from another's draws samples from the same
+data in a different order and does not reproduce it exactly.
 
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
@@ -675,9 +678,13 @@ class CalibrationConfig:
 class Parallelism:
   """Sharding and rematerialization of training on the devices of a launch.
 
-  These options trade memory for speed on particular devices, and change
-  results only by rounding, so they are set at launch rather than in
-  `TrainConfig`: one config runs on different systems.
+  These options trade memory for speed on particular devices, so they are
+  set at launch rather than in `TrainConfig`: one config runs on different
+  systems. They change results by rounding, and, where they change the size of
+  the batch axis, by the order of samples: terrax's data loader reads one
+  stream of samples per device of the batch axis, each seeded by its index,
+  so batches are drawn from the same samples but grouped and ordered
+  differently, and a run does not reproduce one on another layout exactly.
 
   Devices form a mesh of `batch`, `ensemble`, `z`, `x` and `y` axes, as
   terrax's `RolloutTrainer` shards, see terrax's `create_spmd_mesh`. The
@@ -689,7 +696,9 @@ class Parallelism:
   divide over the batch axis. So each device holds whole ensembles whenever
   the batch sizes allow it, and then cross-member terms of the loss, such as the
   pairs of members of the CRPS, need no communication between devices.
-  Memory per device is the same either way. For example, 8 devices with
+  Memory per device is about the same either way: each device holds the same
+  number of members' activations, and inputs and forcings, which are per
+  sample and copied over the ensemble axis, take no more. For example, 8 devices with
   ensembles of 2 form a batch axis of 8 for batches of 8 samples, and a batch
   axis of 4 and an ensemble axis of 2 for batches of 4.
 
@@ -746,6 +755,11 @@ class Parallelism:
       batch_sizes: Number of samples of each batch sharded over the mesh, over
         all devices.
     """
+    if not batch_sizes:
+      raise ValueError(
+          'The mesh needs the batch sizes sharded over it to lay out its'
+          ' batch and ensemble axes, got none.'
+      )
     spatial_shards = self.z_shards * self.x_shards * self.y_shards
     devices, remainder = divmod(jax.device_count(), spatial_shards)
     if remainder or not devices:

@@ -892,6 +892,35 @@ class ParallelismTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'not a multiple'):
       train.TrainConfig.from_dict(config).build()
 
+  def test_evaluation_batches_split_ensembles(self):
+    # Batches of 8 alone would leave all 8 devices on the batch axis. An
+    # evaluation's batches of 4 divide over a batch axis of 4 devices at most,
+    # so ensembles of 2 split over the other 2.
+    with open(_write_config(self.create_tempdir().full_path)) as f:
+      config = yaml.safe_load(f)
+    config['data']['batch_size'] = 8
+    config['evals'][0]['batch_size'] = 4
+    train_config = train.TrainConfig.from_dict(config)
+    self._assert_shape(
+        train.Parallelism(),
+        train_config.ensemble_size,
+        train_config.batch_sizes(),
+        batch=4,
+        ensemble=2,
+    )
+    config['evals'][0]['batch_size'] = 8
+    train_config = train.TrainConfig.from_dict(config)
+    self._assert_shape(
+        train.Parallelism(),
+        train_config.ensemble_size,
+        train_config.batch_sizes(),
+        batch=8,
+    )
+
+  def test_no_batch_sizes_raise(self):
+    with self.assertRaisesRegex(ValueError, 'batch sizes'):
+      train.Parallelism().build(2, [])
+
   def test_mesh_divides_batches_of_stages_and_evaluations(self):
     # Batches of 8 alone would leave all 8 devices on the batch axis. With
     # batches of 6 too, no batch axis divides both, so ensembles of 2 split
