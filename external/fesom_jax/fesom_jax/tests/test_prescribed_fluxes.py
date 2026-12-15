@@ -1,10 +1,10 @@
-"""Tests for surface fluxes given directly, ``FluxForcing``, on pi from a start spun up under the analytical wind.
+"""Tests for prescribed surface fluxes, ``PrescribedFluxes``, on pi from a start spun up under the analytical wind.
 
-The main checks: the fluxes given are the fluxes applied, and they do not follow the state. Uniform heat changes the
-heat content by ``Q·dt·area`` in one step, fresh water changes each column's salt by the virtual salt flux it
-implies, and zstar steps gain the heat and volume given and no salt. The shortwave profile, a stress alone and
-``Params.surface_adj`` match the model's forced and analytical paths. KPP and TKE run on the fluxes, and
-single-precision steps stay float32."""
+The main checks: the fluxes given are the fluxes applied, and the stress, heat and water do not follow the state.
+Uniform heat changes the heat content by ``Q·dt·area`` in one step, fresh water changes each column's salt by the
+virtual salt flux it implies, and zstar steps gain the heat and volume given and no salt. The shortwave profile, a
+stress alone and ``Params.surface_adj`` match the model's forced and analytical paths. KPP and TKE run on the fluxes,
+and single-precision steps stay float32."""
 
 from __future__ import annotations
 
@@ -17,11 +17,11 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from fesom_jax import forcing, pp, ssh, sss_runoff
+from fesom_jax import forcing, pp, ssh
 from fesom_jax import precision as PR
 from fesom_jax import step as stepmod
 from fesom_jax.ale import AleConfig
-from fesom_jax.config import VCPW
+from fesom_jax.config import CHL_CONST, VCPW
 from fesom_jax.forcing import BULK_ALBW
 from fesom_jax.ice import IceConfig
 from fesom_jax.integrate import integrate
@@ -29,7 +29,8 @@ from fesom_jax.kpp import KppConfig
 from fesom_jax.mesh import DEFAULT_PI_MESH_DIR, load_mesh
 from fesom_jax.params import Params
 from fesom_jax.phc_ic import PACKAGED_PI_IC_DIR, cold_start_state
-from fesom_jax.surface_forcing import FluxForcing, _static_from_mesh, compute_flux_forcing, compute_surface_fluxes
+from fesom_jax.surface_forcing import (PrescribedFluxes, _static_from_mesh, compute_surface_fluxes,
+                                       surface_fluxes_from_prescribed)
 from fesom_jax.tests._checks import assert_same_change, assert_single_state, implicit_promotions
 from fesom_jax.tests._constant_air import constant_air
 from fesom_jax.tke import TkeConfig
@@ -78,10 +79,10 @@ def setup():
 
 
 def _fluxes(setup, **fields):
-    """A FluxForcing with the given fields, zero fluxes elsewhere and a constant chlorophyll of 0.1."""
+    """A PrescribedFluxes with the given fields, zero fluxes elsewhere and no chlorophyll given."""
     zero = jnp.zeros(setup.mesh.nod2D)
-    return FluxForcing(**{**dict(tau_x=zero, tau_y=zero, heat_nonsolar=zero, shortwave_net=zero, freshwater=zero,
-                                 chl=jnp.full(setup.mesh.nod2D, 0.1)), **fields})
+    return PrescribedFluxes(**{**dict(tau_x=zero, tau_y=zero, heat_nonsolar=zero, shortwave_net=zero,
+                                      freshwater=zero), **fields})
 
 
 def _run(setup, step_forcing, n_steps=1, *, stress=None, params=None, **configs):
@@ -137,19 +138,6 @@ def test_freshwater_under_linfs_is_the_virtual_salt_flux(setup):
     assert column[np.argmax(np.asarray(freshwater))] < 0.0, "fresh water must freshen where it falls most"
 
 
-def test_sss_target_restores_at_the_forced_paths_rate(setup):
-    """Toward the target at sss_runoff.SURF_RELAX_S, less the area-weighted global mean, as on the forced path."""
-    surface = np.asarray(setup.state.S[:, 0])
-    target = surface + 0.5 * np.cos(np.asarray(setup.mesh.geo_coord_nod2D)[:, 1])
-    base = _run(setup, _fluxes(setup))
-    restored = _run(setup, _fluxes(setup, sss_target=jnp.asarray(target)))
-    volumes = _volumes(setup, setup.state)
-    column = np.sum(volumes * np.asarray(restored.S - base.S), axis=1)
-    restoring = sss_runoff.SURF_RELAX_S * (target - surface)
-    restoring = restoring - np.sum(restoring * setup.area) / setup.area.sum()
-    assert np.all(np.abs(column - DT * setup.area * restoring) <= 2 * _rounding(setup, base, "S") * volumes.sum(axis=1))
-
-
 @pytest.mark.parametrize("freshwater", [False, True], ids=["heat", "freshwater"])
 def test_under_zstar_steps_gain_the_heat_and_volume_given_and_no_salt(setup, freshwater):
     """Several zstar steps of the stress, heat and shortwave, with or without fresh water (a net gain, so the volume
@@ -183,33 +171,31 @@ def test_under_zstar_steps_gain_the_heat_and_volume_given_and_no_salt(setup, fre
 
 
 def test_under_zstar_fresh_water_gives_no_salt_flux(setup):
-    """Under zstar the fresh water enters as volume, so with no SSS target it gives no salt boundary condition at
-    all. (The budget test above cannot see this: the virtual salt flux has no global mean, so the total salt would
-    not move either way.) Under the linear free surface the same fresh water does give a salt flux."""
+    """Under zstar the fresh water enters as volume, so it gives no salt boundary condition at all. (The budget test
+    above cannot see this: the virtual salt flux has no global mean, so the total salt would not move either way.)
+    Under the linear free surface the same fresh water does give a salt flux."""
     fluxes = _fluxes(setup, freshwater=setup.fields["freshwater"])
     state = _refreshed(setup, setup.state)
-    zstar = compute_flux_forcing(setup.mesh, state, fluxes, dt=DT, use_virt_salt=False)
-    linfs = compute_flux_forcing(setup.mesh, state, fluxes, dt=DT, use_virt_salt=True)
+    zstar = surface_fluxes_from_prescribed(setup.mesh, state, fluxes, dt=DT, use_virt_salt=False)
+    linfs = surface_fluxes_from_prescribed(setup.mesh, state, fluxes, dt=DT, use_virt_salt=True)
     np.testing.assert_array_equal(np.asarray(zstar.bc_S), 0.0)
     np.testing.assert_array_equal(np.asarray(zstar.water_flux), -np.asarray(setup.fields["freshwater"]))
     assert float(jnp.abs(linfs.bc_S).max()) > 0.0, "the linear free surface must give a salt flux"
 
 
-def test_cavity_nodes_take_no_flux_or_restoring(setup):
-    """Nodes under an ice shelf (a first wet layer below the top) take none of the fluxes given, and an SSS target
-    does not restore them. pi has no cavities, so some deep southern nodes are marked as cavities."""
+def test_cavity_nodes_take_no_flux(setup):
+    """Nodes under an ice shelf (a first wet layer below the top) take none of the fluxes given, while the open
+    water does. pi has no cavities, so some deep southern nodes are marked as cavities."""
     mesh = setup.mesh
     lat = np.asarray(mesh.geo_coord_nod2D)[:, 1]
     cavity = (lat < np.deg2rad(-60.0)) & setup.wet[:, 2]
     assert cavity.sum() >= 10, "too few deep southern nodes on pi; the test has no power"
     shelf = dataclasses.replace(mesh, ulevels_nod2D=jnp.where(jnp.asarray(cavity), 2, mesh.ulevels_nod2D))
-    surface = np.asarray(setup.state.S[:, 0])
-    # not uniform, so the open water's restoring is not removed with the global mean
-    fluxes = _fluxes(setup, **setup.fields, sss_target=jnp.asarray(surface + 0.5 * np.cos(lat)))
-    bcs = compute_flux_forcing(shelf, _refreshed(setup, setup.state), fluxes, dt=DT)
+    bcs = surface_fluxes_from_prescribed(shelf, _refreshed(setup, setup.state), _fluxes(setup, **setup.fields), dt=DT)
     for name in ("bc_T", "bc_S", "heat_flux", "water_flux", "stress_node_surf"):
-        np.testing.assert_array_equal(np.asarray(getattr(bcs, name))[cavity], 0.0, name)
-    assert np.any(np.asarray(bcs.relax_salt)[~cavity] != 0.0), "the target must restore the open water"
+        applied = np.asarray(getattr(bcs, name))
+        np.testing.assert_array_equal(applied[cavity], 0.0, name)
+        assert np.any(applied[~cavity] != 0.0), f"the open water must take {name}"
 
 
 def _refreshed(setup, state):
@@ -222,9 +208,9 @@ def test_net_shortwave_penetrates_as_on_the_forced_path(setup):
     the open-water albedo, so 54 % of the net enters below the surface and the rest stays in the surface heat flux.
     (Mode F hands the net shortwave to the same profile as if downward, so 48.6 % of it penetrates there.)"""
     mesh, net = setup.mesh, setup.fields["shortwave_net"]
-    chl = 0.5 + 0.3 * np.cos(np.asarray(mesh.geo_coord_nod2D)[:, 1])     # not _fluxes' 0.1, so it must be read
+    chl = 0.5 + 0.3 * np.cos(np.asarray(mesh.geo_coord_nod2D)[:, 1])     # not the default constant, so it is read
     state = _refreshed(setup, setup.state)
-    given = compute_flux_forcing(mesh, state, _fluxes(setup, shortwave_net=net, chl=jnp.asarray(chl)), dt=DT)
+    given = surface_fluxes_from_prescribed(mesh, state, _fluxes(setup, shortwave_net=net, chl=jnp.asarray(chl)), dt=DT)
     zero = np.zeros(int(mesh.nod2D))
     air = constant_air(setup.state, tair=np.asarray(setup.state.T[:, 0]), shortwave=0.0, longwave=0.0, chl=chl)
     air = air._replace(shortwave=net / (1.0 - BULK_ALBW))
@@ -238,12 +224,24 @@ def test_net_shortwave_penetrates_as_on_the_forced_path(setup):
                                atol=8 * EPS * scale)
 
 
-def test_the_conditions_applied_do_not_depend_on_the_state(setup):
-    """A held FluxForcing applies the same heat, shortwave, fresh water and stress after several steps as at the
-    start, where the bulk formulae would follow the drifting SST and current."""
+def test_an_omitted_chlorophyll_is_the_constant(setup):
+    """Without ``chl``, the shortwave is spread in depth as for ``config.CHL_CONST`` at every node."""
+    net = setup.fields["shortwave_net"]
+    state = _refreshed(setup, setup.state)
+    constant = jnp.full(setup.mesh.nod2D, CHL_CONST)
+    omitted, given = (surface_fluxes_from_prescribed(setup.mesh, state, _fluxes(setup, shortwave_net=net, **chl), dt=DT)
+                      for chl in ({}, {"chl": constant}))
+    assert float(jnp.abs(omitted.sw_3d).max()) > 0.0, "the shortwave must penetrate for the profiles to be compared"
+    np.testing.assert_array_equal(np.asarray(omitted.sw_3d), np.asarray(given.sw_3d))
+
+
+def test_the_stress_heat_and_water_applied_do_not_depend_on_the_state(setup):
+    """A held PrescribedFluxes applies the same heat, shortwave, fresh water and stress after several steps as at
+    the start, where the bulk formulae would follow the drifting SST and current. (The salt boundary condition is
+    left out: under the linear free surface it is the virtual salt flux, which uses the surface salinity.)"""
     fluxes = _fluxes(setup, **setup.fields)
     end = _run(setup, fluxes, STEPS)
-    start_bc, end_bc = (compute_flux_forcing(setup.mesh, _refreshed(setup, state), fluxes, dt=DT)
+    start_bc, end_bc = (surface_fluxes_from_prescribed(setup.mesh, _refreshed(setup, state), fluxes, dt=DT)
                         for state in (setup.state, end))
     for name in ("bc_T", "sw_3d", "stress_node_surf", "stress_surf", "heat_flux", "water_flux"):
         np.testing.assert_array_equal(np.asarray(getattr(start_bc, name)), np.asarray(getattr(end_bc, name)), name)
@@ -263,12 +261,11 @@ def test_stress_alone_gives_the_analytical_paths_flow(setup):
 
 
 def test_a_stack_is_integrated_like_a_step_forcing_stack(setup):
-    """``integrate`` scans a FluxForcing stack ``[n_steps, nod2D]`` a step's slice at a time, as one step after
+    """``integrate`` scans a PrescribedFluxes stack ``[n_steps, nod2D]`` a step's slice at a time, as one step after
     another with each slice."""
     scales = jnp.asarray([1.0, -0.5, 2.0])
     fluxes = _fluxes(setup, **setup.fields)
-    stack = jax.tree.map(lambda field: scales[:, None] * field[None, :], fluxes)._replace(
-        chl=jnp.broadcast_to(fluxes.chl, (len(scales), setup.mesh.nod2D)))     # the fluxes vary, not the chlorophyll
+    stack = jax.tree.map(lambda field: scales[:, None] * field[None, :], fluxes)
     integrated = integrate(setup.state, setup.mesh, setup.op, None, len(scales), dt=DT, step_forcings=stack)
     stepped = setup.state
     for i in range(len(scales)):

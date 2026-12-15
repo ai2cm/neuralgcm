@@ -142,7 +142,7 @@ def integrate(state: State, mesh: Mesh, op: SSHOperator, stress_surf, n_steps: i
     **CORE2 forcing.** Pass ``step_forcings`` (a
     :class:`~fesom_jax.surface_forcing.StepForcing` stacked with leading axis
     ``[n_steps]``) + ``forcing_static`` to drive the bulk/SSS/shortwave surface BCs, or a
-    :class:`~fesom_jax.surface_forcing.FluxForcing` stack (no ``forcing_static``) to apply
+    :class:`~fesom_jax.surface_forcing.PrescribedFluxes` stack (no ``forcing_static``) to apply
     fluxes given directly:
     step 1 consumes ``step_forcings[0]`` (eager), the scan carries
     ``step_forcings[1:]`` as ``xs``. ``None`` ⇒ the pi analytical path (unchanged).

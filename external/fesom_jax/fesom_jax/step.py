@@ -120,13 +120,14 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     FCT limiter bounds before FESOM2 18346243 (:func:`tracer_adv.zalesak_limit`); only for the gates
     whose C/Fortran dumps predate those changes (the REcoM spectral fork needs all three).
 
-    **Fluxes given directly** (``step_forcing`` a :class:`fesom_jax.surface_forcing.FluxForcing`). In place of the
-    air state that the bulk formulae turn into fluxes, a ``FluxForcing`` gives the stress, heat and fresh water into
-    the ocean, and ``step`` applies them as given (:func:`~fesom_jax.surface_forcing.compute_flux_forcing`). The
-    stress, averaged onto elements, replaces ``stress_surf``, and ``Params.surface_adj`` adds to the fluxes as on the
-    forced path. It is refused with a ``forcing_static``, sea ice (``ice_cfg``; mode F's ``CplForcing`` gives
-    fluxes with sea ice), multi-device runs (``halo_ctx``), ``Params.forcing_adj`` and REcoM
-    (:func:`_check_flux_forcing`). With ``cavity_cfg``, the ice-shelf melt fluxes are not added.
+    **Prescribed fluxes** (``step_forcing`` a :class:`fesom_jax.surface_forcing.PrescribedFluxes`). In place of the
+    air state that the bulk formulae turn into fluxes, a ``PrescribedFluxes`` gives the stress, heat and fresh water
+    into the ocean, and ``step`` applies them (:func:`~fesom_jax.surface_forcing.surface_fluxes_from_prescribed`):
+    as given, except that under the linear free surface the fresh water becomes a virtual salt flux from the model's
+    surface salinity. The stress, averaged onto elements, replaces ``stress_surf``, and ``Params.surface_adj`` adds
+    to the fluxes as on the forced path. It is refused with a ``forcing_static``, sea ice (``ice_cfg``; mode F's
+    ``CplForcing`` gives fluxes with sea ice), multi-device runs (``halo_ctx``), ``Params.forcing_adj`` and REcoM
+    (:func:`_check_prescribed_fluxes`). With ``cavity_cfg``, the ice-shelf melt fluxes are not added.
 
     **GM/Redi (Phase 6B).** ``gm_cfg`` (a :class:`fesom_jax.gm.GMConfig`, static/hashable —
     the ``ice_cfg`` precedent) turns on the mesoscale eddy parameterization: after EOS the
@@ -299,12 +300,12 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     heat_flux = water_flux = stress_node_surf = None
     ice_out = None
     if step_forcing is not None:
-        # A FluxForcing gives the fluxes directly. step branches on the forcing's type at trace time, as for mode F
+        # A PrescribedFluxes gives the fluxes directly. step branches on the forcing's type at trace time, as for mode F
         # below, so a StepForcing step traces the same program as before.
-        _given_fluxes = getattr(type(step_forcing), "FLUX_FORCING", False)
-        if _given_fluxes:
-            _check_flux_forcing(params, forcing_static=forcing_static, ice_cfg=ice_cfg, halo_ctx=halo_ctx,
-                                recom_cfg=recom_cfg)
+        _prescribed = getattr(type(step_forcing), "PRESCRIBED_FLUXES", False)
+        if _prescribed:
+            _check_prescribed_fluxes(params, forcing_static=forcing_static, ice_cfg=ice_cfg, halo_ctx=halo_ctx,
+                                     recom_cfg=recom_cfg)
         # Atmospheric-forcing seam (Params.forcing_adj): the anomalies enter the forcing itself, ahead of every consumer
         # (bulk formulae, ice-atmosphere stress, ice thermodynamics)
         _fadj = getattr(params, "forcing_adj", None)
@@ -365,8 +366,8 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
             stress_node_surf = ice_out.stress_node_surf
         else:
             from . import surface_forcing            # lazy: keep netCDF deps off the pi path
-            if _given_fluxes:
-                sfx = surface_forcing.compute_flux_forcing(
+            if _prescribed:
+                sfx = surface_forcing.surface_fluxes_from_prescribed(
                     mesh, st, step_forcing, dt=dt, use_virt_salt=use_virt_salt, zbar3=zbar3_live,
                     legacy_sw_depth=legacy_sw_depth)
             else:
@@ -990,23 +991,24 @@ def _apply_forcing_adj(step_forcing, adj):
     return step_forcing._replace(**{k: getattr(step_forcing, k) + v for k, v in adj.items()})
 
 
-def _check_flux_forcing(params, *, forcing_static, ice_cfg, halo_ctx, recom_cfg):
-    """Raise for what a step with a :class:`~fesom_jax.surface_forcing.FluxForcing` does not support, before
+def _check_prescribed_fluxes(params, *, forcing_static, ice_cfg, halo_ctx, recom_cfg):
+    """Raise for what a step with a :class:`~fesom_jax.surface_forcing.PrescribedFluxes` does not support, before
     anything reads the forcing."""
     if ice_cfg is not None:
-        raise NotImplementedError("FluxForcing holds the fluxes into the ocean and runs without sea ice "
+        raise NotImplementedError("PrescribedFluxes holds the fluxes into the ocean and runs without sea ice "
                                   "(ice_cfg=None); with sea ice, give the fluxes over the ice and the open water as "
                                   "mode F's fesom_jax.coupled.flux.CplForcing")
     if halo_ctx is not None:
-        raise NotImplementedError("FluxForcing is supported on the dense (single-device) path only; halo_ctx is set")
+        raise NotImplementedError("PrescribedFluxes is supported on the dense (single-device) path only; halo_ctx is "
+                                  "set")
     if recom_cfg is not None:
-        raise NotImplementedError("REcoM reads the air fields of a StepForcing; a FluxForcing has none")
+        raise NotImplementedError("REcoM reads the air fields of a StepForcing; a PrescribedFluxes has none")
     if getattr(params, "forcing_adj", None) is not None:
-        raise ValueError("Params.forcing_adj adds anomalies to a StepForcing's air fields, which a FluxForcing does "
-                         "not have; adjust the fluxes themselves, or use Params.surface_adj")
+        raise ValueError("Params.forcing_adj adds anomalies to a StepForcing's air fields, which a PrescribedFluxes "
+                         "does not have; adjust the fluxes themselves, or use Params.surface_adj")
     if forcing_static is not None:
-        raise ValueError("a FluxForcing step takes the fluxes as given and reads no forcing_static (its runoff and "
-                         "static sea-ice mask do not apply); pass forcing_static=None")
+        raise ValueError("a PrescribedFluxes step takes the fluxes as given and reads no forcing_static (its runoff "
+                         "and static sea-ice mask do not apply); pass forcing_static=None")
 
 
 def _apply_surface_adj(mesh, adj, *, bc_T, heat_flux, stress_surf, stress_node_surf, dt,

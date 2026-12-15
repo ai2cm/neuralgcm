@@ -142,7 +142,7 @@ ci fesom_jax/tests/test_controls.py
 ci fesom_jax/tests/test_diagnostics.py
 ci fesom_jax/tests/test_eki.py
 ci fesom_jax/tests/test_eos.py
-unit fesom_jax/tests/test_flux_forcing.py
+unit fesom_jax/tests/test_prescribed_fluxes.py
 ci fesom_jax/tests/test_gm_eki.py
 ci fesom_jax/tests/test_gm_nn.py
 unit fesom_jax/tests/test_gradient.py
