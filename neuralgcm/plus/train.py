@@ -618,6 +618,8 @@ class Stage:
     ramp_steps: Number of steps from the stage's start over which the
       pushforward grows to `pushforward`, see `pushforward_at`.
     ramp_levels: Most pushforwards of the ramp, `pushforward` excluded.
+    pushforward_probability: Probability that a step has the pushforward of
+      `pushforward_at`; the other steps have none, see `step_pushforward`.
   """
 
   steps: int
@@ -625,6 +627,7 @@ class Stage:
   pushforward: np.timedelta64 = np.timedelta64(0, 's')
   ramp_steps: int = 0
   ramp_levels: int = 8
+  pushforward_probability: float = 1.0
 
   @property
   def rollout(self) -> np.timedelta64:
@@ -648,6 +651,23 @@ class Stage:
     levels = min(self.ramp_levels, intervals)
     level = offset * levels // self.ramp_steps
     return interval * (level * intervals // levels)
+
+  def step_pushforward(
+      self, step: int, offset: int, seed: int
+  ) -> np.timedelta64:
+    """Returns the pushforward of training step `step`, `offset` into the stage.
+
+    With probability `pushforward_probability` it is `pushforward_at(offset)`,
+    and otherwise 0. The draw depends only on `seed` and `step`, so a resumed
+    run repeats it.
+    """
+    pushforward = self.pushforward_at(offset)
+    if self.pushforward_probability >= 1 or not pushforward:
+      return pushforward
+    draw = np.random.default_rng([seed, step]).random()
+    if draw < self.pushforward_probability:
+      return pushforward
+    return np.timedelta64(0, 's')
 
 
 @dataclasses.dataclass
@@ -675,6 +695,14 @@ class StageConfig:
       pushforward.
     pushforward_ramp_levels: Most pushforwards of the ramp, the full
       pushforward excluded.
+    pushforward_probability: Probability that a step has the pushforward (or
+      the ramp's); the other steps score the rollout from the initial time,
+      on data cut to the rollout. The pushforward computes the initial state
+      under `jax.lax.stop_gradient`, so only steps without one train the
+      initializer (the encoder). Steps draw it independently, see
+      `Stage.step_pushforward`, as Brandstetter et al. 2022 sample the
+      unrolling length. Each of the two pushforwards compiles a training
+      step.
   """
 
   steps: int
@@ -683,6 +711,7 @@ class StageConfig:
   pushforward: str = '0h'
   pushforward_ramp_steps: int = 0
   pushforward_ramp_levels: int = 8
+  pushforward_probability: float = 0.5
 
   def __post_init__(self):
     if self.steps < 1:
@@ -700,6 +729,11 @@ class StageConfig:
       raise ValueError(
           'pushforward_ramp_levels must be positive, got'
           f' {self.pushforward_ramp_levels}.'
+      )
+    if not 0 < self.pushforward_probability <= 1:
+      raise ValueError(
+          'pushforward_probability must be in (0, 1], got'
+          f' {self.pushforward_probability}.'
       )
 
   def _timedelta(self) -> coordinates.TimeDelta:
@@ -735,6 +769,7 @@ class StageConfig:
         self._pushforward(),
         self.pushforward_ramp_steps,
         self.pushforward_ramp_levels,
+        self.pushforward_probability,
     )
 
 
@@ -2025,7 +2060,8 @@ class Training:
             stage_evaluations.insert(0, self.loss_evaluation(stage))
           min_cadence = min((e.cadence for e in stage_evaluations), default=0)
           batches = self.batches(stage.timedelta)
-          pushforward, train_step = None, None
+          # Training steps by pushforward: none and the ramp's current one.
+          train_step_fns = {}
           for step in range(max(start, stage_start), stage_end):
             # `state` is the state after `step` training steps.
             if due := [e for e in stage_evaluations if e.is_due(step)]:
@@ -2038,20 +2074,25 @@ class Training:
             # evaluated its step.
             if step > start and step % self.checkpoint_every == 0:
               save_checkpoint(step)
-            if pushforward != (
-                step_pushforward := stage.pushforward_at(step - stage_start)
-            ):
-              # A ramp's pushforwards each compile a training step, on data
-              # cut to the pushforward and the rollout.
-              pushforward = step_pushforward
+            pushforward = stage.step_pushforward(
+                step, step - stage_start, self.trainer.random_process_rng_seed
+            )
+            key = int(pushforward // np.timedelta64(1, 's'))
+            if key not in train_step_fns:
+              # Each pushforward compiles a training step, on data cut to the
+              # pushforward and the rollout. A ramp's earlier ones are dropped.
               logging.info('Pushforward %s from step %d.', pushforward, step)
-              train_step = self.trainer.train_step_fn(
+              train_step_fns = {
+                  k: v for k, v in train_step_fns.items() if not k
+              }
+              train_step_fns[key] = self.trainer.train_step_fn(
                   self.model,
                   pushforward,
                   data_end=None
                   if pushforward == stage.pushforward
                   else pushforward + stage.rollout,
               )
+            train_step = train_step_fns[key]
             begin = time.time()
             inputs, forcings = next(batches)
             state, loss, grad_norm = train_step(state, step, inputs, forcings)
@@ -2063,9 +2104,13 @@ class Training:
                   'loss': float(loss),
                   'grad_norm': float(grad_norm),
                   'skipped_steps': int(state.skipped_steps),
+                  'pushforward_hours': float(
+                      pushforward / np.timedelta64(1, 'h')
+                  ),
               }
               logging.info(
-                  'step %d loss %.6g grad_norm %.6g skipped_steps %d',
+                  'step %d loss %.6g grad_norm %.6g skipped_steps %d'
+                  ' pushforward_hours %g',
                   step,
                   *values.values(),
               )

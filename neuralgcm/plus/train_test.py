@@ -449,6 +449,15 @@ class ConfigTest(absltest.TestCase):
             },
             'pushforward_ramp_levels',
         ),
+        (
+            {
+                'steps': 2,
+                'rollout': '2h',
+                'pushforward': '2h',
+                'pushforward_probability': 0.0,
+            },
+            'pushforward_probability',
+        ),
     ]:
       with self.subTest(stage=stage):
         self._assert_raises(regex, stages=[stage])
@@ -518,6 +527,33 @@ class PushforwardRampTest(absltest.TestCase):
     stage = self._stage('120h', 2)
     self.assertEqual(self._hours(stage, range(4)), [0, 60, 120, 120])
 
+  def test_draws_pushforward_with_probability(self):
+    stage = train.StageConfig(
+        steps=1000,
+        rollout='24h',
+        target_interval='6h',
+        pushforward='48h',
+        pushforward_ramp_steps=500,
+    ).build()
+    self.assertEqual(stage.pushforward_probability, 0.5)
+
+    def hours(stage, seed=0):
+      return [
+          stage.step_pushforward(2500 + k, k, seed) // np.timedelta64(1, 'h')
+          for k in range(1000)
+      ]
+
+    drawn = hours(stage)
+    ramp = self._hours(stage, range(1000))
+    # Each step has the ramp's pushforward or none, the same on every call.
+    self.assertTrue(all(h in (0, r) for h, r in zip(drawn, ramp)))
+    self.assertEqual(drawn, hours(stage))
+    self.assertNotEqual(drawn, hours(stage, seed=1))
+    with_pushforward = sum(h == 48 for h in drawn[500:])
+    self.assertBetween(with_pushforward, 200, 300)
+    always = dataclasses.replace(stage, pushforward_probability=1.0)
+    self.assertEqual(hours(always), ramp)
+
   def test_rollout_excludes_pushforward(self):
     self.assertEqual(self._stage('120h', 500).rollout, np.timedelta64(24, 'h'))
 
@@ -567,10 +603,10 @@ class DemoConfigTest(absltest.TestCase):
     # The overrides of an arm of ai2/scripts/plus/train_sweep.sh.
     overrides = (
         [
-            'experiment_dir=gs://bucket/runs/plus-muon5e-4-pf120h-clipramp',
+            'experiment_dir=gs://bucket/runs/plus-muon5e-4-pf120h-pfmix',
             (
                 'wandb={entity: ai2cm, project: ngcm-plus, name:'
-                ' plus-muon5e-4-pf120h-clipramp}'
+                ' plus-muon5e-4-pf120h-pfmix}'
             ),
             'optimizer.type=muon',
             'optimizer.learning_rate=5.0e-4',
@@ -588,6 +624,7 @@ class DemoConfigTest(absltest.TestCase):
             ),
         ]
         + [f'stages.{i}.pushforward=120h' for i in (1, 2, 3)]
+        + [f'stages.{i}.pushforward_probability=0.5' for i in (1, 2, 3)]
         + ['stages.1.pushforward_ramp_steps=500']
     )
     config = train.TrainConfig.from_dict(
@@ -599,6 +636,9 @@ class DemoConfigTest(absltest.TestCase):
     self.assertEqual(config.init_from.step, 2500)
     stages = [stage.build() for stage in config.stages]
     self.assertEqual([s.ramp_steps for s in stages], [0, 500, 0, 0])
+    self.assertEqual(
+        [s.pushforward_probability for s in stages], [0.5, 0.5, 0.5, 0.5]
+    )
     self.assertEqual(
         [s.pushforward // np.timedelta64(1, 'h') for s in stages],
         [0, 120, 120, 120],
