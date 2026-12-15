@@ -12,6 +12,14 @@ from terrax.core import scales
 from terrax.core import spherical_harmonics
 
 
+# How spherical harmonic transforms compute their Fourier transforms. Dinosaur
+# defaults to FFTs on GPUs when no spatial dimension is sharded, but XLA cannot
+# partition an FFT over devices: with batches or ensembles sharded, it gathers
+# the whole array onto every device for each transform. Matrix products
+# partition, and are no slower on one GPU at the demo's resolution.
+FOURIER_METHOD: Literal['matmul'] = 'matmul'
+
+
 def _make_ylm_map(
     lon_lat_grid: coordinates.LonLatGrid,
     ylm_grid: coordinates.SphericalHarmonicGrid,
@@ -24,6 +32,7 @@ def _make_ylm_map(
       mesh=mesh,
       radius=radius,
       basis_as_jax_arrays=True,
+      fourier_method=FOURIER_METHOD,
   )
 
 

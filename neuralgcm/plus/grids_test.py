@@ -13,7 +13,8 @@ from terrax.core import spherical_harmonics
 class GridsConfigTest(parameterized.TestCase):
 
   def test_matches_demo_config_grids(self):
-    # Grids of neuralgcm/training/ngcm_2_0/demo_hybrid_atmosphere_config.py.
+    # Grids of neuralgcm/training/ngcm_2_0/demo_hybrid_atmosphere_config.py,
+    # which leaves the method of Fourier transforms to dinosaur.
     mesh = parallelism.Mesh()
     config = grids.GridsConfig(
         model=grids.ModelGridConfig(truncation=63),
@@ -29,6 +30,7 @@ class GridsConfigTest(parameterized.TestCase):
           mesh=mesh,
           radius=scales.RADIUS.m,
           basis_as_jax_arrays=True,
+          fourier_method='matmul',
       )
 
     expected_model = ylm_map(
