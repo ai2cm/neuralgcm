@@ -100,6 +100,7 @@ ice fesom_jax/tests/test_ice_coupling.py
 ice fesom_jax/tests/test_ice_evp.py
 ice fesom_jax/tests/test_ice_ic.py
 ice fesom_jax/tests/test_ice_step.py
+ice fesom_jax/tests/test_ice_tendency.py
 ice fesom_jax/tests/test_ice_thermo.py
 ice fesom_jax/tests/test_mevp_hooks.py
 scripts scripts/tests/test_lw_forward_seam.py
@@ -178,6 +179,7 @@ ci fesom_jax/tests/test_suite_groups.py
 ci fesom_jax/tests/test_surface_bc.py
 ci fesom_jax/tests/test_tke_nn.py
 unit fesom_jax/tests/test_tracers.py
+unit fesom_jax/tests/test_ts_tendency.py
 ci fesom_jax/tests/test_verify.py
 unit fesom_jax/tests/test_adjoint_chunked.py
 unit fesom_jax/tests/test_adjoint_save_names.py
@@ -275,3 +277,4 @@ unit fesom_jax/tests/test_recom_spectral_wiring.py
 core2 fesom_jax/tests/test_recom_step_fork.py
 unit fesom_jax/tests/test_recom_grad_fork.py
 unit fesom_jax/tests/test_repeat_year.py
+unit fesom_jax/tests/test_uv_tendency.py
