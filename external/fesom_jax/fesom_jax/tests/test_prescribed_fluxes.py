@@ -21,6 +21,7 @@ from fesom_jax import forcing, pp, ssh
 from fesom_jax import precision as PR
 from fesom_jax import step as stepmod
 from fesom_jax.ale import AleConfig
+from fesom_jax.cavity import CavityConfig
 from fesom_jax.config import CHL_CONST, VCPW
 from fesom_jax.forcing import BULK_ALBW
 from fesom_jax.ice import IceConfig
@@ -340,6 +341,7 @@ def test_a_single_precision_step_has_no_implicit_promotion_and_stays_float32(set
     ("ice", NotImplementedError, "without sea ice"),
     ("halo", NotImplementedError, "dense"),
     ("recom", NotImplementedError, "REcoM"),
+    ("cavity", NotImplementedError, "cavity_cfg"),
     ("forcing_adj", ValueError, "forcing_adj"),
     ("forcing_static", ValueError, "forcing_static"),
 ])
@@ -354,6 +356,8 @@ def test_unsupported_combinations_raise(setup, case, error, match):
                                              axis_name=None)
     elif case == "recom":
         kwargs["recom_cfg"] = object()
+    elif case == "cavity":
+        kwargs["cavity_cfg"] = CavityConfig()
     elif case == "forcing_adj":
         params = dataclasses.replace(params, forcing_adj={"Tair": jnp.zeros(mesh.nod2D)})
     else:

@@ -127,9 +127,9 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     surface salinity, and under zstar it arrives at the model's surface temperature, so it changes the heat content
     as well as the volume. The stress, averaged onto elements, replaces ``stress_surf``, and ``Params.surface_adj`` adds
     to the fluxes as on the forced path. It is refused with a ``forcing_static``, sea ice (``ice_cfg``; mode F's
-    ``CplForcing`` gives fluxes with sea ice), multi-device runs (``halo_ctx``), ``Params.forcing_adj`` and REcoM
-    (:func:`_check_prescribed_fluxes`). With ``cavity_cfg``, the ice-shelf melt fluxes and the shelf-base drag are
-    not added.
+    ``CplForcing`` gives fluxes with sea ice), multi-device runs (``halo_ctx``), ``Params.forcing_adj``, REcoM and
+    ice-shelf cavities (``cavity_cfg``: the melt fluxes and the shelf-base drag are not added)
+    (:func:`_check_prescribed_fluxes`).
 
     **GM/Redi (Phase 6B).** ``gm_cfg`` (a :class:`fesom_jax.gm.GMConfig`, static/hashable —
     the ``ice_cfg`` precedent) turns on the mesoscale eddy parameterization: after EOS the
@@ -307,7 +307,7 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
         _prescribed = getattr(type(step_forcing), "PRESCRIBED_FLUXES", False)
         if _prescribed:
             _check_prescribed_fluxes(params, forcing_static=forcing_static, ice_cfg=ice_cfg, halo_ctx=halo_ctx,
-                                     recom_cfg=recom_cfg)
+                                     recom_cfg=recom_cfg, cavity_cfg=cavity_cfg)
         # Atmospheric-forcing seam (Params.forcing_adj): the anomalies enter the forcing itself, ahead of every consumer
         # (bulk formulae, ice-atmosphere stress, ice thermodynamics)
         _fadj = getattr(params, "forcing_adj", None)
@@ -993,7 +993,7 @@ def _apply_forcing_adj(step_forcing, adj):
     return step_forcing._replace(**{k: getattr(step_forcing, k) + v for k, v in adj.items()})
 
 
-def _check_prescribed_fluxes(params, *, forcing_static, ice_cfg, halo_ctx, recom_cfg):
+def _check_prescribed_fluxes(params, *, forcing_static, ice_cfg, halo_ctx, recom_cfg, cavity_cfg):
     """Raise for what a step with a :class:`~fesom_jax.surface_forcing.PrescribedFluxes` does not support, before
     anything reads the forcing."""
     if ice_cfg is not None:
@@ -1005,6 +1005,9 @@ def _check_prescribed_fluxes(params, *, forcing_static, ice_cfg, halo_ctx, recom
                                   "set")
     if recom_cfg is not None:
         raise NotImplementedError("REcoM reads the air fields of a StepForcing; a PrescribedFluxes has none")
+    if cavity_cfg is not None:
+        raise NotImplementedError("a PrescribedFluxes step does not add the ice-shelf melt fluxes or the shelf-base "
+                                  "drag, which only the sea-ice step computes; cavity_cfg is set")
     if getattr(params, "forcing_adj", None) is not None:
         raise ValueError("Params.forcing_adj adds anomalies to a StepForcing's air fields, which a PrescribedFluxes "
                          "does not have; adjust the fluxes themselves, or use Params.surface_adj")

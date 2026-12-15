@@ -351,7 +351,7 @@ def surface_fluxes_from_prescribed(mesh: Mesh, state: State, fluxes: PrescribedF
 
     Nodes under an ice shelf (``ulevels_nod2D > 1``) take none of these, and elements under one (``ulevels > 1``)
     take no stress. The ice-shelf melt fluxes and the shelf-base drag are not added, since only the sea-ice step
-    computes them."""
+    computes them, so ``step`` refuses a ``cavity_cfg`` with prescribed fluxes."""
     open_water = mesh.ulevels_nod2D <= 1
 
     def on_open(x):
