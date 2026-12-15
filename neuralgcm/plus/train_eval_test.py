@@ -55,6 +55,7 @@ class EvaluationTest(absltest.TestCase):
     ]
 
     loader = reference.data_loader
+    assert loader.parallelism_mesh is not None
     plus_trainer = training.Trainer(
         optimizer=training_test_utils.DEMO_OPTIMIZER,
         loss=stage.loss,
