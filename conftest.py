@@ -24,7 +24,7 @@ chex.set_n_cpu_devices(8)
 
 # With --enforce-fast-timeout (set in CI), tests not marked slow fail if they
 # run longer than this. On CI's 2-core runners the slowest unmarked tests take
-# under 25 s. It is off by default because wall-clock time on a loaded
+# under 45 s. It is off by default because wall-clock time on a loaded
 # workstation can be several times CI's, which would make the limit flaky.
 FAST_TEST_TIMEOUT_SECONDS = 60
 
