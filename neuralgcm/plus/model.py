@@ -134,9 +134,7 @@ class Model(nnx.Module):
       timesteps: timesteps_lib.ModelTimesteps,
       units: model_units_lib.ModelUnits,
       mesh: parallelism.Mesh,
-      shared_randomness: (
-          Mapping[str, shared_values_lib.SharedRandomProcess] | None
-      ),
+      shared_randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
       remat: Remat,
   ):
     """Initializes the model.
@@ -158,7 +156,6 @@ class Model(nnx.Module):
     """
     _validate_remat(remat)
     _check_operator_keys(operators)
-    shared_randomness = shared_randomness or {}
     nnx_adapter.check_no_shared_state([
         *physics_step.adapters(),
         *(p.process for p in shared_randomness.values()),

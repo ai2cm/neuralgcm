@@ -32,7 +32,7 @@ These rules apply to new code. Existing code, including upstream NeuralGCM code 
 ### Config design
 
 - Validate in `__post_init__`, not at runtime.
-- Defaults live only on YAML-facing config dataclasses (and launch flags). A parameter of an internal object or function that the config layer always supplies must be required, so there is a single default; tests pass the value explicitly, through a helper when repeated (3+ instances).
+- Defaults live only on YAML-facing config dataclasses (and launch flags). A parameter of an internal object or function that the config layer always supplies must be required, so there is a single default; tests pass the value explicitly.
 - Trained checkpoint loading backwards compatibility for inference is critical, but can be broken for training; use deprecation warnings for config removal. Ask user if unsure.
 
 ### Testing
