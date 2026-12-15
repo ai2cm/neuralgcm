@@ -124,10 +124,12 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     air state that the bulk formulae turn into fluxes, a ``PrescribedFluxes`` gives the stress, heat and fresh water
     into the ocean, and ``step`` applies them (:func:`~fesom_jax.surface_forcing.surface_fluxes_from_prescribed`):
     as given, except that under the linear free surface the fresh water becomes a virtual salt flux from the model's
-    surface salinity. The stress, averaged onto elements, replaces ``stress_surf``, and ``Params.surface_adj`` adds
+    surface salinity, and under zstar it arrives at the model's surface temperature, so it changes the heat content
+    as well as the volume. The stress, averaged onto elements, replaces ``stress_surf``, and ``Params.surface_adj`` adds
     to the fluxes as on the forced path. It is refused with a ``forcing_static``, sea ice (``ice_cfg``; mode F's
     ``CplForcing`` gives fluxes with sea ice), multi-device runs (``halo_ctx``), ``Params.forcing_adj`` and REcoM
-    (:func:`_check_prescribed_fluxes`). With ``cavity_cfg``, the ice-shelf melt fluxes are not added.
+    (:func:`_check_prescribed_fluxes`). With ``cavity_cfg``, the ice-shelf melt fluxes and the shelf-base drag are
+    not added.
 
     **GM/Redi (Phase 6B).** ``gm_cfg`` (a :class:`fesom_jax.gm.GMConfig`, static/hashable —
     the ``ice_cfg`` precedent) turns on the mesoscale eddy parameterization: after EOS the

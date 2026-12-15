@@ -105,7 +105,12 @@ def _rounding(setup, state, name):
     return setup.levels * EPS * float(np.abs(np.asarray(getattr(state, name))).max())
 
 
-# ---- the fluxes given are the fluxes applied -------------------------------------------------------------------------
+def _refreshed(setup, state):
+    """``state`` with its surface current refreshed from its velocity, as the step does before the surface fluxes."""
+    return dataclasses.replace(state, uvnode=pp.compute_vel_nodes(setup.mesh, state.uv))
+
+
+# ---- what the fluxes given apply -------------------------------------------------------------------------------------
 @pytest.mark.parametrize("name", ["heat_nonsolar", "shortwave_net"])
 def test_uniform_heat_changes_the_heat_content_by_q_dt_area(setup, name):
     """One step under the linear free surface, against the same step with no heat: the heat changes the density
@@ -183,24 +188,32 @@ def test_under_zstar_fresh_water_gives_no_salt_flux(setup):
     assert float(jnp.abs(linfs.bc_S).max()) > 0.0, "the linear free surface must give a salt flux"
 
 
-def test_cavity_nodes_take_no_flux(setup):
-    """Nodes under an ice shelf (a first wet layer below the top) take none of the fluxes given, while the open
-    water does. pi has no cavities, so some deep southern nodes are marked as cavities."""
+def test_under_an_ice_shelf_nothing_is_applied(setup):
+    """Nodes and elements under an ice shelf (a first wet layer below the top) take none of the fluxes given, while
+    the open water does. That includes the elements at the shelf front, whose open-water nodes do take the stress.
+    pi has no cavities, so its deep elements south of 60°S are marked as one, with a node under the shelf only when
+    every element around it is, as in FESOM2."""
     mesh = setup.mesh
+    ev = np.asarray(mesh.elem_nodes)
     lat = np.asarray(mesh.geo_coord_nod2D)[:, 1]
-    cavity = (lat < np.deg2rad(-60.0)) & setup.wet[:, 2]
-    assert cavity.sum() >= 10, "too few deep southern nodes on pi; the test has no power"
-    shelf = dataclasses.replace(mesh, ulevels_nod2D=jnp.where(jnp.asarray(cavity), 2, mesh.ulevels_nod2D))
+    cavity_elem = (lat[ev].mean(axis=1) < np.deg2rad(-60.0)) & setup.wet[:, 2][ev].all(axis=1)
+    top_elem = np.where(cavity_elem, 2, 1)
+    top_node = np.full(int(mesh.nod2D), 2)
+    np.minimum.at(top_node, ev.ravel(), np.repeat(top_elem, 3))
+    cavity_node = top_node > 1
+    front = cavity_elem & ~cavity_node[ev].all(axis=1)
+    assert cavity_node.sum() >= 10 and front.sum() >= 10, "too few cavity nodes or shelf-front elements on pi"
+    shelf = dataclasses.replace(mesh, ulevels=jnp.asarray(top_elem, mesh.ulevels.dtype),
+                                ulevels_nod2D=jnp.asarray(top_node, mesh.ulevels_nod2D.dtype))
     bcs = surface_fluxes_from_prescribed(shelf, _refreshed(setup, setup.state), _fluxes(setup, **setup.fields), dt=DT)
-    for name in ("bc_T", "bc_S", "heat_flux", "water_flux", "stress_node_surf"):
+    for name, cavity in [("bc_T", cavity_node), ("bc_S", cavity_node), ("heat_flux", cavity_node),
+                         ("water_flux", cavity_node), ("stress_node_surf", cavity_node),
+                         ("stress_surf", cavity_elem)]:
         applied = np.asarray(getattr(bcs, name))
         np.testing.assert_array_equal(applied[cavity], 0.0, name)
         assert np.any(applied[~cavity] != 0.0), f"the open water must take {name}"
-
-
-def _refreshed(setup, state):
-    """``state`` with its surface current refreshed from its velocity, as the step does before the surface fluxes."""
-    return dataclasses.replace(state, uvnode=pp.compute_vel_nodes(setup.mesh, state.uv))
+    front_nodes = np.asarray(bcs.stress_node_surf)[ev[front]]                # [front elements, 3 nodes, 2]
+    assert np.all(np.any(front_nodes != 0.0, axis=(1, 2))), "each shelf-front element must have a stressed node"
 
 
 def test_net_shortwave_penetrates_as_on_the_forced_path(setup):

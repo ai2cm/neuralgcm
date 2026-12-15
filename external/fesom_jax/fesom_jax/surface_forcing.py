@@ -249,8 +249,8 @@ def combine_step_forcing(tables: ForcingTables, rdate, fidx, midx,
 
 
 class SurfaceFluxes(NamedTuple):
-    """Output of :func:`compute_surface_fluxes`. The step consumes ``stress_surf``
-    (momentum) and ``bc_T``/``bc_S``/``sw_3d`` (tracer diffusion); the rest are
+    """Output of :func:`compute_surface_fluxes` and :func:`surface_fluxes_from_prescribed`. The step consumes
+    ``stress_surf`` (momentum) and ``bc_T``/``bc_S``/``sw_3d`` (tracer diffusion); the rest are
     diagnostics retained for the per-substep dump gate."""
     stress_surf: jnp.ndarray        # (elem2D, 2) element wind stress [N/m²]
     bc_T: jnp.ndarray               # (nod2D,)  −dt·heat_flux/vcpw  [°C·... surface incr]
@@ -343,13 +343,15 @@ def surface_fluxes_from_prescribed(mesh: Mesh, state: State, fluxes: PrescribedF
     * Heat: applied as given. 54 % of the net shortwave penetrates below the surface, as on the bulk path, to a
       depth set by the chlorophyll (``chl``, or ``config.CHL_CONST`` everywhere when it is ``None``). The rest of
       it, and the non-solar heat, go into the top layer.
-    * Fresh water: under zstar it is added as volume, as given. Under the linear free surface the volume is fixed,
-      so the model turns it into a virtual salt flux from its own surface salinity, ``−S_top·freshwater`` less its
-      global mean: a net gain or loss changes neither the total salt nor the volume. It is not rebalanced; the
-      caller owns the global water budget.
+    * Fresh water: under zstar it is added as volume, as given. That water arrives at the model's surface
+      temperature (``step`` adds the term), so it changes the heat content as well. Under the linear free surface
+      the volume is fixed, so the model turns the fresh water into a virtual salt flux from its own surface
+      salinity, ``−S_top·freshwater`` less its global mean: a net gain or loss changes neither the total salt nor
+      the volume. The fresh water is not rebalanced; the caller owns the global water budget.
 
-    Nodes under an ice shelf (``ulevels_nod2D > 1``) take none of these. The ice-shelf melt fluxes are not added,
-    since only the sea-ice step computes them."""
+    Nodes under an ice shelf (``ulevels_nod2D > 1``) take none of these, and elements under one (``ulevels > 1``)
+    take no stress. The ice-shelf melt fluxes and the shelf-base drag are not added, since only the sea-ice step
+    computes them."""
     open_water = mesh.ulevels_nod2D <= 1
 
     def on_open(x):
@@ -358,6 +360,8 @@ def surface_fluxes_from_prescribed(mesh: Mesh, state: State, fluxes: PrescribedF
     sns = jnp.stack([on_open(fluxes.tau_x), on_open(fluxes.tau_y)], axis=-1)
     ev = mesh.elem_nodes
     stress_surf = (sns[ev[:, 0]] + sns[ev[:, 1]] + sns[ev[:, 2]]) / 3.0
+    # an element under the shelf front has open-water nodes, so the element is masked too (as mode F's cavity_stress)
+    stress_surf = jnp.where((mesh.ulevels <= 1)[:, None], stress_surf, 0.0)
 
     shortwave_net = on_open(fluxes.shortwave_net)
     chl = jnp.full_like(shortwave_net, CHL_CONST) if fluxes.chl is None else fluxes.chl
@@ -369,7 +373,8 @@ def surface_fluxes_from_prescribed(mesh: Mesh, state: State, fluxes: PrescribedF
 
     water_flux = -on_open(fluxes.freshwater)
     S_top = state.S[:, 0]
-    # the surface salinity is given as its own restoring target, so there is no restoring
+    # only the virtual salt flux is read from this. The restoring target and the runoff are placeholders: the
+    # restoring it returns is not used, and with balance_water_flux=False the water flux comes back as given
     sss = sss_runoff.sss_runoff_fluxes(S_top, water_flux, S_top, None, mesh.areasvol[:, 0], mesh.ocean_area,
                                        open_water, balance_water_flux=False)
     virtual_salt = sss.virtual_salt if use_virt_salt else jnp.zeros_like(S_top)
