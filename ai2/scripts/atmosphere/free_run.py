@@ -3,6 +3,7 @@ forced by ERA5's observed sea surface, to test its stability; and logs it to Wei
 
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
       [--model-config CONFIG.json] [--allow-model-config-mismatch] [--save-state-before-failure DAYS]
+      [--damping-timescale-minutes M [--damping-order P] [--damping-cutoff C] [--damping-top-levels N]]
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --released CKPT.pkl
       [--name NAME] [--start 2020-01-01T00] [--days 366] [--seeds 0,1,2,3,4,5] [--chunk-days 61]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
@@ -28,6 +29,12 @@ every field it is observed in (geopotential, temperature, winds and specific hum
 layout). The window is kept on the host, about 10 MB per output at TL63; the model's outputs grow by the same on the
 device, per output of a chunk.
 
+With --damping-timescale-minutes M (training checkpoints only), the model's dycore damps its smallest scales more
+than it was trained with: `ngcm_tools.damping` appends to its modal filter an exponential filter whose highest total
+wavenumber e-folds in M minutes, of order --damping-order (default 4) and cutoff --damping-cutoff (default 0), on every
+sigma level or, with --damping-top-levels N, on the top N only. The learned parameters are unchanged; the config and
+summary.json record the damping as `damping`.
+
 The wandb run (job type inference; in a beaker job, noted with the experiment's page) is named and grouped as
 score_checkpoint.py's, keeps each seed's `days_finite/seed{N}` and their `min_days_finite` in its summary, and logs
 the time series against the 6-hourly step: `inference/seed{N}/weighted_mean/<field>` and, for ERA5,
@@ -42,6 +49,7 @@ import os
 import pathlib
 
 import jax
+from ngcm_tools import damping
 from ngcm_tools import free_run
 from ngcm_tools import jobs
 from ngcm_tools import provenance
@@ -135,6 +143,33 @@ def main() -> None:
       ),
   )
   parser.add_argument(
+      '--damping-timescale-minutes',
+      type=float,
+      metavar='M',
+      help=(
+          'add dycore damping whose highest total wavenumber e-folds in M'
+          ' minutes (with --checkpoints-dir); default none'
+      ),
+  )
+  parser.add_argument(
+      '--damping-order',
+      type=int,
+      default=4,
+      help="the added damping's order: its rate goes as l**(2*order)",
+  )
+  parser.add_argument(
+      '--damping-cutoff',
+      type=float,
+      default=0.0,
+      help='the added damping is zero up to this fraction of the highest l',
+  )
+  parser.add_argument(
+      '--damping-top-levels',
+      type=int,
+      metavar='N',
+      help='add the damping on the top N sigma levels only; default all',
+  )
+  parser.add_argument(
       '--wandb-entity', help='wandb user or team; default WANDB_ENTITY'
   )
   parser.add_argument(
@@ -173,6 +208,21 @@ def main() -> None:
     parser.error('--save-state-before-failure must be at least 6 h')
   if recent_steps and args.released:
     parser.error('--save-state-before-failure is for --checkpoints-dir')
+  damping_spec = None
+  if args.damping_timescale_minutes is not None:
+    if args.released:
+      parser.error('--damping-timescale-minutes is for --checkpoints-dir')
+    try:
+      damping_spec = damping.DampingSpec(
+          args.damping_timescale_minutes,
+          order=args.damping_order,
+          cutoff=args.damping_cutoff,
+          top_levels=args.damping_top_levels,
+      )
+    except ValueError as error:
+      parser.error(f'damping: {error}')
+  elif args.damping_top_levels is not None:
+    parser.error('--damping-top-levels needs --damping-timescale-minutes')
 
   jobs.log_progress()
   jax.config.update('jax_default_matmul_precision', args.matmul_precision)
@@ -216,6 +266,8 @@ def main() -> None:
             args.checkpoints_dir, args.step, check_fallback, args.model_config
         )
     )
+    if damping_spec is not None:
+      damping.add_damping(model, damping_spec)
     runner = free_run.training_runner(
         model, data, surface, full_outputs=bool(recent_steps)
     )
@@ -237,6 +289,7 @@ def main() -> None:
       'chunk_days': args.chunk_days,
       'matmul_precision': args.matmul_precision,
       'save_state_before_failure_days': args.save_state_before_failure,
+      'damping': damping_spec.to_json() if damping_spec else None,
       'fields': list(runner.names),
       'experiment_dir': output_dir,
       'sources': sources,
