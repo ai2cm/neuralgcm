@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 import dataclasses
 import functools
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 import coordax as cx
 from flax import nnx
@@ -48,7 +48,8 @@ LossEvaluator = (
     | evaluators.NestedEvaluators
 )
 ProcessObservations = Callable[[Datasets], Datasets] | transforms.TransformABC
-AggregationStates = dict[str, object]
+# Evaluators of each type nest their aggregation states differently.
+AggregationStates = Any
 # Policies of rematerialization, see `RematConfig`.
 RematPolicy = Literal['remat', 'offload']
 
@@ -110,8 +111,8 @@ def _as_transform(
 
 
 def _rematerialized(
-    fn: Callable[..., object], policy: RematPolicy | None, name: str
-) -> Callable[..., object]:
+    fn: Callable[..., Any], policy: RematPolicy | None, name: str
+) -> Callable[..., Any]:
   """Returns `fn` with outputs named `name`, rematerialized under `policy`."""
 
   def named(*args):
@@ -159,8 +160,8 @@ TrainStepFn = Callable[
 
 
 def _vectorized(
-    fn: Callable[..., object], axes: cx.Coordinate, mesh: parallelism.Mesh
-) -> Callable[..., object]:
+    fn: Callable[..., Any], axes: cx.Coordinate, mesh: parallelism.Mesh
+) -> Callable[..., Any]:
   """Returns `fn(model, *args)` mapped over `axes` of the fields in `args`.
 
   Axes named like axes of the SPMD mesh of `mesh` stay sharded over them in
@@ -474,7 +475,7 @@ def rollout_loss(
       remat,
       pushforward,
   )
-  return loss.evaluate_total({}, {}, agg_states).data
+  return jnp.asarray(loss.evaluate_total({}, {}, agg_states).data)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -601,7 +602,8 @@ class Trainer:
     keys = train_utils.batch_and_ensemble_parallel_rng_key(
         batch_size=batch_axis.shape[0],
         ensemble_size=self.ensemble_axis.size,
-        seeds=(seed, step),
+        # Typed as ints, but traced steps are folded into the keys the same way.
+        seeds=(seed, step),  # pyrefly: ignore[bad-argument-type]
         mesh=self.mesh.spmd_mesh,
     )
     return cx.field(keys, batch_axis, self.ensemble_axis)
@@ -665,7 +667,8 @@ class Trainer:
       ema_params = jax.tree.map(
           lambda e, p: decay * e + (1 - decay) * p, state.ema_params, params
       )
-      new_state = TrainState(params, opt_state, ema_params, state.skipped_steps)
+      # optax types the updated params as a generic pytree of `params`' type.
+      new_state = TrainState(params, opt_state, ema_params, state.skipped_steps)  # pyrefly: ignore[bad-argument-type]
       if self.skip_non_finite:
         # A NaN loss can have a finite gradient, e.g. from NaN targets.
         finite = jnp.isfinite(grad_norm) & jnp.isfinite(loss)

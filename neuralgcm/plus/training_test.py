@@ -48,17 +48,18 @@ class TrainerTest(absltest.TestCase):
 
     trainer = training.Trainer(
         optimizer=optimizer,
-        loss=stage.loss,
+        # Typed to allow nested evaluators; this stage's loss is not nested.
+        loss=stage.loss,  # pyrefly: ignore[bad-argument-type]
         queries_spec=stage.queries_spec,
         ensemble_axis=training_test_utils.ENSEMBLE,
         ema_num_steps=training_test_utils.EMA_NUM_STEPS,
         random_process_rng_seed=stage.random_process_rng_seed,
     )
-    initial = trainer.init(model)
+    initial_state = trainer.init(model)
     state, loss, _ = trainer.train_step_fn(model)(
-        initial, step, inputs, forcings
+        initial_state, step, inputs, forcings
     )
-    initial = _flat(initial.params)
+    initial = _flat(initial_state.params)
     params = _flat(state.params)
     ema = _flat(state.ema_params)
 
