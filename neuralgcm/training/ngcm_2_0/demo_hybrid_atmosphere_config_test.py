@@ -46,9 +46,10 @@ _GAS_CONSTANT_DRY_AIR = 287.0  # J / (kg K)
 def _tiny_model_kwargs() -> dict[str, object]:
   """`get_config` arguments for a model that runs quickly on CPU.
 
-  The dycore grid differs from the model grid so that the regridding path
-  between them is exercised. Coordinates are given as `fdl.Config`s so that
-  the trainer config remains serializable.
+  The dycore's horizontal grid (T31, 96 x 48 nodes) is finer than the model's
+  (TL31, 64 x 32 nodes), as in the default config, so that the regridding path
+  between them is exercised. Both use the same levels. Coordinates are given as
+  `fdl.Config`s so that the trainer config remains serializable.
   """
   return dict(
       grid=fdl.Config(coordinates.LonLatGrid.TL31),
