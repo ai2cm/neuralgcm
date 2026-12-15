@@ -15,6 +15,7 @@ review), not as our original commit. We therefore merge upstream into our
 | Path | What |
 | --- | --- |
 | `neuralgcm/`, `docs/`, ... | Upstream code. Changes here are exported upstream. |
+| `neuralgcm/ocean/` | Fork-only: the ocean model, built on fesom-jax, which upstream does not depend on. Code tied to fesom-jax goes in `fesom/`; code that could apply to other data or models stays at the top. |
 | `external/{coordax,dinosaur,terrax}` | Submodules of the [ai2cm](https://github.com/ai2cm) forks of NeuralGCM's dependencies. |
 | `external/fesom_jax` | A copy of [fesom-jax](https://github.com/koldunovn/fesom_jax), synced with it (see [Directories synced with other repositories](#directories-synced-with-other-repositories)). |
 | `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
@@ -144,6 +145,11 @@ gantry run \
   --workspace ai2/ngcm --budget ai2/atec-climate --gpus 1 \
   -- python -m <your.module> ...
 ```
+
+[`ai2/scripts/plus/`](scripts/plus/) launches such jobs for the demo
+configuration of `neuralgcm/plus` (`neuralgcm/plus/configs/demo.yaml`) on
+ai2/cm-cloud: `make_demo_model_data.sh` writes its model data to GCS once, and
+`train_demo.sh` trains it.
 
 When `ai2/uv.lock` or the Dockerfile changes, CI fails until the image is
 rebuilt: run `make build_deps_only_image` (needs docker and the beaker CLI; set
