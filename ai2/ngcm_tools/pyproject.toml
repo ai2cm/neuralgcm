@@ -1,0 +1,41 @@
+# Ai2 fork-only Python package (never exported upstream). The single home of
+# fork-only runtime code run on top of neuralgcm: checkpoint scoring, run
+# tracking and provenance, and runtime patches used by training and inference
+# scripts (fourier_matmul, terrax_patches). Scripts under ai2/scripts import
+# these from ngcm_tools rather than keeping their own copies. Installed editable
+# by ai2/pyproject.toml (`make venv`) and by Beaker jobs (see ai2/scripts/).
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ngcm-tools"
+version = "0"
+requires-python = ">=3.12"
+dependencies = [
+    "absl-py",
+    "coordax",
+    "dinosaur",
+    "etils[epath]",
+    "fiddle",
+    "flax",
+    "gcsfs",
+    "h5netcdf[h5py]==1.8.3",
+    "jax",
+    "matplotlib==3.11.2",
+    "neuralgcm",
+    "numpy",
+    "orbax-checkpoint",
+    "pandas",
+    "pillow",
+    "terrax",
+    "wandb==0.31.0",
+    "xarray",
+    "zarr",
+]
+
+[tool.setuptools.packages.find]
+include = ["ngcm_tools*"]
+
+[tool.setuptools.package-data]
+"ngcm_tools.scoring" = ["*.json"]

@@ -32,6 +32,7 @@ from neuralgcm.plus import shared_values
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
 from neuralgcm.plus.scripts import make_demo_model_data
+import pytest
 from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
@@ -1239,6 +1240,7 @@ class ModelConfigTest(absltest.TestCase):
 class DemoConfigTest(absltest.TestCase):
   """Tests that the demo config builds the demo model."""
 
+  @pytest.mark.slow
   def test_matches_demo_model(self):
     reference = demo_test_utils.calibrated_reference_model()
     model = demo_test_utils.plus_model(reference)

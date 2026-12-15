@@ -9,6 +9,7 @@ from neuralgcm.plus import terrax_model
 from neuralgcm.plus import train
 from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
+import pytest
 
 
 def _metrics_evaluator():
@@ -24,6 +25,7 @@ def _metrics_evaluator():
 
 class EvaluationTest(absltest.TestCase):
 
+  @pytest.mark.slow
   def test_matches_rollout_trainer(self):
     model = training_test_utils.tiny_model()
     adapter = terrax_model.TerraxModel(nnx.clone(model))

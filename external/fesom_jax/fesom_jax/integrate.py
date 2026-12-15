@@ -10,10 +10,11 @@ fly, so an ``N``-step backward pass fits device memory.
 
 Two design points (both from the plan):
 
-* **``is_first_step`` must not be a traced carry.** It only flips the AB2 ``ff_step``
+* **``is_first_step`` is not a traced carry here.** It only flips the AB2 ``ff_step``
   (1.0 vs 1.6) and is a compile-time constant. A ``lax.scan`` body must be uniform,
   so we run **step 1 eagerly** (``is_first_step=True``) *outside* the scan and scan
   steps ``2..N`` with ``is_first_step=False`` baked in. No traced bool, one body.
+  (``step`` also accepts a traced flag, for callers that need one program for both.)
 
 * **Loop-invariants are closed over, not carried.** ``mesh``/``op``/``stress_surf``/
   ``params`` are constant across steps; closing over them keeps the carry minimal
@@ -140,7 +141,9 @@ def integrate(state: State, mesh: Mesh, op: SSHOperator, stress_surf, n_steps: i
 
     **CORE2 forcing.** Pass ``step_forcings`` (a
     :class:`~fesom_jax.surface_forcing.StepForcing` stacked with leading axis
-    ``[n_steps]``) + ``forcing_static`` to drive the bulk/SSS/shortwave surface BCs:
+    ``[n_steps]``) + ``forcing_static`` to drive the bulk/SSS/shortwave surface BCs, or a
+    :class:`~fesom_jax.surface_forcing.PrescribedFluxes` stack (no ``forcing_static``) to apply
+    fluxes given directly:
     step 1 consumes ``step_forcings[0]`` (eager), the scan carries
     ``step_forcings[1:]`` as ``xs``. ``None`` ⇒ the pi analytical path (unchanged).
 
