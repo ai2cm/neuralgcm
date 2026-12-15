@@ -1,16 +1,20 @@
 """A free run's stop at the first output that is not finite, its summary, and its area means, with a fake model."""
 
 import json
+import types
 
 from absl.testing import absltest
 import coordax
+import fiddle as fdl
 import numpy as np
 import pandas as pd
 
+from ngcm_tools import demo_config
 from ngcm_tools import free_run
 from ngcm_tools.scoring import wandb_logging
 from terrax.core import coordinates
 from terrax.core import spherical_harmonics
+import xarray
 
 _LONGITUDES = np.arange(0.0, 360.0, 30.0)
 _LATITUDES = np.array([-60.0, -2.0, 2.0, 60.0])
@@ -391,6 +395,135 @@ class MonthlyMapsTest(absltest.TestCase):
     free_run.run_seed(_FakeRunner(names=names), _START, 0, 4, 4, diagnostics)
     self.assertNotIn('t2m', diagnostics.series())
     self.assertIn('t850', diagnostics.series())
+
+
+class FluxDiagnosticsTest(absltest.TestCase):
+  """A flux-diagnostics model's fluxes in the time series, the monthly maps and the daily maps."""
+
+  _NAMES = tuple(free_run.FIELDS) + free_run.FLUX_FIELDS
+
+  def test_series_and_monthly_maps_hold_the_fluxes_with_units_and_sign(self):
+    diagnostics = _diagnostics(self._NAMES)
+    free_run.run_seed(
+        _FakeRunner(names=self._NAMES), _START, 0, 8, 8, diagnostics
+    )
+    series = diagnostics.series()
+    maps = diagnostics.monthly_maps()
+    for name in free_run.FLUX_FIELDS:
+      np.testing.assert_allclose(series[name].values, 6.0 * np.arange(1, 9))
+      for dataset in (series, maps):
+        self.assertEqual(dataset[name].attrs['units'], 'W m-2')
+      self.assertEqual(
+          maps[name].attrs['sign_convention'],
+          'positive downward'
+          if name in ('DSWRFsfc', 'DLWRFsfc')
+          else 'positive upward',
+      )
+    # January: hours 6..42
+    np.testing.assert_allclose(maps.LHTFLsfc.values[0], 24.0)
+    self.assertEqual(
+        set(maps.data_vars),
+        set(free_run.MAP_FIELDS) | set(free_run.FLUX_FIELDS) | {'n_outputs'},
+    )
+
+  def test_daily_maps_cover_each_day_from_06_to_the_next_00_utc(self):
+    diagnostics = free_run.Diagnostics(
+        _LONGITUDES, _LATITUDES, self._NAMES, free_run.FLUX_FIELDS
+    )
+    # outputs at hours 6..48 from 2020-01-30T00; hour 42 is not finite
+    free_run.run_seed(
+        _FakeRunner(names=self._NAMES, fail_hour=42),
+        _START,
+        0,
+        8,
+        8,
+        diagnostics,
+    )
+    daily = diagnostics.daily_maps()
+    np.testing.assert_array_equal(
+        daily.day.values,
+        np.array(['2020-01-30', '2020-01-31'], 'datetime64[ns]'),
+    )
+    # 2020-01-30: hours 6, 12, 18, 24; 2020-01-31: hours 30, 36, 42 (42 the first not finite, so the run stops there)
+    self.assertEqual(list(daily.n_outputs.values), [4, 2])
+    np.testing.assert_allclose(daily.DSWRFsfc.values[0], 15.0)
+    np.testing.assert_allclose(daily.DSWRFsfc.values[1], 33.0)
+    self.assertEqual(
+        set(daily.data_vars), set(free_run.FLUX_FIELDS) | {'n_outputs'}
+    )
+
+  def test_daily_maps_only_of_fields_the_run_has(self):
+    with self.assertRaisesRegex(ValueError, 'does not have'):
+      free_run.Diagnostics(
+          _LONGITUDES, _LATITUDES, tuple(free_run.FIELDS), ('DSWRFsfc',)
+      )
+
+  def test_era5_chunk_reads_the_fluxes_at_the_outputs(self):
+    times = free_run.output_times(_START, 3)
+    store_times = pd.date_range(_START, periods=6, freq='6h')
+    shape = (len(store_times), len(_LONGITUDES), len(_LATITUDES))
+    hours = np.arange(len(store_times), dtype=float)[:, None, None] * 6
+
+    def dataset(variables, extra_dims=()):
+      return xarray.Dataset(
+          {
+              name: (('time', *extra_dims, 'longitude', 'latitude'), values)
+              for name, values in variables.items()
+          },
+          coords={
+              'time': store_times,
+              'longitude': _LONGITUDES,
+              'latitude': _LATITUDES,
+          },
+      )
+
+    pressure = dataset(
+        {
+            name: hours[:, None] + np.zeros(
+                (1, 2, len(_LONGITUDES), len(_LATITUDES))
+            )
+            for name in ('temperature', 'geopotential', 'u_component_of_wind')
+        },
+        ('level',),
+    ).assign_coords(level=[500, 850])
+    data = types.SimpleNamespace(
+        pressure=pressure,
+        surface=dataset({'2m_temperature': hours + np.zeros(shape)}),
+        precipitation=dataset(
+            {'total_precipitation_6hr': hours + np.zeros(shape)}
+        ),
+    )
+    fluxes = dataset({
+        name: hours + index + np.zeros(shape)
+        for index, name in enumerate(free_run.FLUX_FIELDS)
+    })
+    chunk = free_run.era5_chunk(data, times, fluxes)
+    for index, name in enumerate(free_run.FLUX_FIELDS):
+      np.testing.assert_allclose(
+          chunk.maps[name][:, 0, 0], [6 + index, 12 + index, 18 + index]
+      )
+    self.assertNotIn('DSWRFsfc', free_run.era5_chunk(data, times).maps)
+
+
+class TrainingRunnerFluxesTest(absltest.TestCase):
+
+  def test_needs_a_model_with_the_flux_operator(self):
+    model = fdl.build(
+        demo_config.build_config(
+            'unused', *demo_config.split_overrides({'ensemble_shards': 1})
+        ).model
+    )
+    grid = coordinates.LonLatGrid.TL63()
+    data = types.SimpleNamespace(
+        pressure=xarray.Dataset(
+            coords={
+                'longitude': grid.fields['longitude'].data,
+                'latitude': grid.fields['latitude'].data,
+            }
+        )
+    )
+    with self.assertRaisesRegex(ValueError, 'surface_and_toa_fluxes'):
+      free_run.training_runner(model, data, xarray.Dataset(), fluxes=True)
 
 
 class AreaMeanTest(absltest.TestCase):

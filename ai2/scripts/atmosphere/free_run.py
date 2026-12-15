@@ -4,7 +4,7 @@ forced by ERA5's observed sea surface, to test its stability; and logs it to Wei
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
       [--model-config CONFIG.json] [--allow-model-config-mismatch] [--save-state-before-failure DAYS]
       [--damping-timescale-minutes M [--damping-order P] [--damping-cutoff C] [--damping-top-levels N]
-       [--damping-target state|tendency]] [--track-state]
+       [--damping-target state|tendency]] [--track-state] [--fluxes FLUX_STORE [--daily-flux-maps SEEDS]]
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --released CKPT.pkl
       [--name NAME] [--start 2020-01-01T00] [--days 366] [--seeds 0,1,2,3,4,5] [--chunk-days 61]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
@@ -36,6 +36,16 @@ trained with (`ngcm_tools.damping`): an exponential filter of timescale M at the
 --damping-top-levels N, on the top N only. With --damping-target state (the default) it joins the dycore's modal filter,
 after every dycore step; with tendency, the learned physics' filter of its tendencies, once per parameterization step. The learned parameters are unchanged; the config and
 summary.json record the damping as `damping`.
+
+With --fluxes FLUX_STORE (training checkpoints of a model with learned flux diagnostics, `ngcm_tools.flux_diagnostics`,
+only), the run also observes the model's 6-hour-mean surface and top-of-atmosphere fluxes (DSWRFsfc, DLWRFsfc,
+USWRFsfc, ULWRFsfc, USWRFtoa, ULWRFtoa, LHTFLsfc, SHTFLsfc; W m-2, each the mean over the 6 h ending at its output,
+positive downward for the D* fluxes and upward for the rest) and adds them to `timeseries.nc` (global means) and
+`monthly_maps.nc`, of each seed and of ERA5, ERA5's derived from FLUX_STORE, the training run's `flux_era5_path`, as the
+model was trained on them. The fluxes do not count towards a seed's survival, which is judged on the same fields as
+without them. With --daily-flux-maps SEEDS, those seeds also write `seed{N}/daily_flux_maps.nc`, and ERA5
+`era5/daily_flux_maps.nc`: the fluxes' daily-mean maps, each day from its 06 UTC output to the next day's 00 UTC one,
+about 100 MB per year.
 
 With --track-state (training checkpoints only), each seed also writes `seed{N}/track.nc`, survived or not: at every
 6-hourly output to the last checked, its grid-scale (l >= 42) divergence by sigma level, total wavenumber and, at
@@ -160,6 +170,25 @@ def main() -> None:
       ),
   )
   parser.add_argument(
+      '--fluxes',
+      metavar='FLUX_STORE',
+      help=(
+          "observe the model's learned flux diagnostics and write them, with"
+          " ERA5's from this 6-hour-mean flux store (the training run's"
+          ' flux_era5_path; with --checkpoints-dir)'
+      ),
+  )
+  parser.add_argument(
+      '--daily-flux-maps',
+      type=_seeds,
+      default=[],
+      metavar='SEEDS',
+      help=(
+          'comma-separated seeds whose daily-mean flux maps are written, with'
+          " ERA5's (with --fluxes)"
+      ),
+  )
+  parser.add_argument(
       '--wandb-entity', help='wandb user or team; default WANDB_ENTITY'
   )
   parser.add_argument(
@@ -203,6 +232,12 @@ def main() -> None:
     parser.error('--damping-timescale-minutes is for --checkpoints-dir')
   if args.track_state and args.released:
     parser.error('--track-state is for --checkpoints-dir')
+  if args.fluxes and args.released:
+    parser.error('--fluxes is for --checkpoints-dir')
+  if args.daily_flux_maps and not args.fluxes:
+    parser.error('--daily-flux-maps needs --fluxes')
+  if set(args.daily_flux_maps) - set(args.seeds):
+    parser.error('--daily-flux-maps must be among --seeds')
 
   jobs.log_progress()
   jax.config.update('jax_default_matmul_precision', args.matmul_precision)
@@ -228,6 +263,9 @@ def main() -> None:
 
   data = forecasts.Era5()
   surface = free_run.sea_surface(data, start, steps)
+  era5_fluxes = (
+      free_run.open_era5_fluxes(args.fluxes, data) if args.fluxes else None
+  )
   if args.released:
     runner = free_run.released_runner(
         forecasts.load_released_model(args.released), data, surface
@@ -254,6 +292,7 @@ def main() -> None:
         surface,
         full_outputs=bool(recent_steps),
         track_state=args.track_state,
+        fluxes=bool(args.fluxes),
     )
     name = (
         args.name
@@ -275,6 +314,8 @@ def main() -> None:
       'save_state_before_failure_days': args.save_state_before_failure,
       'damping': damping_spec.to_json() if damping_spec else None,
       'track_state': args.track_state,
+      'flux_store': args.fluxes,
+      'daily_flux_map_seeds': args.daily_flux_maps,
       'fields': list(runner.names),
       'experiment_dir': output_dir,
       'sources': sources,
@@ -292,7 +333,14 @@ def main() -> None:
       data.pressure.latitude.values,
   )
   for seed in args.seeds:
-    diagnostics = free_run.Diagnostics(longitude, latitude, runner.names)
+    diagnostics = free_run.Diagnostics(
+        longitude,
+        latitude,
+        runner.names,
+        daily_names=(
+            free_run.FLUX_FIELDS if seed in args.daily_flux_maps else ()
+        ),
+    )
     recent = free_run.RecentOutputs(recent_steps) if recent_steps else None
     track = free_run.StateTrack() if args.track_state else None
     outcome = free_run.run_seed(
@@ -327,16 +375,32 @@ def main() -> None:
     jobs.write_netcdf(
         diagnostics.monthly_maps(), f'{output_dir}/seed{seed}/monthly_maps.nc'
     )
+    if diagnostics.daily_names:
+      jobs.write_netcdf(
+          diagnostics.daily_maps(),
+          f'{output_dir}/seed{seed}/daily_flux_maps.nc',
+      )
     jobs.write_text(
         json.dumps(free_run.summary(config, outcomes), indent=1, default=str),
         f'{output_dir}/summary.json',
     )
     logging.info('seed %d: %s', seed, outcome)
 
-  era5 = free_run.era5_diagnostics(data, start, steps, chunk_steps)
+  era5 = free_run.era5_diagnostics(
+      data,
+      start,
+      steps,
+      chunk_steps,
+      fluxes=era5_fluxes,
+      daily_fluxes=bool(args.daily_flux_maps),
+  )
   series['era5'] = era5.series()
   jobs.write_netcdf(series['era5'], f'{output_dir}/era5/timeseries.nc')
   jobs.write_netcdf(era5.monthly_maps(), f'{output_dir}/era5/monthly_maps.nc')
+  if args.daily_flux_maps:
+    jobs.write_netcdf(
+        era5.daily_maps(), f'{output_dir}/era5/daily_flux_maps.nc'
+    )
   if args.track_state:
     jobs.write_netcdf(
         free_run.era5_temperature_track(data, start, steps, chunk_steps),

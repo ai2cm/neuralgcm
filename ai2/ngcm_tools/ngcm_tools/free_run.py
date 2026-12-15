@@ -16,9 +16,14 @@ drifts (`Chunk.track`, see `StateTrack`): the grid-scale part of its divergence 
 its temperature's global and zonal means on every sigma level and, as observed, on ERA5's pressure levels.
 `StateTrack` keeps them on the host for the whole run, and `era5_temperature_track` gives ERA5's at the same times.
 
-`Diagnostics` reduces those maps to the run's time series, area-weighted global means of `SERIES_FIELDS` and the
-mean 850 hPa zonal wind over `TRADE_WIND_BOX`, and to monthly-mean maps of `MAP_FIELDS`. `era5_diagnostics` gives
-the same of ERA5 over the same times, to read the run's drift against.
+A `TrainingCheckpointRunner` made with `fluxes`, of a model with learned flux diagnostics (`flux_diagnostics`), also
+gives the maps of its 6-hour-mean surface and top-of-atmosphere fluxes (`FLUX_FIELDS`); they are outputs only, not
+checked for being finite.
+
+`Diagnostics` reduces those maps to the run's time series, area-weighted global means of `SERIES_FIELDS`, of the
+`FLUX_FIELDS` it has and of the 850 hPa zonal wind over `TRADE_WIND_BOX`, to monthly-mean maps of `MAP_FIELDS` and the
+`FLUX_FIELDS` it has and, if asked, to daily-mean maps of fields it has. `era5_diagnostics` gives the same of ERA5
+over the same times, to read the run's drift against, its fluxes from the ERA5 flux store the model trained on.
 """
 
 import abc
@@ -32,6 +37,7 @@ import coordax
 import jax
 import jax.numpy as jnp
 import neuralgcm
+from ngcm_tools import flux_diagnostics
 from ngcm_tools.scoring import fields
 from ngcm_tools.scoring import forecasts
 from ngcm_tools.scoring import metrics
@@ -63,6 +69,14 @@ FIELDS = {
 SERIES_FIELDS = ('t850', 'z500', 'tp6h', 't2m')
 # the fields whose monthly-mean maps are written
 MAP_FIELDS = ('t850', 'z500', 'u850', 'tp6h')
+# a flux-diagnostics model's learned fluxes, ACE2-ERA5's names: each the mean over the 6 h ending at its output, in
+# `FLUX_UNITS`, positive in the direction its name gives (`FLUX_SIGN`)
+FLUX_FIELDS = flux_diagnostics.FLUX_VARS
+FLUX_UNITS = 'W m-2'
+FLUX_SIGN = {
+    name: 'positive downward' if name.startswith('D') else 'positive upward'
+    for name in FLUX_FIELDS
+}
 # the equatorial Pacific trade winds: 850 hPa zonal wind averaged over 5S-5N, 160-250E
 TRADE_WIND_FIELD = 'u850'
 TRADE_WIND_BOX = {'latitude': (-5.0, 5.0), 'longitude': (160.0, 250.0)}
@@ -73,6 +87,18 @@ NOISE_EQUATORIAL_LATITUDE = 10.0
 # `track_state`: the sigma levels whose temperature maps are kept, once a day: the top level and those nearest
 # 200, 500 and 850 hPa over a 1000 hPa surface, of the demo's 32 equally spaced levels
 TRACK_MAP_SIGMA_LEVELS = (0, 6, 15, 27)
+DAY_DIM = 'day'
+
+
+def _attrs(name: str) -> dict[str, str]:
+  """The netCDF attributes of a field of `FIELDS` or `FLUX_FIELDS`."""
+  if name in FLUX_FIELDS:
+    return {
+        'units': FLUX_UNITS,
+        'cell_methods': 'time: mean over the 6 h ending at each output',
+        'sign_convention': FLUX_SIGN[name],
+    }
+  return {'units': FIELDS[name].units}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -179,23 +205,32 @@ def _box(coordinate: np.ndarray, bounds: tuple[float, float]) -> np.ndarray:
 
 
 class Diagnostics:
-  """A run's time series and monthly-mean maps, accumulated chunk by chunk."""
+  """A run's time series and monthly-mean maps, and optionally daily-mean maps, accumulated chunk by chunk."""
 
   def __init__(
       self,
       longitude: np.ndarray,
       latitude: np.ndarray,
       names: Sequence[str],
+      daily_names: Sequence[str] = (),
   ):
-    """`names` are the fields of `FIELDS` the run has, on the grid of `longitude` and `latitude`."""
-    unknown = set(names) - set(FIELDS)
+    """`names` are the fields of `FIELDS` and `FLUX_FIELDS` the run has, on the grid of `longitude` and `latitude`;
+    `daily_names` those of them whose daily-mean maps are kept."""
+    unknown = set(names) - set(FIELDS) - set(FLUX_FIELDS)
     if unknown:
       raise ValueError(
-          f'unknown fields {sorted(unknown)}; known: {list(FIELDS)}'
+          f'unknown fields {sorted(unknown)}; known: {list(FIELDS)} and'
+          f' {list(FLUX_FIELDS)}'
+      )
+    if set(daily_names) - set(names):
+      raise ValueError(
+          f'daily maps of {sorted(set(daily_names) - set(names))}, which the'
+          ' run does not have'
       )
     self.longitude = np.asarray(longitude)
     self.latitude = np.asarray(latitude)
     self.names = tuple(names)
+    self.daily_names = tuple(daily_names)
     self._in_box = (
         _box(self.longitude, TRADE_WIND_BOX['longitude'])[:, None],
         _box(self.latitude, TRADE_WIND_BOX['latitude'])[None, :],
@@ -207,13 +242,45 @@ class Diagnostics:
     }
     self._sums: dict[pd.Timestamp, dict[str, np.ndarray]] = {}
     self._counts: dict[pd.Timestamp, int] = {}
+    self._daily_sums: dict[pd.Timestamp, dict[str, np.ndarray]] = {}
+    self._daily_counts: dict[pd.Timestamp, int] = {}
 
   @property
   def _series_names(self) -> tuple[str, ...]:
-    names = [name for name in SERIES_FIELDS if name in self.names]
+    names = [name for name in SERIES_FIELDS + FLUX_FIELDS if name in self.names]
     if TRADE_WIND_FIELD in self.names:
       names.append(TRADE_WIND_SERIES)
     return tuple(names)
+
+  @property
+  def _map_names(self) -> tuple[str, ...]:
+    return tuple(
+        name for name in MAP_FIELDS + FLUX_FIELDS if name in self.names
+    )
+
+  def _accumulate(
+      self,
+      sums: dict[pd.Timestamp, dict[str, np.ndarray]],
+      counts: dict[pd.Timestamp, int],
+      periods: pd.DatetimeIndex,
+      chunk: Chunk,
+      names: Sequence[str],
+  ) -> None:
+    """Adds the finite outputs of `chunk` to the sums and counts of the period each is in (`periods`)."""
+    for period in periods.unique():
+      selected = np.asarray((periods == period) & chunk.finite)
+      if not selected.any():
+        continue
+      period_sums = sums.setdefault(
+          period,
+          {
+              name: np.zeros((len(self.longitude), len(self.latitude)))
+              for name in names
+          },
+      )
+      for name in period_sums:
+        period_sums[name] += chunk.maps[name][selected].sum(axis=0)
+      counts[period] = counts.get(period, 0) + int(selected.sum())
 
   def _trade_wind(self, u850: np.ndarray) -> np.ndarray:
     longitudes, latitudes = self._in_box
@@ -236,21 +303,13 @@ class Diagnostics:
         values = area_mean(chunk.maps[name], self.latitude)
       self._series[name].append(values)
     months = times.to_period('M').to_timestamp()
-    for month in months.unique():
-      selected = np.asarray((months == month) & chunk.finite)
-      if not selected.any():
-        continue
-      sums = self._sums.setdefault(
-          month,
-          {
-              name: np.zeros((len(self.longitude), len(self.latitude)))
-              for name in MAP_FIELDS
-              if name in self.names
-          },
+    self._accumulate(self._sums, self._counts, months, chunk, self._map_names)
+    if self.daily_names:
+      # the day each output's 6 h end in: 06, 12 and 18 UTC of that day and 00 UTC of the next
+      days = (times - pd.Timedelta(hours=OUTPUT_HOURS)).floor('D')
+      self._accumulate(
+          self._daily_sums, self._daily_counts, days, chunk, self.daily_names
       )
-      for name in sums:
-        sums[name] += chunk.maps[name][selected].sum(axis=0)
-      self._counts[month] = self._counts.get(month, 0) + int(selected.sum())
 
   def series(self) -> xarray.Dataset:
     """The 6-hourly time series: each field's global mean, the trade-wind box mean and `FINITE`."""
@@ -273,11 +332,10 @@ class Diagnostics:
           np.concatenate(values) if values else np.array([], np.float32),
       )
     dataset = xarray.Dataset(data, coords={TIME_DIM: times})
-    for name in SERIES_FIELDS:
+    for name in SERIES_FIELDS + FLUX_FIELDS:
       if name in dataset:
         dataset[name].attrs.update(
-            units=FIELDS[name].units,
-            long_name=f'area-weighted global mean {name}',
+            _attrs(name), long_name=f'area-weighted global mean {name}'
         )
     if TRADE_WIND_SERIES in dataset:
       dataset[TRADE_WIND_SERIES].attrs.update(
@@ -286,34 +344,49 @@ class Diagnostics:
       )
     return dataset
 
-  def monthly_maps(self) -> xarray.Dataset:
-    """The monthly mean maps of `MAP_FIELDS` over the finite outputs, with each month's count of them."""
-    months = sorted(self._sums)
+  def _mean_maps(
+      self,
+      sums: dict[pd.Timestamp, dict[str, np.ndarray]],
+      counts: dict[pd.Timestamp, int],
+      dim: str,
+      names: Sequence[str],
+  ) -> xarray.Dataset:
+    periods = sorted(sums)
     coords = {
-        MONTH_DIM: np.array(months, 'datetime64[ns]'),
+        dim: np.array(periods, 'datetime64[ns]'),
         'longitude': self.longitude,
         'latitude': self.latitude,
     }
-    names = [name for name in MAP_FIELDS if name in self.names]
     data = {}
     for name in names:
       values = (
-          np.stack([
-              self._sums[month][name] / self._counts[month] for month in months
-          ])
-          if months
+          np.stack([sums[period][name] / counts[period] for period in periods])
+          if periods
           else np.zeros((0, len(self.longitude), len(self.latitude)))
       )
       data[name] = (
-          (MONTH_DIM, 'longitude', 'latitude'),
+          (dim, 'longitude', 'latitude'),
           values.astype(np.float32),
-          {'units': FIELDS[name].units},
+          _attrs(name),
       )
     data['n_outputs'] = (
-        MONTH_DIM,
-        np.array([self._counts[month] for month in months], int),
+        dim,
+        np.array([counts[period] for period in periods], int),
     )
     return xarray.Dataset(data, coords=coords)
+
+  def monthly_maps(self) -> xarray.Dataset:
+    """The monthly mean maps of `MAP_FIELDS` and the `FLUX_FIELDS` the run has over the finite outputs, with each
+    month's count of them. An output is in the month of its time."""
+    return self._mean_maps(self._sums, self._counts, MONTH_DIM, self._map_names)
+
+  def daily_maps(self) -> xarray.Dataset:
+    """The daily mean maps of `daily_names` over the finite outputs, with each day's count of them. An output is in
+    the day its 6 h end in, so a day's 4 outputs, 06 UTC to 00 UTC of the next day, cover it whole for 6-hour means.
+    """
+    return self._mean_maps(
+        self._daily_sums, self._daily_counts, DAY_DIM, self.daily_names
+    )
 
 
 MODAL_PREFIX = 'modal_'
@@ -426,7 +499,7 @@ class StateTrack:
       T_ZONAL: ('pressure', 'latitude'),
   }
   DAILY_DIMS = {T_SIGMA_MAP: ('map_sigma', 'longitude', 'latitude')}
-  DAY_DIM = 'day'
+  DAY_DIM = DAY_DIM
 
   def __init__(self):
     self._times: list[np.ndarray] = []
@@ -666,7 +739,9 @@ class TrainingCheckpointRunner(FreeRunner):
 
   It assimilates the pressure-level ERA5 at the start and is observed every 6 h by its own ERA5 observation operators
   (`forecasts.training_queries`), as scoring runs it, with ERA5's sea surface temperature and sea ice as dynamic
-  inputs, NaN over land as the trainer reads them. Each chunk is one jitted scan of `advance` and `observe`.
+  inputs, NaN over land as the trainer reads them. Each chunk is one jitted scan of `advance` and `observe`. With
+  `fluxes` it is also observed by its flux operator (`flux_diagnostics.FLUX_DATA_KEY`) for `FLUX_FIELDS`, which do
+  not count towards `Chunk.finite`, so a run's survival is judged on the same fields with or without them.
   """
 
   def __init__(
@@ -676,12 +751,14 @@ class TrainingCheckpointRunner(FreeRunner):
       surface: xarray.Dataset,
       full_outputs: bool = False,
       track_state: bool = False,
+      fluxes: bool = False,
   ):
     """`surface` is `sea_surface` over the whole run; with `full_outputs` its chunks hold `Chunk.full`, with
-    `track_state` `Chunk.track`."""
+    `track_state` `Chunk.track`, with `fluxes` the maps of `FLUX_FIELDS`."""
     self._model = model
     self._full_outputs = full_outputs
     self._track_state = track_state
+    self._fluxes = fluxes
     ylm_map = model._dummy_model().model_ylm_map  # pylint: disable=protected-access
     track_latitude = np.asarray(ylm_map.lon_lat_grid.fields['latitude'].data)
     self._data = data
@@ -693,17 +770,34 @@ class TrainingCheckpointRunner(FreeRunner):
       )
     self._substeps = int(substeps)
     queries = forecasts.training_queries()
+    if fluxes:
+      grid = coordinates.LonLatGrid.TL63()
+      queries[flux_diagnostics.FLUX_DATA_KEY] = {
+          name: grid for name in FLUX_FIELDS
+      }
     levels = coordinates.PressureLevels.with_era5_levels().centers
     pressure_dims = ('pressure', 'longitude', 'latitude')
     surface_dims = ('longitude', 'latitude')
 
     def reduce(observation) -> dict[str, jax.Array]:
+      checked = {
+          key: values
+          for key, values in observation.items()
+          if key != flux_diagnostics.FLUX_DATA_KEY
+      }
       leaves = [
           field.data
-          for field in jax.tree.leaves(observation, is_leaf=coordax.is_field)
+          for field in jax.tree.leaves(checked, is_leaf=coordax.is_field)
       ]
       outputs = {FINITE: _all_finite(leaves)}
       for name in self.names:
+        if name in FLUX_FIELDS:
+          outputs[name] = (
+              observation[flux_diagnostics.FLUX_DATA_KEY][name]
+              .order_as(*surface_dims)
+              .data
+          )
+          continue
         field = FIELDS[name]
         if field.level is not None:
           values = observation['era5:pressure'][field.variable]
@@ -762,7 +856,7 @@ class TrainingCheckpointRunner(FreeRunner):
 
   @property
   def names(self) -> tuple[str, ...]:
-    return tuple(FIELDS)
+    return tuple(FIELDS) + (FLUX_FIELDS if self._fluxes else ())
 
   def _dynamic_inputs(self, chunk_start: pd.Timestamp, steps: int):
     return xarray_utils.model_dynamic_inputs_from_xarray(
@@ -894,8 +988,25 @@ class ReleasedRunner(FreeRunner):
     return _ReleasedState(advanced, cumulative[-1]), Chunk(finite, maps)
 
 
-def era5_chunk(data: forecasts.Era5, times: pd.DatetimeIndex) -> Chunk:
-  """ERA5's maps of `FIELDS` at `times`, as a chunk of a run."""
+def open_era5_fluxes(path: str, data: forecasts.Era5) -> xarray.Dataset:
+  """ERA5's `FLUX_FIELDS` from the 6-hour-mean flux store at `path`, as a flux-diagnostics model trains on them
+  (`flux_diagnostics.open_flux_targets`), lazily.
+
+  Raises:
+    ValueError: the store is not on the grid of `data`.
+  """
+  fluxes = flux_diagnostics.open_flux_targets(path)
+  check_grid((fluxes.longitude.values, fluxes.latitude.values), data)
+  return fluxes
+
+
+def era5_chunk(
+    data: forecasts.Era5,
+    times: pd.DatetimeIndex,
+    fluxes: xarray.Dataset | None = None,
+) -> Chunk:
+  """ERA5's maps of `FIELDS` at `times`, and of `FLUX_FIELDS` from `fluxes` (`open_era5_fluxes`) if given, as a
+  chunk of a run."""
   maps = {}
   for name, field in FIELDS.items():
     store = {
@@ -906,6 +1017,12 @@ def era5_chunk(data: forecasts.Era5, times: pd.DatetimeIndex) -> Chunk:
     if field.level is not None:
       values = values.sel(level=field.level)
     maps[name] = values.transpose('time', 'longitude', 'latitude').values
+  if fluxes is not None:
+    selected = fluxes[list(FLUX_FIELDS)].sel(time=times).compute()
+    for name in FLUX_FIELDS:
+      maps[name] = (
+          selected[name].transpose('time', 'longitude', 'latitude').values
+      )
   return Chunk(np.ones(len(times), bool), maps)
 
 
@@ -914,17 +1031,24 @@ def era5_diagnostics(
     start: pd.Timestamp,
     steps: int,
     chunk_steps: int,
+    fluxes: xarray.Dataset | None = None,
+    daily_fluxes: bool = False,
 ) -> Diagnostics:
-  """`Diagnostics` of ERA5 at the outputs of a run from `start` of `steps` outputs."""
+  """`Diagnostics` of ERA5 at the outputs of a run from `start` of `steps` outputs; with `fluxes`
+  (`open_era5_fluxes`), of its `FLUX_FIELDS` too, and with `daily_fluxes` their daily-mean maps.
+  """
+  if daily_fluxes and fluxes is None:
+    raise ValueError('daily_fluxes needs fluxes')
   diagnostics = Diagnostics(
       data.pressure.longitude.values,
       data.pressure.latitude.values,
-      tuple(FIELDS),
+      tuple(FIELDS) + (FLUX_FIELDS if fluxes is not None else ()),
+      daily_names=FLUX_FIELDS if daily_fluxes else (),
   )
   for done in range(0, steps, chunk_steps):
     count = min(chunk_steps, steps - done)
     times = output_times(start + pd.Timedelta(hours=OUTPUT_HOURS * done), count)
-    diagnostics.add(times, era5_chunk(data, times))
+    diagnostics.add(times, era5_chunk(data, times, fluxes))
   return diagnostics
 
 
@@ -982,18 +1106,29 @@ def training_runner(
     surface: xarray.Dataset,
     full_outputs: bool = False,
     track_state: bool = False,
+    fluxes: bool = False,
 ) -> TrainingCheckpointRunner:
-  """A `TrainingCheckpointRunner` of `model`, whose observations are on ERA5's grid."""
+  """A `TrainingCheckpointRunner` of `model`, whose observations are on ERA5's grid.
+
+  Raises:
+    ValueError: `fluxes`, but the model has no flux operator (`flux_diagnostics.FLUX_DATA_KEY`).
+  """
   grid = coordinates.LonLatGrid.TL63()
   check_grid(
       (grid.fields['longitude'].data, grid.fields['latitude'].data), data
   )
+  if fluxes and flux_diagnostics.FLUX_DATA_KEY not in model.operators:
+    raise ValueError(
+        f'the model has no {flux_diagnostics.FLUX_DATA_KEY!r} operator to'
+        f' observe fluxes by; its operators: {sorted(model.operators)}'
+    )
   return TrainingCheckpointRunner(
       api.InferenceModel.from_model_api(model),
       data,
       surface,
       full_outputs,
       track_state,
+      fluxes,
   )
 
 
