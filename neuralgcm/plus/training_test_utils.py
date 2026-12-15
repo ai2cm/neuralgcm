@@ -8,6 +8,7 @@ terrax's `RolloutTrainer` on `training_data`, two-step rollouts scored by CRPS.
 import coordax as cx
 import dacite
 from flax import nnx
+import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
 import optax
@@ -201,3 +202,31 @@ def tiny_model() -> model_lib.Model:
       tiny_model_config(),
       config=dacite.Config(strict=True),
   ).build(parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0))
+
+
+def with_nan(inputs, keys, initial: bool):
+  """Returns `inputs` with NaN targets of the datasets `keys`.
+
+  NaN targets make the loss NaN, but not its gradient. With `initial`, values
+  at the initial time are NaN too, which makes the gradient NaN.
+  """
+
+  def replace(field):
+    deltas = cx.coords.extract(field.coordinate, coordinates.TimeDelta).deltas
+    shape = [1] * field.ndim
+    shape[list(field.dims).index('timedelta')] = -1
+    zero = np.timedelta64(0, 's')
+    masked = (deltas >= zero if initial else deltas > zero).reshape(shape)
+    return cx.field(jnp.where(masked, np.nan, field.data), field.coordinate)
+
+  return {
+      key: (
+          {
+              name: replace(f) if name != 'time' else f
+              for name, f in values.items()
+          }
+          if key in keys
+          else values
+      )
+      for key, values in inputs.items()
+  }

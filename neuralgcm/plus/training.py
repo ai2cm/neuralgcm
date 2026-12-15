@@ -138,16 +138,19 @@ class TrainState:
     params: The model's parameters.
     opt_state: State of the optimizer.
     ema_params: Exponential moving average of `params` over training steps.
+    skipped_steps: Number of training steps skipped because their loss or
+      gradient was not finite, see `Trainer.skip_non_finite`.
   """
 
   params: nnx.State
   opt_state: optax.OptState
   ema_params: nnx.State
+  skipped_steps: jax.Array
 
 
 TrainStepFn = Callable[
     [TrainState, int | jax.Array, Datasets, Datasets],
-    tuple[TrainState, jax.Array],
+    tuple[TrainState, jax.Array, jax.Array],
 ]
 
 
@@ -399,6 +402,11 @@ class Trainer:
       `create_training_mesh` makes. Parameters are replicated over its
       devices. Defaults to an unsharded mesh.
     remat: Rematerialization of rollouts.
+    skip_non_finite: Whether a step whose loss or gradient global norm is not
+      finite leaves the parameters, the optimizer state and the moving
+      average unchanged, counting the step in `TrainState.skipped_steps`.
+      Otherwise such a step is applied like any other, which leaves the
+      parameters non-finite if the gradient is.
   """
 
   optimizer: optax.GradientTransformation
@@ -412,6 +420,7 @@ class Trainer:
   )
   mesh: parallelism.Mesh = dataclasses.field(default_factory=parallelism.Mesh)
   remat: RematConfig = dataclasses.field(default_factory=RematConfig)
+  skip_non_finite: bool = False
 
   def __post_init__(self):
     if self.ema_num_steps < 1:
@@ -456,7 +465,12 @@ class Trainer:
     """Returns the state of training starting from the parameters of `model`."""
     params = self._replicated(nnx.state(model, nnx.Param))
     return self._replicated(
-        TrainState(params, self.optimizer.init(params), params)
+        TrainState(
+            params,
+            self.optimizer.init(params),
+            params,
+            jnp.zeros((), jnp.int32),
+        )
     )
 
   def _rng(
@@ -477,7 +491,8 @@ class Trainer:
     The function takes the training state, the index of the step, from which
     the keys of the ensemble are drawn, and the inputs and forcings of a batch,
     see `rollout_loss`, with a batch axis named `batch`. It returns the
-    training state after the step and the loss before it.
+    training state after the step, the loss before it and the global norm of
+    the gradient of that loss.
 
     Args:
       model: Model whose parameters are trained. Its parameters are replaced by
@@ -515,8 +530,20 @@ class Trainer:
           lambda e, p: decay * e + (1 - decay) * p, state.ema_params, params
       )
       # optax types the updated params as a generic pytree of `params`' type.
-      state = TrainState(params, opt_state, ema_params)  # pyrefly: ignore[bad-argument-type]
-      return self._replicated(state), loss
+      grad_norm = optax.global_norm(grads)
+      new_state = TrainState(params, opt_state, ema_params, state.skipped_steps)  # pyrefly: ignore[bad-argument-type]
+      if self.skip_non_finite:
+        # A NaN loss can have a finite gradient, e.g. from NaN targets.
+        finite = jnp.isfinite(grad_norm) & jnp.isfinite(loss)
+        new_state = jax.tree.map(
+            lambda new, old: jnp.where(finite, new, old), new_state, state
+        )
+        new_state = dataclasses.replace(
+            new_state,
+            skipped_steps=state.skipped_steps
+            + jnp.logical_not(finite).astype(jnp.int32),
+        )
+      return self._replicated(new_state), loss, grad_norm
 
     def train_step(state, step, inputs, forcings):
       return jitted_step(state, step, inputs, forcings, states)

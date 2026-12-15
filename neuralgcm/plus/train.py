@@ -19,6 +19,10 @@ checkpoints of the training state and of the model's normalization statistics
 to the experiment directory, and resumes
 from the latest checkpoint there if there is one. A resumed stage draws batches
 from the start of its sample order, as terrax's `RolloutTrainer` does.
+
+Training stops with an error at a step whose loss or gradient is not finite,
+before saving a checkpoint of a state that step updated, unless
+``optimizer.skip_non_finite`` is set, which skips such steps. See `Training`.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ import coordax as cx
 import dacite
 from flax import nnx
 import jax
+import jax.numpy as jnp
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
@@ -528,6 +533,12 @@ class OptimizerConfig:
     b2: Decay rate of the moving average of squared gradients.
     eps: Term added to the denominator for numerical stability.
     decay: Decay of the learning rate, or unset for a constant one.
+    skip_non_finite: Whether a step whose loss or gradient global norm is not
+      finite is skipped: the parameters, the optimizer state (and with it the
+      step count of the learning rate schedule) and the moving average of
+      parameters stay as they were. Skipped steps are counted and logged as
+      `skipped_steps`. If unset, such a step stops training with a
+      `NonFiniteLossError`, see `Training`.
   """
 
   learning_rate: float = 5e-4
@@ -535,6 +546,7 @@ class OptimizerConfig:
   b2: float = 0.95
   eps: float = 1e-6
   decay: LearningRateDecayConfig | None = None
+  skip_non_finite: bool = False
 
   def build(self) -> optax.GradientTransformation:
     learning_rate = self.learning_rate
@@ -929,7 +941,10 @@ class TrainConfig:
     ensemble_size: Number of ensemble members of each sample.
     ema_num_steps: Number of steps the moving average of parameters spans.
     seed: Seed of the model's initial parameters and ensemble keys.
-    log_every: Interval in steps between logs of the loss.
+    log_every: Interval in steps between logs of the loss, the global norm of
+      its gradient and the number of skipped steps. Training takes fewer
+      further steps than this after a step whose loss or gradient is not
+      finite before it stops, see `Training`.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
       also saved after the last step.
   """
@@ -1012,6 +1027,7 @@ class TrainConfig:
         process_observations=self.loss.process_observations(mesh),
         mesh=mesh,
         remat=options.remat,
+        skip_non_finite=self.optimizer.skip_non_finite,
     )
     loader = data_loading.DataLoader(
         datasets, parallelism_mesh=mesh, loading_partition_schema='horizontal'
@@ -1297,12 +1313,62 @@ class _Evaluation:
     )
 
 
+class NonFiniteLossError(RuntimeError):
+  """The loss of a training step, or its gradient, was not finite."""
+
+
+@jax.jit
+def _first_non_finite(first, step, loss, grad_norm):
+  """Returns `first`, or this step's values if it is the first non-finite."""
+  found = first[0] >= 0
+  finite = jnp.isfinite(loss) & jnp.isfinite(grad_norm)
+  keep = found | finite
+  values = (jnp.asarray(step, jnp.int32), loss, grad_norm)
+  return tuple(jnp.where(keep, f, v) for f, v in zip(first, values))
+
+
+class _FiniteCheck:
+  """Finds the first training step whose loss or gradient is not finite.
+
+  Steps are recorded on the device without waiting for them, so that
+  recording does not slow training; `check` waits for the steps recorded.
+  """
+
+  def __init__(self):
+    self._first = (jnp.asarray(-1, jnp.int32), jnp.zeros(()), jnp.zeros(()))
+
+  def record(self, step: int, loss: jax.Array, grad_norm: jax.Array) -> None:
+    """Records the loss and the gradient global norm of training step `step`."""
+    self._first = _first_non_finite(self._first, step, loss, grad_norm)
+
+  def check(self) -> None:
+    """Raises `NonFiniteLossError` if a recorded step was not finite."""
+    step, loss, grad_norm = self._first
+    if int(step) >= 0:
+      raise NonFiniteLossError(
+          f'Training step {int(step)} has loss {float(loss)} and gradient'
+          f' global norm {float(grad_norm)}, which are not both finite. No'
+          ' checkpoint has been saved since that step. Set'
+          ' optimizer.skip_non_finite to skip such steps instead.'
+      )
+
+
 @dataclasses.dataclass(frozen=True)
 class Training:
   """A run of training, through stages and resuming from a checkpoint if any.
 
   A stage resumed partway draws batches from the start of its sample order,
   as terrax's `RolloutTrainer` does.
+
+  Unless the trainer skips them, see `training.Trainer.skip_non_finite`, a
+  step whose loss or gradient global norm is not finite stops the run with a
+  `NonFiniteLossError` naming the step, as the demo configuration stops
+  `RolloutTrainer` on a NaN loss. Every step is checked, but training does not
+  wait for each step to learn whether it was finite: it finds out where it
+  already waits, which is when it logs the loss, before evaluations, before
+  saving a checkpoint and after the last step. So the run takes fewer than
+  `log_every` further steps before it stops, and never saves a checkpoint or
+  evaluates a state that the step, or a later one, updated.
 
   Attributes:
     model: The model, whose parameters are the initial ones. Its
@@ -1315,7 +1381,8 @@ class Training:
       step, unless resuming. Needed if the model has `StreamNorm` modules.
     checkpoint_dir: Directory of checkpoints of the training state and the
       normalization statistics.
-    log_every: Interval in steps between logs of the loss.
+    log_every: Interval in steps between logs of the loss, the global norm of
+      its gradient and the number of skipped steps.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
       also saved after the last step.
     evaluations: Returns the evaluations of the training state during every
@@ -1379,8 +1446,14 @@ class Training:
       wandb_saver: metrics_lib.WandbMetricsSaver | None,
   ) -> training.TrainState:
     state = self.trainer.init(self.model)
-    # Checkpoints hold the training state and the normalization statistics.
-    treedef = jax.tree.structure((state, self.statistics()))
+    # Without skipping, the trainer applies non-finite steps, which the run
+    # stops on instead.
+    finite = None if self.trainer.skip_non_finite else _FiniteCheck()
+
+    def check_finite():
+      if finite is not None:
+        finite.check()
+
     total_steps = sum(stage.steps for stage in self.stages)
     with ocp.CheckpointManager(
         self.checkpoint_dir,
@@ -1389,13 +1462,9 @@ class Training:
       start = checkpoints.latest_step() or 0
       if start:
         logging.info('Resuming from the checkpoint of step %d.', start)
-        leaves = checkpoints.restore(
-            start,
-            args=ocp.args.StandardRestore(
-                jax.tree.leaves((state, self.statistics()))
-            ),
+        state, statistics = _restore(
+            checkpoints, start, state, self.statistics()
         )
-        state, statistics = jax.tree.unflatten(treedef, leaves)
         nnx.update(self.model, statistics)
       else:
         self._start()
@@ -1444,29 +1513,95 @@ class Training:
               begin = time.time()
               state = jax.block_until_ready(state)
               train_seconds += time.time() - begin
+              check_finite()
               evaluate(step, due)
             # Checkpoints follow evaluations, so a run resumed from one has
             # evaluated its step.
             if step > start and step % self.checkpoint_every == 0:
+              check_finite()
               save_checkpoint(step)
             begin = time.time()
             inputs, forcings = next(batches)
-            state, loss = train_step(state, step, inputs, forcings)
+            state, loss, grad_norm = train_step(state, step, inputs, forcings)
+            if finite is not None:
+              finite.record(step, loss, grad_norm)
             train_seconds += time.time() - begin
             train_steps += 1
             if (step + 1) % self.log_every == 0 or step + 1 == total_steps:
-              # Converting the loss waits for the step to finish.
-              loss = float(loss)
-              logging.info('step %d loss %.6g', step, loss)
+              # Converting the values waits for the step to finish.
+              values = {
+                  'loss': float(loss),
+                  'grad_norm': float(grad_norm),
+                  'skipped_steps': int(state.skipped_steps),
+              }
+              check_finite()
+              logging.info(
+                  'step %d loss %.6g grad_norm %.6g skipped_steps %d',
+                  step,
+                  *values.values(),
+              )
               if wandb_saver is not None:
-                wandb_saver.log_loss(step + 1, loss)
+                wandb_saver.log_train(step + 1, values)
         stage_start = stage_end
       state = jax.block_until_ready(state)
+      check_finite()
       train_seconds, train_steps = 0.0, 0
       evaluate(total_steps, stage_evaluations)
       save_checkpoint(total_steps)
       checkpoints.wait_until_finished()
     return state
+
+
+def _restore(
+    checkpoints: ocp.CheckpointManager,
+    step: int,
+    state: training.TrainState,
+    statistics: nnx.State,
+) -> tuple[training.TrainState, nnx.State]:
+  """Returns the training state and statistics of checkpoint `step`.
+
+  Checkpoints hold the leaves of the training state and of the normalization
+  statistics, restored into the structure of `state` and `statistics`.
+  Checkpoints from before `TrainState.skipped_steps` restore with none
+  skipped.
+
+  Args:
+    checkpoints: Manager of the checkpoints.
+    step: Step of the checkpoint.
+    state: Training state of the structure and shardings to restore.
+    statistics: Normalization statistics of the structure and shardings to
+      restore.
+  """
+  path = os.path.join(str(checkpoints.directory), str(step), 'default')
+  metadata = ocp.StandardCheckpointer().metadata(path).item_metadata
+  if metadata is None:
+    raise ValueError(f'The checkpoint {path} has no metadata of its arrays.')
+  saved = len(metadata.tree)
+
+  def restore(tree):
+    leaves = checkpoints.restore(
+        step, args=ocp.args.StandardRestore(jax.tree.leaves(tree))
+    )
+    return jax.tree.unflatten(jax.tree.structure(tree), leaves)
+
+  current = (state, statistics)
+  without_skipped = (
+      (state.params, state.opt_state, state.ema_params),
+      statistics,
+  )
+  if saved == len(jax.tree.leaves(current)):
+    return restore(current)
+  if saved == len(jax.tree.leaves(without_skipped)):
+    (params, opt_state, ema_params), statistics = restore(without_skipped)
+    return (
+        training.TrainState(params, opt_state, ema_params, state.skipped_steps),
+        statistics,
+    )
+  raise ValueError(
+      f'The checkpoint {path} has {saved} arrays, which do not match the'
+      f' {len(jax.tree.leaves(current))} of the training state and'
+      ' normalization statistics.'
+  )
 
 
 def apply_overrides(config: dict, overrides: Sequence[str]) -> dict:
