@@ -724,10 +724,13 @@ class ModelTest(parameterized.TestCase):
     self.assertEqual(set(uncorrected.initial_forcings_spec), set())
     self.assertEqual(set(corrected.initial_forcings_spec), {_FORCING_KEY})
 
-  def test_observation_keys_are_the_operators(self):
+  def test_observation_forcings_are_those_each_operator_reads(self):
+    # The physics step reads the forcing; no operator does.
     model = _build(separate_dycore=False)
-    self.assertEqual(model.observation_keys, frozenset(model.operators))
-    self.assertNotEmpty(model.observation_keys)
+    self.assertNotEmpty(model.operators)
+    self.assertEqual(
+        model.observation_forcings_spec, {key: {} for key in model.operators}
+    )
 
   def test_ambiguous_initial_inputs_raise(self):
     model = _build(separate_dycore=False)

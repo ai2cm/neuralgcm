@@ -25,7 +25,8 @@ class _Adder(model_api.ModelABC[cx.Field]):
   """A component whose state is a number, to which a step adds its forcings.
 
   It observes its state as variable `x` of dataset `name`, and reads variable
-  `x` of each of the forcing datasets `reads`.
+  `x` of each of the forcing datasets `reads`. Its observation also adds `x`
+  of each of the forcing datasets `reads_when_observed`.
   """
 
   def __init__(
@@ -34,12 +35,14 @@ class _Adder(model_api.ModelABC[cx.Field]):
       initial: float,
       reads: tuple[str, ...] = (),
       reads_when_initialized: tuple[str, ...] = (),
+      reads_when_observed: tuple[str, ...] = (),
       timestep: np.timedelta64 = _HOUR,
   ):
     self.name = name
     self.initial = initial
     self.reads = reads
     self.reads_when_initialized = reads_when_initialized
+    self.reads_when_observed = reads_when_observed
     self._timestep = timestep
 
   @property
@@ -53,19 +56,26 @@ class _Adder(model_api.ModelABC[cx.Field]):
   @property
   def forcings_spec(self):
     spec = {'x': cx.Scalar(), 'time': cx.Scalar()}
-    return {key: spec for key in (*self.reads_when_initialized, *self.reads)}
+    keys = (
+        *self.reads_when_initialized,
+        *self.reads,
+        *self.reads_when_observed,
+    )
+    return {key: spec for key in keys}
 
   @property
   def initial_forcings_spec(self):
     return {key: self.forcings_spec[key] for key in self.reads_when_initialized}
 
   @property
-  def observation_keys(self):
-    return frozenset({self.name})
+  def observation_forcings_spec(self):
+    spec = {key: self.forcings_spec[key] for key in self.reads_when_observed}
+    return {self.name: spec}
 
   def _read(self, forcings, keys):
     """Returns the sum of `x` of datasets `keys` at a time of the model."""
     # Forcings are read at the model's time as dynamic input modules do.
+    # coordax annotates `field` for arrays only, but takes a datetime.
     time = cx.field(jdt.to_datetime('2020-01-01T00'))  # pyrefly: ignore[bad-argument-type]
     total = cx.field(jnp.zeros(()))
     for key in keys:
@@ -82,7 +92,8 @@ class _Adder(model_api.ModelABC[cx.Field]):
     return state + self._read(forcings, self.reads)
 
   def observe(self, state, queries, forcings):
-    return {self.name: {name: state for name in queries[self.name]}}
+    value = state + self._read(forcings, self.reads_when_observed)
+    return {self.name: {name: value for name in queries[self.name]}}
 
   def shard_state(self, state, mesh):
     return state
@@ -91,6 +102,7 @@ class _Adder(model_api.ModelABC[cx.Field]):
 def _forcing(value: float) -> dict[str, cx.Field]:
   """A forcing dataset whose `x` is `value` at one time."""
   timedelta = coordinates.TimeDelta(np.zeros(1, 'timedelta64[h]'))
+  # coordax annotates `field` for arrays only, but takes a datetime.
   time = cx.field(jdt.to_datetime('2020-01-01T00'))  # pyrefly: ignore[bad-argument-type]
   return {
       'x': cx.field(np.full(1, value, np.float32), timedelta),
@@ -150,8 +162,8 @@ class _FreezingOcean(model_api.ModelABC[dict[str, cx.Field]]):
     return {}
 
   @property
-  def observation_keys(self):
-    return frozenset({_OCEAN_KEY})
+  def observation_forcings_spec(self):
+    return {_OCEAN_KEY: {}}
 
   def initial_state(self, inputs, forcings, rng):
     return dict(inputs[_OCEAN_KEY])
@@ -273,6 +285,37 @@ class CoupledModelTest(absltest.TestCase):
         [coupled.Coupling('a', 'b', key='a')],
     )
     self.assertEqual(_rollout(model, 0), {'b': 11.0, 'a': 1.0})
+
+  def test_observes_sources_that_read_coupled_forcings(self):
+    # The observation of `a` adds `b`, so `b` is observed first although `a`
+    # is listed first: `b` reads 1 + 10 = 11 of `a` once both are initialized.
+    model = coupled.CoupledModel(
+        {
+            'a': _Adder('a', 1.0, reads_when_observed=('b',)),
+            'b': _Adder('b', 10.0, reads=('a',)),
+        },
+        [
+            coupled.Coupling('a', 'b', key='a'),
+            coupled.Coupling('b', 'a', key='b'),
+        ],
+    )
+    self.assertEqual(_rollout(model, 0), {'a': 11.0, 'b': 10.0})
+    # `a` steps and stays 1, observed by `b` as 1 + 10 = 11, so `b` steps to
+    # 10 + 11 = 21, and `a` is then observed as 1 + 21 = 22.
+    self.assertEqual(_rollout(model, 1), {'a': 22.0, 'b': 21.0})
+
+  def test_observation_cycle_raises(self):
+    with self.assertRaisesRegex(ValueError, 'cannot be initialized'):
+      coupled.CoupledModel(
+          {
+              'a': _Adder('a', 1.0, reads_when_observed=('b',)),
+              'b': _Adder('b', 10.0, reads_when_observed=('a',)),
+          },
+          [
+              coupled.Coupling('a', 'b', key='a'),
+              coupled.Coupling('b', 'a', key='b'),
+          ],
+      )
 
   def test_initialization_cycle_raises(self):
     with self.assertRaisesRegex(ValueError, 'cannot be initialized'):

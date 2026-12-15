@@ -57,11 +57,13 @@ class ModelABC(nnx.Module, abc.ABC, Generic[StateT]):
 
   @property
   @abc.abstractmethod
-  def observation_keys(self) -> frozenset[str]:
-    """Data keys of the queries that `observe` answers for training targets.
+  def observation_forcings_spec(self) -> Mapping[str, Specs]:
+    """Specs of the forcings that `observe` reads, by data key of the query.
 
+    The keys are the data keys that `observe` answers for training targets.
     A model coupling this one to others sends each query to the model with
-    its data key, so these keys must differ between coupled models.
+    its data key, so these keys must differ between coupled models, and
+    observes a model once the forcings of the query are supplied.
     """
 
   @abc.abstractmethod

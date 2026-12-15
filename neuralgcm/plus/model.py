@@ -230,13 +230,25 @@ class Model(model_api.ModelABC[ModelState]):
     ))
 
   @property
-  def observation_keys(self) -> frozenset[str]:
-    """Keys of the operators.
+  def observation_forcings_spec(
+      self,
+  ) -> dict[
+      str, dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]
+  ]:
+    """Specs of the forcings that each operator reads, by operator key.
 
     `observe` also answers these keys prefixed with `'nondim_'` and the
     `'diagnostics'` key, which every model has and so are left out.
     """
-    return frozenset(self.operators)
+    return {
+        key: operator_utils.merge_inputs_specs(*(
+            module.inputs_spec
+            for module in module_utils.retrieve_subclass_modules(
+                operator, dynamic_io.DynamicInputModule
+            )
+        ))
+        for key, operator in self.operators.items()
+    }
 
   def initial_state(
       self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field

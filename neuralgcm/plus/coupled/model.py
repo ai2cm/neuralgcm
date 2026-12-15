@@ -23,7 +23,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import dataclasses
-import graphlib
 from typing import Any, final
 
 import coordax as cx
@@ -74,7 +73,7 @@ class Coupling:
   @property
   def observed_key(self) -> str:
     """Data key of the observations of the source."""
-    return self.source_key or self.key
+    return self.key if self.source_key is None else self.source_key
 
 
 @jax.tree_util.register_dataclass
@@ -138,27 +137,76 @@ def _queries(
   return {coupling.observed_key: query}
 
 
-def _initialization_order(
-    components: Mapping[str, model_api.ModelABC], couplings: Sequence[Coupling]
-) -> tuple[str, ...]:
-  """Returns the names of `components` in the order they are initialized.
+@dataclasses.dataclass(frozen=True)
+class _InitializationRound:
+  """Components to initialize, then couplings to observe for the first time.
 
-  A component whose `initial_state` reads a coupled forcing dataset is
-  initialized after the source of that coupling. Components are otherwise
-  initialized in the order they are listed.
+  Attributes:
+    components: Names of the components, in the order they are initialized.
+    couplings: Indices of the couplings, in the order they are observed.
   """
-  sorter = graphlib.TopologicalSorter({name: () for name in components})
-  for coupling in couplings:
-    if coupling.key in components[coupling.target].initial_forcings_spec:
-      sorter.add(coupling.target, coupling.source)
-  try:
-    return tuple(sorter.static_order())
-  except graphlib.CycleError as e:
-    raise ValueError(
-        'Components cannot be initialized in any order: each of'
-        f' {e.args[1]} reads a coupled forcing when it is initialized that'
-        ' needs the next one to be initialized.'
-    ) from e
+
+  components: tuple[str, ...]
+  couplings: tuple[int, ...]
+
+
+def _initialization_rounds(
+    components: Mapping[str, model_api.ModelABC], couplings: Sequence[Coupling]
+) -> tuple[_InitializationRound, ...]:
+  """Returns the rounds that initialize `components` and observe `couplings`.
+
+  A component is initialized once every coupling that supplies a forcing
+  dataset its `initial_state` reads is observed. A coupling is observed once
+  its source is initialized and every coupling that supplies a forcing
+  dataset the observation reads is observed. Each round takes all that are
+  ready, in the order they are listed.
+
+  Raises:
+    ValueError: If components or couplings are left that wait on each other.
+  """
+  supplying = {(c.target, c.key): i for i, c in enumerate(couplings)}
+
+  def needed(name: str, spec: Mapping[str, Any]) -> set[int]:
+    """Indices of the couplings that supply datasets of `spec` to `name`."""
+    return {supplying[name, k] for k in spec if (name, k) in supplying}
+
+  initialized: set[str] = set()
+  observed: set[int] = set()
+  rounds = []
+  while len(initialized) < len(components) or len(observed) < len(couplings):
+    names = tuple(
+        name
+        for name, component in components.items()
+        if name not in initialized
+        and needed(name, component.initial_forcings_spec) <= observed
+    )
+    initialized.update(names)
+    indices = tuple(
+        i
+        for i, c in enumerate(couplings)
+        if i not in observed
+        and c.source in initialized
+        and needed(
+            c.source,
+            components[c.source].observation_forcings_spec[c.observed_key],
+        )
+        <= observed
+    )
+    observed.update(indices)
+    if not names and not indices:
+      waiting = [name for name in components if name not in initialized]
+      unobserved = [
+          f'{c.key!r} of {c.target!r} from {c.source!r}'
+          for i, c in enumerate(couplings)
+          if i not in observed
+      ]
+      raise ValueError(
+          f'Components {waiting} cannot be initialized and couplings'
+          f' {unobserved} cannot be observed for the first time: each reads a'
+          ' coupled forcing dataset that is supplied only after it.'
+      )
+    rounds.append(_InitializationRound(names, indices))
+  return tuple(rounds)
 
 
 @final
@@ -171,11 +219,11 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
   therefore steps with observations of the source at the end of the step, and
   one listed before it with observations at the start of the step.
 
-  `initial_state` initializes components in the order they are listed, except
-  that a component whose initialization reads a coupled forcing dataset comes
-  after the source of that coupling. A coupling is first observed once its
-  source is initialized, with the coupled forcings of the source observed by
-  then.
+  `initial_state` initializes a component once the coupled forcing datasets
+  that its initialization reads are observed, and first observes a coupling
+  once its source is initialized and the coupled forcing datasets that the
+  observation reads are observed. Components and couplings that are ready
+  together are taken in the order they are listed.
 
   Queries of `observe` go to the component that observes their data key.
   """
@@ -195,7 +243,8 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
       ValueError: If there are no components, components differ in timestep
         or observe the same data key, a coupling names a missing component,
         forcing dataset or observation, two couplings supply the same forcing
-        dataset, or no order of initialization satisfies the couplings.
+        dataset, or components cannot be initialized and couplings first
+        observed in any order, as each waits on another.
     """
     if not components:
       raise ValueError('A coupled model needs at least one component.')
@@ -204,7 +253,7 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
       raise ValueError(f'Components must share one timestep, got {timesteps}.')
     owners: dict[str, str] = {}
     for name, component in components.items():
-      for key in component.observation_keys:
+      for key in component.observation_forcings_spec:
         if key in owners:
           raise ValueError(
               f'Components {owners[key]!r} and {name!r} both observe {key!r}.'
@@ -236,9 +285,9 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
       supplied.add((coupling.target, coupling.key))
     self.components = nnx.data(dict(components))
     self.couplings = tuple(couplings)
-    self._queries = tuple(_queries(c, components) for c in couplings)
+    self._coupling_queries = tuple(_queries(c, components) for c in couplings)
     self._owners = owners
-    self._initialization_order = _initialization_order(components, couplings)
+    self._initialization_rounds = _initialization_rounds(components, couplings)
 
   @property
   def timestep(self) -> np.timedelta64:
@@ -272,8 +321,13 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
     ))
 
   @property
-  def observation_keys(self) -> frozenset[str]:
-    return frozenset(self._owners)
+  def observation_forcings_spec(self) -> dict[str, model_api.Specs]:
+    return {
+        key: self._uncoupled(
+            name, self.components[name].observation_forcings_spec[key]
+        )
+        for key, name in self._owners.items()
+    }
 
   def _forcings(
       self,
@@ -304,30 +358,28 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
         }
     return forcings
 
-  def _observe_couplings(
+  def _observe_coupling(
       self,
-      name: str,
+      index: int,
       state: Any,
       forcings: Datasets,
       observations: Mapping[int, dict[str, cx.Field]],
-  ) -> dict[int, dict[str, cx.Field]]:
-    """Returns `observations` with those of the couplings from `name` updated.
+  ) -> dict[str, cx.Field]:
+    """Returns the observation of the coupling of index `index`.
 
     Args:
-      name: Name of the source component.
-      state: State of the component.
+      index: Index of the coupling.
+      state: State of the source of the coupling.
       forcings: Forcings given to the coupled model.
       observations: Latest observations of couplings, by their index.
     """
-    observations = dict(observations)
-    component_forcings = self._forcings(name, forcings, observations)
-    for index, coupling in enumerate(self.couplings):
-      if coupling.source == name:
-        observed = self.components[name].observe(
-            state, self._queries[index], component_forcings
-        )
-        observations[index] = dict(observed[coupling.observed_key])
-    return observations
+    coupling = self.couplings[index]
+    observed = self.components[coupling.source].observe(
+        state,
+        self._coupling_queries[index],
+        self._forcings(coupling.source, forcings, observations),
+    )
+    return dict(observed[coupling.observed_key])
 
   def initial_state(
       self, inputs: Datasets, forcings: Datasets, rng: cx.Field
@@ -345,13 +397,15 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
     rngs = dict(zip(self.components, keys))
     states = {}
     observations: dict[int, dict[str, cx.Field]] = {}
-    for name in self._initialization_order:
-      states[name] = self.components[name].initial_state(
-          inputs, self._forcings(name, forcings, observations), rngs[name]
-      )
-      observations = self._observe_couplings(
-          name, states[name], forcings, observations
-      )
+    for round_ in self._initialization_rounds:
+      for name in round_.components:
+        states[name] = self.components[name].initial_state(
+            inputs, self._forcings(name, forcings, observations), rngs[name]
+        )
+      for index in round_.couplings:
+        observations[index] = self._observe_coupling(
+            index, states[self.couplings[index].source], forcings, observations
+        )
     return CoupledState(
         {name: states[name] for name in self.components},
         tuple(observations[i] for i in range(len(self.couplings))),
@@ -370,9 +424,15 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
       states[name] = component.step(
           states[name], self._forcings(name, forcings, observations)
       )
-      observations = self._observe_couplings(
-          name, states[name], forcings, observations
-      )
+      # Each is observed with the couplings as they were when the source
+      # had stepped, so their order does not matter.
+      observations |= {
+          index: self._observe_coupling(
+              index, states[name], forcings, observations
+          )
+          for index, coupling in enumerate(self.couplings)
+          if coupling.source == name
+      }
     return CoupledState(
         states, tuple(observations[i] for i in range(len(self.couplings)))
     )
