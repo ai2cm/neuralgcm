@@ -568,8 +568,12 @@ class CalibrationConfig:
         duration=0,
         inputs_spec=inputs_spec,
         dynamic_inputs_spec=forcings_spec,
-        queries_spec=_target_coords(datasets, targets),
-        loss=None,
+        queries_spec={
+            k: {n: c for n, c in v.items()}
+            for k, v in _target_coords(datasets, targets).items()
+        },
+        # Calibration evaluates no loss; terrax's annotation omits `None`.
+        loss=None,  # pyrefly: ignore[bad-argument-type]
         time_sample_offset=time_sample_offset,
         train_time_slice=None,
         eval_time_slice=None,

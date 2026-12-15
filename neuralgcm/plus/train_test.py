@@ -202,7 +202,8 @@ def _calibration_datasets(stage: trainer.TrainStage, days: int) -> dict:
   count = days * 4
   interval = np.timedelta64(6, 'h')
   timedelta = coordinates.TimeDelta(np.arange(count) * interval)
-  start = cx.field(jdt.to_datetime(demo_test_utils.START))
+  # coordax fields hold jax_datetime values, but its signature omits them.
+  start = cx.field(jdt.to_datetime(demo_test_utils.START))  # pyrefly: ignore[bad-argument-type]
   grid = demo_test_utils.grids().model.lon_lat_grid
   levels = coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS)
   values = {
@@ -222,7 +223,7 @@ def _calibration_datasets(stage: trainer.TrainStage, days: int) -> dict:
         continue
       spatial = [
           c
-          for c in coord.coordinates
+          for c in cx.coords.canonicalize(coord)
           if not isinstance(c, coordinates.TimeDelta)
       ]
       zeros = np.zeros(cx.coords.compose(timedelta, *spatial).shape)
@@ -590,7 +591,7 @@ class DemoCalibrationTest(absltest.TestCase):
       demo_calibrator(reference, loader, schedule)
 
     data = _parse(train.DataConfig, 'data')
-    stage = _parse(train.StageConfig, 'stages')[0].build()
+    stage = _parse_list(train.StageConfig, 'stages')[0].build()
     calibration.calibrate(
         model,
         loader,
