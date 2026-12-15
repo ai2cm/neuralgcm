@@ -23,19 +23,21 @@ from terrax.core import api
 from terrax.core import data_specs
 from terrax.core import typing
 
-Specs = Mapping[str, Mapping[str, data_specs.CoordLikeSpec]]
 # The spec type of terrax's `api.Model`.
-_ApiSpecs = dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]
+Spec = cx.Coordinate | data_specs.CoordLikeSpec
+Specs = Mapping[str, Mapping[str, Spec]]
+_ApiSpecs = dict[str, dict[str, Spec]]
 
 
-def _placeholder(name: str, spec: data_specs.CoordLikeSpec) -> cx.Field:
+def _placeholder(name: str, spec: Spec) -> cx.Field:
   """Returns a field of the coordinate of `spec`, NaN or a fixed time."""
-  spec, _ = data_specs.unwrap_optional(spec)
+  inner, _ = data_specs.unwrap_optional(spec)
   # A spec is either a `CoordSpec` or a bare coordinate.
-  coord = spec.coord if isinstance(spec, data_specs.CoordSpec) else spec
+  coord = inner.coord if isinstance(inner, data_specs.CoordSpec) else inner
   if name == 'time':
     zero = jdt.to_timedelta(np.zeros(coord.shape, np.int64), 's')
-    return cx.field(jdt.to_datetime('1970-01-01T00') + zero, coord)
+    # coordax fields hold jax_datetime values, but its signature omits them.
+    return cx.field(jdt.to_datetime('1970-01-01T00') + zero, coord)  # pyrefly: ignore[bad-argument-type]
   return cx.field(jnp.full(coord.shape, jnp.nan, jnp.float32), coord)
 
 
@@ -112,10 +114,11 @@ class TerraxModel(api.Model):
     return self.model.timestep
 
   @property
-  # Specs here are `OptionalSpec[CoordSpec]`, which the invariant generic
-  # does not let match terrax's wider annotation.
-  def inputs_spec(self) -> Specs:  # pyrefly: ignore[bad-override]
-    return self.model.inputs_spec
+  def inputs_spec(self) -> _ApiSpecs:
+    return {
+        k: {n: s for n, s in v.items()}
+        for k, v in self.model.inputs_spec.items()
+    }
 
   @property
   def dynamic_inputs_spec(self) -> _ApiSpecs:
@@ -136,7 +139,9 @@ class TerraxModel(api.Model):
   ) -> None:
     self._forcings.set_value(_select(dynamic_inputs, self.model.forcings_spec))
 
-  def initialize_random_processes(self, rng: cx.Field) -> None:
+  # The parent's signature is hidden by its `ensure_unchanged_state_structure`
+  # decorator, so pyrefly cannot match this override to it.
+  def initialize_random_processes(self, rng: cx.Field) -> None:  # pyrefly: ignore[bad-override-mutable-attribute]
     self._rng.set_value(rng)
 
   def assimilate(self, inputs: typing.Observation) -> None:

@@ -34,7 +34,7 @@ class ModelDataTest(parameterized.TestCase):
     surface['unused'] = surface['orography'] * 2
     data = model_data.ModelData.from_datasets(surface)
     self.assertEqual(
-        sorted(data.surface.data_vars), ['land_sea_mask', 'orography']
+        sorted(map(str, data.surface.data_vars)), ['land_sea_mask', 'orography']
     )
 
   def test_geopotential_is_used_without_orography(self):
@@ -140,7 +140,7 @@ class StandardizeFromNormalizedTest(parameterized.TestCase):
         table, ['t2m'], levels, shifts=shifts
     )
     result = actual({'t2m': cx.field(np.array(1.0))})
-    np.testing.assert_allclose(result['t2m'].data, 302.0)
+    np.testing.assert_allclose(np.asarray(result['t2m'].data), 302.0)
 
   def test_profiled_shifts_are_interpolated_linearly(self):
     levels = coordinates.SigmaLevels.equidistant(4)
@@ -152,8 +152,9 @@ class StandardizeFromNormalizedTest(parameterized.TestCase):
     )
     result = actual({'t': cx.field(np.zeros(4), levels)})
     expected = np.interp(levels.centers, ticks, means)
-    np.testing.assert_allclose(result['t'].data, expected, rtol=1e-6)
-    self.assertLess(result['t'].data.min(), 0)
+    actual_t = np.asarray(result['t'].data)
+    np.testing.assert_allclose(actual_t, expected, rtol=1e-6)
+    self.assertLess(actual_t.min(), 0)
 
   def test_profile_on_other_kind_of_levels_raises(self):
     table = model_data.scale_table({}, _PROFILES, dim='sigma')

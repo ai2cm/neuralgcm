@@ -71,8 +71,9 @@ class AssimilationCorrectionConfig:
         self.shared_randomness,
         reserved=(_INPUT_STATE,),
     )
-    if self.timedelta is not None and np.timedelta64(0, 's') not in list(
-        self.timedelta_coord().deltas
+    timedelta = self.timedelta_coord()
+    if timedelta is not None and np.timedelta64(0, 's') not in list(
+        timedelta.deltas
     ):
       raise ValueError(
           f'Correction timedelta must include zero, got {self.timedelta}.'
@@ -135,7 +136,7 @@ class AssimilationCorrectionConfig:
         | {_INPUT_STATE: input_state}
     )
     model_levels = parts.grids.levels
-    split_axes = {_SURFACE_PRESSURE: cx.Scalar()} | {
+    split_axes: dict[str, cx.Coordinate] = {_SURFACE_PRESSURE: cx.Scalar()} | {
         k: model_levels for k in ('temperature', *_WINDS, *parts.tracers)
     }
     return features_lib.normalized_column_network(

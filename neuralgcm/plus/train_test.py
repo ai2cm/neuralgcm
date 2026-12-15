@@ -3,6 +3,7 @@
 import dataclasses
 import os
 import shutil
+from typing import TypeVar
 from unittest import mock
 
 from absl.testing import absltest
@@ -154,7 +155,8 @@ def _demo_trainer_kwargs() -> dict:
 def _dataset(names, coord) -> xarray.Dataset:
   """A dataset of zeros on `coord` at two times."""
   timedelta = coordinates.TimeDelta(np.arange(2) * np.timedelta64(6, 'h'))
-  start = cx.field(jdt.to_datetime(demo_test_utils.START))
+  # coordax fields hold jax_datetime values, but its signature omits them.
+  start = cx.field(jdt.to_datetime(demo_test_utils.START))  # pyrefly: ignore[bad-argument-type]
   fields = {
       v: cx.field(
           np.zeros(cx.coords.compose(timedelta, coord).shape, np.float32),
@@ -177,12 +179,18 @@ def _canonical(spec):
   )
 
 
-def _parse(cls, key: str):
-  value = DEMO_TRAINING[key]
+T = TypeVar('T')
+
+
+def _parse(cls: type[T], key: str) -> T:
+  return dacite.from_dict(
+      cls, DEMO_TRAINING[key], config=dacite.Config(strict=True)
+  )
+
+
+def _parse_list(cls: type[T], key: str) -> list[T]:
   config = dacite.Config(strict=True)
-  if isinstance(value, list):
-    return [dacite.from_dict(cls, v, config=config) for v in value]
-  return dacite.from_dict(cls, value, config=config)
+  return [dacite.from_dict(cls, v, config=config) for v in DEMO_TRAINING[key]]
 
 
 def _calibration_datasets(stage: trainer.TrainStage, days: int) -> dict:
@@ -476,7 +484,9 @@ class DemoParityTest(absltest.TestCase):
         )
         updates, _ = optimizer.update(grads, at_step, params)
         expected, _ = demo_optimizer.update(grads, at_step, params)
-        np.testing.assert_array_equal(updates['w'], expected['w'])
+        np.testing.assert_array_equal(
+            jax.tree.leaves(updates), jax.tree.leaves(expected)
+        )
     self.assertEqual(
         DEMO_TRAINING['ema_num_steps'],
         self.demo['optimization_config'].ema_num_steps,
@@ -487,7 +497,7 @@ class DemoParityTest(absltest.TestCase):
 
   def test_stages(self):
     data = _parse(train.DataConfig, 'data')
-    stages = _parse(train.StageConfig, 'stages')
+    stages = _parse_list(train.StageConfig, 'stages')
     model = demo_test_utils.model_config().build(
         parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0)
     )
@@ -523,6 +533,7 @@ class DemoParityTest(absltest.TestCase):
         self.assertEqual(
             data.shuffle_buffer_size, demo_stage.shuffle_buffer_size
         )
+        assert data.time_slice is not None
         self.assertEqual(
             data.time_slice.as_tuple(), demo_stage.train_time_slice
         )

@@ -2,11 +2,11 @@
 # docker/Dockerfile.
 #
 # The deps-only target contains every third-party dependency pinned by
-# ai2/uv.lock (plus CUDA-enabled jax), but none of neuralgcm, coordax, dinosaur
-# or terrax. Jobs install those from the git checkout at run time, e.g. with
+# ai2/uv.lock (plus CUDA-enabled jax), but none of neuralgcm or the packages in
+# external/. Jobs install those from the git checkout at run time, e.g. with
 # gantry:
 #   --install "uv pip install --system --no-deps -e external/coordax \
-#              -e external/dinosaur -e external/terrax -e ."
+#              -e external/dinosaur -e external/terrax -e external/fesom_jax -e ."
 # so the image only needs rebuilding when third-party dependencies change.
 #
 # Build with `make build_deps_only_image` from the repository root, which
