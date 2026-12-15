@@ -90,7 +90,12 @@ def write(
   files = {SURFACE_FILE: surface} | {f'{k}.nc': v for k, v in scales.items()}
   for name, dataset in files.items():
     with fsspec.open(posixpath.join(output_dir, name), 'wb') as f:
-      f.write(dataset.to_netcdf())
+      # `fsspec.open` gives a list of files only for glob paths.
+      # netCDF3, which `model_data` reads from file objects with scipy. The
+      # default engine writes netCDF4 if netCDF4 is installed, and reading
+      # that from a file object needs h5netcdf.
+      data = dataset.to_netcdf(engine='scipy')
+      f.write(data)  # pyrefly: ignore[missing-attribute]
 
 
 def main(argv: Sequence[str]) -> None:

@@ -85,7 +85,7 @@ class _LearnedPhysics(nnx.Module):
 
   def __call__(self, prognostics):
     noise = self.grf.state_values(self.ylm_map.ylm_grid)
-    noise = cx.field(noise.data.sum(axis=0), self.ylm_map.ylm_grid)
+    noise = cx.field(jnp.asarray(noise.data).sum(axis=0), self.ylm_map.ylm_grid)
     sst = self.forcing(prognostics['time'])['sea_surface_temperature']
     tendencies = {
         k: self.scale.get_value() * v
@@ -126,16 +126,18 @@ class _Correction(nnx.Module):
 
   def __call__(self, inputs):
     grid = self.ylm_map.lon_lat_grid
-    temperature = inputs['temperature'].data
+    temperature = jnp.asarray(inputs['temperature'].data)
     column_mean = temperature.mean(axis=tuple(range(temperature.ndim - 2)))
     ylm_grid = self.ylm_map.ylm_grid
     noise = self.grf.state_values(ylm_grid)
-    noise = self.ylm_map.to_nodal(cx.field(noise.data.sum(axis=0), ylm_grid))
+    noise = self.ylm_map.to_nodal(
+        cx.field(jnp.asarray(noise.data).sum(axis=0), ylm_grid)
+    )
     sst = self.forcing(inputs['time'])['sea_surface_temperature']
     base = (
         self.scale.get_value() * (column_mean - column_mean.mean())
         + 1e-3 * noise.data
-        + 1e-6 * (sst.data - 280.0)
+        + 1e-6 * (jnp.asarray(sst.data) - 280.0)
     )
     volume = cx.coords.compose(self.levels, grid)
     profile = jnp.linspace(0.5, 1.0, self.levels.shape[0])[:, None, None]
@@ -177,15 +179,15 @@ class _Surface(transforms.TransformABC):
     self.norm = transforms.StreamNorm({'lsp': cx.Scalar()})
     # Calibrated statistics, which calls must not change.
     grid = ylm_map.lon_lat_grid
-    lat = np.deg2rad(grid.fields['latitude'].data)
+    lat = np.deg2rad(np.asarray(grid.fields['latitude'].data))
     sample = 11.5 + 0.1 * np.cos(lat)[None, :] * np.ones(grid.shape)
     self.norm.stream_norm({'lsp': cx.field(sample, grid)}, update_stats=True)
 
   def __call__(self, inputs):
     grid = self.ylm_map.lon_lat_grid
-    noise = self.randomness(inputs)[_SHARED_GRF].data.sum(axis=0)
+    noise = jnp.asarray(self.randomness(inputs)[_SHARED_GRF].data).sum(axis=0)
     lsp = self.ylm_map.to_nodal(inputs['log_surface_pressure'])
-    normalized = self.norm({'lsp': lsp})['lsp'].data
+    normalized = jnp.asarray(self.norm({'lsp': lsp})['lsp'].data)
     evaporation = -self.scale.get_value() * (1.0 + normalized + noise)
     return self.constraint(
         {'mean_evaporation_rate': cx.field(evaporation, grid)}
@@ -233,8 +235,8 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
       precipitation_key='precipitation',
       evaporation_key='mean_evaporation_rate',
   )
+  values = shared_values.SharedValues()  # Used only if shared.
   if shared:
-    values = shared_values.SharedValues()
     randomness = shared_values.SharedValueFeatures(values, [_SHARED_GRF])
     constraint = shared_values.ConstrainWaterBudget(values, **constraint_keys)
   else:
@@ -302,7 +304,7 @@ def _components(
     correction_cls=None,
 ):
   ylm_grid = grids.model.ylm_grid
-  corrections = {}
+  corrections: dict[str, initializers.AssimilationCorrection] = {}
   if with_correction:
     corrections[_SOURCE] = initializers.AssimilationCorrection(
         (correction_cls or _Correction)(
@@ -341,7 +343,7 @@ def _components(
   )
 
 
-def _config(separate_dycore, remat='none', source=None):
+def _config(separate_dycore, remat: model_lib.Remat = 'none', source=None):
   return model_lib.ModelConfig(
       timesteps=timesteps.TimestepsConfig(
           timestep='2h',
@@ -373,7 +375,7 @@ def _assemble(config, components, separate_dycore=False):
 
 def _build(
     separate_dycore,
-    remat='none',
+    remat: model_lib.Remat = 'none',
     source=None,
     with_correction=None,
     correction_cls=None,
@@ -394,7 +396,9 @@ def _build(
   )
 
 
-def _reference_model(model, remat='none', source=None, components=None):
+def _reference_model(
+    model, remat: model_lib.Remat = 'none', source=None, components=None
+):
   """The reference model with the same components and settings as `model`.
 
   Args:
@@ -430,7 +434,8 @@ def _reference_model(model, remat='none', source=None, components=None):
   if source is not None:
     sources[_SOURCE] = hybrid_atmosphere.AssimilationSource(
         levels=coordinates.PressureLevels(source.pressure_levels),
-        correction=components.assimilation_corrections[_SOURCE].module,
+        # Typed as a Transform, but takes any module mapping inputs to outputs.
+        correction=components.assimilation_corrections[_SOURCE].module,  # pyrefly: ignore[bad-argument-type]
         correction_timedelta=_correction_timedelta(source),
         data_key=source.data_key,
     )
@@ -440,7 +445,8 @@ def _reference_model(model, remat='none', source=None, components=None):
       model_orography=orographies.model,
       model_timestep=model_timesteps.timestep,
       modal_filter=dycore.modal_filter,
-      learned_physics=components.learned_physics,
+      # Typed as a Transform, but takes any module mapping inputs to outputs.
+      learned_physics=components.learned_physics,  # pyrefly: ignore[bad-argument-type]
       dycore_ylm_map=grids.dycore if separate else None,
       dycore_orography=orographies.dycore if separate else None,
       tracer_names=test_utils.TRACER_NAMES,
@@ -450,7 +456,8 @@ def _reference_model(model, remat='none', source=None, components=None):
       time_integrator_cls=time_integrators.ImexRk3Sil,
       step_filter=dycore.step_filter,
       tendency_diagnostics=components.tendency_diagnostics,
-      operators=components.operators,
+      # dict is invariant, and terrax types this with its operator Protocol.
+      operators=components.operators,  # pyrefly: ignore[bad-argument-type]
       remat_substep=(remat == 'physics_step'),
       remat_to_aggregate=(remat == 'aggregation'),
       remat_advance=(remat == 'timestep'),
@@ -472,7 +479,7 @@ def _correction_timedelta(source):
 
 
 def _source_inputs(grids, source):
-  time = cx.field(jdt.to_datetime(_START))
+  time = cx.field(jdt.to_datetime(_START))  # pyrefly: ignore[bad-argument-type]
   dataset = test_utils.pressure_level_dataset(
       grids.model.lon_lat_grid,
       coordinates.PressureLevels(_DATA_PRESSURE_LEVELS),
@@ -494,13 +501,13 @@ def _forcings(grids):
           'sea_surface_temperature': cx.field(
               sst, cx.coords.compose(timedelta, grid)
           ),
-          'time': cx.field(time, timedelta),
+          'time': cx.field(time, timedelta),  # pyrefly: ignore[bad-argument-type]
       }
   }
 
 
 def _inputs(grids):
-  time = cx.field(jdt.to_datetime(_START))
+  time = cx.field(jdt.to_datetime(_START))  # pyrefly: ignore[bad-argument-type]
   state = test_utils.initial_state(grids) | {'time': time}
   return {'nondim_atmosphere_prognostics': state}
 
@@ -586,7 +593,7 @@ class ModelTest(parameterized.TestCase):
         self, state.prognostics, reference.prognostics.get_value()
     )
 
-    queries = {
+    queries: typing.Queries = {
         'atmosphere_prognostics': {
             'temperature': cx.coords.compose(
                 grids.levels, grids.model.lon_lat_grid
@@ -627,7 +634,9 @@ class ModelTest(parameterized.TestCase):
     state = _initial_state(model, grids)
     state = model.step(state, _forcings(grids))
     values = model.physics_step.diagnostic_values(state.context.physics_step)
-    self.assertGreater(np.abs(values['temperature_tendency'].data).max(), 0)
+    self.assertGreater(
+        np.abs(np.asarray(values['temperature_tendency'].data)).max(), 0
+    )
 
   def test_gradient_matches_reference_model(self):
     model = _build(separate_dycore=False)
@@ -662,7 +671,8 @@ class ModelTest(parameterized.TestCase):
     )
     # Gradients do not mutate the model, whose context is explicit.
     np.testing.assert_array_equal(
-        model.physics_step.learned_physics.module.scale.get_value(),
+        # NnxAdapter.module is typed nnx.Module; here it is _LearnedPhysics.
+        model.physics_step.learned_physics.module.scale.get_value(),  # pyrefly: ignore[missing-attribute]
         np.float32(-1e-6),
     )
 
@@ -681,10 +691,10 @@ class ModelTest(parameterized.TestCase):
         self.assertEqual(jitted.prognostics[k], expected)
         continue
       np.testing.assert_allclose(
-          jitted.prognostics[k].data,
-          expected.data,
+          np.asarray(jitted.prognostics[k].data),
+          np.asarray(expected.data),
           rtol=0,
-          atol=1e-6 * np.abs(expected.data).max(),
+          atol=1e-6 * np.abs(np.asarray(expected.data)).max(),
           err_msg=k,
       )
 
@@ -729,7 +739,8 @@ class ModelTest(parameterized.TestCase):
 
   def test_invalid_remat_raises_at_config(self):
     with self.assertRaisesRegex(ValueError, 'remat'):
-      _config(separate_dycore=False, remat='bogus')
+      # An invalid value on purpose, so it is not of the Remat type.
+      _config(separate_dycore=False, remat='bogus')  # pyrefly: ignore[bad-argument-type]
 
   @parameterized.named_parameters(
       dict(testcase_name='diagnostics', key='diagnostics'),
@@ -850,10 +861,11 @@ class AssimilationTest(parameterized.TestCase):
     ).initial_state(inputs, forcings, rng)
     for k in ('temperature', 'divergence', 'vorticity'):
       with self.subTest(k):
-        self.assertTrue(np.isfinite(corrected.prognostics[k].data).all())
+        corrected_data = np.asarray(corrected.prognostics[k].data)
+        self.assertTrue(np.isfinite(corrected_data).all())
         self.assertFalse(
             np.array_equal(
-                corrected.prognostics[k].data, uncorrected.prognostics[k].data
+                corrected_data, np.asarray(uncorrected.prognostics[k].data)
             )
         )
 
@@ -930,7 +942,8 @@ class AssimilationTest(parameterized.TestCase):
           grids, model_timesteps, sim_units, with_correction=True
       )
       correction = built.assimilation_corrections[_SOURCE].module
-      correction.grf = built.learned_physics.grf
+      # Both are typed nnx.Module; here they are _Correction and _LearnedPhysics.
+      correction.grf = built.learned_physics.grf  # pyrefly: ignore[missing-attribute]
       return built
 
     with self.assertRaisesRegex(ValueError, 'shares mutable state'):
@@ -989,13 +1002,13 @@ class AssimilationTest(parameterized.TestCase):
       initializers.AssimilationSourceConfig(pressure_levels=[])
 
 
-def _build_coupled(remat='none', components=None):
+def _build_coupled(remat: model_lib.Remat = 'none', components=None):
   if components is None:
     components = functools.partial(_coupled_components, shared=True)
   return _assemble(_config(separate_dycore=False, remat=remat), components)
 
 
-def _coupled_queries(grids):
+def _coupled_queries(grids) -> typing.Queries:
   grid = grids.model.lon_lat_grid
   return {
       'nondim_surface': {'mean_evaporation_rate': grid, 'precipitation': grid},
@@ -1025,7 +1038,8 @@ class CoupledTest(parameterized.TestCase):
     demo_test_utils.sample_random_processes(
         reference.learned_physics, demo_test_utils.model_rngs(rng).physics
     )
-    grf = components.operators['surface'].transform.randomness.random_process
+    # Typed as the operator protocol; here it is a TransformObservationOperator.
+    grf = components.operators['surface'].transform.randomness.random_process  # pyrefly: ignore[missing-attribute]
     [grf_rng] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(
         demo_test_utils.model_rngs(rng).shared
     )
@@ -1059,17 +1073,22 @@ class CoupledTest(parameterized.TestCase):
     surface = model.observe(state, _coupled_queries(grids), forcings)[
         'nondim_surface'
     ]
-    p_plus_e = model.physics_step.diagnostic_values(state.context.physics_step)[
-        _P_PLUS_E
-    ].data
-    evaporation = surface['mean_evaporation_rate'].data
+    p_plus_e = np.asarray(
+        model.physics_step.diagnostic_values(state.context.physics_step)[
+            _P_PLUS_E
+        ].data
+    )
+    evaporation = np.asarray(surface['mean_evaporation_rate'].data)
     # Precipitation is computed as P+E minus evaporation, so the sum differs
     # from P+E only by float32 rounding, which scales with the larger terms
     # rather than with P+E itself.
     scale = max(np.abs(evaporation).max(), np.abs(p_plus_e).max())
     atol = 4 * np.finfo(np.float32).eps * scale
     np.testing.assert_allclose(
-        evaporation + surface['precipitation'].data, p_plus_e, rtol=0, atol=atol
+        evaporation + np.asarray(surface['precipitation'].data),
+        p_plus_e,
+        rtol=0,
+        atol=atol,
     )
     self.assertTrue((evaporation <= 0).all())
     # Both branches of the constraint occur.
@@ -1091,9 +1110,11 @@ class CoupledTest(parameterized.TestCase):
     # only through the tendency diagnostic calling the same operator, whose
     # parameter is listed once, under the first path to it.
     diagnostic = model.physics_step.tendency_diagnostics['precip_and_evap']
-    surface = model.operators['surface'].module.transform
+    # NnxAdapter.module is typed nnx.Module; these are the test's modules.
+    surface = model.operators['surface'].module.transform  # pyrefly: ignore[missing-attribute]
     self.assertIs(
-        diagnostic.module.extract.observation_operator.transform, surface
+        diagnostic.module.extract.observation_operator.transform,  # pyrefly: ignore[missing-attribute]
+        surface,
     )
     grads = nnx.grad(loss)(model)
     scale_grad = grads['operators']['surface']['module']['transform']['scale']
@@ -1114,7 +1135,9 @@ class CoupledTest(parameterized.TestCase):
       )
       [process] = built.shared_randomness.values()
       built.shared_randomness[_P_PLUS_E] = shared_values.SharedRandomProcess(
-          process.process.module, grids.model.lon_lat_grid
+          # NnxAdapter.module is typed nnx.Module; here it is a random process.
+          process.process.module,  # pyrefly: ignore[bad-argument-type]
+          grids.model.lon_lat_grid,
       )
       return built
 
@@ -1221,7 +1244,8 @@ class DemoConfigTest(absltest.TestCase):
     model = demo_test_utils.plus_model(reference)
 
     grids = demo_test_utils.grids()
-    time = cx.field(jdt.to_datetime(demo_test_utils.START))
+    # coordax fields hold jax_datetime values, but its signature omits them.
+    time = cx.field(jdt.to_datetime(demo_test_utils.START))  # pyrefly: ignore[bad-argument-type]
     inputs = {
         'era5:pressure': test_utils.pressure_level_dataset(
             grids.model.lon_lat_grid,
@@ -1244,7 +1268,7 @@ class DemoConfigTest(absltest.TestCase):
     pressure = cx.coords.compose(
         coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS), grid
     )
-    queries = {
+    queries: typing.Queries = {
         'era5:pressure': {k: pressure for k in demo.CORE_PRESSURE_VARS},
         'era5:surface': {k: grid for k in demo.CORE_SURFACE_VARS},
         'era5:precip': {
