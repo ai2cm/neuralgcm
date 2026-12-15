@@ -42,6 +42,7 @@ from flax import nnx
 import jax
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
+from neuralgcm.plus import model_api
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import terrax_model
@@ -1327,7 +1328,7 @@ class Training:
       logging losses to wandb if any. Called once at the start of the run.
   """
 
-  model: model_lib.Model
+  model: model_api.ModelABC
   trainer: training.Trainer
   stages: Sequence[Stage]
   batches: Batches
