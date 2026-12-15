@@ -644,6 +644,7 @@ class DemoConfigTest(absltest.TestCase):
     self.assertEqual(config.optimizer.type, 'muon')
     self.assertEqual(config.optimizer.max_grad_norm, 150.0)
     self.assertTrue(config.optimizer.skip_non_finite)
+    assert config.init_from is not None
     self.assertEqual(config.init_from.step, 2500)
     stages = [stage.build() for stage in config.stages]
     self.assertEqual([s.ramp_steps for s in stages], [0, 500, 0, 0])

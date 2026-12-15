@@ -932,6 +932,12 @@ class Parallelism:
     return terrax_trainer.create_training_mesh(spmd_mesh, self.field_partitions)
 
 
+def _mesh_shape(mesh: parallelism.Mesh | None) -> Mapping[str, int]:
+  """Returns the number of devices of each axis of `mesh`, if any."""
+  spmd_mesh = mesh.spmd_mesh if mesh is not None else None
+  return spmd_mesh.shape if spmd_mesh is not None else {}
+
+
 def batch_size_per_device(
     batch_size: int, mesh: parallelism.Mesh | None
 ) -> int:
@@ -941,9 +947,7 @@ def batch_size_per_device(
     batch_size: Number of samples in a batch, over all devices.
     mesh: Mesh whose `batch` axis shards batches, if any.
   """
-  spmd_mesh = mesh.spmd_mesh if mesh is not None else None
-  shape = spmd_mesh.shape if spmd_mesh is not None else {}
-  devices = shape.get('batch', 1)
+  devices = _mesh_shape(mesh).get('batch', 1)
   per_device, remainder = divmod(batch_size, devices)
   if remainder:
     raise ValueError(
@@ -1455,7 +1459,7 @@ class TrainConfig:
         datasets, parallelism_mesh=mesh, loading_partition_schema='horizontal'
     )
     unsharded = None
-    if not any(mesh.spmd_mesh.shape.get(a, 1) > 1 for a in 'zxy'):
+    if not any(_mesh_shape(mesh).get(a, 1) > 1 for a in 'zxy'):
       # Rolls out each device's samples in evaluations and free runs.
       unsharded = training.Unsharded(
           model=self.model.build(
@@ -1568,7 +1572,7 @@ class TrainConfig:
       )
       # Enough copies of the initial condition for `members` members, filling
       # every device of the batch axis.
-      batch_devices = mesh.spmd_mesh.shape.get('batch', 1)
+      batch_devices = _mesh_shape(mesh).get('batch', 1)
       per_device = math.ceil(e.members / (self.ensemble_size * batch_devices))
 
       def chunk_data(first, count):
@@ -2164,7 +2168,10 @@ def _restore(
       restore.
   """
   path = epath.Path(checkpoints.directory) / str(step) / 'default'
-  saved = len(ocp.StandardCheckpointer().metadata(path).item_metadata.tree)
+  metadata = ocp.StandardCheckpointer().metadata(path).item_metadata
+  if metadata is None:
+    raise ValueError(f'The checkpoint {path} has no metadata of its arrays.')
+  saved = len(metadata.tree)
   current = (state, statistics)
   without_skipped = (
       (state.params, state.opt_state, state.ema_params),
@@ -2180,7 +2187,10 @@ def _restore(
           jax.tree.structure(tree), leaves
       )
       if tree is without_skipped:
-        restored = training.TrainState(*restored, state.skipped_steps)
+        params, opt_state, ema_params = restored
+        restored = training.TrainState(
+            params, opt_state, ema_params, state.skipped_steps
+        )
       return restored, statistics
   raise ValueError(
       f'The checkpoint {path} has {saved} arrays, which do not match the'
