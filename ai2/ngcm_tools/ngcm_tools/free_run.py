@@ -4,7 +4,8 @@ A run (`run_seed`) assimilates ERA5 at a start time and advances the model 6 h a
 surface temperature and sea ice as its dynamic inputs, until a given number of days or the first 6-hourly output
 that is not finite, whichever comes first. A `FreeRunner` advances a model several days per jitted call (a chunk),
 carrying its state from chunk to chunk: `TrainingCheckpointRunner` a demo-config training checkpoint, through terrax's
-inference API; `ReleasedRunner` Google's released NeuralGCM, through neuralgcm's legacy API. Each gives at every
+inference API; `PlusCheckpointRunner` a neuralgcm.plus training checkpoint, through plus's own API;
+`ReleasedRunner` Google's released NeuralGCM, through neuralgcm's legacy API. Each gives at every
 6-hourly output whether every field it observed is finite, and the maps of `FIELDS` it has.
 
 `Diagnostics` reduces those maps to the run's time series, area-weighted global means of `SERIES_FIELDS` and the
@@ -15,23 +16,29 @@ the same of ERA5 over the same times, to read the run's drift against.
 import abc
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
+import functools
 import logging
 import time
 from typing import Any
 
 import coordax
+from flax import nnx
 import jax
 import jax.numpy as jnp
 import neuralgcm
+from neuralgcm.plus import model as plus_model
+from neuralgcm.plus import train as plus_train
 from ngcm_tools.scoring import fields
 from ngcm_tools.scoring import forecasts
 from ngcm_tools.scoring import metrics
+from ngcm_tools.scoring import plus_forecasts
 from ngcm_tools.scoring import wandb_logging
 import numpy as np
 import pandas as pd
 from terrax.core import api
 from terrax.core import coordinates
 from terrax.core import xarray_utils
+from terrax.training import data_loading
 import xarray
 
 OUTPUT_HOURS = 6
@@ -387,6 +394,39 @@ def _level_index(levels: np.ndarray, level: int) -> int:
   return int(index)
 
 
+def _reduce_observation(
+    observation, names: Sequence[str], levels: np.ndarray
+) -> dict[str, jax.Array]:
+  """An output of a model observed by `forecasts.observation_queries`-like queries: `FINITE`, whether every field
+  observed is finite, and the maps, (longitude, latitude), of the fields of `FIELDS` named `names`, pressure-level
+  ones from `levels`."""
+  leaves = [
+      field.data
+      for field in jax.tree.leaves(observation, is_leaf=coordax.is_field)
+  ]
+  outputs = {FINITE: _all_finite(leaves)}
+  for name in names:
+    field = FIELDS[name]
+    if field.level is not None:
+      values = observation['era5:pressure'][field.variable]
+      values = values.order_as('pressure', 'longitude', 'latitude').data[
+          _level_index(levels, field.level)
+      ]
+    else:
+      operator = (
+          'era5:precip'
+          if field.variable == fields.PRECIPITATION
+          else 'era5:surface'
+      )
+      values = (
+          observation[operator][field.variable]
+          .order_as('longitude', 'latitude')
+          .data
+      )
+    outputs[name] = values
+  return outputs
+
+
 class TrainingCheckpointRunner(FreeRunner):
   """A demo-config model (`forecasts.model_from_training_checkpoint`) run through terrax's inference API.
 
@@ -413,33 +453,9 @@ class TrainingCheckpointRunner(FreeRunner):
     self._substeps = int(substeps)
     queries = forecasts.observation_queries()
     levels = coordinates.PressureLevels.with_era5_levels().centers
-    pressure_dims = ('pressure', 'longitude', 'latitude')
-    surface_dims = ('longitude', 'latitude')
 
     def reduce(observation) -> dict[str, jax.Array]:
-      leaves = [
-          field.data
-          for field in jax.tree.leaves(observation, is_leaf=coordax.is_field)
-      ]
-      outputs = {FINITE: _all_finite(leaves)}
-      for name in self.names:
-        field = FIELDS[name]
-        if field.level is not None:
-          values = observation['era5:pressure'][field.variable]
-          values = values.order_as(*pressure_dims).data[
-              _level_index(levels, field.level)
-          ]
-        else:
-          operator = (
-              'era5:precip'
-              if field.variable == fields.PRECIPITATION
-              else 'era5:surface'
-          )
-          values = (
-              observation[operator][field.variable].order_as(*surface_dims).data
-          )
-        outputs[name] = values
-      return outputs
+      return _reduce_observation(observation, self.names, levels)
 
     def unroll(model, state, dynamic_inputs, steps):
       def output_step(state, _):
@@ -584,6 +600,134 @@ class ReleasedRunner(FreeRunner):
     return _ReleasedState(advanced, cumulative[-1]), Chunk(finite, maps)
 
 
+def _plus_initial_state(model: plus_model.Model, inputs, forcings, rng):
+  return model.initial_state(
+      data_loading.sel_init_fields(inputs), forcings, rng
+  )
+
+
+def _plus_unroll(
+    model: plus_model.Model,
+    state,
+    forcings,
+    *,
+    steps: int,
+    steps_per_output: int,
+    queries: Mapping[str, Mapping[str, coordax.Coordinate]],
+    names: Sequence[str],
+    levels: np.ndarray,
+):
+  """`state` advanced `steps` outputs of `steps_per_output` model steps, and `_reduce_observation` of each."""
+
+  def body(model, state, _):
+    for _ in range(steps_per_output):
+      state = model.step(state, forcings)
+    observation = model.observe(state, queries, forcings)
+    return state, _reduce_observation(observation, names, levels)
+
+  return nnx.scan(body, in_axes=(None, nnx.Carry, 0), out_axes=(nnx.Carry, 0))(
+      model, state, jnp.arange(steps)
+  )
+
+
+class PlusCheckpointRunner(FreeRunner):
+  """A neuralgcm.plus model (`plus_forecasts.restore`) run through plus's own API, as the trainer's free run runs it
+  (`neuralgcm.plus.free_run`): `Model.initial_state` from the data at the start, then `Model.step` to each output and
+  `Model.observe` there, by the queries `TrainingCheckpointRunner` observes by (`forecasts.observation_queries`).
+
+  Its inputs and its forcings, ERA5's sea surface temperature and sea ice, NaN over land, as the trainer reads them,
+  are read a chunk at a time by terrax's data loader from the run's ERA5 stores, as the trainer's free run reads them;
+  `plus_forecasts.restore` checks they are the scorer's (`forecasts.Era5`). Each chunk is one jitted scan.
+  """
+
+  def __init__(
+      self,
+      model: plus_model.Model,
+      datasets: Mapping[str, xarray.Dataset],
+      queries: Mapping[str, Mapping[str, coordax.Coordinate]] | None = None,
+      names: Sequence[str] = tuple(FIELDS),
+      interval: np.timedelta64 = _OUTPUT_INTERVAL,
+  ):
+    """`datasets` are the run's opened ERA5 datasets. `queries` (default `forecasts.observation_queries()`), the
+    fields of `FIELDS` read, `names`, and the interval between outputs, `interval`, differ from their defaults only in
+    tests on small data."""
+    self._model = model
+    self._datasets = dict(datasets)
+    self._loader = plus_forecasts.data_loader(self._datasets)
+    self._names = tuple(names)
+    self._interval = interval
+    steps, remainder = divmod(interval, model.timestep)
+    if remainder or steps < 1:
+      raise ValueError(
+          f'the model step {model.timestep} does not divide {interval}'
+      )
+    queries = (
+        forecasts.observation_queries() if queries is None else dict(queries)
+    )
+    pressure = next(iter(queries['era5:pressure'].values()))
+    levels = coordax.coords.extract(
+        pressure, coordinates.PressureLevels
+    ).centers
+    self._unroll_fn = functools.partial(
+        _plus_unroll,
+        steps_per_output=int(steps),
+        queries=queries,
+        names=self._names,
+        levels=np.asarray(levels),
+    )
+    self._initial_state = nnx.jit(_plus_initial_state)
+    # compiled unrolls, by number of outputs
+    self._unrolls = {}
+
+  @property
+  def names(self) -> tuple[str, ...]:
+    return self._names
+
+  def _sample(self, start: pd.Timestamp, steps: int):
+    """The inputs at `start` and the forcings over the `steps` outputs from it, of one sample without a batch
+    dimension, as the trainer's free run loads a chunk's."""
+    timedelta = coordinates.TimeDelta(self._interval * np.arange(steps + 1))
+    specs = plus_train.rollout_specs(
+        timedelta,
+        self._model.inputs_spec,
+        self._model.forcings_spec,
+        {},
+        self._datasets,
+    )
+    end = start + pd.Timedelta(self._interval * steps)
+    (sample,) = list(
+        self._loader.build_eval_inputs(
+            *specs,
+            dataset_time_slice=(str(start), str(end)),
+            batch_size_per_device=None,
+            time_sample_offset=self._interval,
+            batch_count=1,
+        )
+    )
+    return sample
+
+  def initialize(self, start: pd.Timestamp, seed: int) -> Any:
+    inputs, forcings = self._sample(start, 1)
+    return self._initial_state(
+        self._model, inputs, forcings, coordax.field(jax.random.key(seed))
+    )
+
+  def advance(
+      self, state: Any, chunk_start: pd.Timestamp, steps: int
+  ) -> tuple[Any, Chunk]:
+    if steps not in self._unrolls:
+      self._unrolls[steps] = nnx.jit(
+          functools.partial(self._unroll_fn, steps=steps)
+      )
+    _, forcings = self._sample(chunk_start, steps)
+    state, outputs = self._unrolls[steps](self._model, state, forcings)
+    outputs = jax.device_get(outputs)
+    return state, Chunk(
+        np.asarray(outputs.pop(FINITE)),
+        {name: np.asarray(values) for name, values in outputs.items()},
+    )
+
+
 def era5_chunk(data: forecasts.Era5, times: pd.DatetimeIndex) -> Chunk:
   """ERA5's maps of `FIELDS` at `times`, as a chunk of a run."""
   maps = {}
@@ -652,6 +796,19 @@ def released_runner(
       data,
   )
   return ReleasedRunner(model, data, surface)
+
+
+def plus_runner(
+    checkpoints_dir: str, step: int, data: forecasts.Era5
+) -> tuple[PlusCheckpointRunner, plus_train.TrainConfig]:
+  """A `PlusCheckpointRunner` of `step` of the plus training run whose `checkpoints` directory is `checkpoints_dir`,
+  observed on ERA5's grid, and the run's config."""
+  grid = coordinates.LonLatGrid.TL63()
+  check_grid(
+      (grid.fields['longitude'].data, grid.fields['latitude'].data), data
+  )
+  config, model, datasets = plus_forecasts.restore(checkpoints_dir, step)
+  return PlusCheckpointRunner(model, datasets), config
 
 
 def log_seed_progress(seed: int) -> Callable[[int, float], None]:

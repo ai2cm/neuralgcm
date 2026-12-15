@@ -1,8 +1,10 @@
-"""Runs a demo-config training checkpoint (EMA weights), or Google's released NeuralGCM, freely for a year from ERA5,
-forced by ERA5's observed sea surface, to test its stability; and logs it to Weights & Biases as an inference run.
+"""Runs a demo-config or neuralgcm.plus training checkpoint (EMA weights), or Google's released NeuralGCM, freely for a
+year from ERA5, forced by ERA5's observed sea surface, to test its stability; and logs it to Weights & Biases as an
+inference run.
 
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
       [--model-config CONFIG.json] [--allow-model-config-mismatch]
+  python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --plus-checkpoints-dir DIR --step STEP [--group NAME]
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --released CKPT.pkl
       [--name NAME] [--start 2020-01-01T00] [--days 366] [--seeds 0,1,2,3,4,5] [--chunk-days 61]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
@@ -13,7 +15,10 @@ nearest-filled for the released model, as Google's demo fills them), to `--days`
 that is not finite, whichever is first. Every field the model is observed in (all 37 pressure levels) is checked at
 every output. The model runs `--chunk-days` per jitted call, carrying its state, with float32 matmuls at
 `--matmul-precision` (default highest). The model is built and checked as score_checkpoint.py builds it (`--model-config`,
-`--allow-model-config-mismatch`).
+`--allow-model-config-mismatch`). A plus checkpoint is restored as score_checkpoint.py restores it
+(`plus_forecasts.restore`) and run through plus's own API (`free_run.PlusCheckpointRunner`), observed by the same
+queries, with its inputs and forcings read from the run's ERA5 stores, which must be the scorer's; its wandb group
+defaults to the run's wandb name in its config.
 
 Written to OUTPUT_DIR (local or gs://): `seed{N}/timeseries.nc` (6-hourly area-weighted global means of T850, Z500,
 6 h precipitation and, where the model has it, 2 m temperature; the mean 850 hPa zonal wind over 5S-5N, 160-250E;
@@ -40,6 +45,7 @@ from ngcm_tools import jobs
 from ngcm_tools import provenance
 from ngcm_tools.scoring import forecasts
 from ngcm_tools.scoring import model_config_check
+from ngcm_tools.scoring import plus_forecasts
 from ngcm_tools.scoring import wandb_logging
 import pandas as pd
 
@@ -53,6 +59,17 @@ def _seeds(text: str) -> list[int]:
   return seeds
 
 
+def _plus_group(checkpoints_dir: str) -> str:
+  """The wandb name of the plus training run whose checkpoints are `checkpoints_dir`, from its config."""
+  wandb_config = plus_forecasts.run_config(checkpoints_dir).wandb
+  if wandb_config is None:
+    raise ValueError(
+        f'{checkpoints_dir} belongs to a run without wandb: give the training'
+        " run's name with --group"
+    )
+  return wandb_config.name
+
+
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
   parser.add_argument(
@@ -64,12 +81,19 @@ def main() -> None:
       help="a demo-config training run's checkpoints directory",
   )
   model.add_argument(
+      '--plus-checkpoints-dir',
+      help="a neuralgcm.plus training run's checkpoints directory",
+  )
+  model.add_argument(
       '--released', help="a pickled checkpoint of Google's released NeuralGCM"
   )
   parser.add_argument(
       '--step',
       type=int,
-      help='the training step to run (with --checkpoints-dir)',
+      help=(
+          'the training step to run (with --checkpoints-dir or'
+          ' --plus-checkpoints-dir)'
+      ),
   )
   parser.add_argument(
       '--model-config',
@@ -134,15 +158,15 @@ def main() -> None:
       help='write the outputs without logging them to wandb',
   )
   args = parser.parse_args()
-  if args.checkpoints_dir and args.step is None:
-    parser.error('--checkpoints-dir needs --step')
-  if args.released and (
-      args.step is not None
-      or args.model_config
-      or args.allow_model_config_mismatch
+  if (args.checkpoints_dir or args.plus_checkpoints_dir) and args.step is None:
+    parser.error('--checkpoints-dir and --plus-checkpoints-dir need --step')
+  if args.released and args.step is not None:
+    parser.error('--step is for --checkpoints-dir and --plus-checkpoints-dir')
+  if not args.checkpoints_dir and (
+      args.model_config or args.allow_model_config_mismatch
   ):
     parser.error(
-        '--step, --model-config and --allow-model-config-mismatch are for'
+        '--model-config and --allow-model-config-mismatch are for'
         ' --checkpoints-dir'
     )
   if args.days < 1 or args.chunk_days < 1:
@@ -155,29 +179,35 @@ def main() -> None:
   sources, source_problems = provenance.source_record(
       args.allow_unreproducible or args.no_wandb
   )
+  checkpoints_dir = args.checkpoints_dir or args.plus_checkpoints_dir
   training_run_id = (
-      jobs.training_run_id(args.checkpoints_dir)
-      if args.checkpoints_dir
-      else None
+      jobs.training_run_id(checkpoints_dir) if checkpoints_dir else None
   )
-  group = (
-      jobs.wandb_group(args, training_run_id, entity, project)
-      if not args.no_wandb
-      else args.group
-  )
+  if args.plus_checkpoints_dir:
+    group = args.group or _plus_group(args.plus_checkpoints_dir)
+  elif not args.no_wandb:
+    group = jobs.wandb_group(args, training_run_id, entity, project)
+  else:
+    group = args.group
   output_dir = args.output_dir.rstrip('/')
   start = args.start
   steps = args.days * 24 // free_run.OUTPUT_HOURS
   chunk_steps = args.chunk_days * 24 // free_run.OUTPUT_HOURS
 
   data = forecasts.Era5()
-  surface = free_run.sea_surface(data, start, steps)
   if args.released:
     runner = free_run.released_runner(
-        forecasts.load_released_model(args.released), data, surface
+        forecasts.load_released_model(args.released),
+        data,
+        free_run.sea_surface(data, start, steps),
     )
     name = args.name or 'google-' + pathlib.PurePath(args.released).stem
     model_config_source = model_config_outcome = None
+  elif args.plus_checkpoints_dir:
+    runner, _ = free_run.plus_runner(args.plus_checkpoints_dir, args.step, data)
+    name = args.name or f'{group}-step{args.step}'
+    model_config_source = plus_forecasts.CONFIG_FILE
+    model_config_outcome = None
   else:
     check_fallback = model_config_check.FallbackCheck(
         entity,
@@ -190,14 +220,22 @@ def main() -> None:
             args.checkpoints_dir, args.step, check_fallback, args.model_config
         )
     )
-    runner = free_run.training_runner(model, data, surface)
+    runner = free_run.training_runner(
+        model, data, free_run.sea_surface(data, start, steps)
+    )
     name = (
         args.name
         or f'{group or pathlib.PurePath(args.checkpoints_dir.rstrip("/")).parent.name}-step{args.step}'
     )
   config = {
-      'model': 'released' if args.released else 'training_checkpoint',
-      'checkpoint_path': args.released or args.checkpoints_dir,
+      'model': (
+          'released'
+          if args.released
+          else 'plus_checkpoint'
+          if args.plus_checkpoints_dir
+          else 'training_checkpoint'
+      ),
+      'checkpoint_path': args.released or checkpoints_dir,
       'step': args.step,
       'model_config_source': model_config_source,
       'model_config_check': model_config_outcome,

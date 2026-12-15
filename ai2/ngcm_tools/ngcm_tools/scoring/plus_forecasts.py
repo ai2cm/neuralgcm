@@ -141,6 +141,38 @@ def model_from_plus_checkpoint(
   return model
 
 
+def restore(
+    checkpoints_dir: str, step: int
+) -> tuple[train.TrainConfig, model_lib.Model, dict[str, xarray.Dataset]]:
+  """The config, the model restored at `step` (`model_from_plus_checkpoint`) and the opened ERA5 datasets of the plus
+  training run whose `checkpoints` directory is `checkpoints_dir`, with dinosaur's Fourier transforms as matmuls, as
+  the trainer ran them.
+
+  Raises:
+    ValueError: the run's ERA5 stores are not the scorer's (`ngcm_tools.era5.STORES`).
+  """
+  fourier_matmul.use_matmul_fourier_transforms()
+  config = run_config(checkpoints_dir)
+  stores = config.data.datasets
+  for key, scored in _DATA_KEYS.items():
+    if stores.get(key) != era5.STORES[scored]:
+      raise ValueError(
+          f"the run's {key} is {stores.get(key)}, not the scorer's"
+          f' {era5.STORES[scored]}'
+      )
+  model = model_from_plus_checkpoint(checkpoints_dir, step, config)
+  return config, model, config.data.open()
+
+
+def data_loader(datasets: dict[str, xarray.Dataset]) -> data_loading.DataLoader:
+  """terrax's data loader of `datasets`, unsharded, as the trainer's free run reads its inputs and forcings."""
+  return data_loading.DataLoader(
+      datasets,
+      parallelism_mesh=parallelism.Mesh(),
+      loading_partition_schema='horizontal',
+  )
+
+
 def _rollout(
     model: model_lib.Model,
     inputs: dict,
@@ -187,23 +219,9 @@ class PlusCheckpointForecaster(forecasts.Forecaster):
     Raises:
       ValueError: the run's ERA5 stores are not the scorer's (`ngcm_tools.era5.STORES`).
     """
-    fourier_matmul.use_matmul_fourier_transforms()
-    self.config = run_config(checkpoints_dir)
-    stores = self.config.data.datasets
-    for key, scored in _DATA_KEYS.items():
-      if stores.get(key) != era5.STORES[scored]:
-        raise ValueError(
-            f"the run's {key} is {stores.get(key)}, not the scorer's"
-            f' {era5.STORES[scored]}'
-        )
+    self.config, self._model, datasets = restore(checkpoints_dir, step)
     self._data = data
-    self._model = model_from_plus_checkpoint(checkpoints_dir, step, self.config)
-    datasets = self.config.data.open()
-    self._loader = data_loading.DataLoader(
-        datasets,
-        parallelism_mesh=parallelism.Mesh(),
-        loading_partition_schema='horizontal',
-    )
+    self._loader = data_loader(datasets)
     self._timedelta = coordinates.TimeDelta(
         _SIX_HOURS * np.arange(len(fields.LEAD_HOURS))
     )
