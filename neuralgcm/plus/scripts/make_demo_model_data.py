@@ -90,7 +90,8 @@ def write(
   files = {SURFACE_FILE: surface} | {f'{k}.nc': v for k, v in scales.items()}
   for name, dataset in files.items():
     with fsspec.open(posixpath.join(output_dir, name), 'wb') as f:
-      f.write(dataset.to_netcdf())
+      # `fsspec.open` gives a list of files only for glob paths.
+      f.write(dataset.to_netcdf())  # pyrefly: ignore[missing-attribute]
 
 
 def main(argv: Sequence[str]) -> None:

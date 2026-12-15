@@ -33,6 +33,7 @@ dependencies = [
     "dinosaur>=1.5.1",
     "dm-haiku",
     "fiddle>=0.3.1",
+    "fsspec",
     "flax>=0.12.0",
     "gin-config",
     "jax<0.11.2",
