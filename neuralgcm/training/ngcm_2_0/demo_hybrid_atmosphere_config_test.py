@@ -201,8 +201,12 @@ def _batch_from_xarray(
     batch: cx.SizedAxis,
 ) -> dict[str, dict[str, cx.Field]]:
   """Reads `spec` from `nested_data` and adds a leading `batch` axis."""
+  # A stage's spec holds only coordinates, which `read_from_xarray` accepts, but
+  # its parameter is a dict (invariant) of coordinates or specs.
   fields = xarray_utils.read_from_xarray(
-      nested_data, spec, strict_matches=False
+      nested_data,
+      spec,  # pyrefly: ignore[bad-argument-type]
+      strict_matches=False,
   )
   return jax.tree.map(
       lambda f: f.broadcast_like(cx.coords.compose(batch, f.coordinate)),
@@ -266,9 +270,13 @@ def _rollout(
   def _unroll(model, queries):
     proc = nnx.merge(proc_def, proc_state, copy=True)
 
+    # `nnx.scan` accepts `StateAxes`, which its annotation of `in_axes` omits.
     in_axes = nnx.StateAxes({typing.SimulationVariable: nnx.Carry, ...: None})
     advance = nnx.scan(
-        lambda m: m.advance(), length=inner_steps, in_axes=in_axes, out_axes=0
+        lambda m: m.advance(),
+        length=inner_steps,
+        in_axes=in_axes,  # pyrefly: ignore[bad-argument-type]
+        out_axes=0,
     )
 
     def _step(m):
@@ -276,7 +284,12 @@ def _rollout(
       advance(m)
       return proc(obs)
 
-    scanned = nnx.scan(_step, length=outer_steps, in_axes=in_axes, out_axes=0)
+    scanned = nnx.scan(
+        _step,
+        length=outer_steps,
+        in_axes=in_axes,  # pyrefly: ignore[bad-argument-type]
+        out_axes=0,
+    )
     return cx.tag(scanned(model), td)
 
   b_model = model.to_vectorized({
