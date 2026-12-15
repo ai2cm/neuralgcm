@@ -10,8 +10,8 @@
 # sample per GPU of the batch axis, to time the stages and evaluations.
 #
 # train.py keeps the demo's ensembles of 2 on one GPU when the batches divide over all GPUs, and otherwise shards them
-# over 2 GPUs, so the config's batches of 4 samples need N_GPUS of 1, 2, 4 or 8, and only 8 shard ensembles.
-# Rollouts are rematerialized, as in the demo.
+# over 2 GPUs, so the config's batches of 4 samples need N_GPUS of 1, 2, 4 or 8, and only 8 shard ensembles
+# outside --timing runs. Rollouts are rematerialized, as in the demo.
 #
 # Losses and evaluations are logged to the wandb project ai2cm/ngcm-plus, in a run named like the job.
 #

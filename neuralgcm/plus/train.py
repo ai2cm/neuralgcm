@@ -1040,6 +1040,7 @@ class TrainConfig:
     """
     options = options or Parallelism()
     mesh = options.build(self.ensemble_size, self.batch_sizes())
+    logging.info('Parallelism mesh: %s.', mesh.spmd_mesh)
     # Checks that batches divide over the devices before loading anything.
     for batch_size in self.batch_sizes():
       batch_size_per_device(batch_size, mesh)
