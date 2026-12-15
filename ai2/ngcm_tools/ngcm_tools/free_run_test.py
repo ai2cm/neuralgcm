@@ -3,12 +3,14 @@
 import json
 
 from absl.testing import absltest
+import coordax
 import numpy as np
 import pandas as pd
 
 from ngcm_tools import free_run
 from ngcm_tools.scoring import wandb_logging
 from terrax.core import coordinates
+from terrax.core import spherical_harmonics
 
 _LONGITUDES = np.arange(0.0, 360.0, 30.0)
 _LATITUDES = np.array([-60.0, -2.0, 2.0, 60.0])
@@ -26,10 +28,12 @@ class _FakeRunner(free_run.FreeRunner):
       fail_hour: int | None = None,
       names=tuple(free_run.FIELDS),
       full: bool = False,
+      track: bool = False,
   ):
     self.fail_hour = fail_hour
     self._names = names
     self._full = full
+    self._track = track
     self.chunks = []
 
   @property
@@ -68,7 +72,28 @@ class _FakeRunner(free_run.FreeRunner):
               (seed + hours)[:, None, None, None], (steps, 2, 4, 3)
           ),
       }
-    return state, free_run.Chunk(finite, maps, full)
+    track = {}
+    if self._track:
+      level = (seed + hours)[:, None]
+      sigma, pressure = 3, len(_PRESSURE)
+      track = {
+          free_run.StateTrack.POWER: level[..., None] * np.ones((1, sigma, 5)),
+          free_run.StateTrack.POWER_HIGH: level * np.ones((1, sigma)),
+          free_run.StateTrack.EQUATORIAL_SHARE: np.full(steps, 0.5),
+          free_run.StateTrack.MAP: values,
+          free_run.StateTrack.T_SIGMA_GLOBAL: level * np.ones((1, sigma)),
+          free_run.StateTrack.T_SIGMA_ZONAL: level[..., None] * np.ones(
+              (1, sigma, len(_LATITUDES))
+          ),
+          free_run.StateTrack.T_GLOBAL: level * np.ones((1, pressure)),
+          free_run.StateTrack.T_ZONAL: level[..., None] * np.ones(
+              (1, pressure, len(_LATITUDES))
+          ),
+          free_run.StateTrack.T_SIGMA_MAP: values[:, None] * np.ones(
+              (1, len(free_run.TRACK_MAP_SIGMA_LEVELS), 1, 1)
+          ),
+      }
+    return state, free_run.Chunk(finite, maps, full, track)
 
 
 def _diagnostics(names=tuple(free_run.FIELDS)) -> free_run.Diagnostics:
@@ -188,6 +213,157 @@ class RecentOutputsTest(absltest.TestCase):
           _diagnostics(),
           recent=free_run.RecentOutputs(4),
       )
+
+
+class StateTrackTest(absltest.TestCase):
+
+  def test_keeps_every_output_to_the_first_that_is_not_finite(self):
+    track = free_run.StateTrack()
+    outcome = free_run.run_seed(
+        _FakeRunner(fail_hour=60, track=True),
+        _START,
+        seed=0,
+        steps=40,
+        chunk_steps=4,
+        diagnostics=_diagnostics(),
+        track=track,
+    )
+    self.assertEqual(outcome.first_non_finite_hour, 60)
+    dataset = track.dataset(_LONGITUDES, _LATITUDES)
+    hours = (dataset.time.values - np.datetime64(_START)) / np.timedelta64(
+        1, 'h'
+    )
+    np.testing.assert_array_equal(hours, np.arange(6, 61, 6))
+    self.assertEqual(list(dataset.finite.values), [True] * 9 + [False])
+    np.testing.assert_array_equal(
+        dataset.divergence_power_high.isel(sigma=0), hours
+    )
+    self.assertEqual(dataset.divergence_power.dims, ('time', 'sigma', 'l'))
+    self.assertEqual(
+        dataset.divergence_high_sigma0.dims, ('time', 'longitude', 'latitude')
+    )
+    self.assertEqual(dataset.equatorial_share_high.dims, ('time',))
+    self.assertEqual(
+        dataset.temperature_zonal_mean.dims, ('time', 'pressure', 'latitude')
+    )
+    # the daily maps: the outputs at 00 UTC, hours 24 and 48 from the start at 2020-01-30T00
+    days = (dataset.day.values - np.datetime64(_START)) / np.timedelta64(1, 'h')
+    np.testing.assert_array_equal(days, [24, 48])
+    np.testing.assert_array_equal(
+        dataset.temperature_sigma_map.isel(
+            longitude=0, latitude=0, map_sigma=0
+        ),
+        [24, 48],
+    )
+
+  def test_keeps_a_run_that_survives(self):
+    track = free_run.StateTrack()
+    free_run.run_seed(
+        _FakeRunner(track=True), _START, 0, 10, 4, _diagnostics(), track=track
+    )
+    self.assertLen(track.dataset(_LONGITUDES, _LATITUDES).time, 10)
+
+  def test_needs_a_tracking_runner(self):
+    with self.assertRaisesRegex(ValueError, 'track_state'):
+      free_run.run_seed(
+          _FakeRunner(),
+          _START,
+          0,
+          4,
+          4,
+          _diagnostics(),
+          track=free_run.StateTrack(),
+      )
+
+
+class TrackDiagnosticsTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.ylm_map = spherical_harmonics.FixedYlmMapping(
+        lon_lat_grid=coordinates.LonLatGrid.TL63(),
+        ylm_grid=coordinates.SphericalHarmonicGrid.TL63(),
+    )
+    self.latitude = np.asarray(
+        self.ylm_map.lon_lat_grid.fields['latitude'].data
+    )
+
+  def _divergence(self, total_wavenumber: int) -> np.ndarray:
+    """Two sigma levels, each with one coefficient (m = 0) at `total_wavenumber`, 2 at level 0 and 3 at level 1."""
+    shape = self.ylm_map.ylm_grid.shape
+    divergence = np.zeros((2, *shape), np.float32)
+    divergence[0, 0, total_wavenumber] = 2.0
+    divergence[1, 0, total_wavenumber] = 3.0
+    return divergence
+
+  def _track(self, divergence: np.ndarray, temperature=None):
+    if temperature is None:
+      temperature = np.zeros_like(divergence)
+    observed = np.zeros((3, *self.ylm_map.lon_lat_grid.shape), np.float32)
+    return free_run.track_diagnostics(
+        divergence, temperature, observed, self.ylm_map, self.latitude
+    )
+
+  def test_power_by_level_and_wavenumber_and_its_grid_scale_part(self):
+    out = self._track(self._divergence(50))
+    power = np.asarray(out[free_run.StateTrack.POWER])
+    self.assertEqual(power.shape, (2, self.ylm_map.ylm_grid.shape[1]))
+    np.testing.assert_allclose(power[:, 50], [4.0, 9.0])
+    self.assertEqual(power.sum(), 13.0)
+    np.testing.assert_allclose(out[free_run.StateTrack.POWER_HIGH], [4, 9])
+    nodal = np.asarray(out[free_run.StateTrack.MAP])
+    self.assertEqual(nodal.shape, self.ylm_map.lon_lat_grid.shape)
+    self.assertGreater(np.abs(nodal).max(), 0)
+    share = float(out[free_run.StateTrack.EQUATORIAL_SHARE])
+    self.assertTrue(0 < share < 1)
+
+  def test_larger_scales_leave_the_grid_scale_part_empty(self):
+    out = self._track(self._divergence(41))
+    np.testing.assert_array_equal(out[free_run.StateTrack.POWER_HIGH], 0)
+    np.testing.assert_array_equal(out[free_run.StateTrack.MAP], 0)
+
+  def test_temperature_means_on_sigma_and_pressure_levels(self):
+    grid = self.ylm_map.lon_lat_grid
+    sigma_levels = max(free_run.TRACK_MAP_SIGMA_LEVELS) + 1
+    # a uniform 250 K on every sigma level, as modal coefficients
+    nodal = coordax.field(np.full(grid.shape, 250.0, np.float32), grid)
+    constant = np.asarray(
+        self.ylm_map.to_modal(nodal)
+        .order_as('longitude_wavenumber', 'total_wavenumber')
+        .data
+    )
+    temperature = np.repeat(constant[None], sigma_levels, axis=0)
+    # observed: warmer by 1 K per pressure level, and by 10 K north of the equator
+    observed = (
+        np.arange(3, dtype=np.float32)[:, None, None]
+        + 10.0 * (self.latitude > 0)
+        + np.zeros((3, *grid.shape), np.float32)
+    )
+    out = free_run.track_diagnostics(
+        np.zeros_like(temperature),
+        temperature,
+        observed,
+        self.ylm_map,
+        self.latitude,
+    )
+    np.testing.assert_allclose(
+        out[free_run.StateTrack.T_SIGMA_GLOBAL], 250.0, rtol=1e-4
+    )
+    self.assertEqual(
+        out[free_run.StateTrack.T_SIGMA_ZONAL].shape,
+        (sigma_levels, len(self.latitude)),
+    )
+    self.assertEqual(
+        out[free_run.StateTrack.T_SIGMA_MAP].shape,
+        (len(free_run.TRACK_MAP_SIGMA_LEVELS), *grid.shape),
+    )
+    np.testing.assert_allclose(
+        out[free_run.StateTrack.T_GLOBAL], [5, 6, 7], rtol=1e-5
+    )
+    np.testing.assert_allclose(
+        out[free_run.StateTrack.T_ZONAL][:, self.latitude > 0],
+        np.broadcast_to(10.0 + np.arange(3)[:, None], (3, 32)),
+    )
 
 
 class MonthlyMapsTest(absltest.TestCase):
