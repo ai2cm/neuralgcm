@@ -33,7 +33,7 @@ def _checkpoint_steps(
 class CheckpointScheduleTest(absltest.TestCase):
 
   def test_keeps_the_two_latest_checkpoints(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=2)
+    schedule = checkpointing.CheckpointSchedule(save_every=2, keep_every=None)
     steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 9)
     self.assertEqual(steps, [6, 8])
 
@@ -50,13 +50,15 @@ class CheckpointScheduleTest(absltest.TestCase):
     self.assertEqual(steps, [4, 6, 8])
     self.assertEmpty(kept_every_4.unkept(steps))
     # A run resumed with a schedule keeping the two latest only.
-    latest_only = checkpointing.CheckpointSchedule(save_every=2)
+    latest_only = checkpointing.CheckpointSchedule(
+        save_every=2, keep_every=None
+    )
     self.assertEqual(latest_only.unkept(steps), [4])
     steps = _checkpoint_steps(directory, latest_only, 10, start=9)
     self.assertEqual(steps, [8, 10])
 
   def test_forced_save_is_off_schedule(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=2)
+    schedule = checkpointing.CheckpointSchedule(save_every=2, keep_every=None)
     directory = self.create_tempdir().full_path
     with schedule.manager(directory) as manager:
       args = ocp.args.StandardSave([np.zeros(1)])

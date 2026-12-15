@@ -1354,7 +1354,7 @@ class Training:
   checkpoint_dir: str
   log_every: int
   checkpoint_every: int
-  keep_checkpoint_every: int | None = None
+  keep_checkpoint_every: int | None
   evaluations: Callable[[], Sequence[_Evaluation]] = list
   loss_evaluation: Callable[[coordinates.TimeDelta], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
