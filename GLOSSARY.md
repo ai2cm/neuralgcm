@@ -1,8 +1,8 @@
 # Glossary
 
-Terms used across NeuralGCM and its dependencies (coordax, terrax, dinosaur)
-that have a specific meaning here. Code names are given where a term maps to
-one class or module.
+Terms used across NeuralGCM and its dependencies (coordax, terrax, dinosaur,
+fesom-jax) that have a specific meaning here. Code names are given where a term
+maps to one class or module.
 
 ## Model state
 
@@ -51,6 +51,10 @@ model computes in. By default lengths are in Earth radii and times in units of
 **Orography**: surface height. Kept as a nodal field for features
 (`terrax.core.orographies.Orography`) and as modal coefficients for the
 dynamical core (`ModalOrography`).
+
+**pi mesh**: FESOM2's small, coarse global ocean mesh (3,140 surface nodes),
+shipped inside fesom-jax so that tests can run without downloading data.
+"pi" is the mesh's name, not the number.
 
 ## Model structure
 
