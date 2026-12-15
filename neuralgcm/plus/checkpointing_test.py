@@ -1,45 +1,33 @@
 """Tests of the schedules of checkpoints of training."""
 
 import contextlib
-import dataclasses
 import datetime
 import os
 import signal
 import threading
+from unittest import mock
 
 from absl.testing import absltest
 from neuralgcm.plus import checkpointing
 import numpy as np
 import orbax.checkpoint as ocp
+from orbax.checkpoint import checkpoint_manager
 from orbax.checkpoint import options as ocp_options
 
 _START = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
 
 
-@dataclasses.dataclass
-class _Checkpoint:
-  """A checkpoint as orbax describes it to a policy.
-
-  Attributes:
-    step: Step of the checkpoint.
-    time: Time of the checkpoint.
-    metrics: Metrics of the checkpoint, which the schedule has none of.
-  """
-
-  step: int
-  time: datetime.datetime
-  metrics: dict | None = None
-
-
-def _at(step: int, seconds: float) -> _Checkpoint:
+def _at(step: int, seconds: float) -> checkpoint_manager.CheckpointInfo:
   """Returns a checkpoint of `step` taken `seconds` after `_START`."""
-  return _Checkpoint(step, _START + datetime.timedelta(seconds=seconds))
+  return checkpoint_manager.CheckpointInfo(
+      step, _START + datetime.timedelta(seconds=seconds), None
+  )
 
 
 def _saves(
     schedule: checkpointing.CheckpointSchedule,
-    step: _Checkpoint,
-    previous: list[_Checkpoint],
+    step: checkpoint_manager.CheckpointInfo,
+    previous: list[checkpoint_manager.CheckpointInfo],
     saving: bool = False,
     preempted: bool = False,
 ) -> bool:
@@ -63,11 +51,22 @@ def _saves(
 
 
 def _checkpoint_steps(
-    directory: str, schedule: checkpointing.CheckpointSchedule, steps: int
+    directory: str,
+    schedule: checkpointing.CheckpointSchedule,
+    steps: int,
+    start: int = 0,
 ) -> list[int]:
-  """Returns the steps of the checkpoints left by a run of `steps` steps."""
+  """Returns the steps of the checkpoints left by a run of `steps` steps.
+
+  Args:
+    directory: Directory of the checkpoints.
+    schedule: Schedule of the run.
+    steps: Last step of the run.
+    start: Step the run resumes from, after which it offers every step to the
+      manager to save.
+  """
   with schedule.manager(directory) as manager:
-    for step in range(1, steps + 1):
+    for step in range(start + 1, steps + 1):
       manager.save(step, args=ocp.args.StandardSave([np.zeros(1)]))
     manager.wait_until_finished()
   return sorted(int(name) for name in os.listdir(directory))
@@ -86,22 +85,44 @@ def _handler(handler):
 class CheckpointScheduleTest(absltest.TestCase):
 
   def test_keeps_the_two_latest_checkpoints(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=2)
+    schedule = checkpointing.CheckpointSchedule(
+        save_every=2, save_after_seconds=None
+    )
     steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 9)
     self.assertEqual(steps, [6, 8])
 
   def test_keeps_checkpoints_every_keep_every(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=2, keep_every=4)
+    schedule = checkpointing.CheckpointSchedule(
+        save_every=2, save_after_seconds=None, keep_every=4
+    )
     steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 14)
     # Those every 4 steps, and the two latest.
     self.assertEqual(steps, [4, 8, 12, 14])
 
   def test_saves_and_keeps_checkpoints_at_boundaries(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=4, boundaries=(3, 9))
+    schedule = checkpointing.CheckpointSchedule(
+        save_every=4, save_after_seconds=None, boundaries=(3, 9)
+    )
     steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 13)
     # The boundaries, and the two latest of the checkpoints of steps 3, 4, 8,
     # 9 and 12.
     self.assertEqual(steps, [3, 9, 12])
+
+  def test_unkept_lists_the_checkpoints_a_changed_schedule_deletes(self):
+    directory = self.create_tempdir().full_path
+    kept_every_4 = checkpointing.CheckpointSchedule(
+        save_every=2, save_after_seconds=None, keep_every=4
+    )
+    steps = _checkpoint_steps(directory, kept_every_4, 9)
+    self.assertEqual(steps, [4, 6, 8])
+    self.assertEmpty(kept_every_4.unkept(steps))
+    # A run resumed with a schedule keeping the two latest only.
+    latest_only = checkpointing.CheckpointSchedule(
+        save_every=2, save_after_seconds=None
+    )
+    self.assertEqual(latest_only.unkept(steps), [4])
+    steps = _checkpoint_steps(directory, latest_only, 10, start=9)
+    self.assertEqual(steps, [8, 10])
 
   def test_saves_once_save_after_seconds_have_passed(self):
     schedule = checkpointing.CheckpointSchedule(
@@ -119,42 +140,43 @@ class CheckpointScheduleTest(absltest.TestCase):
       self.assertTrue(_saves(schedule, _at(100, seconds=1), previous))
 
   def test_saves_by_steps_only_without_save_after_seconds(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=100)
+    schedule = checkpointing.CheckpointSchedule(
+        save_every=100, save_after_seconds=None
+    )
     previous = [_at(5, seconds=0)]
     self.assertFalse(_saves(schedule, _at(7, seconds=1e9), previous))
     self.assertFalse(_saves(schedule, _at(1, seconds=1), []))
 
   def test_saves_on_preemption(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=100)
+    schedule = checkpointing.CheckpointSchedule(
+        save_every=100, save_after_seconds=None
+    )
     previous = [_at(5, seconds=0)]
     step = _at(7, seconds=1)
     self.assertTrue(_saves(schedule, step, previous, preempted=True))
 
-  def test_forced_save_is_off_schedule(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=2)
-    directory = self.create_tempdir().full_path
-    with schedule.manager(directory) as manager:
-      args = ocp.args.StandardSave([np.zeros(1)])
-      self.assertFalse(manager.save(3, args=args))
-      self.assertTrue(manager.save(3, args=args, force=True))
-      manager.wait_until_finished()
-    self.assertEqual(os.listdir(directory), ['3'])
-
 
 class TerminationRequestsTest(absltest.TestCase):
 
-  def test_sigterm_sets_the_event_and_the_handler_is_restored(self):
+  def test_first_sigterm_is_recorded_and_the_next_goes_to_the_handler(self):
     handled = []
     self.enter_context(_handler(lambda signum, frame: handled.append(signum)))
     before = signal.getsignal(signal.SIGTERM)
     with checkpointing.termination_requests() as requested:
-      self.assertFalse(requested.is_set())
+      self.assertFalse(requested())
       signal.raise_signal(signal.SIGTERM)
-      self.assertTrue(requested.is_set())
-    self.assertEmpty(handled)
+      self.assertTrue(requested())
+      self.assertEmpty(handled)
+      signal.raise_signal(signal.SIGTERM)
+      self.assertEqual(handled, [signal.SIGTERM])
     self.assertIs(signal.getsignal(signal.SIGTERM), before)
-    signal.raise_signal(signal.SIGTERM)
-    self.assertEqual(handled, [signal.SIGTERM])
+
+  def test_restores_the_handler_without_a_request(self):
+    before = signal.getsignal(signal.SIGTERM)
+    with checkpointing.termination_requests() as requested:
+      self.assertIsNot(signal.getsignal(signal.SIGTERM), before)
+    self.assertFalse(requested())
+    self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
   def test_leaves_the_handler_outside_the_main_thread(self):
     before = signal.getsignal(signal.SIGTERM)
@@ -162,12 +184,24 @@ class TerminationRequestsTest(absltest.TestCase):
 
     def enter():
       with checkpointing.termination_requests() as requested:
-        seen.append((requested.is_set(), signal.getsignal(signal.SIGTERM)))
+        seen.append((requested(), signal.getsignal(signal.SIGTERM)))
 
     thread = threading.Thread(target=enter)
     thread.start()
     thread.join()
     self.assertEqual(seen, [(False, before)])
+
+  def test_leaves_a_handler_installed_other_than_from_python(self):
+    # Python reports such a handler, which it cannot restore, as None. One
+    # installed from C after Python started is reported as the handler
+    # Python last knew of, so a real one cannot be set up here.
+    handled = []
+    self.enter_context(_handler(lambda signum, frame: handled.append(signum)))
+    with mock.patch.object(signal, 'getsignal', return_value=None):
+      with checkpointing.termination_requests() as requested:
+        signal.raise_signal(signal.SIGTERM)
+    self.assertFalse(requested())
+    self.assertEqual(handled, [signal.SIGTERM])
 
 
 if __name__ == '__main__':

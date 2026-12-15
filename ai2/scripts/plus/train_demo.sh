@@ -14,8 +14,13 @@
 #
 # Losses and evaluations are logged to the wandb project ai2cm/ngcm-plus, in a run named like the job.
 #
-# train.py writes checkpoints with local paths only, so the job trains into /tmp/run and copies it to OUT, under
-# gs://ngcm-intermediate/plus/runs/, when training exits. A preempted job therefore restarts from scratch.
+# The job trains into its results directory, $RESULTS_DIR, which gantry mounts at /results. A job that Beaker resumes
+# after preemption runs this command again, and train.py resumes from the latest checkpoint there: one it saved on
+# SIGTERM, which the job forwards to it, or else the latest scheduled one. That Beaker keeps the results directory
+# when it resumes a job is how ACE relies on it, not tested here, nor is that Beaker sends SIGTERM and leaves time
+# for a step and a checkpoint before killing the job. When training exits other than on SIGTERM, the job copies the
+# results directory to OUT, under gs://ngcm-intermediate/plus/runs/. After SIGTERM it skips the copy, which may not
+# finish before the job is killed and is not needed to resume.
 set -euo pipefail
 
 N_GPUS="${1:?usage: train_demo.sh N_GPUS [--timing] [--dry-run]}"
@@ -35,7 +40,7 @@ MEM_FRACTION="${MEM_FRACTION:-}"
 NAME="ngcm-plus-demo${TIMING:+-timing}-${N_GPUS}gpu${MEM_FRACTION:+-mem$MEM_FRACTION}-$COMMIT-$(date -u +%Y%m%d-%H%M)"
 OUT="gs://ngcm-intermediate/plus/runs/$NAME"
 
-OVERRIDES=(experiment_dir=/tmp/run "wandb={entity: ai2cm, project: ngcm-plus, name: $NAME}")
+OVERRIDES=("wandb={entity: ai2cm, project: ngcm-plus, name: $NAME}")
 if [[ -n "$TIMING" ]]; then
   # The batch axis has the GPUs not sharding ensembles of 2.
   BATCH_GPUS=$((N_GPUS % 2 ? N_GPUS : N_GPUS / 2))
@@ -57,8 +62,19 @@ gantry run "${GANTRY_ARGS[@]}" \
   $DRY_RUN \
   -- bash -c '
     out="$1"; shift
-    python -m neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml "$@"; status=$?
-    python -c "import fsspec, sys; fsspec.filesystem(\"gs\").put(\"/tmp/run/\", sys.argv[1] + \"/\", recursive=True)" "$out"
+    run="${RESULTS_DIR:?gantry sets RESULTS_DIR to the results directory of the job}"
+    # In the background, so that this shell, which Beaker signals, can forward SIGTERM to training.
+    python -m neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml --override "experiment_dir=$run" "$@" &
+    pid=$!
+    trap "kill -TERM $pid 2>/dev/null" TERM
+    # A trapped signal ends wait early, so wait until training has exited, then for its status.
+    while kill -0 "$pid" 2>/dev/null; do wait "$pid"; done
+    wait "$pid"; status=$?
+    if (( status == 143 )); then
+      echo "Training stopped on SIGTERM; not copying $run to $out." >&2
+    else
+      python -c "import fsspec, sys; fsspec.filesystem(\"gs\").put(sys.argv[1] + \"/\", sys.argv[2] + \"/\", recursive=True)" "$run" "$out"
+    fi
     exit $status
   ' train "$OUT" "${OVERRIDE_FLAGS[@]}"
 echo "output: $OUT"

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 import contextlib
 import dataclasses
+import datetime
 import signal
 import threading
 
 import orbax.checkpoint as ocp
+from orbax.checkpoint import checkpoint_manager
 
 # Number of latest checkpoints kept whatever their steps, so that a run can
 # resume from the one before the latest if the latest is unusable.
@@ -19,30 +21,71 @@ _LATEST_KEPT = 2
 class CheckpointSchedule:
   """Steps at which checkpoints of training are saved, and which are kept.
 
+  Orbax applies which checkpoints are kept to every checkpoint in the
+  directory, including those of earlier runs. So a checkpoint is kept only
+  while the schedule that kept it is unchanged: a run resumed with a different
+  schedule deletes the checkpoints its own schedule does not keep, which
+  `unkept` lists.
+
   Attributes:
     save_every: Interval in steps between checkpoints.
-    keep_every: Interval in steps between checkpoints kept for good, if any.
-      The two latest checkpoints are always kept as well.
-    boundaries: Steps at which a checkpoint is also saved, and kept for good:
-      the ends of the stages of training.
     save_after_seconds: Seconds after the latest checkpoint from which a
-      checkpoint is also saved at the next step, if any, so that a run which
-      stops loses about that much time at most. A checkpoint is then also
-      saved at the first step of a run in a directory without checkpoints.
-      Not saved while an earlier checkpoint is still being written.
+      checkpoint is also saved at the next step, or None to save by steps
+      only. With it set, a checkpoint is also saved at the first step offered
+      when there is no checkpoint, or when the latest was written longer ago,
+      as after resuming. Not saved while an earlier checkpoint is still being
+      written.
+    keep_every: Interval in steps between checkpoints kept besides the two
+      latest and the boundaries, if any.
+    boundaries: Steps at which a checkpoint is also saved, and kept: the ends
+      of the stages of training.
   """
 
   save_every: int
+  save_after_seconds: int | None
   keep_every: int | None = None
-  boundaries: Sequence[int] = ()
-  save_after_seconds: int | None = None
+  boundaries: tuple[int, ...] = ()
+
+  def preservation_policy(self) -> ocp.checkpoint_managers.PreservationPolicy:
+    """Returns the policy deciding which checkpoints are kept."""
+    kept: list[ocp.checkpoint_managers.PreservationPolicy] = [
+        ocp.checkpoint_managers.LatestN(_LATEST_KEPT),
+        ocp.checkpoint_managers.CustomSteps(list(self.boundaries)),
+    ]
+    if self.keep_every is not None:
+      kept.append(ocp.checkpoint_managers.EveryNSteps(self.keep_every))
+    return ocp.checkpoint_managers.AnyPreservationPolicy(kept)
+
+  def unkept(self, steps: Sequence[int]) -> list[int]:
+    """Returns those of `steps` this schedule does not keep.
+
+    These are deleted at the next save, and are there only if a different
+    schedule saved and kept them. The two latest are always kept at first, so
+    they are never returned, although they are deleted as later checkpoints
+    are saved if this schedule does not keep their steps, whichever schedule
+    saved them.
+
+    Args:
+      steps: Steps of the checkpoints in a directory.
+    """
+    steps = sorted(steps)
+    # Which checkpoints are kept depends on their steps only.
+    infos = [
+        checkpoint_manager.CheckpointInfo(step, datetime.datetime.min, None)
+        for step in steps
+    ]
+    kept = self.preservation_policy().should_preserve(
+        infos, context=ocp.checkpoint_managers.PreservationContext()
+    )
+    return [step for step, keep in zip(steps, kept) if not keep]
 
   def save_policy(self) -> ocp.checkpoint_managers.SaveDecisionPolicy:
     """Returns the policy deciding whether a checkpoint is saved at a step.
 
     Besides the steps of this schedule, a checkpoint is saved when orbax
     detects a preemption, which it does only for multi-process runs
-    initialized by `jax.distributed`. `termination_requests` covers other runs.
+    initialized by `jax.distributed`. `termination_requests` covers
+    single-process runs.
     """
     policies: list[ocp.checkpoint_managers.SaveDecisionPolicy] = [
         ocp.checkpoint_managers.FixedIntervalPolicy(self.save_every),
@@ -62,19 +105,11 @@ class CheckpointSchedule:
 
     Its `save` skips the steps `save_policy` does not save, unless forced.
     """
-    kept: list[ocp.checkpoint_managers.PreservationPolicy] = [
-        ocp.checkpoint_managers.LatestN(_LATEST_KEPT),
-        ocp.checkpoint_managers.CustomSteps(list(self.boundaries)),
-    ]
-    if self.keep_every is not None:
-      kept.append(ocp.checkpoint_managers.EveryNSteps(self.keep_every))
     return ocp.CheckpointManager(
         directory,
         options=ocp.CheckpointManagerOptions(
             save_decision_policy=self.save_policy(),
-            preservation_policy=ocp.checkpoint_managers.AnyPreservationPolicy(
-                kept
-            ),
+            preservation_policy=self.preservation_policy(),
         ),
     )
 
@@ -84,25 +119,47 @@ class TrainingInterrupted(Exception):
 
 
 @contextlib.contextmanager
-def termination_requests() -> Generator[threading.Event]:
-  """Yields an event set when the process is asked to terminate by SIGTERM.
+def termination_requests() -> Generator[Callable[[], bool]]:
+  """Yields a function telling whether SIGTERM asked the process to terminate.
 
-  Within the context, SIGTERM sets the event rather than ending the process,
-  so that training can save a checkpoint and stop at its next step. Cluster
-  managers commonly send SIGTERM some time before they kill a preempted job.
-  The previous handler of SIGTERM is restored on exit.
+  Within the context, the first SIGTERM is recorded rather than ending the
+  process, so that training can save a checkpoint and stop at its next step.
+  Cluster managers commonly send SIGTERM some time before they kill a
+  preempted job. A second SIGTERM goes to the previous handler, by default
+  ending the process, so that a run stuck before its next step, such as in
+  compilation or a long evaluation, can still be stopped. The previous
+  handler is restored on exit.
 
-  Python handles signals in the main thread only. In another thread, the
-  event is never set and SIGTERM is left to its current handler.
+  This is for single-process training. SIGTERM is left to its current handler,
+  and the function always returns False, in the main thread if that handler
+  was installed other than from Python, which Python cannot restore, and in
+  any other thread, where Python cannot handle signals. A multi-process run
+  initialized by `jax.distributed` instead has jax's preemption notifier,
+  which orbax's `PreemptionCheckpointingPolicy` follows.
   """
-  requested = threading.Event()
-  if threading.current_thread() is not threading.main_thread():
-    yield requested
+  requested = False
+
+  def is_requested() -> bool:
+    return requested
+
+  previous = signal.getsignal(signal.SIGTERM)
+  if (
+      previous is None
+      or threading.current_thread() is not threading.main_thread()
+  ):
+    yield is_requested
     return
-  previous = signal.signal(
-      signal.SIGTERM, lambda signum, frame: requested.set()
-  )
+
+  def handle(signum, frame):
+    # Python runs this in the main thread between bytecodes, possibly while
+    # the main thread holds a lock, so it takes none.
+    del signum, frame
+    nonlocal requested
+    requested = True
+    signal.signal(signal.SIGTERM, previous)
+
+  signal.signal(signal.SIGTERM, handle)
   try:
-    yield requested
+    yield is_requested
   finally:
     signal.signal(signal.SIGTERM, previous)

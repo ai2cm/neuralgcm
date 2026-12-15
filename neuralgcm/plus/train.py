@@ -21,13 +21,26 @@ from the latest checkpoint there if there is one. A checkpoint is saved every
 ``checkpoint_every`` steps, at the end of every stage, and once
 ``checkpoint_every_seconds`` have passed since the latest one. The two latest
 checkpoints are kept, those at the ends of stages, and those every
-``keep_checkpoint_every`` steps if that is set.
+``keep_checkpoint_every`` steps if that is set, for as long as runs in the
+experiment directory keep the same stages and settings: a run resumed with
+different ones deletes the checkpoints they do not keep, and warns of those
+older than the two latest. A resumed stage draws batches from the start of its
+sample order, as terrax's `RolloutTrainer` does.
 
-On SIGTERM, which cluster managers commonly send before killing a preempted
-job, training saves a checkpoint at its next step and exits with status 143,
-so that the job counts as interrupted and a relaunch resumes from that step.
-A resumed stage draws batches from the start of its sample order, as terrax's
-`RolloutTrainer` does.
+On SIGTERM, which cluster managers commonly send some time before they kill a
+preempted job, training saves a checkpoint at its next step and exits with
+status 143; a second SIGTERM ends it at once. A relaunch with the same
+experiment directory then resumes from that checkpoint, rather than from the
+latest scheduled one. This handling is for single-process training: it
+replaces any handler of SIGTERM installed from Python, such as the preemption
+notifier of a multi-process run initialized by `jax.distributed`.
+
+``ai2/scripts/plus/train_demo.sh`` trains into the results directory of its
+Beaker job and forwards SIGTERM to training, so that a job that Beaker resumes
+after preemption resumes training from its latest checkpoint. That Beaker
+keeps the results directory when it resumes a job is how ACE relies on it, not
+tested here; that Beaker sends SIGTERM to a preempted job and leaves time for a
+step and a save before killing it is also unverified.
 """
 
 from __future__ import annotations
@@ -944,15 +957,16 @@ class TrainConfig:
     log_every: Interval in steps between logs of the loss.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
       also saved at the end of every stage.
-    keep_checkpoint_every: Interval in steps between checkpoints kept for
-      good, a multiple of `checkpoint_every`, if any. The two latest
-      checkpoints and those at the ends of stages are always kept as well.
+    keep_checkpoint_every: Interval in steps between checkpoints kept besides
+      the two latest and those at the ends of stages, a multiple of
+      `checkpoint_every`, if any. A run resumed with a different value deletes
+      the checkpoints that value does not keep.
     checkpoint_every_seconds: Seconds after the latest checkpoint from which
-      a checkpoint is also saved at the next step, as terrax's
-      `RolloutTrainer` saves, or unset to save by steps only. A run without
-      checkpoints then also saves one after its first step. These checkpoints
-      are kept like any other: while among the two latest, unless their step
-      is one that is kept for good.
+      a checkpoint is also saved at the next step, or null to save by steps
+      only. 1000 by default, the interval terrax's `RolloutTrainer` uses. A
+      run without checkpoints then also saves one after its first step, and a
+      resumed run after its first step if its checkpoint is older than that,
+      as `RolloutTrainer` does. These checkpoints are kept like any other.
   """
 
   experiment_dir: str
@@ -973,6 +987,7 @@ class TrainConfig:
   log_every: int = 10
   checkpoint_every: int = 1000
   keep_checkpoint_every: int | None = None
+  # The interval terrax's `RolloutTrainer` uses.
   checkpoint_every_seconds: int | None = 1000
 
   def __post_init__(self):
@@ -1349,7 +1364,10 @@ class Training:
   On SIGTERM, the run stops at its next step, before that step's evaluations:
   it saves a checkpoint, waits for it to be written and raises
   `checkpointing.TrainingInterrupted`. After the last step it instead finishes,
-  as a run resumed from a checkpoint of the last step evaluates nothing.
+  as a run resumed from a checkpoint of the last step evaluates nothing. A
+  second SIGTERM goes to the handler from before the run, by default ending
+  the process, so that a run that does not reach its next step can still be
+  stopped. See `checkpointing.termination_requests` for the cases it covers.
 
   Attributes:
     model: The model, whose parameters are the initial ones. Its
@@ -1365,10 +1383,11 @@ class Training:
     log_every: Interval in steps between logs of the loss.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
       also saved at the end of every stage.
+    checkpoint_every_seconds: Seconds after the latest checkpoint from which a
+      checkpoint is also saved at the next step, or None to save by steps
+      only.
     keep_checkpoint_every: Interval in steps between checkpoints kept besides
       the two latest and those at the ends of stages, if any.
-    checkpoint_every_seconds: Seconds after the latest checkpoint from which a
-      checkpoint is also saved at the next step, if any.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
@@ -1386,8 +1405,8 @@ class Training:
   checkpoint_dir: str
   log_every: int
   checkpoint_every: int
+  checkpoint_every_seconds: int | None
   keep_checkpoint_every: int | None = None
-  checkpoint_every_seconds: int | None = None
   evaluations: Callable[[], Sequence[_Evaluation]] = list
   loss_evaluation: Callable[[coordinates.TimeDelta], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
@@ -1422,7 +1441,7 @@ class Training:
     savers, wandb_saver = self.savers()
     try:
       with checkpointing.termination_requests() as terminating:
-        return self._run(savers, wandb_saver, terminating.is_set)
+        return self._run(savers, wandb_saver, terminating)
     finally:
       if wandb_saver is not None:
         wandb_saver.finish()
@@ -1440,15 +1459,21 @@ class Training:
     schedule = checkpointing.CheckpointSchedule(
         save_every=self.checkpoint_every,
         keep_every=self.keep_checkpoint_every,
-        boundaries=[
+        boundaries=tuple(
             int(end) for end in np.cumsum([s.steps for s in self.stages])
-        ],
+        ),
         save_after_seconds=self.checkpoint_every_seconds,
     )
     with schedule.manager(self.checkpoint_dir) as checkpoints:
       start = checkpoints.latest_step() or 0
       if start:
         logging.info('Resuming from the checkpoint of step %d.', start)
+        if unkept := schedule.unkept(checkpoints.all_steps()):
+          logging.warning(
+              'The checkpoints of steps %s are not kept by the current'
+              ' checkpoint settings and will be deleted at the next save.',
+              unkept,
+          )
         leaves = checkpoints.restore(
             start,
             args=ocp.args.StandardRestore(
