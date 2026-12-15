@@ -13,7 +13,9 @@ import numpy as np
 from terrax.core import diagnostics
 from terrax.core import dynamic_io
 from terrax.core import module_utils
+from terrax.core import normalizations
 from terrax.core import random_processes
+from terrax.core import transforms
 from terrax.core import typing
 
 
@@ -37,6 +39,12 @@ _HELD = nnx.Not(_CONTEXT)
 # eagerly; under jit, such changes are dropped without an error (see
 # `NnxAdapter._context_after_call`).
 _CONSTANT = nnx.All(_HELD, nnx.Not(typing.DynamicInput))
+# Normalization statistics, constants except while `StreamNorm` modules with
+# `update_stats` set collect them.
+NORMALIZATION_STATISTICS = (
+    normalizations.StreamingCounter,
+    normalizations.StreamingValue,
+)
 
 
 @final
@@ -52,7 +60,10 @@ class NnxAdapter(nnx.Module):
   run eagerly, but under jit the change is dropped without an error. Every
   call merges the context into a fresh copy of the module, sets dynamic inputs
   on the copy from forcings, runs the call, and reads the context back from the
-  copy, so the wrapped module itself is never mutated.
+  copy, so the wrapped module itself is not mutated. The exception is
+  calibration: while a `StreamNorm` of the wrapped module has `update_stats`
+  set, as terrax's `CollectNormalizationStats` sets it, `apply` writes the
+  normalization statistics of the copy back to the wrapped module.
 
   Modules wrapped by different adapters must not share state carried in
   contexts: each adapter carries its own copy, so updates through one would not
@@ -133,7 +144,21 @@ class NnxAdapter(nnx.Module):
     ):
       dynamic_input.update_dynamic_inputs(forcings)
     output = fn(module)
+    if self._collects_statistics():
+      # Before `_context_after_call`, which raises if the copy's constants,
+      # statistics among them, differ from the wrapped module's: writing them
+      # back first is what lets calibration change them.
+      nnx.update(self.module, nnx.state(module, NORMALIZATION_STATISTICS))
     return output, self._context_after_call(module)
+
+  def _collects_statistics(self) -> bool:
+    """Returns whether a `StreamNorm` of the module collects statistics."""
+    return any(
+        norm.update_stats
+        for norm in module_utils.retrieve_subclass_modules(
+            self.module, transforms.StreamNorm
+        )
+    )
 
   def _context_after_call(self, module: nnx.Module) -> NnxContext:
     """Returns the context of a copy, raising if it changed a constant.
