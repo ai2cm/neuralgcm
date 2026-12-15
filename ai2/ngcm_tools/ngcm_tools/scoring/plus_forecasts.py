@@ -90,17 +90,34 @@ def _upgrade_grids(grids: dict) -> dict:
   return upgraded
 
 
+def _upgrade_time_slices(config):
+  """`config` with every `time_slice` written as a `[start, end]` list, as runs before 56530cb wrote them, written as
+  `{start, end}`, as `train.TimeSlice` reads it since."""
+  if isinstance(config, list):
+    return [_upgrade_time_slices(value) for value in config]
+  if not isinstance(config, dict):
+    return config
+  upgraded = {}
+  for key, value in config.items():
+    if key == 'time_slice' and isinstance(value, list) and len(value) == 2:
+      upgraded[key] = {'start': value[0], 'end': value[1]}
+    else:
+      upgraded[key] = _upgrade_time_slices(value)
+  return upgraded
+
+
 def run_config(checkpoints_dir: str) -> train.TrainConfig:
   """The config of the plus training run whose `checkpoints` directory is `checkpoints_dir`.
 
-  A config written before the grids' schema changed (`_upgrade_grids`) is read in the current one.
+  A config written before the grids' schema (`_upgrade_grids`) or the time slices' (`_upgrade_time_slices`) changed is
+  read in the current one.
   """
   path = epath.Path(checkpoints_dir.rstrip('/')).parent / CONFIG_FILE
   if not path.exists():
     raise FileNotFoundError(
         f'no {CONFIG_FILE} beside {checkpoints_dir}: not a plus training run'
     )
-  config = yaml.safe_load(path.read_text())
+  config = _upgrade_time_slices(yaml.safe_load(path.read_text()))
   config['model']['grids'] = _upgrade_grids(config['model']['grids'])
   return train.TrainConfig.from_dict(config)
 
