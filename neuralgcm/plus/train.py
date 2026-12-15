@@ -932,11 +932,11 @@ class Seeds:
   all of them change with `seed`. A child is identified by a fixed index, so
   adding a use leaves the seeds of the others as they were.
 
-  Seeds are below 2**31 because they pass through JAX as 32-bit integers,
-  which are signed unless 64-bit mode is enabled: terrax's `combine_rng_seeds`,
-  which derives the data loader's seed of each shard, takes uint32 seeds but
-  puts them in a NumPy int64 array that JAX converts to int32, and JAX cannot
-  convert a Python int of 2**31 or more to an int32 array.
+  Seeds are below 2**31 so that they fit a signed int32, which is what JAX
+  uses without 64-bit mode: JAX raises for a Python int of 2**31 or more given
+  as an int32 (e.g. a jit argument or `jnp.asarray`), and terrax's
+  `combine_rng_seeds` puts its uint32 seeds in an int64 NumPy array that JAX
+  silently wraps to int32.
 
   Attributes:
     seed: Seed the others are derived from.
