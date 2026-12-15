@@ -8,7 +8,7 @@
 # checkpoint and copies nothing.
 #
 #   WANDB_USERNAME=you ai2/scripts/atmosphere/resume_demo_config.sh NAME SOURCE STEP GCS_DIR [N_GPUS] [-- TRAIN_ARGS...]
-#   DRY_RUN=1 ...                    copy nothing and print gantry's spec without submitting
+#   DRY_RUN=1 ...                    copy and write nothing; print how the root metadata compares and gantry's spec
 #   RESTORE_METADATA_ONLY=1 ...      only rewrite and check GCS_DIR's checkpoints/metadata/_ROOT_METADATA
 #
 # e.g. the Muon run, resumed from step 20,000 with its learning rate decaying linearly to 0 by step 25,000:
@@ -75,7 +75,9 @@ done
 
 if ! exists "$GCS_DIR/checkpoints/"; then
   if [[ -n "${DRY_RUN:-}" ]]; then
-    echo "would copy $SOURCE/$STEP and $SOURCE/$ROOT_METADATA to $GCS_DIR/checkpoints/"
+    echo "would copy $SOURCE/$STEP to $GCS_DIR/checkpoints/"
+    "${PYTHON:-python}" "$(dirname "$0")/write_root_metadata.py" "$GCS_DIR" --dry-run \
+      --compare-to "$SOURCE/$ROOT_METADATA" ${TRAIN_ARGS[@]+"${TRAIN_ARGS[@]}"}
   else
     gcloud storage cp -r "$SOURCE/$STEP" "$GCS_DIR/checkpoints/"
     restore_root_metadata
