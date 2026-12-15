@@ -68,7 +68,8 @@ class SharedValuesTest(parameterized.TestCase):
     # The constraint binds somewhere.
     self.assertFalse(
         np.array_equal(
-            actual[var_to_constrain].data, inputs[var_to_constrain].data
+            np.asarray(actual[var_to_constrain].data),
+            np.asarray(inputs[var_to_constrain].data),
         )
     )
 
