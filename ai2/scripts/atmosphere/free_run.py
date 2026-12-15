@@ -1,0 +1,274 @@
+"""Runs a demo-config training checkpoint (EMA weights), or Google's released NeuralGCM, freely for a year from ERA5,
+forced by ERA5's observed sea surface, to test its stability; and logs it to Weights & Biases as an inference run.
+
+  python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
+      [--model-config CONFIG.json] [--allow-model-config-mismatch]
+  python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --released CKPT.pkl
+      [--name NAME] [--start 2020-01-01T00] [--days 366] [--seeds 0,1,2,3,4,5] [--chunk-days 61]
+      [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
+
+Each seed's run (`ngcm_tools.free_run`) assimilates ERA5 at `--start` and advances 6 h at a time, given ERA5's
+6-hourly sea surface temperature and sea ice (NaN over land for a training checkpoint, as the trainer reads them;
+nearest-filled for the released model, as Google's demo fills them), to `--days` or to the first 6-hourly output
+that is not finite, whichever is first. Every field the model is observed in (all 37 pressure levels) is checked at
+every output. The model runs `--chunk-days` per jitted call, carrying its state, with float32 matmuls at
+`--matmul-precision` (default highest). The model is built and checked as score_checkpoint.py builds it (`--model-config`,
+`--allow-model-config-mismatch`).
+
+Written to OUTPUT_DIR (local or gs://): `seed{N}/timeseries.nc` (6-hourly area-weighted global means of T850, Z500,
+6 h precipitation and, where the model has it, 2 m temperature; the mean 850 hPa zonal wind over 5S-5N, 160-250E;
+and whether each output was finite), `seed{N}/monthly_maps.nc` (monthly means of T850, Z500, U850 and precipitation
+over the finite outputs), the same of ERA5 at the same times in `era5/`, and `summary.json` (per seed, the hours run
+and the first hour not finite, null if none), rewritten as each seed ends.
+
+The wandb run (job type inference; in a beaker job, noted with the experiment's page) is named and grouped as
+score_checkpoint.py's, keeps each seed's `days_finite/seed{N}` and their `min_days_finite` in its summary, and logs
+the time series against the 6-hourly step: `inference/seed{N}/weighted_mean/<field>` and, for ERA5,
+`inference/era5/weighted_mean/<field>`. It refuses to start from uncommitted or unpushed source unless
+--allow-unreproducible. --no-wandb writes only the files.
+"""
+
+import argparse
+import json
+import logging
+import os
+import pathlib
+
+import jax
+from ngcm_tools import free_run
+from ngcm_tools import jobs
+from ngcm_tools import provenance
+from ngcm_tools.scoring import forecasts
+from ngcm_tools.scoring import model_config_check
+from ngcm_tools.scoring import wandb_logging
+import pandas as pd
+
+
+def _seeds(text: str) -> list[int]:
+  seeds = [int(value) for value in text.split(',') if value.strip()]
+  if not seeds or len(set(seeds)) != len(seeds):
+    raise argparse.ArgumentTypeError(
+        f'give distinct comma-separated seeds, got {text!r}'
+    )
+  return seeds
+
+
+def main() -> None:
+  parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+  parser.add_argument(
+      'output_dir', help='where the outputs are written, local or gs://'
+  )
+  model = parser.add_mutually_exclusive_group(required=True)
+  model.add_argument(
+      '--checkpoints-dir',
+      help="a demo-config training run's checkpoints directory",
+  )
+  model.add_argument(
+      '--released', help="a pickled checkpoint of Google's released NeuralGCM"
+  )
+  parser.add_argument(
+      '--step',
+      type=int,
+      help='the training step to run (with --checkpoints-dir)',
+  )
+  parser.add_argument(
+      '--model-config',
+      help=(
+          'a JSON model config to restore into if the run has lost its own'
+          ' (with --checkpoints-dir); default the stored demo config'
+      ),
+  )
+  parser.add_argument(
+      '--allow-model-config-mismatch',
+      action='store_true',
+      help=(
+          'restore into the fallback model config even if it differs from the'
+          " training run's model on wandb, or that cannot be checked"
+      ),
+  )
+  parser.add_argument(
+      '--group', help="the wandb group: the training run's name"
+  )
+  parser.add_argument('--name', help="the run's wandb name")
+  parser.add_argument(
+      '--start',
+      type=pd.Timestamp,
+      default=pd.Timestamp('2020-01-01T00'),
+      help='the start time (ERA5 is assimilated then)',
+  )
+  parser.add_argument(
+      '--days', type=int, default=366, help='the days each seed runs at most'
+  )
+  parser.add_argument(
+      '--seeds',
+      type=_seeds,
+      default=_seeds('0,1,2,3,4,5'),
+      help='comma-separated seeds, one run each',
+  )
+  parser.add_argument(
+      '--chunk-days',
+      type=int,
+      default=61,
+      help='the days run per jitted call',
+  )
+  parser.add_argument(
+      '--matmul-precision',
+      default='highest',
+      choices=('default', 'high', 'highest'),
+      help="jax's float32 matmul precision (jax_default_matmul_precision)",
+  )
+  parser.add_argument(
+      '--wandb-entity', help='wandb user or team; default WANDB_ENTITY'
+  )
+  parser.add_argument(
+      '--wandb-project', help='wandb project; default WANDB_PROJECT'
+  )
+  parser.add_argument(
+      '--allow-unreproducible',
+      action='store_true',
+      help='start even if the source is uncommitted, unpushed or off its pins',
+  )
+  parser.add_argument(
+      '--no-wandb',
+      action='store_true',
+      help='write the outputs without logging them to wandb',
+  )
+  args = parser.parse_args()
+  if args.checkpoints_dir and args.step is None:
+    parser.error('--checkpoints-dir needs --step')
+  if args.released and (
+      args.step is not None
+      or args.model_config
+      or args.allow_model_config_mismatch
+  ):
+    parser.error(
+        '--step, --model-config and --allow-model-config-mismatch are for'
+        ' --checkpoints-dir'
+    )
+  if args.days < 1 or args.chunk_days < 1:
+    parser.error('--days and --chunk-days must be at least 1')
+
+  jobs.log_progress()
+  jax.config.update('jax_default_matmul_precision', args.matmul_precision)
+  entity = args.wandb_entity or os.environ.get('WANDB_ENTITY')
+  project = args.wandb_project or os.environ.get('WANDB_PROJECT')
+  sources, source_problems = provenance.source_record(
+      args.allow_unreproducible or args.no_wandb
+  )
+  training_run_id = (
+      jobs.training_run_id(args.checkpoints_dir)
+      if args.checkpoints_dir
+      else None
+  )
+  group = (
+      jobs.wandb_group(args, training_run_id, entity, project)
+      if not args.no_wandb
+      else args.group
+  )
+  output_dir = args.output_dir.rstrip('/')
+  start = args.start
+  steps = args.days * 24 // free_run.OUTPUT_HOURS
+  chunk_steps = args.chunk_days * 24 // free_run.OUTPUT_HOURS
+
+  data = forecasts.Era5()
+  surface = free_run.sea_surface(data, start, steps)
+  if args.released:
+    runner = free_run.released_runner(
+        forecasts.load_released_model(args.released), data, surface
+    )
+    name = args.name or 'google-' + pathlib.PurePath(args.released).stem
+    model_config_source = model_config_outcome = None
+  else:
+    check_fallback = model_config_check.FallbackCheck(
+        entity,
+        project,
+        training_run_id,
+        allow_mismatch=args.allow_model_config_mismatch,
+    )
+    model, model_config_source, model_config_outcome = (
+        forecasts.model_from_training_checkpoint(
+            args.checkpoints_dir, args.step, check_fallback, args.model_config
+        )
+    )
+    runner = free_run.training_runner(model, data, surface)
+    name = (
+        args.name
+        or f'{group or pathlib.PurePath(args.checkpoints_dir.rstrip("/")).parent.name}-step{args.step}'
+    )
+  config = {
+      'model': 'released' if args.released else 'training_checkpoint',
+      'checkpoint_path': args.released or args.checkpoints_dir,
+      'step': args.step,
+      'model_config_source': model_config_source,
+      'model_config_check': model_config_outcome,
+      'use_ema': not args.released,
+      'training_run_id': training_run_id,
+      'start': start.isoformat(),
+      'days': args.days,
+      'seeds': args.seeds,
+      'chunk_days': args.chunk_days,
+      'matmul_precision': args.matmul_precision,
+      'fields': list(runner.names),
+      'experiment_dir': output_dir,
+      'sources': sources,
+  }
+  print(
+      json.dumps(
+          {**config, 'name': name, 'group': group}, indent=1, default=str
+      ),
+      flush=True,
+  )
+
+  outcomes, series = [], {}
+  longitude, latitude = (
+      data.pressure.longitude.values,
+      data.pressure.latitude.values,
+  )
+  for seed in args.seeds:
+    diagnostics = free_run.Diagnostics(longitude, latitude, runner.names)
+    outcome = free_run.run_seed(
+        runner,
+        start,
+        seed,
+        steps,
+        chunk_steps,
+        diagnostics,
+        on_chunk=free_run.log_seed_progress(seed),
+    )
+    outcomes.append(outcome)
+    series[f'seed{seed}'] = diagnostics.series()
+    jobs.write_netcdf(
+        series[f'seed{seed}'], f'{output_dir}/seed{seed}/timeseries.nc'
+    )
+    jobs.write_netcdf(
+        diagnostics.monthly_maps(), f'{output_dir}/seed{seed}/monthly_maps.nc'
+    )
+    jobs.write_text(
+        json.dumps(free_run.summary(config, outcomes), indent=1, default=str),
+        f'{output_dir}/summary.json',
+    )
+    logging.info('seed %d: %s', seed, outcome)
+
+  era5 = free_run.era5_diagnostics(data, start, steps, chunk_steps)
+  series['era5'] = era5.series()
+  jobs.write_netcdf(series['era5'], f'{output_dir}/era5/timeseries.nc')
+  jobs.write_netcdf(era5.monthly_maps(), f'{output_dir}/era5/monthly_maps.nc')
+  logging.info('wrote %s', output_dir)
+  if args.no_wandb:
+    return
+  with wandb_logging.start_run(
+      entity=entity,
+      project=project,
+      name=name,
+      group=group,
+      config=config,
+      output_dir=output_dir,
+      reference=bool(args.released),
+      source_problems=source_problems,
+  ) as run:
+    free_run.log_to_wandb(run, outcomes, series)
+    logging.info('logged to %s', run.url)
+
+
+if __name__ == '__main__':
+  main()
