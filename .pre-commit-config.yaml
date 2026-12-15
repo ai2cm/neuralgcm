@@ -46,8 +46,12 @@ repos:
     args: [--maxkb=500]
   - id: check-merge-conflict
   - id: check-yaml
+  # Golden checkpoints must stay as written (see
+  # neuralgcm/plus/inference_checkpoint.py).
   - id: end-of-file-fixer
+    exclude: ^neuralgcm/plus/testdata/inference_checkpoint_v[0-9]+/
   - id: trailing-whitespace
+    exclude: ^neuralgcm/plus/testdata/inference_checkpoint_v[0-9]+/
 - repo: local
   hooks:
   # Same check as CI's "pyrefly (new errors)" job; see ai2/README.md. Runs

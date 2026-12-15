@@ -1,95 +1,64 @@
 """Tests of inference checkpoints."""
 
+import dataclasses
 import json
 import os
+from unittest import mock
 
 from absl.testing import absltest
 import coordax as cx
-import dacite
 from flax import nnx
 import jax
 import jax.numpy as jnp
-from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import inference_checkpoint
+from neuralgcm.plus import inference_checkpoint_test_utils as test_utils
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import train
-from neuralgcm.plus import training_test_utils
 from neuralgcm.plus.scripts import make_demo_model_data
 import numpy as np
-from terrax.core import coordinates
 from terrax.core import parallelism
-from terrax.core import typing
 import xarray
 
-_PRESSURE_KEY = 'era5:pressure'
+
+def _model_data() -> model_data_lib.ModelData:
+  """Returns the model data of the tiny model of `test_utils.config()`."""
+  return test_utils.model_data(test_utils.config())
 
 
-def _config(hidden_size: int | None = None) -> model_lib.ModelConfig:
-  """Returns the tiny model's config, or one with other network sizes."""
-  values = training_test_utils.tiny_model_config()
-  if hidden_size is not None:
-    network = training_test_utils.TINY_NETWORK
-    values['learned_physics']['network'] = network | {
-        'config': network['config'] | {'hidden_size': hidden_size}
-    }
-  return dacite.from_dict(
-      model_lib.ModelConfig, values, config=dacite.Config(strict=True)
-  )
-
-
-def _trained_model(mesh: parallelism.Mesh | None = None):
-  """Returns a model, and the states an inference checkpoint of it holds.
-
-  The model's initial parameters are drawn from another seed than the one
-  `inference_checkpoint.load` builds with, and stand for the parameters being
-  optimized. The moving average differs from them in every array, and the
-  statistics from their initial values.
-
-  Args:
-    mesh: Mesh the model is built for. Defaults to an unsharded mesh.
-
-  Returns:
-    The model, the moving average of its parameters, and its statistics.
-  """
-  model = _config().build(
-      mesh or parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(7)
-  )
-  demo_test_utils.randomize_statistics(model, seed=3)
-  statistics = nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS)
-  average = jax.tree.map(
-      lambda x: 0.5 * x + 0.01, nnx.as_pure(nnx.state(model, nnx.Param))
-  )
-  return model, average, statistics
-
-
-def _save(path: str, mesh: parallelism.Mesh | None = None) -> model_lib.Model:
-  """Saves a checkpoint of `_trained_model`, returning the model it describes.
+def _save(
+    path: str,
+    mesh: parallelism.Mesh | None = None,
+    config: model_lib.ModelConfig | None = None,
+) -> model_lib.Model:
+  """Saves a checkpoint of `trained_model`, returning the model it describes.
 
   The returned model holds the moving average of parameters, as the model
   loaded from the checkpoint should.
+
+  Args:
+    path: Directory of the checkpoint.
+    mesh: Mesh the model is built for. Defaults to an unsharded mesh.
+    config: Config saved with the model. Defaults to that of the model.
   """
-  model, average, statistics = _trained_model(mesh)
-  inference_checkpoint.save(
-      path, _config(), demo_test_utils.model_data(), average, statistics
-  )
+  model, average = test_utils.trained_model(mesh)
   nnx.update(model, average)
+  inference_checkpoint.save(
+      path,
+      config or test_utils.config(),
+      _model_data(),
+      model,
+      average,
+  )
   return model
 
 
 def _step_and_observe(model: model_lib.Model):
-  """Returns the prognostics after a step of `model`, and observations."""
-  grid = demo_test_utils.grids().model.lon_lat_grid
-  forcings = demo_test_utils.forcings()
-  inputs = {'nondim_atmosphere_prognostics': demo_test_utils.prognostics(0)}
-  state = model.initial_state(inputs, forcings, cx.field(jax.random.key(0)))
-  state = model.step(state, forcings)
-  levels = coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS)
-  queries: typing.Queries = {
-      _PRESSURE_KEY: {'temperature': cx.coords.compose(levels, grid)},
-  }
-  return state.prognostics, model.observe(state, queries, forcings)
+  model_grids = test_utils.grids(test_utils.config())
+  return test_utils.step_and_observe(
+      model, model_grids, *test_utils.inputs(model_grids)
+  )
 
 
 def _arrays(tree) -> list[np.ndarray]:
@@ -104,6 +73,21 @@ def _arrays(tree) -> list[np.ndarray]:
   ]
 
 
+def _constants(model: model_lib.Model) -> list:
+  """Returns the arrays of the constants of `model`, in traversal order."""
+  return jax.tree.leaves(nnx.state(model, nnx_adapter.CONSTANTS))
+
+
+def _edit_config_item(path: str, edit) -> None:
+  """Applies `edit` to the JSON `config` item of the checkpoint at `path`."""
+  metadata_path = os.path.join(path, 'config', 'metadata')
+  with open(metadata_path) as f:
+    metadata = json.load(f)
+  edit(metadata)
+  with open(metadata_path, 'w') as f:
+    json.dump(metadata, f)
+
+
 class InferenceCheckpointTest(absltest.TestCase):
 
   def _path(self) -> str:
@@ -116,46 +100,87 @@ class InferenceCheckpointTest(absltest.TestCase):
     for a, b in zip(actual_arrays, expected_arrays, strict=True):
       np.testing.assert_array_equal(a, b)
 
+  def assert_constants_equal(self, actual, expected):
+    """Asserts that constants of two models are equal and of equal dtypes."""
+    pairs = zip(_constants(actual), _constants(expected), strict=True)
+    for a, b in pairs:
+      self.assertEqual(a.dtype, b.dtype)
+      np.testing.assert_array_equal(a, b)
+
+  def assert_placed_as_built(self, loaded, mesh: parallelism.Mesh):
+    """Asserts that constants are placed as in a model built for `mesh`.
+
+    Numpy constants stay numpy, and jax ones have the sharding the model
+    built for `mesh` gives them.
+    """
+    built = test_utils.config().build(mesh, _model_data(), nnx.Rngs(0))
+    pairs = zip(_constants(loaded), _constants(built), strict=True)
+    for a, b in pairs:
+      self.assertEqual(type(a), type(b))
+      self.assertEqual(
+          getattr(a, 'sharding', None), getattr(b, 'sharding', None)
+      )
+
   def test_loaded_model_steps_and_observes_like_the_saved_one(self):
     path = self._path()
     model = _save(path)
-    loaded = inference_checkpoint.load(path)
+    loaded = inference_checkpoint.load(path, 'none')
     # The same arrays, computation and device give the same bits.
     self.assert_outputs_equal(
         _step_and_observe(loaded), _step_and_observe(model)
     )
 
-  def test_loads_the_moving_average_of_parameters(self):
+  def test_loads_every_constant(self):
     path = self._path()
-    raw, average, _ = _trained_model()
-    _save(path)
-    loaded = nnx.as_pure(nnx.state(inference_checkpoint.load(path), nnx.Param))
-    raw_leaves = jax.tree.leaves(nnx.as_pure(nnx.state(raw, nnx.Param)))
-    self.assertEqual(jax.tree.structure(loaded), jax.tree.structure(average))
-    for actual, expected, unexpected in zip(
-        jax.tree.leaves(loaded), jax.tree.leaves(average), raw_leaves
-    ):
-      np.testing.assert_array_equal(actual, expected)
-      self.assertFalse(np.array_equal(actual, unexpected))
-
-  def test_loads_the_statistics(self):
-    path = self._path()
-    _, _, statistics = _trained_model()
-    _save(path)
-    loaded = nnx.state(
-        inference_checkpoint.load(path), nnx_adapter.NORMALIZATION_STATISTICS
+    model = _save(path)
+    loaded = inference_checkpoint.load(path, 'none')
+    self.assert_constants_equal(loaded, model)
+    self.assert_placed_as_built(loaded, parallelism.Mesh())
+    # None of them is what building the model gives, as for constants drawn
+    # from the random number generator `load` builds with.
+    built = test_utils.config().build(
+        parallelism.Mesh(), _model_data(), nnx.Rngs(0)
     )
-    expected = jax.tree.leaves(nnx.as_pure(statistics))
-    actual = jax.tree.leaves(nnx.as_pure(loaded))
-    self.assertNotEmpty(expected)
-    for a, b in zip(actual, expected, strict=True):
+    pairs = zip(_constants(loaded), _constants(built), strict=True)
+    for a, b in pairs:
+      self.assertFalse(np.array_equal(a, b))
+
+  def test_saves_the_parameters_given(self):
+    path = self._path()
+    raw, average = test_utils.trained_model()
+    inference_checkpoint.save(
+        path, test_utils.config(), _model_data(), raw, average
+    )
+    loaded = nnx.state(inference_checkpoint.load(path, 'none'), nnx.Param)
+    for a, b in zip(
+        jax.tree.leaves(loaded), jax.tree.leaves(average), strict=True
+    ):
       np.testing.assert_array_equal(a, b)
+
+  def test_loads_with_the_remat_given(self):
+    path = self._path()
+    saved_config = dataclasses.replace(test_utils.config(), remat='timestep')
+    _save(path, config=saved_config)
+    loaded = inference_checkpoint.load(path, 'physics_step')
+    self.assertEqual(loaded.remat, 'physics_step')
+
+  def test_parameters_not_of_the_model_raise(self):
+    model, average = test_utils.trained_model()
+    flat = list(nnx.to_flat_state(average))[1:]
+    with self.assertRaisesRegex(ValueError, 'missing'):
+      inference_checkpoint.save(
+          self._path(),
+          test_utils.config(),
+          _model_data(),
+          model,
+          nnx.from_flat_state(flat),
+      )
 
   def test_loads_the_model_data(self):
     path = self._path()
     _save(path)
     loaded = inference_checkpoint.load_model_data(path)
-    expected = demo_test_utils.model_data()
+    expected = _model_data()
     xarray.testing.assert_identical(loaded.surface, expected.surface)
     self.assertEqual(loaded.scales.keys(), expected.scales.keys())
     for name, table in expected.scales.items():
@@ -168,57 +193,152 @@ class InferenceCheckpointTest(absltest.TestCase):
     # Model data read from netCDF files, as training reads it, has
     # attributes that are numpy values.
     data_dir = self.create_tempdir().full_path
-    written = demo_test_utils.model_data()
+    written = _model_data()
     make_demo_model_data.write(data_dir, written.surface, written.scales)
     expected = model_data_lib.ModelDataConfig(
         surface_path=os.path.join(data_dir, make_demo_model_data.SURFACE_FILE),
         scales={k: os.path.join(data_dir, f'{k}.nc') for k in written.scales},
     ).load()
     path = self._path()
-    _, average, statistics = _trained_model()
-    inference_checkpoint.save(path, _config(), expected, average, statistics)
+    model, average = test_utils.trained_model()
+    inference_checkpoint.save(
+        path, test_utils.config(), expected, model, average
+    )
     loaded = inference_checkpoint.load_model_data(path)
-    xarray.testing.assert_equal(loaded.surface, expected.surface)
+    xarray.testing.assert_identical(loaded.surface, expected.surface)
     for name, table in expected.scales.items():
       with self.subTest(name):
-        xarray.testing.assert_equal(loaded.scales[name], table)
+        xarray.testing.assert_identical(loaded.scales[name], table)
     # The model is built from the loaded data, which must pass its checks.
-    inference_checkpoint.load(path)
+    inference_checkpoint.load(path, 'none')
+
+  def test_model_data_variable_names_with_a_slash_raise(self):
+    model, average = test_utils.trained_model()
+    data = _model_data()
+    surface = data.surface.rename({'land_sea_mask': 'land/sea_mask'})
+    with self.assertRaisesRegex(ValueError, 'contain "/"'):
+      inference_checkpoint.save(
+          self._path(),
+          test_utils.config(),
+          model_data_lib.ModelData(surface=surface, scales=data.scales),
+          model,
+          average,
+      )
+
+  def test_colliding_names_raise(self):
+    with self.assertRaisesRegex(ValueError, 'collide'):
+      inference_checkpoint._nested({'a/b': 1, 'a/b/c': 2})
+    with self.assertRaisesRegex(ValueError, 'collide'):
+      inference_checkpoint._nested({'a/b/c': 1, 'a/b': 2})
 
   def test_model_saved_from_a_sharded_mesh_loads_on_the_default_mesh(self):
     path = self._path()
     mesh = train.Parallelism().build(ensemble_size=2)
     model = _save(path, mesh)
     self.assertIsNotNone(model.mesh.spmd_mesh)
-    loaded = inference_checkpoint.load(path)
+    loaded = inference_checkpoint.load(path, 'none')
     self.assertEqual(loaded.mesh, parallelism.Mesh())
     unsharded = _save(self._path())
     self.assert_outputs_equal(
         _step_and_observe(loaded), _step_and_observe(unsharded)
     )
 
+  def test_loads_onto_a_sharded_mesh_as_built_for_it(self):
+    path = self._path()
+    model = _save(path)
+    mesh = train.Parallelism().build(ensemble_size=2)
+    loaded = inference_checkpoint.load(path, 'none', mesh)
+    self.assertEqual(loaded.mesh, mesh)
+    self.assert_constants_equal(loaded, model)
+    self.assert_placed_as_built(loaded, mesh)
+
   def test_unknown_format_version_raises(self):
     path = self._path()
     _save(path)
-    metadata_path = os.path.join(path, 'config', 'metadata')
-    with open(metadata_path) as f:
-      metadata = json.load(f)
-    self.assertEqual(metadata['format_version'], 1)
-    metadata['format_version'] = 2
-    with open(metadata_path, 'w') as f:
-      json.dump(metadata, f)
-    with self.assertRaisesRegex(ValueError, 'format version 2'):
-      inference_checkpoint.load(path)
 
-  def test_parameters_that_do_not_match_the_config_raise(self):
+    def newer(metadata):
+      self.assertEqual(metadata['format_version'], 1)
+      metadata['format_version'] = 2
+
+    _edit_config_item(path, newer)
+    with self.assertRaisesRegex(ValueError, 'format version 2'):
+      inference_checkpoint.load(path, 'none')
+
+  def test_migrations_apply_before_the_config_is_read(self):
+    # A checkpoint written before a field of `ModelConfig` was renamed, as a
+    # version 1 checkpoint is to code of a version 2 that renamed `tracers`.
     path = self._path()
-    _, average, statistics = _trained_model()
-    config = _config(hidden_size=4)
-    inference_checkpoint.save(
-        path, config, demo_test_utils.model_data(), average, statistics
-    )
+    model = _save(path)
+
+    def old_schema(metadata):
+      metadata['model']['old_tracers'] = metadata['model'].pop('tracers')
+
+    _edit_config_item(path, old_schema)
+    with self.assertRaisesRegex(Exception, 'old_tracers'):
+      inference_checkpoint.load(path, 'none')
+
+    def migration(metadata, arrays):
+      self.assertEqual(metadata['format_version'], 1)
+      metadata['model']['tracers'] = metadata['model'].pop('old_tracers')
+      return metadata, arrays
+
+    with (
+        mock.patch.object(inference_checkpoint, 'FORMAT_VERSION', 2),
+        mock.patch.object(inference_checkpoint, '_MIGRATIONS', {1: migration}),
+    ):
+      loaded = inference_checkpoint.load(path, 'none')
+    self.assert_constants_equal(loaded, model)
+
+  def test_parameters_of_another_shape_raise(self):
+    path = self._path()
+    _save(path, config=test_utils.config(hidden_size=4))
     with self.assertRaisesRegex(ValueError, 'shape'):
-      inference_checkpoint.load(path)
+      inference_checkpoint.load(path, 'none')
+
+  def test_variables_missing_from_the_checkpoint_raise(self):
+    path = self._path()
+    _save(path, config=test_utils.config(num_process_blocks=2))
+    with self.assertRaisesRegex(ValueError, r'missing \[.+\], unexpected \[\]'):
+      inference_checkpoint.load(path, 'none')
+
+  def test_parameters_of_another_type_raise(self):
+    path = self._path()
+    model, average = test_utils.trained_model()
+    average = jax.tree.map(lambda x: x.astype(jnp.float16), average)
+    nnx.update(model, average)
+    inference_checkpoint.save(
+        path, test_utils.config(), _model_data(), model, average
+    )
+    with self.assertRaisesRegex(ValueError, 'type float16'):
+      inference_checkpoint.load(path, 'none')
+
+
+class GoldenCheckpointTest(absltest.TestCase):
+  """Checkpoints of earlier code load and give the model they gave then."""
+
+  def test_loads_golden_checkpoints(self):
+    for version in range(1, inference_checkpoint.FORMAT_VERSION + 1):
+      with self.subTest(version=version):
+        directory = test_utils.golden_dir(version)
+        model = inference_checkpoint.load(
+            os.path.join(directory, test_utils.CHECKPOINT), 'none'
+        )
+        actual = test_utils.outputs(
+            model, *test_utils.expected_inputs(directory)
+        )
+        expected = test_utils.expected_outputs(directory)
+        self.assertEqual(actual.keys(), expected.keys())
+        for key, value in expected.items():
+          # Other versions of jax and XLA, or other CPUs, may order float32
+          # operations differently, changing each result by a few units in
+          # the last place, relative 1e-7, which a step's thousands of
+          # operations may grow to 1e-4. A constant loaded wrongly changes
+          # outputs at a relative 1e-2 or more: each constant was changed
+          # from its built value by 1% plus 0.01 when the file was written.
+          scale = np.nanmax(np.abs(value))
+          np.testing.assert_allclose(
+              actual[key], value, rtol=1e-4, atol=1e-4 * scale, err_msg=key
+          )
 
 
 if __name__ == '__main__':

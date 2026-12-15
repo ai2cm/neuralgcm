@@ -161,9 +161,14 @@ normalization statistics. Reading one also needs the training config and the
 model data files, which it does not hold.
 
 **Inference checkpoint** (`inference_checkpoint`): what is needed to run a
-trained model, and nothing else: its config, the moving average of its
-parameters, its normalization statistics and its model data. A model is built
-from one without any other file. Training cannot resume from one.
+trained model, and nothing else: its config, its constants (the moving
+average of its parameters, normalization statistics and the other constants)
+and its model data. A model is built from one without any other file.
+Training cannot resume from one.
+
+**Golden checkpoint**: a small inference checkpoint of each format version,
+committed with the outputs its model gave when written, which tests load to
+check that old checkpoints still load and give the same model.
 
 **Scale table**: the physical scale of each output variable, a scalar or a
 vertical profile, which maps network outputs of unit scale to physical values.
