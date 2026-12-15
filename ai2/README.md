@@ -15,6 +15,7 @@ review), not as our original commit. We therefore merge upstream into our
 | Path | What |
 | --- | --- |
 | `neuralgcm/`, `docs/`, ... | Upstream code. Changes here are exported upstream. |
+| `neuralgcm/ocean/` | Fork-only: the ocean model, built on fesom-jax, which upstream does not depend on. Code tied to fesom-jax goes in `fesom/`; code that could apply to other data or models stays at the top. |
 | `external/{coordax,dinosaur,terrax}` | Submodules of the [ai2cm](https://github.com/ai2cm) forks of NeuralGCM's dependencies. |
 | `external/fesom_jax` | A copy of [fesom-jax](https://github.com/koldunovn/fesom_jax), synced with it (see [Directories synced with other repositories](#directories-synced-with-other-repositories)). |
 | `ai2/` | Fork-only tooling: the dev environment (`pyproject.toml`, `uv.lock`), `scripts/` and docs. |
@@ -56,7 +57,7 @@ commit the updated `ai2/uv.lock`.
 ## Testing
 
 ```bash
-make test        # neuralgcm tests (pytest -n auto)
+make test        # neuralgcm tests (pytest -n auto), except slow ones
 make test_deps   # coordax, dinosaur, terrax and fesom-jax test suites
 make test_all    # both
 ```
@@ -64,12 +65,23 @@ make test_all    # both
 Choose tests with `TEST_PATH` and pass extra pytest arguments with
 `PYTEST_ARGS`, e.g. `make test TEST_PATH=neuralgcm/base PYTEST_ARGS=-x`.
 Tests run in parallel (`pytest -n auto`); set `PYTEST_XDIST=` to run serially.
+Tests marked `@pytest.mark.slow` (e.g. the end-to-end training run of the demo
+config) are skipped by default: run only them with `make test
+PYTEST_MARKERS=slow`, or everything with `make test PYTEST_MARKERS=`. CI runs
+them in a separate job.
+
+CI enforces the marker: its main test job passes `--enforce-fast-timeout`,
+which fails any test not marked slow that takes over 60 s
+(`FAST_TEST_TIMEOUT_SECONDS` in `conftest.py`). Speed such a test up or mark
+it slow. The limit is off locally, where wall-clock time depends on machine
+load.
 
 ## Linting
 
 [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) formats Python with
 [pyink](https://github.com/google/pyink) (Google's fork of black) using the
-settings closest to upstream's, and runs some basic file checks.
+settings closest to upstream's, runs some basic file checks, and checks for
+new pyrefly errors (see [Type checking](#type-checking)).
 
 ```bash
 make lint   # runs every hook on all files
@@ -77,7 +89,8 @@ make lint   # runs every hook on all files
 
 `make lint` fixes what it can; review and commit the changes. With
 `pre-commit install` (see [Setup](#setup)) the hooks also run on staged files
-at each commit. CI (`ai2-pre-commit`) runs `make lint` on every PR.
+at each commit. CI (`ai2-pre-commit`) runs `make lint` on every PR, skipping
+the pyrefly hook, which has its own CI job.
 
 Upstream's code doesn't all pass these hooks, and reformatting it here would
 conflict with upstream merges and add noise to upstream PRs. So the config
@@ -105,7 +118,21 @@ error; but nor does a copy of an existing error (same file, column, code and
 message), e.g. a duplicated block of code. It needs `.venv` (`make venv`). Set
 `TYPECHECK_BASE` to compare against another ref.
 
-CI (`ai2-pre-commit`) runs it on each PR, except on upstream sync PRs.
+The `pyrefly-new-errors` pre-commit hook runs `make typecheck` (in `make lint`,
+and at each commit if you ran `pre-commit install`) when a Python file or
+`pyrefly.toml` changes, other than the excluded upstream files listed in
+`.pre-commit-config.yaml`; it takes a few seconds. (CI still catches errors in
+those files, or from changes that don't trigger the hook, such as a lockfile
+change.) At commit time pre-commit stashes unstaged changes first, so it checks
+what you are committing, but untracked Python files under `neuralgcm/` are
+checked too. On a branch stacked
+on another PR, errors from the PRs below yours also count as new unless you set
+`TYPECHECK_BASE` to the branch you are stacked on, e.g.
+`export TYPECHECK_BASE=origin/<parent-branch>`. To skip it for one commit, use
+`SKIP=pyrefly-new-errors git commit ...`.
+
+CI (`ai2-pre-commit`) runs it on each PR against the PR's base branch, except
+on upstream sync PRs.
 
 ## Running on Beaker
 

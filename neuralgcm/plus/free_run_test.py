@@ -185,8 +185,8 @@ class ScheduleTest(absltest.TestCase):
 class StatisticsTest(absltest.TestCase):
 
   def test_area_mean_matches_offline_definition(self):
-    # ngcm_tools.free_run.area_mean: values times cos(latitude) normalized to
-    # mean 1 over the latitudes, averaged over longitude and latitude.
+    # The offline test's global mean: values times cos(latitude) normalized
+    # to mean 1 over the latitudes, averaged over longitude and latitude.
     rng = np.random.default_rng(0)
     values = rng.normal(size=(2, len(_LONGITUDE), len(_LATITUDE)))
     cos = np.cos(np.deg2rad(_LATITUDE))

@@ -1,6 +1,3 @@
-# Copied from ai2/ngcm_tools/ngcm_tools/terrax_patches.py in PR #27
-# (ai2-atmosphere-training), the baseline demo training, importing siblings
-# in place of ngcm_tools. Import it from ngcm_tools once that merges.
 """Changes to terrax that our training needs and the pinned terrax lacks.
 
 The submodule under external/terrax may only point at commits on the terrax

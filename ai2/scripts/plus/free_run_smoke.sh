@@ -26,7 +26,7 @@ OVERRIDES=(
   wandb=null
   "free_run_evals=[{name: free_run, cadence: 2500, members: 6, start: '2020-01-01T00', duration: 2d, chunk: 1d}]"
 )
-OVERRIDE_FLAGS=(--free_run_only --remat "{step_policy: remat, observe_policy: remat, process_policy: remat}")
+OVERRIDE_FLAGS=(--free_run_only --remat all)
 for override in "${OVERRIDES[@]}"; do
   OVERRIDE_FLAGS+=(--override "$override")
 done

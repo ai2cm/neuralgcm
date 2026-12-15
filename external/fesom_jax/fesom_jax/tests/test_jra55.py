@@ -163,11 +163,11 @@ def test_clamp_holds_and_releases(jra):
 def test_g2r_trig_cache_is_bit_identical(jra):
     """``_vector_g2r`` fed the precomputed ``_g2r_trig`` table (the reader's per-step
     path) must reproduce the on-the-fly trig path bit-for-bit."""
-    from fesom_jax import jra55
+    from fesom_jax import jra55, rotation
     geo = np.asarray(jra["mesh"].geo_coord_nod2D)
     rot = np.asarray(jra["mesh"].coord_nod2D)
     glon, glat, rlon, rlat = geo[:, 0], geo[:, 1], rot[:, 0], rot[:, 1]
-    M = jra55._rotation_matrix()
+    M = rotation.rotation_matrix()
     rng = np.random.default_rng(1)
     u0 = rng.normal(size=glon.shape[0])
     v0 = rng.normal(size=glon.shape[0])
@@ -182,8 +182,8 @@ def test_wind_rotation_is_active(jra):
     """The integrated wind matching the (rotated) C dump in ``test_fields_match_c``
     already proves the rotation fired correctly. Here pin the two properties it must
     have: magnitude preservation and being a genuine (non-identity) rotation."""
-    from fesom_jax import jra55
-    M = jra55._rotation_matrix()
+    from fesom_jax import jra55, rotation
+    M = rotation.rotation_matrix()
     # Use the mesh's own (geographic, rotated) coord pairs — a consistent g2r mapping,
     # which is the only case where the vector rotation is magnitude-preserving.
     geo = np.asarray(jra["mesh"].geo_coord_nod2D)

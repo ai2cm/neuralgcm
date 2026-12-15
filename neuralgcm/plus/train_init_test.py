@@ -116,6 +116,7 @@ class RampTest(absltest.TestCase):
                     'target_interval': '1h',
                     'pushforward': '2h',
                     'pushforward_ramp_steps': 2,
+                    'pushforward_probability': 1.0,
                 },
             ],
             wandb={'project': 'test'},
@@ -147,9 +148,59 @@ class RampTest(absltest.TestCase):
     logged = [c.args[0] for c in wandb_init.return_value.log.call_args_list]
     self.assertLen(logged, 4)
     for values in logged:
-      self.assertCountEqual(values, ['loss', 'grad_norm', 'skipped_steps'])
+      self.assertCountEqual(
+          values, ['loss', 'grad_norm', 'skipped_steps', 'pushforward_hours']
+      )
       self.assertTrue(np.isfinite(values['grad_norm']))
       self.assertEqual(values['skipped_steps'], 0)
+    self.assertEqual(
+        [values['pushforward_hours'] for values in logged], [0, 0, 1, 2]
+    )
+
+  def test_mixes_steps_with_and_without_pushforward(self):
+    root = self.create_tempdir().full_path
+    config = train.TrainConfig.from_dict(
+        _config(
+            root,
+            stages=[
+                {'steps': 1, 'rollout': '1h', 'target_interval': '1h'},
+                {
+                    'steps': 8,
+                    'rollout': '1h',
+                    'target_interval': '1h',
+                    'pushforward': '2h',
+                },
+            ],
+            wandb={'project': 'test'},
+        )
+    )
+    calls = []
+    train_step_fn = training.Trainer.train_step_fn
+
+    def recorded(trainer, model, pushforward=np.timedelta64(0, 's'), **kw):
+      calls.append((pushforward // HOUR, kw.get('data_end')))
+      return train_step_fn(trainer, model, pushforward, **kw)
+
+    with (
+        mock.patch.object(training.Trainer, 'train_step_fn', recorded),
+        mock.patch.object(train.wandb, 'init') as wandb_init,
+    ):
+      config.build().run()
+    logged = [c.args[0] for c in wandb_init.return_value.log.call_args_list]
+    hours = [values['pushforward_hours'] for values in logged[1:]]
+    # The default probability 0.5 draws each step's pushforward; the draws of
+    # seed 0 give both, each compiled once, the one without on data cut to
+    # the rollout.
+    self.assertCountEqual(set(hours), [0, 2])
+    stage = config.stages[1].build()
+    self.assertEqual(
+        hours,
+        [
+            stage.step_pushforward(k, k - 1, config.seed) // HOUR
+            for k in range(1, 9)
+        ],
+    )
+    self.assertCountEqual(calls, [(0, None), (2, None), (0, 1 * HOUR)])
 
 
 if __name__ == '__main__':

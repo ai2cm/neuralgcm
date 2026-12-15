@@ -6,9 +6,12 @@ import inspect
 import json
 import os
 import shutil
+from typing import Any, TypeVar
 from unittest import mock
 
+from absl import flags
 from absl.testing import absltest
+from absl.testing import flagsaver
 import coordax as cx
 import dacite
 from flax import nnx
@@ -21,9 +24,11 @@ from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
 from neuralgcm.plus import train
+from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 import numpy as np
+import pytest
 from terrax.core import coordinates
 from terrax.core import normalizations
 from terrax.core import parallelism
@@ -75,7 +80,8 @@ def _demo_trainer_kwargs() -> dict:
 def _dataset(names, coord) -> xarray.Dataset:
   """A dataset of zeros on `coord` at two times."""
   timedelta = coordinates.TimeDelta(np.arange(2) * np.timedelta64(6, 'h'))
-  start = cx.field(jdt.to_datetime(demo_test_utils.START))
+  # coordax fields hold jax_datetime values, but its signature omits them.
+  start = cx.field(jdt.to_datetime(demo_test_utils.START))  # pyrefly: ignore[bad-argument-type]
   fields = {
       v: cx.field(
           np.zeros(cx.coords.compose(timedelta, coord).shape, np.float32),
@@ -103,12 +109,18 @@ def _demo_mesh() -> parallelism.Mesh:
   return train.Parallelism().build(DEMO_TRAINING['ensemble_size'])
 
 
-def _parse(cls, key: str):
-  value = DEMO_TRAINING[key]
+T = TypeVar('T')
+
+
+def _parse(cls: type[T], key: str) -> T:
+  return dacite.from_dict(
+      cls, DEMO_TRAINING[key], config=dacite.Config(strict=True)
+  )
+
+
+def _parse_list(cls: type[T], key: str) -> list[T]:
   config = dacite.Config(strict=True)
-  if isinstance(value, list):
-    return [dacite.from_dict(cls, v, config=config) for v in value]
-  return dacite.from_dict(cls, value, config=config)
+  return [dacite.from_dict(cls, v, config=config) for v in DEMO_TRAINING[key]]
 
 
 def _calibration_datasets(stage: trainer.TrainStage, days: int) -> dict:
@@ -120,7 +132,8 @@ def _calibration_datasets(stage: trainer.TrainStage, days: int) -> dict:
   count = days * 4
   interval = np.timedelta64(6, 'h')
   timedelta = coordinates.TimeDelta(np.arange(count) * interval)
-  start = cx.field(jdt.to_datetime(demo_test_utils.START))
+  # coordax fields hold jax_datetime values, but its signature omits them.
+  start = cx.field(jdt.to_datetime(demo_test_utils.START))  # pyrefly: ignore[bad-argument-type]
   grid = demo_test_utils.grids().model.lon_lat_grid
   levels = coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS)
   values = {
@@ -140,7 +153,7 @@ def _calibration_datasets(stage: trainer.TrainStage, days: int) -> dict:
         continue
       spatial = [
           c
-          for c in coord.coordinates
+          for c in cx.coords.canonicalize(coord)
           if not isinstance(c, coordinates.TimeDelta)
       ]
       zeros = np.zeros(cx.coords.compose(timedelta, *spatial).shape)
@@ -202,7 +215,7 @@ def _write_config(root: str) -> str:
           {'steps': 1, 'rollout': '2h', 'pushforward': '2h'},
       ],
       'calibration': {
-          'time_slice': ['2020-01-01T00', '2020-01-01T11'],
+          'time_slice': {'start': '2020-01-01T00', 'end': '2020-01-01T11'},
           'batch_count': 2,
       },
       'evals': [{
@@ -210,7 +223,7 @@ def _write_config(root: str) -> str:
           'cadence': 1,
           'rollout': '2h',
           'target_interval': '1h',
-          'time_slice': ['2020-01-01T00', '2020-01-01T11'],
+          'time_slice': {'start': '2020-01-01T00', 'end': '2020-01-01T11'},
           'batch_size': 4,
           'metrics': {
               'era5:pressure': {
@@ -248,6 +261,7 @@ class TrainTest(absltest.TestCase):
     # The two latest checkpoints, and those every 2 steps.
     self.assertCountEqual(os.listdir(checkpoints), ['2', '3', '4'])
 
+  @pytest.mark.slow
   def test_trains_and_resumes(self):
     path = _write_config(self.create_tempdir().full_path)
     with open(path) as f:
@@ -382,6 +396,13 @@ class ConfigTest(absltest.TestCase):
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
 
+  def test_invalid_time_slice_raises(self):
+    for name in ('start', 'end'):
+      with self.subTest(name=name):
+        time_slice = {'start': '2020', 'end': '2021'} | {name: 'soon'}
+        data = dict(self.config['data'], time_slice=time_slice)
+        self._assert_raises(f'{name} must be a time', data=data)
+
   def test_targets_without_dataset_raise(self):
     data = dict(self.config['data'], datasets={})
     self._assert_raises('no dataset', data=data)
@@ -438,6 +459,15 @@ class ConfigTest(absltest.TestCase):
                 'pushforward_ramp_levels': 0,
             },
             'pushforward_ramp_levels',
+        ),
+        (
+            {
+                'steps': 2,
+                'rollout': '2h',
+                'pushforward': '2h',
+                'pushforward_probability': 0.0,
+            },
+            'pushforward_probability',
         ),
     ]:
       with self.subTest(stage=stage):
@@ -508,6 +538,33 @@ class PushforwardRampTest(absltest.TestCase):
     stage = self._stage('120h', 2)
     self.assertEqual(self._hours(stage, range(4)), [0, 60, 120, 120])
 
+  def test_draws_pushforward_with_probability(self):
+    stage = train.StageConfig(
+        steps=1000,
+        rollout='24h',
+        target_interval='6h',
+        pushforward='48h',
+        pushforward_ramp_steps=500,
+    ).build()
+    self.assertEqual(stage.pushforward_probability, 0.5)
+
+    def hours(stage, seed=0):
+      return [
+          stage.step_pushforward(2500 + k, k, seed) // np.timedelta64(1, 'h')
+          for k in range(1000)
+      ]
+
+    drawn = hours(stage)
+    ramp = self._hours(stage, range(1000))
+    # Each step has the ramp's pushforward or none, the same on every call.
+    self.assertTrue(all(h in (0, r) for h, r in zip(drawn, ramp)))
+    self.assertEqual(drawn, hours(stage))
+    self.assertNotEqual(drawn, hours(stage, seed=1))
+    with_pushforward = sum(h == 48 for h in drawn[500:])
+    self.assertBetween(with_pushforward, 200, 300)
+    always = dataclasses.replace(stage, pushforward_probability=1.0)
+    self.assertEqual(hours(always), ramp)
+
   def test_rollout_excludes_pushforward(self):
     self.assertEqual(self._stage('120h', 500).rollout, np.timedelta64(24, 'h'))
 
@@ -554,13 +611,13 @@ class DemoConfigTest(absltest.TestCase):
     self.assertEqual(config.checkpoint_every, 500)
 
   def test_parses_sweep_overrides(self):
-    # The overrides of an arm of ai2/scripts/plus/train_sweep.sh.
+    # The overrides of an arm of a sweep of Muon with pushforwards.
     overrides = (
         [
-            'experiment_dir=gs://bucket/runs/plus-muon5e-4-pf120h-clipramp',
+            'experiment_dir=gs://bucket/runs/plus-muon5e-4-pf120h-pfmix',
             (
                 'wandb={entity: ai2cm, project: ngcm-plus, name:'
-                ' plus-muon5e-4-pf120h-clipramp}'
+                ' plus-muon5e-4-pf120h-pfmix}'
             ),
             'optimizer.type=muon',
             'optimizer.learning_rate=5.0e-4',
@@ -578,6 +635,7 @@ class DemoConfigTest(absltest.TestCase):
             ),
         ]
         + [f'stages.{i}.pushforward=120h' for i in (1, 2, 3)]
+        + [f'stages.{i}.pushforward_probability=0.5' for i in (1, 2, 3)]
         + ['stages.1.pushforward_ramp_steps=500']
     )
     config = train.TrainConfig.from_dict(
@@ -589,6 +647,9 @@ class DemoConfigTest(absltest.TestCase):
     self.assertEqual(config.init_from.step, 2500)
     stages = [stage.build() for stage in config.stages]
     self.assertEqual([s.ramp_steps for s in stages], [0, 500, 0, 0])
+    self.assertEqual(
+        [s.pushforward_probability for s in stages], [0.5, 0.5, 0.5, 0.5]
+    )
     self.assertEqual(
         [s.pushforward // np.timedelta64(1, 'h') for s in stages],
         [0, 120, 120, 120],
@@ -697,7 +758,9 @@ class DemoParityTest(absltest.TestCase):
         )
         updates, _ = optimizer.update(grads, at_step, params)
         expected, _ = demo_optimizer.update(grads, at_step, params)
-        np.testing.assert_array_equal(updates['w'], expected['w'])
+        np.testing.assert_array_equal(
+            jax.tree.leaves(updates), jax.tree.leaves(expected)
+        )
     self.assertEqual(
         DEMO_TRAINING['ema_num_steps'],
         self.demo['optimization_config'].ema_num_steps,
@@ -708,7 +771,7 @@ class DemoParityTest(absltest.TestCase):
 
   def test_stages(self):
     data = _parse(train.DataConfig, 'data')
-    stages = _parse(train.StageConfig, 'stages')
+    stages = _parse_list(train.StageConfig, 'stages')
     model = demo_test_utils.model_config().build(
         parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0)
     )
@@ -747,13 +810,17 @@ class DemoParityTest(absltest.TestCase):
         self.assertEqual(
             data.shuffle_buffer_size, demo_stage.shuffle_buffer_size
         )
-        self.assertEqual(tuple(data.time_slice), demo_stage.train_time_slice)
+        assert data.time_slice is not None
+        self.assertEqual(
+            data.time_slice.as_tuple(), demo_stage.train_time_slice
+        )
 
   def test_parallelism(self):
     # The demo shards ensembles over 2 devices by default, as train.py does on
     # an even number of devices such as the test's 8. The demo's mesh above
     # has one ensemble shard, so that it fits on any number of devices.
     mesh = _demo_mesh()
+    assert mesh.spmd_mesh is not None
     demo_shards = (
         inspect.signature(demo.get_config).parameters['ensemble_shards'].default
     )
@@ -762,7 +829,7 @@ class DemoParityTest(absltest.TestCase):
     self.assertEqual(mesh.field_partitions, demo_mesh.field_partitions)
 
   def test_eval(self):
-    (eval_config,) = _parse(train.EvalConfig, 'evals')
+    (eval_config,) = _parse_list(train.EvalConfig, 'evals')
     data = _parse(train.DataConfig, 'data')
     (demo_eval,) = self.demo['eval_schedule'].stages
     model = demo_test_utils.model_config().build(
@@ -799,8 +866,12 @@ class DemoParityTest(absltest.TestCase):
         train.batch_size_per_device(eval_config.batch_size, _demo_mesh()),
         demo_eval.batch_size_per_device,
     )
-    self.assertEqual(tuple(eval_config.time_slice), demo_eval.eval_time_slice)
-    self.assertEqual(tuple(data.time_slice), demo_eval.train_time_slice)
+    assert eval_config.time_slice is not None
+    self.assertEqual(
+        eval_config.time_slice.as_tuple(), demo_eval.eval_time_slice
+    )
+    assert data.time_slice is not None
+    self.assertEqual(data.time_slice.as_tuple(), demo_eval.train_time_slice)
     self.assertEqual(
         train.timesteps_lib.parse_timedelta(data.time_sample_offset),
         demo_eval.time_sample_offset,
@@ -848,6 +919,7 @@ class DemoParityTest(absltest.TestCase):
 class DemoCalibrationTest(absltest.TestCase):
   """`DEMO_TRAINING` collects the statistics the demo configuration does."""
 
+  @pytest.mark.slow
   def test_matches_demo_calibrator(self):
     with demo_test_utils.small_grid_patches():
       kwargs = _demo_trainer_kwargs()
@@ -857,13 +929,14 @@ class DemoCalibrationTest(absltest.TestCase):
         if isinstance(c, model_calibrators.CollectNormalizationStats)
     ]
     calibration = _parse(train.CalibrationConfig, 'calibration')
+    start, end = calibration.time_slice.as_tuple()
     self.assertEqual(
         demo_calibrator,
         model_calibrators.CollectNormalizationStats(
             train_stage_idx=0,
             rng_seed=calibration.seed,
-            time_start=calibration.time_slice[0],
-            time_end=calibration.time_slice[1],
+            time_start=start,
+            time_end=end,
             batch_count=calibration.batch_count,
         ),
     )
@@ -873,7 +946,9 @@ class DemoCalibrationTest(absltest.TestCase):
         demo_calibrator, time_end='2005-01-02', batch_count=1
     )
     calibration = dataclasses.replace(
-        calibration, time_slice=['2005-01-01', '2005-01-02'], batch_count=1
+        calibration,
+        time_slice=train.TimeSlice('2005-01-01', '2005-01-02'),
+        batch_count=1,
     )
     schedule = kwargs['train_schedule']
     datasets = _calibration_datasets(schedule.stages[0], days=2)
@@ -893,7 +968,7 @@ class DemoCalibrationTest(absltest.TestCase):
       demo_calibrator(reference, loader, schedule)
 
     data = _parse(train.DataConfig, 'data')
-    stage = _parse(train.StageConfig, 'stages')[0].build()
+    stage = _parse_list(train.StageConfig, 'stages')[0].build()
     calibration.calibrate(
         model,
         loader,
@@ -939,6 +1014,7 @@ class ParallelismTest(absltest.TestCase):
     for (ensemble_size, x_shards), shape in cases.items():
       with self.subTest(ensemble_size=ensemble_size, x_shards=x_shards):
         mesh = train.Parallelism(x_shards=x_shards).build(ensemble_size)
+        assert mesh.spmd_mesh is not None
         self.assertEqual(dict(mesh.spmd_mesh.shape), shape)
         self.assertEqual(
             mesh.field_partitions['horizontal'],
@@ -950,7 +1026,7 @@ class ParallelismTest(absltest.TestCase):
       train.Parallelism(x_shards=3).build(2)
 
   def test_invalid_options_raise(self):
-    cases = {
+    cases: dict[str, dict[str, Any]] = {
         'positive': dict(z_shards=0),
         'needs schemas': dict(field_partitions={'horizontal': {}}),
         'cannot partition': dict(
@@ -967,6 +1043,24 @@ class ParallelismTest(absltest.TestCase):
       with self.subTest(message):
         with self.assertRaisesRegex(ValueError, message):
           train.Parallelism(**kwargs)
+
+  def test_flags_set_rematerialization(self):
+    with self.subTest('default'):
+      self.assertEqual(train.parallelism_from_flags(), train.Parallelism())
+    # Flag values as parsed from e.g. `--remat process,step`.
+    cases = {
+        ('all',): training.RematConfig('remat', 'remat', 'remat'),
+        ('step',): training.RematConfig(step_policy='remat'),
+        ('process', 'step'): training.RematConfig(
+            step_policy='remat', process_policy='remat'
+        ),
+    }
+    for parts, expected in cases.items():
+      with self.subTest(parts), flagsaver.flagsaver(remat=list(parts)):
+        self.assertEqual(train.parallelism_from_flags().remat, expected)
+    with self.assertRaisesRegex(flags.IllegalFlagValueError, 'must be "all"'):
+      with flagsaver.flagsaver(remat=['recompute']):
+        pass
 
   def test_batch_size_per_device(self):
     mesh = train.Parallelism().build(2)
@@ -985,12 +1079,12 @@ class ParallelismTest(absltest.TestCase):
 class EvalConfigTest(absltest.TestCase):
 
   def _config(self, **overrides):
-    kwargs = dict(
+    kwargs: dict[str, Any] = dict(
         name='eval',
         cadence=10,
         rollout='24h',
         target_interval='6h',
-        time_slice=['2024', '2025'],
+        time_slice=train.TimeSlice('2024', '2025'),
         metrics={
             'era5:pressure': train.EvalMetricsConfig(
                 variables=['temperature'],
@@ -1020,7 +1114,6 @@ class EvalConfigTest(absltest.TestCase):
     cases = {
         'is the loss evaluation': dict(name='loss'),
         'must be positive': dict(batches=0),
-        'start, end': dict(time_slice=['2024']),
         'at least one dataset': dict(metrics={}),
         r'\[48\] of era5:pressure are not target times': dict(
             metrics=leads(12, 48)
@@ -1039,7 +1132,8 @@ class EvalConfigTest(absltest.TestCase):
           variables=['t'],
           levels=[500],
           lead_times_in_hours=[6],
-          metrics=['mae'],
+          # An invalid metric, which its Literal annotation excludes.
+          metrics=['mae'],  # pyrefly: ignore[bad-argument-type]
       )
     with self.assertRaisesRegex(ValueError, 'levels must not be empty'):
       train.EvalMetricsConfig(

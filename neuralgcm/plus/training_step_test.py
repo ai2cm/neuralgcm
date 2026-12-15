@@ -1,15 +1,20 @@
-"""Tests of skipping non-finite steps and cutting data in `Trainer` steps."""
+"""Tests of `Trainer` steps: skipping non-finite ones, cutting data, initializer gradients."""
 
 from absl.testing import absltest
 import coordax as cx
+import dacite
+from flax import nnx
 import jax
 import numpy as np
 import optax
+from neuralgcm.plus import demo_test_utils
+from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import train
 from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 from terrax.core import coordinates
+from terrax.core import parallelism
 from terrax.metrics import aggregation
 from terrax.metrics import evaluators
 from terrax.metrics import probabilistic_losses
@@ -183,6 +188,56 @@ class SkipNonFiniteTest(absltest.TestCase):
         jax.tree.map(lambda a, b: a - b, state.params, initial.params)
     )
     np.testing.assert_allclose(update, max_norm, rtol=1e-4)
+
+
+def _model_with_learned_initializer():
+  """The tiny model, with a learned correction of its assimilation."""
+  config = training_test_utils.tiny_model_config()
+  config['assimilation_sources']['pressure']['correction'] = {
+      'network': training_test_utils.TINY_NETWORK,
+      'correction_scales': 'assimilation_correction',
+      'features': ['lon_lat'],
+  }
+  return dacite.from_dict(
+      model_lib.ModelConfig, config, config=dacite.Config(strict=True)
+  ).build(parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0))
+
+
+class InitializerGradientTest(absltest.TestCase):
+
+  def test_only_steps_without_pushforward_train_the_initializer(self):
+    model = _model_with_learned_initializer()
+    trainer = _trainer(
+        training_test_utils.training_data(), optimizer=optax.sgd(1.0)
+    )
+    initial = trainer.init(model)
+    inputs, forcings = _batch(model, 2)
+
+    def changed(pushforward, data_end):
+      state, loss, _ = trainer.train_step_fn(
+          model, pushforward, data_end=data_end
+      )(initial, 0, inputs, forcings)
+      self.assertTrue(np.isfinite(loss))
+      flat = {}
+      for (path, before), after in zip(
+          jax.tree_util.tree_flatten_with_path(initial.params)[0],
+          _host(state.params),
+      ):
+        group = 'initializer' if 'initializer' in str(path) else 'other'
+        flat.setdefault(group, []).append(
+            bool(np.any(np.asarray(jax.device_get(before)) != after))
+        )
+      return {group: any(values) for group, values in flat.items()}
+
+    # The pushforward computes the initial state under stop_gradient, so
+    # plain gradient descent leaves the initializer's parameters unchanged.
+    self.assertEqual(changed(HOUR, None), {'initializer': False, 'other': True})
+    # A step without pushforward, on the same data cut to its rollout,
+    # trains them.
+    self.assertEqual(
+        changed(np.timedelta64(0, 's'), HOUR),
+        {'initializer': True, 'other': True},
+    )
 
 
 class DataEndTest(absltest.TestCase):
