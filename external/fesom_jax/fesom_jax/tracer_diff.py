@@ -29,7 +29,7 @@ and, for the temperature tracer, a shortwave-penetration flux divergence per lay
   ``use_jra``, off under analytical forcing ⇒ ``sw_3d=0``).
 
 * ``tendency`` — a tracer tendency ``[nod2D, nl]`` in the tracer's units per second
-  (``step``'s ``ts_tendency``), added on each wet layer as ``dt·tendency·hnode_new``, the
+  (``step``'s ``tendencies.T`` or ``.S``), added on each wet layer as ``dt·tendency·hnode_new``, the
   same way as the surface flux and the shortwave. ``None`` ⇒ skip.
 
 With ``bc_surf=None``, ``sw_3d=None`` and ``tendency=None`` the result is **bit-identical** to the
@@ -144,7 +144,7 @@ def impl_vert_diff_one(mesh: Mesh, T, Kv, hnode_new, *, dt: float = DT_DEFAULT,
         sw_div = (sw_3d - _shift_up(sw_3d) * (_shift_up(area) / safe_av)) * dt
         rhs = rhs + jnp.where(valid, sw_div, 0.0)
 
-    # the tracer tendency (step's ts_tendency), on each wet layer
+    # the tracer tendency (step's tendencies.T or .S), on each wet layer
     if tendency is not None:
         rhs = rhs + jnp.where(valid, dt * tendency * hnode_new, 0.0)
 

@@ -305,8 +305,9 @@ def ice_surface_step(cfg: IceConfig, mesh: Mesh, state: State, sf, fs, *,
     ``mevp_wide`` (a :class:`fesom_jax.ice_wide.MevpWide`, sharded mEVP only; ``None`` ⇒
     unchanged): the mEVP subcycles run on K-ring ice lanes with one exchange every K subcycles.
 
-    ``ice_tendency``: ``step``'s ice tendency, already checked there, or ``None``. On steps that update the ice, it
-    is added after the advection and before the cut-off and the thermodynamics (:func:`_add_ice_tendency`).
+    ``ice_tendency``: the sea-ice fields set in ``step``'s ``tendencies``, as a dict and already checked there, or
+    ``None``. On steps that update the ice, it is added after the advection and before the cut-off and the
+    thermodynamics (:func:`_add_ice_tendency`).
 
     **Sea ice every N ocean steps** (``cfg.ice_ave_steps = N > 1``, opt-in; plan Task 12),
     FESOM2's scheme (``fesom_module.F90:1100-1166``, e96a2b13; the same in 4ccdd35a, the R2

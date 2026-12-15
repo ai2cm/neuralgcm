@@ -1,4 +1,5 @@
-"""Tests for the held tracer tendency, ``step(ts_tendency=)``, on pi with a constant atmosphere (no forcing files).
+"""Tests for the held tracer tendencies, ``T`` and ``S`` of ``step``'s ``tendencies``, on pi with a constant
+atmosphere (no forcing files).
 
 The main checks: a top-layer temperature tendency must reproduce the surface heat flux it stands in for, and a
 uniform tendency must change the heat and salt content by ``dt·rate·volume`` in one step. Single-precision steps
@@ -24,6 +25,7 @@ from fesom_jax.config import VCPW
 from fesom_jax.mesh import DEFAULT_PI_MESH_DIR, load_mesh
 from fesom_jax.params import Params
 from fesom_jax.phc_ic import PACKAGED_PI_IC_DIR, cold_start_state
+from fesom_jax.step import HeldTendencies
 from fesom_jax.surface_forcing import _static_from_mesh
 from fesom_jax.tests._checks import (assert_matches_central_differences, assert_same_change, assert_single_state,
                                      assert_state_unchanged, implicit_promotions)
@@ -54,7 +56,7 @@ def pi():
 def _advance(state, params, tendency, mesh, op, stress, sf, static, *, n_steps=STEPS):
     for i in range(n_steps):
         state = stepmod.step(state, mesh, op, stress, params, dt=DT, is_first_step=(i == 0), step_forcing=sf,
-                             forcing_static=static, ts_tendency=tendency)
+                             forcing_static=static, tendencies=tendency)
     return state
 
 
@@ -79,13 +81,14 @@ def test_a_top_layer_tendency_is_the_surface_heat_flux_it_spreads(pi):
     flux = _run(pi, params=dataclasses.replace(Params.defaults(), surface_adj={"heat": jnp.full(nodes, HEAT)}))
     top = np.zeros(pi.wet.shape)
     top[:, 0] = HEAT / (VCPW * np.asarray(pi.s0.hnode)[:, 0])
-    seam = _run(pi, {"T": jnp.asarray(top)})
+    seam = _run(pi, HeldTendencies(T=jnp.asarray(top)))
     assert_same_change(seam, flux, stock, ("T", "S", "uv", "eta_n"), f"the seam against {HEAT} W/m²")
 
 
 def test_a_uniform_tendency_changes_the_contents_by_rate_times_volume_in_a_step(pi):
     stock = _run(pi, forced=False, n_steps=1)
-    tendency = {"T": jnp.asarray(np.where(pi.wet, RATE_T, 0.0)), "S": jnp.asarray(np.where(pi.wet, RATE_S, 0.0))}
+    tendency = HeldTendencies(T=jnp.asarray(np.where(pi.wet, RATE_T, 0.0)),
+                              S=jnp.asarray(np.where(pi.wet, RATE_S, 0.0)))
     held = _run(pi, tendency, forced=False, n_steps=1)
     eps, levels = np.finfo(np.float64).eps, pi.wet.shape[1]
     for name, rate in (("T", RATE_T), ("S", RATE_S)):
@@ -99,8 +102,8 @@ def test_a_uniform_tendency_changes_the_contents_by_rate_times_volume_in_a_step(
 
 def test_a_zero_tendency_leaves_the_state_unchanged(pi):
     zero, probe = (jnp.zeros(pi.wet.shape), 1e-8 * RATE_T * jnp.asarray(pi.wet))
-    assert_state_unchanged(_run(pi), _run(pi, {"T": zero, "S": zero}), "a zero tendency",
-                           probe=lambda: _run(pi, {"T": probe, "S": zero}))
+    assert_state_unchanged(_run(pi), _run(pi, HeldTendencies(T=zero, S=zero)), "a zero tendency",
+                           probe=lambda: _run(pi, HeldTendencies(T=probe, S=zero)))
 
 
 def test_the_gradient_reaches_the_tendency_and_agrees_with_central_differences(pi):
@@ -115,7 +118,7 @@ def test_the_gradient_reaches_the_tendency_and_agrees_with_central_differences(p
     stock = _run(pi, n_steps=2).T[:, 0]
 
     def loss(amplitude):
-        state = _run(pi, {"T": amplitude * jnp.asarray(shape)}, n_steps=2)
+        state = _run(pi, HeldTendencies(T=amplitude * jnp.asarray(shape)), n_steps=2)
         return jnp.sum(area * (state.T[:, 0] - stock) ** 3) / area.sum()
 
     gradient = float(jax.grad(loss)(jnp.asarray(1e-6)))
@@ -136,7 +139,7 @@ def _single_steps(pi, tendency, check_mixing=False):
     def go(st, tendency):
         for i in range(2):
             st = stepmod.step(st, m32, op, None, p, dt=DT, is_first_step=(i == 0), step_forcing=sf,
-                              forcing_static=fs, ts_tendency=tendency)
+                              forcing_static=fs, tendencies=tendency)
         return st
 
     if check_mixing:
@@ -146,7 +149,7 @@ def _single_steps(pi, tendency, check_mixing=False):
 
 
 def _uniform(pi):
-    return {"T": np.where(pi.wet, RATE_T, 0.0), "S": np.where(pi.wet, RATE_S, 0.0)}
+    return HeldTendencies(T=np.where(pi.wet, RATE_T, 0.0), S=np.where(pi.wet, RATE_S, 0.0))
 
 
 def test_single_precision_steps_have_no_implicit_promotion(pi):
@@ -190,21 +193,16 @@ def test_in_single_precision_the_carry_keeps_the_tendencys_content(pi):
 
 # ---- the guards -------------------------------------------------------------------------------------------------------
 def test_guards():
-    shape = (2, 3)
-    field = jnp.arange(6.0).reshape(shape)
+    field = jnp.arange(6.0).reshape((2, 3))
+    state = SimpleNamespace(T=field, S=field)
+    check = functools.partial(stepmod._checked_tendencies, st=state, ice_cfg=None, step_forcing=None)
+    salt_only = HeldTendencies(S=field)
+    assert check(salt_only, halo_ctx=None) is salt_only
     with pytest.raises(NotImplementedError, match="dense"):
-        stepmod._ts_tendency_fields({"T": field}, shape, halo_ctx=object())
-    with pytest.raises(ValueError, match="shape"):
-        stepmod._ts_tendency_fields({"T": field[:, :2]}, shape, halo_ctx=None)
-    with pytest.raises(ValueError, match="unknown keys"):
-        stepmod._ts_tendency_fields({"theta": field}, shape, halo_ctx=None)
-    with pytest.raises(TypeError, match="dict"):
-        stepmod._ts_tendency_fields(field, shape, halo_ctx=None)
-    with pytest.raises(ValueError, match="is None"):
-        stepmod._ts_tendency_fields({"T": None}, shape, halo_ctx=None)
-    assert stepmod._ts_tendency_fields(None, shape, halo_ctx=None) == (None, None)
-    T, S = stepmod._ts_tendency_fields({"S": field}, shape, halo_ctx=None)
-    assert T is None and S is field
+        check(salt_only, halo_ctx=object())
+    for name in ("T", "S"):
+        with pytest.raises(ValueError, match=f"tendencies.{name} has shape"):
+            check(HeldTendencies(**{name: field[:, :2]}), halo_ctx=None)
 
 
 def test_a_tendency_below_the_sea_floor_does_nothing(pi):
