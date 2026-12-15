@@ -278,3 +278,4 @@ core2 fesom_jax/tests/test_recom_step_fork.py
 unit fesom_jax/tests/test_recom_grad_fork.py
 unit fesom_jax/tests/test_repeat_year.py
 unit fesom_jax/tests/test_uv_tendency.py
+unit fesom_jax/tests/test_ssh_tendency.py

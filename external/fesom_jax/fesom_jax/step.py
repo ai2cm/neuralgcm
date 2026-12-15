@@ -64,6 +64,7 @@ class HeldTendencies:
     a_ice: jax.Array | None = None       # [nod2D] sea-ice concentration, 1/s
     m_ice: jax.Array | None = None       # [nod2D] sea-ice volume per area, m/s
     m_snow: jax.Array | None = None      # [nod2D] snow volume per area, m/s
+    eta_n: jax.Array | None = None       # [nod2D] sea surface height, m/s
 
     def sea_ice(self) -> dict | None:
         """The sea-ice fields that are set, as the dict the ice step takes (``ice_surface_step``'s
@@ -181,6 +182,13 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
       taken from or given to the ocean. With ``IceConfig.ice_ave_steps`` = N > 1, the ice updates every N steps, over
       ``ice_dt`` = N·``dt``, so only those steps' sea-ice tendencies are used. Their gradient reaches the ice state
       only with ``IceConfig.adjoint_mode`` "exact" or "rheology".
+    * ``eta_n``: an ``[nod2D]`` sea-surface-height tendency in m/s. It is a volume source: wherever the free surface
+      reads the water flux, it reads the flux less this tendency (substeps 8, 11 and 13, or the split-explicit
+      substeps), so the velocity and, under zstar, the layer thicknesses that leave the step match the new surface.
+      Under zstar the added water has the surface temperature and salinity, so it changes the volume and leaves both
+      unchanged to a relative ``(dt·tendency / top-layer thickness)²``, as the model's own water flux does for
+      temperature; under linfs the layers are fixed. It does not conserve volume: a caller who wants the global mean
+      sea surface height kept removes the tendency's area mean. Not with ice-shelf cavities or REcoM.
 
     **REcoM (plan 20261025-recom-port).** ``recom_cfg`` (a :class:`fesom_jax.recom.config.RecomConfig`,
     static/hashable) runs the BGC tracers ``State.bgc`` through FESOM2's tracer loop for the IDs > 2 right after
@@ -266,7 +274,8 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
             "single precision supports PP or classical TKE mixing, mEVP sea ice or none, and zstar "
             "without w_split or linfs; got ale/tke/kpp/ice = "
             f"{ale_cfg}/{tke_cfg}/{kpp_cfg}/{ice_cfg}")
-    tend = _checked_tendencies(tendencies, st, halo_ctx=halo_ctx, ice_cfg=ice_cfg, step_forcing=step_forcing)
+    tend = _checked_tendencies(tendencies, st, halo_ctx=halo_ctx, ice_cfg=ice_cfg, step_forcing=step_forcing,
+                               cavity_cfg=cavity_cfg, recom_cfg=recom_cfg)
     ice_tendency = tend.sea_ice()
     zbar3_live = Z3d_live = elem_geo_live = None
     # linfs with partial cells (fesom_jax.partial_cells): FESOM2's kernels read the init_ale geometry, whose bottom
@@ -572,6 +581,10 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     # linfs (ale_cfg=None) ⇒ both None ⇒ the dead branch ⇒ byte-identical.
     wf_ssh = water_flux if ale_cfg is not None else None
     hbar_ssh = st.hbar if ale_cfg is not None else None
+    # the SSH tendency hook (tendencies.eta_n): a volume source, so the free surface below reads the water flux less it
+    eta_rate = None if tend.eta_n is None else tend.eta_n.astype(st.eta_n.dtype)
+    if eta_rate is not None:
+        wf_ssh = -eta_rate if wf_ssh is None else wf_ssh - eta_rate
 
     # Split-explicit SSH (AleConfig.split_explicit, fesom_jax.ssh_se): substeps 8-12 become the barotropic
     # forcing from du, M explicit AB3-AM4 substeps of (eta, U), the trim of uv to the mean transport and
@@ -726,6 +739,10 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     # term (sign-trap lesson #3). linfs ⇒ skipped (byte-identical; ale_cfg=None dead branch).
     if ale_cfg is not None and bc_T is not None:
         bc_T = bc_T - dt * T_adv[:, 0] * water_flux
+    # the SSH tendency's water has the surface T and S (zstar; under linfs the layers do not change)
+    if ale_cfg is not None and eta_rate is not None:
+        bc_T = _with_added_water(bc_T, T_adv, eta_rate, dt=dt)
+        bc_S = _with_added_water(bc_S, S_adv, eta_rate, dt=dt)
     # zstar: the impl vert diff layer-center spacings come from the NEW (about-to-commit)
     # thickness hnode_new (Z3d_new, hoisted after vert_vel above) — the dual-geometry's "new"
     # side (vs QR4C on the committed st.hnode). linfs ⇒ None (static).
@@ -892,12 +909,13 @@ def _tracers_advect_sp(mesh, st, uv_adv, w_e_adv, hnode_new, h_wp, Kv, gm_diag, 
     return T_adv, S_adv, T_old, S_old, carry_T, carry_S, Kv_eff
 
 
-def _checked_tendencies(tendencies, st, *, halo_ctx, ice_cfg, step_forcing):
+def _checked_tendencies(tendencies, st, *, halo_ctx, ice_cfg, step_forcing, cavity_cfg=None, recom_cfg=None):
     """Check ``step``'s ``tendencies`` and return them, or an empty :class:`HeldTendencies` for ``None``.
 
     Raises, rather than dropping or broadcasting, on a multi-device run and on a field not shaped like the ``State``
     field of its name. The sea-ice fields also raise when the run has no sea ice, no forcing (without one the ice
-    step does not run) or the coupled ice step. ``IceConfig.tendency_creates_ice`` raises without ``m_ice``."""
+    step does not run) or the coupled ice step. ``IceConfig.tendency_creates_ice`` raises without ``m_ice``.
+    ``eta_n`` raises with ice-shelf cavities or REcoM."""
     if tendencies is None:
         return HeldTendencies()
     held = {field.name: getattr(tendencies, field.name) for field in dataclasses.fields(HeldTendencies)}
@@ -924,6 +942,13 @@ def _checked_tendencies(tendencies, st, *, halo_ctx, ice_cfg, step_forcing):
         if ice_cfg.tendency_creates_ice and "m_ice" not in held:
             raise ValueError("IceConfig.tendency_creates_ice makes new ice from step's ice-volume tendency, and "
                              f"tendencies.m_ice is not set (set: {sorted(held)}): set it or turn the switch off")
+    if "eta_n" in held:
+        if cavity_cfg is not None:
+            raise NotImplementedError("step's tendencies.eta_n is not supported with ice-shelf cavities (cavity_cfg): "
+                                      "its tracer term takes the top level as the surface")
+        if recom_cfg is not None:
+            raise NotImplementedError("step's tendencies.eta_n is not supported with REcoM (recom_cfg): the water it "
+                                      "adds would dilute the biogeochemical tracers")
     return tendencies
 
 
@@ -1014,6 +1039,14 @@ def _apply_surface_adj(mesh, adj, *, bc_T, heat_flux, stress_surf, stress_node_s
         ev = mesh.elem_nodes
         stress_surf = stress_surf + (dsn[ev[:, 0]] + dsn[ev[:, 1]] + dsn[ev[:, 2]]) / 3.0
     return bc_T, heat_flux, stress_surf, stress_node_surf
+
+
+def _with_added_water(bc, tracer, eta_rate, *, dt):
+    """The surface increment ``bc`` (``None`` for none) plus what water added at the rate ``eta_rate`` [m/s] brings
+    when it has the surface value of ``tracer``: ``dt·tracer[:, 0]·eta_rate``. This is the model's own water-flux
+    term for temperature, ``-dt·T·water_flux``, with ``-eta_rate`` as the flux."""
+    added = dt * tracer[:, 0] * eta_rate
+    return added if bc is None else bc + added
 
 
 def _uv_increment(mesh, acceleration, like, *, dt):
