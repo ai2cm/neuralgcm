@@ -4,9 +4,8 @@ A free run initializes an ensemble of model states from data at a start time
 and steps them forward, given only forcings (dynamic inputs such as sea
 surface temperature and sea ice), for a fixed duration. It is observed at
 evenly spaced outputs, every 6 hours by default. It is the inline analogue of
-the offline one-year stability test of `ai2/ngcm_tools/ngcm_tools/free_run.py`
-(`ai2/scripts/atmosphere/free_run.py`), and its statistics follow that test's
-definitions, so that the two are comparable:
+an offline one-year stability test of saved checkpoints, and its statistics
+follow that test's definitions, so that the two are comparable:
 
 * An output is finite if every field observed at it is finite. A member's
   days finite are the days from the start to its last output before the

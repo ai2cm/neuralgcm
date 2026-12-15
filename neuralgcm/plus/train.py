@@ -1114,12 +1114,12 @@ class FreeRunEvalConfig:
   Every `cadence` steps, an ensemble of `members` is initialized from the data
   at `start` and stepped forward for `duration`, given only the model's
   forcings (sea surface temperature and sea ice), and observed every
-  `output_interval`, as the offline one-year stability test runs a
-  checkpoint (`ai2/scripts/atmosphere/free_run.py`); `free_run` defines the
-  statistics as that test does. The run steps through `duration` in chunks
-  of `chunk`, loading only each chunk's forcings, and stops early once every
-  member has gone non-finite. Statistics of the data at the same outputs, the
-  reference, are computed once, when the evaluation is built.
+  `output_interval`, as an offline one-year stability test runs a saved
+  checkpoint; `free_run` defines the statistics as that test does. The run
+  steps through `duration` in chunks of `chunk`, loading only each chunk's
+  forcings, and stops early once every member has gone non-finite. Statistics
+  of the data at the same outputs, the reference, are computed once, when the
+  evaluation is built.
 
   Unlike `EvalConfig` evaluations, which evaluate the state after `step`
   training steps when the cadence divides `step + 1`, a free run evaluates

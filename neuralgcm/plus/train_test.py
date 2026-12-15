@@ -611,7 +611,7 @@ class DemoConfigTest(absltest.TestCase):
     self.assertEqual(config.checkpoint_every, 500)
 
   def test_parses_sweep_overrides(self):
-    # The overrides of an arm of ai2/scripts/plus/train_sweep.sh.
+    # The overrides of an arm of a sweep of Muon with pushforwards.
     overrides = (
         [
             'experiment_dir=gs://bucket/runs/plus-muon5e-4-pf120h-pfmix',

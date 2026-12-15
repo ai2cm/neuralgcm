@@ -3,7 +3,7 @@
   python ai2/scripts/plus/run_patched.py MODULE [ARGS...]
 
 e.g. `neuralgcm.plus.train` or `neuralgcm.plus.reference_train`. Before running
-MODULE as `python -m MODULE ARGS...` would, applies the patches that
+MODULE as `python -m MODULE ARGS...` would, applies the ngcm_tools patches that
 ai2/scripts/atmosphere/train_demo_config.py (PR #27) applies:
 
 - `fourier_matmul.use_matmul_fourier_transforms()`: dinosaur's Fourier
@@ -16,8 +16,8 @@ ai2/scripts/atmosphere/train_demo_config.py (PR #27) applies:
 import runpy
 import sys
 
-import fourier_matmul
-import terrax_patches
+from ngcm_tools import fourier_matmul
+from ngcm_tools import terrax_patches
 
 
 def main() -> None:
