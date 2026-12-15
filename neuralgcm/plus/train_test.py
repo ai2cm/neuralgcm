@@ -431,10 +431,12 @@ class ApplyOverridesTest(absltest.TestCase):
 
   def test_parses_values_as_yaml(self):
     overridden = train.apply_overrides(
-        {'data': {}}, ['data.time_slice=[2020, "2021"]', 'data.seed=null']
+        {'data': {}, 'wandb': {}},
+        ['data.time_slice=[2020, "2021"]', 'wandb.name=null'],
     )
     self.assertEqual(
-        overridden, {'data': {'time_slice': [2020, '2021'], 'seed': None}}
+        overridden,
+        {'data': {'time_slice': [2020, '2021']}, 'wandb': {'name': None}},
     )
 
   def test_raises_without_value(self):
@@ -443,7 +445,7 @@ class ApplyOverridesTest(absltest.TestCase):
 
   def test_raises_for_missing_parent(self):
     with self.assertRaises(KeyError):
-      train.apply_overrides({}, ['data.seed=1'])
+      train.apply_overrides({}, ['data.batch_size=1'])
 
 
 class SeedsTest(absltest.TestCase):
@@ -524,8 +526,7 @@ class SeedsTest(absltest.TestCase):
     for seed in (0, 1, 42, 2**40):
       seeds = train.Seeds(seed)
       values = [getattr(seeds, use) for use in uses]
-      # `jax.random.key` keeps the low 32 bits of a seed, and terrax's data
-      # loader combines seeds as 32-bit integers.
+      # Seeds pass through JAX as signed 32-bit integers, see `Seeds`.
       self.assertTrue(all(0 <= v < 2**31 for v in values), values)
       # The i-th use has the seed of the i-th child that SeedSequence spawns,
       # whatever the number of uses.
@@ -539,16 +540,30 @@ class SeedsTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'must not be negative'):
       train.TrainConfig.from_dict(DEMO_TRAINING | {'seed': -1})
 
-  def test_removed_seeds_are_ignored_with_a_warning(self):
+  def test_removed_seeds_at_old_default_are_ignored_with_a_warning(self):
+    # Saved configs and older YAML have the old default, 0, of these seeds.
     for section in ('data', 'calibration'):
       config = copy.deepcopy(DEMO_TRAINING)
-      config[section]['seed'] = 3
+      config[section]['seed'] = 0
       with self.assertWarnsRegex(DeprecationWarning, f'{section}.seed'):
         loaded = train.TrainConfig.from_dict(config)
       self.assertEqual(loaded, train.TrainConfig.from_dict(DEMO_TRAINING))
       self.assertFalse(hasattr(getattr(loaded, section), 'seed'))
       # The caller's config is left as it was.
-      self.assertEqual(config[section]['seed'], 3)
+      self.assertEqual(config[section]['seed'], 0)
+
+  def test_removed_seeds_set_on_purpose_raise(self):
+    # Other values were chosen by the user, and ignoring them would change
+    # the run without telling them.
+    for section in ('data', 'calibration'):
+      for value in (3, None):
+        with self.subTest(section=section, value=value):
+          config = copy.deepcopy(DEMO_TRAINING)
+          config[section]['seed'] = value
+          with self.assertRaisesRegex(
+              ValueError, rf'{section}\.seed.*top-level `seed`'
+          ):
+            train.TrainConfig.from_dict(config)
 
   def test_initialization_and_ensemble_keys_differ(self):
     for seed in (0, 1, 42):

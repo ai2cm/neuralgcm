@@ -918,6 +918,9 @@ class WandbConfig:
 
 # Settings that `TrainConfig.seed` replaced, by the section they were in.
 _REMOVED_SEEDS = ('data', 'calibration')
+# Default the removed settings had, which configs saved before they were
+# removed contain.
+_REMOVED_SEED_DEFAULT = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -929,8 +932,11 @@ class Seeds:
   all of them change with `seed`. A child is identified by a fixed index, so
   adding a use leaves the seeds of the others as they were.
 
-  Seeds are below 2**31: `jax.random.key` keeps only the low 32 bits of a
-  seed, and terrax's data loader combines seeds as 32-bit integers.
+  Seeds are below 2**31 because they pass through JAX as 32-bit integers,
+  which are signed unless 64-bit mode is enabled: terrax's `combine_rng_seeds`,
+  which derives the data loader's seed of each shard, takes uint32 seeds but
+  puts them in a NumPy int64 array that JAX converts to int32, and JAX cannot
+  convert a Python int of 2**31 or more to an int32 array.
 
   Attributes:
     seed: Seed the others are derived from.
@@ -1046,14 +1052,25 @@ class TrainConfig:
     """Returns the config `config` describes, as read from YAML.
 
     The `seed` entries that sections `data` and `calibration` once had are
-    ignored with a `DeprecationWarning`: `seed` now sets every seed.
+    replaced by `seed`, which now sets every seed. One at its old default, 0,
+    is ignored with a `DeprecationWarning`, and any other value raises.
 
     Args:
       config: Configuration as nested dicts and lists.
+
+    Raises:
+      ValueError: If a removed `seed` entry is not at its old default.
     """
     config = dict(config)
     for section in _REMOVED_SEEDS:
       if 'seed' in (config.get(section) or {}):
+        removed = config[section]['seed']
+        if removed != _REMOVED_SEED_DEFAULT:
+          raise ValueError(
+              f'{section}.seed has been removed, got {removed!r}: set the'
+              ' top-level `seed` instead, from which every seed of training'
+              ' is derived.'
+          )
         warnings.warn(
             f'{section}.seed is ignored and will be removed: the top-level'
             ' seed now sets every seed of training.',

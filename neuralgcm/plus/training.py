@@ -537,8 +537,9 @@ class Trainer:
 
     The function takes parameters of the model, the index of the batch, from
     which the keys of the ensemble are drawn with seed
-    `eval_random_process_rng_seed`, and the inputs and forcings of a batch. It returns the
-    aggregations of each of `evaluations`, see `rollout_aggregations`.
+    `eval_random_process_rng_seed`, and the inputs and forcings of a batch. It
+    returns the aggregations of each of `evaluations`, see
+    `rollout_aggregations`.
 
     Args:
       model: Model whose parameters are replaced by those given.
