@@ -18,8 +18,11 @@ The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
 to the experiment directory, and resumes
 from the latest checkpoint there if there is one. The two latest checkpoints
-are kept, and those every ``keep_checkpoint_every`` steps if that is set. A resumed stage draws batches
-from the start of its sample order, as terrax's `RolloutTrainer` does.
+are kept, and those every ``keep_checkpoint_every`` steps if that is set, for
+as long as runs in the experiment directory keep the same settings: a run
+resumed with different settings deletes the checkpoints they do not keep, and
+warns which. A resumed stage draws batches from the start of its sample order,
+as terrax's `RolloutTrainer` does.
 """
 
 from __future__ import annotations
@@ -934,9 +937,10 @@ class TrainConfig:
     log_every: Interval in steps between logs of the loss.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
       also saved after the last step.
-    keep_checkpoint_every: Interval in steps between checkpoints kept for
-      good, a multiple of `checkpoint_every`. The two latest checkpoints are
-      always kept as well. If unset, only those are kept.
+    keep_checkpoint_every: Interval in steps between checkpoints kept besides
+      the two latest, a multiple of `checkpoint_every`, if any. If unset, only
+      the two latest are kept. A run resumed with a different value deletes
+      the checkpoints that value does not keep.
   """
 
   experiment_dir: str
@@ -1405,6 +1409,12 @@ class Training:
       start = checkpoints.latest_step() or 0
       if start:
         logging.info('Resuming from the checkpoint of step %d.', start)
+        if unkept := schedule.unkept(checkpoints.all_steps()):
+          logging.warning(
+              'The checkpoints of steps %s are not kept by the current'
+              ' checkpoint settings and will be deleted at the next save.',
+              unkept,
+          )
         leaves = checkpoints.restore(
             start,
             args=ocp.args.StandardRestore(
