@@ -8,6 +8,15 @@ import numpy as np
 import orbax.checkpoint as ocp
 
 
+def _schedule(
+    save_every: int, keep_every: int | None = None
+) -> checkpointing.CheckpointSchedule:
+  """Returns a schedule saving every `save_every` steps."""
+  return checkpointing.CheckpointSchedule(
+      save_every=save_every, keep_every=keep_every
+  )
+
+
 def _checkpoint_steps(
     directory: str,
     schedule: checkpointing.CheckpointSchedule,
@@ -33,32 +42,30 @@ def _checkpoint_steps(
 class CheckpointScheduleTest(absltest.TestCase):
 
   def test_keeps_the_two_latest_checkpoints(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=2, keep_every=None)
+    schedule = _schedule(2)
     steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 9)
     self.assertEqual(steps, [6, 8])
 
   def test_keeps_checkpoints_every_keep_every(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=2, keep_every=4)
+    schedule = _schedule(2, keep_every=4)
     steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 14)
     # Those every 4 steps, and the two latest.
     self.assertEqual(steps, [4, 8, 12, 14])
 
   def test_unkept_lists_the_checkpoints_a_changed_schedule_deletes(self):
     directory = self.create_tempdir().full_path
-    kept_every_4 = checkpointing.CheckpointSchedule(save_every=2, keep_every=4)
+    kept_every_4 = _schedule(2, keep_every=4)
     steps = _checkpoint_steps(directory, kept_every_4, 9)
     self.assertEqual(steps, [4, 6, 8])
     self.assertEmpty(kept_every_4.unkept(steps))
     # A run resumed with a schedule keeping the two latest only.
-    latest_only = checkpointing.CheckpointSchedule(
-        save_every=2, keep_every=None
-    )
+    latest_only = _schedule(2)
     self.assertEqual(latest_only.unkept(steps), [4])
     steps = _checkpoint_steps(directory, latest_only, 10, start=9)
     self.assertEqual(steps, [8, 10])
 
   def test_forced_save_is_off_schedule(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=2, keep_every=None)
+    schedule = _schedule(2)
     directory = self.create_tempdir().full_path
     with schedule.manager(directory) as manager:
       args = ocp.args.StandardSave([np.zeros(1)])
