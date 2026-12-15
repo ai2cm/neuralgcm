@@ -315,7 +315,7 @@ class LabeledStateModel(StateModelABC):
     return self.data_key, False
 
   @module_utils.ensure_unchanged_state_structure
-  def assimilate(self, inputs: typing.Observation) -> None:
+  def assimilate(self, inputs: typing.Observation) -> None:  # pyrefly: ignore[bad-override]
     """Resets prognostic state from `inputs`."""
     current_state = self.prognostics.get_value()
     source_key, is_nondim = self._resolve_assimilation_key(inputs)
@@ -341,7 +341,7 @@ class LabeledStateModel(StateModelABC):
         diagnostic(new_state, prognostics=new_state)
 
   @module_utils.ensure_unchanged_state_structure
-  def advance(self) -> None:
+  def advance(self) -> None:  # pyrefly: ignore[bad-override]
     """Advances state by one timestep, applying staged updates at boundaries."""
     current_state = self.prognostics.get_value()
     stepping.update_diagnostics(

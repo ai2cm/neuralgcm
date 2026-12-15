@@ -58,11 +58,11 @@ class _ZeroPhysicsWithSurfaceDiagnostic(nnx.Module):
     time = inputs['time']
     offset = 0.0
     if self.ocean_coupler is not None:
-      ocean_fields = self.ocean_coupler(time.data)
-      offset = offset + jnp.mean(ocean_fields['sea_surface_temperature'].data)
+      ocean_fields = self.ocean_coupler(time.data)  # pyrefly: ignore[bad-argument-type]
+      offset = offset + jnp.mean(ocean_fields['sea_surface_temperature'].data)  # pyrefly: ignore[bad-argument-type]
     if self.land_coupler is not None:
-      land_fields = self.land_coupler(time.data)
-      offset = offset + jnp.mean(land_fields['volumetric_soil_water'].data)
+      land_fields = self.land_coupler(time.data)  # pyrefly: ignore[bad-argument-type]
+      offset = offset + jnp.mean(land_fields['volumetric_soil_water'].data)  # pyrefly: ignore[bad-argument-type]
     return {
         k: 0.0 * v + (0.0 * offset if k == 'temperature' else 0.0)
         for k, v in inputs.items()
@@ -86,7 +86,7 @@ class _CouplerDrivenUpdate(nnx.Module):
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     time = inputs['time']
     if self.coupler is not None:
-      coupled_val = self.coupler(time.data)[self.coupler_var]
+      coupled_val = self.coupler(time.data)[self.coupler_var]  # pyrefly: ignore[bad-argument-type]
       return {k: inputs[k] + coupled_val for k in self.var_names}
     return {k: inputs[k] + 1.0 for k in self.var_names}
 
@@ -112,7 +112,7 @@ class _WindowedCouplerUpdate(nnx.Module):
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     start = inputs['time']
-    end = start + cx.field(jdt.to_timedelta(self.window))
+    end = start + cx.field(jdt.to_timedelta(self.window))  # pyrefly: ignore[bad-argument-type]
     start_value = self.coupler(start)[self.coupler_var]
     end_value = self.coupler(end)[self.coupler_var]
     outputs = {k: v for k, v in inputs.items() if k != 'time'}
@@ -172,7 +172,7 @@ class _ElapsedHoursOperator(observation_operators.ObservationOperatorABC):
       query: typing.Query,
   ) -> dict[str, cx.Field]:
     time = inputs['time']
-    hours = (time.data - jdt.to_datetime(self.start)) / np.timedelta64(1, 'h')
+    hours = (time.data - jdt.to_datetime(self.start)) / np.timedelta64(1, 'h')  # pyrefly: ignore[unsupported-operation]
     fields = {
         'temperature_variation': cx.field(
             jnp.full(self.grid.shape, hours), self.grid
@@ -236,12 +236,12 @@ class CoupledModelsTest(parameterized.TestCase):
         model_orography=orography,
         model_timestep=model_timestep,
         modal_filter=modal_filter,
-        learned_physics=_ZeroPhysicsWithSurfaceDiagnostic(
+        learned_physics=_ZeroPhysicsWithSurfaceDiagnostic(  # pyrefly: ignore[bad-argument-type]
             ocean_coupler=ocean_coupler, land_coupler=land_coupler
         ),
         tracer_names=tracer_names,
         sim_units=self.sim_units,
-        operators=operators,
+        operators=operators,  # pyrefly: ignore[bad-argument-type]
         step_end_diagnostics=step_end_diagnostics or {},
     )
 
@@ -259,15 +259,15 @@ class CoupledModelsTest(parameterized.TestCase):
   ) -> learned_update.LearnedUpdateModel:
     var_names = ('sea_surface_temperature', 'sea_ice_cover')
     if update_transform is None:
-      update_transform = _CouplerDrivenUpdate(var_names, coupler=atm_coupler)
+      update_transform = _CouplerDrivenUpdate(var_names, coupler=atm_coupler)  # pyrefly: ignore[bad-assignment]
     coords = {k: self.grid for k in var_names}
     var_to_keys = {k: OCEAN_KEY for k in (*var_names, 'time')}
     op = observation_operators.TransformObservationOperator(
         transforms.Identity()
     )
     return learned_update.LearnedUpdateModel(
-        prognostics_coords=coords,
-        update_transform=update_transform,
+        prognostics_coords=coords,  # pyrefly: ignore[bad-argument-type]
+        update_transform=update_transform,  # pyrefly: ignore[bad-argument-type]
         var_to_dataset_keys=var_to_keys,
         model_timestep=model_timestep,
         update_timestep=update_timestep,
@@ -295,8 +295,8 @@ class CoupledModelsTest(parameterized.TestCase):
         transforms.Identity()
     )
     return learned_update.LearnedUpdateModel(
-        prognostics_coords=coords,
-        update_transform=_CouplerDrivenUpdate(var_names, coupler=atm_coupler),
+        prognostics_coords=coords,  # pyrefly: ignore[bad-argument-type]
+        update_transform=_CouplerDrivenUpdate(var_names, coupler=atm_coupler),  # pyrefly: ignore[bad-argument-type]
         var_to_dataset_keys=var_to_keys,
         model_timestep=model_timestep,
         update_timestep=update_timestep,
@@ -320,14 +320,14 @@ class CoupledModelsTest(parameterized.TestCase):
             jnp.zeros(self.ylm_grid.shape), self.ylm_grid
         ),
         'specific_humidity': zeros_modal,
-        'time': cx.field(self.init_time),
+        'time': cx.field(self.init_time),  # pyrefly: ignore[bad-argument-type]
     }
     ocean_data = {
         'sea_surface_temperature': cx.field(
             jnp.full(self.grid.shape, 290.0), self.grid
         ),
         'sea_ice_cover': cx.field(jnp.full(self.grid.shape, 0.25), self.grid),
-        'time': cx.field(self.init_time),
+        'time': cx.field(self.init_time),  # pyrefly: ignore[bad-argument-type]
     }
     inputs = {
         'nondim_atmosphere_prognostics': atm_state,
@@ -338,7 +338,7 @@ class CoupledModelsTest(parameterized.TestCase):
           'volumetric_soil_water': cx.field(
               jnp.full(self.grid.shape, 0.4), self.grid
           ),
-          'time': cx.field(self.init_time),
+          'time': cx.field(self.init_time),  # pyrefly: ignore[bad-argument-type]
       }
     return inputs
 
@@ -460,13 +460,13 @@ class CoupledModelsTest(parameterized.TestCase):
     ocean = self._make_ocean(
         model_timestep=dt,
         update_timestep=ocean_dt,
-        update_transform=_WindowedCouplerUpdate(atm_to_ocean, window=ocean_dt),
+        update_transform=_WindowedCouplerUpdate(atm_to_ocean, window=ocean_dt),  # pyrefly: ignore[bad-argument-type]
     )
     atmosphere = self._make_atmosphere(
         model_timestep=dt,
         ocean_coupler=ocean_to_atm,
         surface_operator=_ElapsedHoursOperator(
-            self.grid, self.init_time.to_datetime64()
+            self.grid, self.init_time.to_datetime64()  # pyrefly: ignore[bad-argument-type]
         ),
     )
     coupled = models.OceanAtmosphere(
@@ -618,13 +618,13 @@ class CoupledModelsTest(parameterized.TestCase):
 
     # Verify compatibility with InferenceModel.from_model_api.
     inference_model = api.InferenceModel.from_model_api(coupled)
-    state = inference_model.assimilate(inputs)
-    state = inference_model.advance(state)
+    state = inference_model.assimilate(inputs)  # pyrefly: ignore[bad-argument-count]
+    state = inference_model.advance(state)  # pyrefly: ignore[bad-argument-count]
     obs = inference_model.observe(
-        state, {OCEAN_KEY: {'sea_surface_temperature': self.grid}}
+        state, {OCEAN_KEY: {'sea_surface_temperature': self.grid}}  # pyrefly: ignore[bad-argument-count]
     )
     self.assertEqual(
-        obs[OCEAN_KEY]['sea_surface_temperature'].coordinate, self.grid
+        obs[OCEAN_KEY]['sea_surface_temperature'].coordinate, self.grid  # pyrefly: ignore[unsupported-operation]
     )
 
     # Verify compatibility with VectorizedModel.
@@ -748,7 +748,7 @@ class CoupledModelsTest(parameterized.TestCase):
     atm_state = inputs['nondim_atmosphere_prognostics']
     temperature = atm_state['temperature']
     atm_state['temperature'] = cx.field(
-        temperature.data.at[..., 0, 0].set(250.0), temperature.coordinate
+        temperature.data.at[..., 0, 0].set(250.0), temperature.coordinate  # pyrefly: ignore[missing-attribute]
     )
     coupled.assimilate(inputs)
 
@@ -770,7 +770,7 @@ class CoupledModelsTest(parameterized.TestCase):
         coupled_temp, expected_ocean_temp, rtol=1e-5
     )
     millikelvin_temp = ocean_nondim(dim_temp)['temperature_variation']
-    self.assertFalse(np.allclose(coupled_temp.data, millikelvin_temp.data))
+    self.assertFalse(np.allclose(coupled_temp.data, millikelvin_temp.data))  # pyrefly: ignore[bad-argument-type]
 
 
 if __name__ == '__main__':

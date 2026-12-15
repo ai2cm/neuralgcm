@@ -3,4 +3,5 @@ project-includes = ["neuralgcm"]
 project-excludes = ["neuralgcm/legacy/**"]
 # The dependency submodules are editable installs, which pyrefly doesn't
 # resolve through site-packages; point it at their sources directly.
+python-interpreter-path = ".venv/bin/python"
 search-path = [".", "external/coordax", "external/dinosaur", "external/terrax"]

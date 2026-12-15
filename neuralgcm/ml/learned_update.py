@@ -248,7 +248,7 @@ class LearnedUpdateModel(model.Model):
     self.prognostics = typing.Prognostic(
         {k: nans_like(c) for k, c in self._stored_coords().items()}
     )
-    self.time = typing.Prognostic(cx.field(jdt.to_datetime('1900-01-01T00:00')))
+    self.time = typing.Prognostic(cx.field(jdt.to_datetime('1900-01-01T00:00')))  # pyrefly: ignore[bad-argument-type]
     zero = jnp.array(0, dtype=jnp.int32)
     self.steps_since_update = typing.Prognostic(cx.field(zero))
 

@@ -127,7 +127,13 @@ def nondim_query(
   Returns:
     `query` with `Field` entries nondimensionalized into `sim_units`.
   """
-  outputs = {}
+  outputs: dict[
+      str,
+      cx.Coordinate
+      | cx.Field
+      | typing.Auxiliary[cx.Coordinate]
+      | typing.Auxiliary[cx.Field],
+  ] = {}
   for k, raw_entry in query.items():
     entry, is_aux = typing.unwrap_auxiliary(raw_entry)
     if cx.is_field(entry):

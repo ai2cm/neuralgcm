@@ -29,9 +29,8 @@ IMAGE_BUILD_DIR := build/deps-only-image
 PRE_COMMIT ?= uvx pre-commit@4.7.0
 LINT_ARGS ?=
 
-# `make typecheck` reports pyrefly errors that are new since the merge base
-# with TYPECHECK_BASE.
-TYPECHECK_BASE ?= origin/main
+# pyrefly type checker (see pyrefly.toml), run by `make typecheck`.
+PYREFLY ?= uvx pyrefly@1.5.3
 
 .PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_fesom_jax test_deps test_all export_upstream lint typecheck \
 	sync_directory export_directory check_directories build_deps_only_image check_deps_only_image
@@ -89,10 +88,10 @@ test_all: test test_ai2 test_deps
 lint:
 	$(PRE_COMMIT) run --all-files $(LINT_ARGS)
 
-# Fail on pyrefly type errors that aren't present at the merge base with
-# TYPECHECK_BASE (see ai2/scripts/typecheck.sh). Needs .venv.
+# Fail on any pyrefly type error in the files pyrefly.toml includes. Needs .venv.
 typecheck:
-	ai2/scripts/typecheck.sh $(TYPECHECK_BASE)
+	@test -x .venv/bin/python || { echo ".venv not found; run 'make venv' first."; exit 1; }
+	$(PYREFLY) check
 
 # Build export/<BRANCH> for an upstream PR from fork branch BRANCH.
 # See ai2/README.md. Add EXPORT_ARGS=--push to push it to origin.

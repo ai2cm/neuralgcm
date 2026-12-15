@@ -62,7 +62,7 @@ class ModelTest(absltest.TestCase):
   def test_defaults_and_derived_transforms(self):
     m = _StateModel()
     self.assertEqual(m.sim_units, units.SI_UNITS)
-    self.assertIn('2m_temperature', m.units_mapping)
+    self.assertIn('2m_temperature', m.units_mapping)  # pyrefly: ignore[bad-argument-type]
     self.assertIsInstance(m.nondim_transform, transforms.Nondimensionalize)
     self.assertIsInstance(m.redim_transform, transforms.Redimensionalize)
     self.assertEqual(m.redim_transform.inputs_to_units_mapping, m.units_mapping)
@@ -113,11 +113,11 @@ class ModelTest(absltest.TestCase):
         'nondim_snotel': {'snow_depth': ax, 'station_id': ax},
     })
     self.assertEqual(list(observed), ['snotel', 'nondim_snotel'])
-    np.testing.assert_allclose(
+    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
         observed['snotel']['snow_depth'].data, depth_meters, rtol=1e-6
     )
     # Output units follow `units_mapping` (centimeters here).
-    np.testing.assert_allclose(
+    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
         observed['snotel']['snow_depth_plus_1m'].data,
         100.0 * (depth_meters + 1.0),
         rtol=1e-6,
@@ -149,7 +149,7 @@ class ModelTest(absltest.TestCase):
     cx.testing.assert_fields_allclose(
         observed['snotel']['snow_depth'], provided_meters, rtol=1e-6
     )
-    np.testing.assert_allclose(
+    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
         observed['snotel']['snow_depth_plus_1m'].data, [4.0, 5.0], rtol=1e-6
     )
     # `Auxiliary` fields are consumed but not returned.
@@ -170,7 +170,7 @@ class ModelTest(absltest.TestCase):
         }
     })
     self.assertIs(observed['nondim_snotel']['snow_depth'], provided_nondim)
-    np.testing.assert_allclose(
+    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
         observed['nondim_snotel']['snow_depth_plus_1m'].data,
         np.array([4.0, 5.0]) * one_meter,
         rtol=1e-6,

@@ -116,7 +116,7 @@ class DemoHybridAtmosphereConfigTest(absltest.TestCase):
         return proc(obs)
 
       in_axes = nnx.StateAxes({typing.SimulationVariable: nnx.Carry, ...: None})
-      scanned = nnx.scan(_step, length=outer_steps, in_axes=in_axes, out_axes=0)
+      scanned = nnx.scan(_step, length=outer_steps, in_axes=in_axes, out_axes=0)  # pyrefly: ignore[bad-argument-type]
       return cx.tag(scanned(model), td)
 
     def _predict(model, in_data, dyn_data):

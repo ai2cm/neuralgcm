@@ -102,7 +102,7 @@ class ParameterizationsTest(parameterized.TestCase):
         'vorticity': ones(self.modal_volume),
         'temperature': ones(self.modal_volume),
         'log_surface_pressure': ones(self.ylm_grid),
-        'time': cx.field(jdt.to_datetime('2020-01-01T00:00')),
+        'time': cx.field(jdt.to_datetime('2020-01-01T00:00')),  # pyrefly: ignore[bad-argument-type]
     }
     for k in tracer_names:
       coord = self.nodal_volume if k in nodal_tracers else self.modal_volume

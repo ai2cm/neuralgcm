@@ -133,7 +133,13 @@ def passage_query(
   assert units_mapping is not None
   if source_units.scale == target_units.scale:
     return query
-  outputs = {}
+  outputs: dict[
+      str,
+      cx.Coordinate
+      | cx.Field
+      | typing.Auxiliary[cx.Coordinate]
+      | typing.Auxiliary[cx.Field],
+  ] = {}
   for k, raw_entry in query.items():
     entry, is_aux = typing.unwrap_auxiliary(raw_entry)
     if cx.is_field(entry):

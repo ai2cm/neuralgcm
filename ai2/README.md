@@ -90,23 +90,26 @@ later fixes a file, remove it from the list.
 
 ### Type checking
 
-Upstream annotates code for [pyrefly](https://pyrefly.org/), but in our
-environment `neuralgcm/` (excluding `legacy/`) still has a couple of hundred
-pyrefly errors. So we only fail on new ones:
+Upstream annotates code for [pyrefly](https://pyrefly.org/) and suppresses the
+errors it accepts with `# pyrefly: ignore[<code>]` comments. We check all of
+`neuralgcm/` except `legacy/` ([`pyrefly.toml`](../pyrefly.toml)), and any
+error fails:
 
 ```bash
-make typecheck   # pyrefly errors not present at the merge base with origin/main
+make typecheck
 ```
 
-[`ai2/scripts/typecheck.sh`](scripts/typecheck.sh) checks out the merge base
-in a temporary worktree, records its errors as a baseline (using the current
-[`pyrefly.toml`](../pyrefly.toml)), and checks your working tree against it.
-Baseline matching ignores line numbers, so moving code doesn't count as a new
-error; but nor does a copy of an existing error (same file, column, code and
-message), e.g. a duplicated block of code. It needs `.venv` (`make venv`). Set
-`TYPECHECK_BASE` to compare against another ref.
+It needs `.venv` (`make venv`), because pyrefly resolves imports against the
+locked environment. Fix an error where the cause is in this repository. Where
+it comes from a dependency's annotations, suppress it on the reported line with
+`# pyrefly: ignore[<code>]`, as upstream does. Warnings are printed but do not
+fail the check.
 
-CI (`ai2-pre-commit`) runs it on each PR, except on upstream sync PRs.
+`neuralgcm/legacy/` is excluded: it has about 530 errors in this environment,
+many from dependencies we don't install.
+
+CI (`ai2-pre-commit`) runs the check on each PR, including upstream sync PRs.
+If a sync brings in code that fails, fix or suppress the errors in the sync PR.
 
 ## Running on Beaker
 

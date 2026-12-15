@@ -696,7 +696,7 @@ def construct_model(
                   [latent_axis, grid]
               )
           },
-          param_type=nnx.Param,
+          param_type=nnx.Param,  # pyrefly: ignore[bad-argument-type]
           initializer=nnx.initializers.truncated_normal(stddev=1.0),
           rngs=rngs,
       ),
@@ -1396,7 +1396,7 @@ def get_config(
           {
               'era5:pressure': evaluators.Evaluator(
                   metrics=eval_metrics,
-                  getters=eval_getters,
+                  getters=eval_getters,  # pyrefly: ignore[bad-argument-type]
                   aggregators=eval_aggregators,
               )
           },
