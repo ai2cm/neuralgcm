@@ -78,10 +78,10 @@ def setup():
 
 
 def _fluxes(setup, **fields):
-    """A FluxForcing with the given fields and zeros elsewhere."""
+    """A FluxForcing with the given fields, zero fluxes elsewhere and a constant chlorophyll of 0.1."""
     zero = jnp.zeros(setup.mesh.nod2D)
-    return FluxForcing(**{**dict(tau_x=zero, tau_y=zero, heat_nonsolar=zero, shortwave_net=zero, freshwater=zero),
-                          **fields})
+    return FluxForcing(**{**dict(tau_x=zero, tau_y=zero, heat_nonsolar=zero, shortwave_net=zero, freshwater=zero,
+                                 chl=jnp.full(setup.mesh.nod2D, 0.1)), **fields})
 
 
 def _run(setup, step_forcing, n_steps=1, *, stress=None, params=None, **configs):
@@ -222,7 +222,7 @@ def test_net_shortwave_penetrates_as_on_the_forced_path(setup):
     the open-water albedo, so 54 % of the net enters below the surface and the rest stays in the surface heat flux.
     (Mode F hands the net shortwave to the same profile as if downward, so 48.6 % of it penetrates there.)"""
     mesh, net = setup.mesh, setup.fields["shortwave_net"]
-    chl = 0.5 + 0.3 * np.cos(np.asarray(mesh.geo_coord_nod2D)[:, 1])     # not the default 0.1, so it must be read
+    chl = 0.5 + 0.3 * np.cos(np.asarray(mesh.geo_coord_nod2D)[:, 1])     # not _fluxes' 0.1, so it must be read
     state = _refreshed(setup, setup.state)
     given = compute_flux_forcing(mesh, state, _fluxes(setup, shortwave_net=net, chl=jnp.asarray(chl)), dt=DT)
     zero = np.zeros(int(mesh.nod2D))
@@ -266,7 +266,9 @@ def test_a_stack_is_integrated_like_a_step_forcing_stack(setup):
     """``integrate`` scans a FluxForcing stack ``[n_steps, nod2D]`` a step's slice at a time, as one step after
     another with each slice."""
     scales = jnp.asarray([1.0, -0.5, 2.0])
-    stack = jax.tree.map(lambda field: scales[:, None] * field[None, :], _fluxes(setup, **setup.fields))
+    fluxes = _fluxes(setup, **setup.fields)
+    stack = jax.tree.map(lambda field: scales[:, None] * field[None, :], fluxes)._replace(
+        chl=jnp.broadcast_to(fluxes.chl, (len(scales), setup.mesh.nod2D)))     # the fluxes vary, not the chlorophyll
     integrated = integrate(setup.state, setup.mesh, setup.op, None, len(scales), dt=DT, step_forcings=stack)
     stepped = setup.state
     for i in range(len(scales)):

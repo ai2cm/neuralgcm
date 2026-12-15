@@ -131,29 +131,18 @@ STEP_SCALARS = ("daynew", "ndpyr", "co2_atm")
 
 
 class FluxForcing(NamedTuple):
-    """A step's surface fluxes into the ocean, given directly in place of :class:`StepForcing`'s air state.
-
-    ``step`` applies them as given, with no bulk formulae (:func:`compute_flux_forcing`), so they do not change as
-    the ocean state does. Each field is ``[nod2D]``; ``integrate`` takes a stack ``[n_steps, nod2D]``, as it does
-    for :class:`StepForcing`. Heat and fresh water are positive into the ocean. The stress is in the model
-    (rotated) frame, like :class:`StepForcing`'s wind: turn a geographic (east, north) stress into it with
-    :func:`fesom_jax.rotation.to_model_frame`.
-
-    The heat ``step`` adds is the heat given. Under zstar the fresh water is added as volume, at the sea-surface
-    temperature. Under the linear free surface the volume is fixed, so the fresh water acts through a virtual salt
-    flux with its global mean removed: a net gain or loss of fresh water changes neither the total salt nor the
-    volume.
-
-    Use it without FESOM's sea ice. Fluxes from a model with its own sea ice are fine, since under its ice they
-    already include the ice's effect. With FESOM's sea ice, use mode F's :class:`fesom_jax.coupled.flux.CplForcing`,
-    which gives the fluxes over the ice and over open water separately."""
+    """A step's surface fluxes into the ocean, applied as given in place of :class:`StepForcing`'s air state
+    (:func:`compute_flux_forcing`). Each field is ``[nod2D]``, or ``[n_steps, nod2D]`` as an ``integrate`` stack.
+    Fluxes are positive into the ocean, and the stress is in the model frame
+    (:func:`fesom_jax.rotation.to_model_frame`). For a run without FESOM's sea ice; with it, use mode F's
+    :class:`fesom_jax.coupled.flux.CplForcing`."""
     tau_x: jnp.ndarray              # surface stress on the ocean, model-frame x [N/m²]
     tau_y: jnp.ndarray              # model-frame y [N/m²]
     heat_nonsolar: jnp.ndarray      # non-solar heat flux into the ocean [W/m²]
     shortwave_net: jnp.ndarray      # net shortwave into the ocean [W/m²]
     freshwater: jnp.ndarray         # fresh water into the ocean, precipitation + runoff − evaporation [m/s]
+    chl: jnp.ndarray                # chlorophyll for the shortwave profile [mg/m³], e.g. FESOM2's Sweeney climatology
     sss_target: jnp.ndarray = None  # SSS restoring target [psu]; None = no restoring
-    chl: jnp.ndarray = None         # chlorophyll for the shortwave profile [mg/m³]; None = 0.1
     FLUX_FORCING = True             # step checks for this mark to apply the fluxes as given
 
 
@@ -344,25 +333,28 @@ def compute_surface_fluxes(mesh: Mesh, state: State, sf: StepForcing,
 def compute_flux_forcing(mesh: Mesh, state: State, ff: FluxForcing, *, dt: float = DT_DEFAULT,
                          use_virt_salt: bool = True, zbar3=None,
                          legacy_sw_depth: bool = False) -> SurfaceFluxes:
-    """The surface boundary conditions for fluxes given directly (:class:`FluxForcing`).
+    """Turn a :class:`FluxForcing` into the step's surface boundary conditions.
 
-    This is :func:`compute_surface_fluxes` without the bulk formulae, the runoff and the static sea-ice mask. It is
-    single-device only, since its global means are plain sums, and it has not been tested sharded.
+    It works like :func:`compute_surface_fluxes`, but without the bulk formulae, the runoff and the static sea-ice
+    mask. It is single-device only, since its global means are plain sums.
 
-    * Stress: ``stress_node_surf`` is the stress given; ``stress_surf`` averages each element's three nodes.
-    * Heat: ``heat_flux = −(heat_nonsolar + shortwave_net)`` (positive up). 54 % of the net shortwave penetrates
-      below the surface through :func:`forcing.cal_shortwave_rad`'s profile, as on the bulk path, and the rest stays
-      in ``heat_flux``. (``cal_shortwave_rad`` takes the downward shortwave, so it is given
-      ``shortwave_net/(1 − albw)``. Mode F hands it the net shortwave instead, so 0.54·(1 − albw) = 48.6 % of it
-      penetrates there.) ``bc_T = −dt·heat_flux/VCPW``; under zstar ``step`` adds ``−dt·T·water_flux``.
-    * Fresh water: ``water_flux = −freshwater`` (positive up). It is not balanced: the caller owns the global budget.
-    * Salt: under the linear free surface, ``bc_S = dt·(virtual_salt + relax_salt)``, with the virtual salt flux
-      ``S_top·water_flux`` less its global mean (:func:`sss_runoff.sss_runoff_fluxes` without its runoff balance).
-      Under zstar, ``bc_S = dt·relax_salt``, since the fresh water acts through ``water_flux``. ``relax_salt``
-      restores toward ``sss_target`` at the bulk path's rate, less its global mean, and is 0 with no target.
+    * Stress: used at the nodes as given, and averaged over each element's three nodes for ``stress_surf``.
+    * Heat: 54 % of the net shortwave penetrates below the surface, as on the bulk path. The rest of it, and the
+      non-solar heat, go into the top layer.
+    * Fresh water: under zstar it is added as volume. Under the linear free surface the volume is fixed, so it acts
+      as a virtual salt flux, ``−S_top·freshwater`` less its global mean: a net gain or loss changes neither the
+      total salt nor the volume. It is not rebalanced; the caller owns the global water budget.
+    * SSS target: if given, the surface salinity is restored toward it at the bulk path's rate, less the global mean.
 
-    Cavity nodes (``ulevels_nod2D > 1``, under an ice shelf) take no stress, heat, fresh water or restoring. The
-    ice-shelf melt fluxes are not added, since only the sea-ice step computes them."""
+    Nodes under an ice shelf (``ulevels_nod2D > 1``) take none of these. The ice-shelf melt fluxes are not added,
+    since only the sea-ice step computes them.
+
+    TODO: sea ice. The standalone ice step computes the open-water heat budget, which sets how much ice freezes in
+    open water, from the air state inside the ice thermodynamics, so the given fluxes cannot simply replace it there.
+    Mode F's ice step (:func:`fesom_jax.coupled.flux.ice_surface_step_cpl`) already takes the open-water fluxes
+    as given. A follow-on could build its :class:`fesom_jax.coupled.flux.CplForcing` from the open-water fields of
+    a ``FluxForcing`` and over-ice fields (stress, heat, sublimation, skin temperature) computed from an air state
+    with the bulk formulae over ice, which would first need taking out of the per-node thermodynamics."""
     open_water = mesh.ulevels_nod2D <= 1
 
     def on_open(x):
@@ -373,9 +365,10 @@ def compute_flux_forcing(mesh: Mesh, state: State, ff: FluxForcing, *, dt: float
     stress_surf = (sns[ev[:, 0]] + sns[ev[:, 1]] + sns[ev[:, 2]]) / 3.0
 
     shortwave_net = on_open(ff.shortwave_net)
-    chl = jnp.full_like(shortwave_net, 0.1) if ff.chl is None else ff.chl
+    # cal_shortwave_rad takes the downward shortwave and lets 0.54·(1 − albw) of it penetrate, so it is given the
+    # downward shortwave this net implies, and 54 % of the net penetrates (mode F passes the net itself: 48.6 %)
     heat_flux, sw_3d = _forcing.cal_shortwave_rad(
-        mesh, -(on_open(ff.heat_nonsolar) + shortwave_net), shortwave_net / (1.0 - _forcing.BULK_ALBW), chl,
+        mesh, -(on_open(ff.heat_nonsolar) + shortwave_net), shortwave_net / (1.0 - _forcing.BULK_ALBW), ff.chl,
         open_water, zbar3=zbar3, legacy_depth=legacy_sw_depth)
 
     water_flux = -on_open(ff.freshwater)
