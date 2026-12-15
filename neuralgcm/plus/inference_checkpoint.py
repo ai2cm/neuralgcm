@@ -74,8 +74,9 @@ in turn up to `FORMAT_VERSION`, before reading the config with dacite. A
 checkpoint of a newer version than `FORMAT_VERSION` raises.
 
 `testdata/inference_checkpoint_v<version>` holds a small checkpoint of each
-format version with the outputs its model gave when written, which tests load
-and compare with current code. Write one for a new version with
+format version with digests of its model's constants and the outputs of a
+step of its model when written, which tests load and compare with current
+code. Write one for a new version with
 `python -m neuralgcm.plus.inference_checkpoint_test_utils`, and keep those of
 earlier versions: never rewrite one of an existing version.
 """
@@ -122,14 +123,16 @@ _MIGRATIONS: dict[int, _Migration] = {}
 # Values of a variable stored as one array: arrays, and coordax fields.
 _Entry = Any
 
-# terrax's checkpoints (`terrax.core.checkpointing`) save the same variables,
-# `nnx_adapter.CONSTANTS`, but as the pytree of an `nnx.State` with orbax's
-# `PyTreeSave`, and restore into that pytree with `construct_restore_args`.
+# terrax's checkpoints (`terrax.core.checkpointing`) are not used: its
+# `save_checkpoint` takes an `api.Model` with the Fiddle config it rebuilds
+# the model from, so it cannot hold a dacite `ModelConfig`. Its state
+# handling would not fit either. It saves the same variables,
+# `nnx_adapter.CONSTANTS`, as the pytree of an `nnx.State` with orbax's
+# `PyTreeSave`, and restores into that pytree with `construct_restore_args`.
 # Its keys are pytree paths, which for a field-valued variable end in the
 # indices of coordax's flattening of `Field`, and the restore casts to the
-# dtypes of the model built at load. Neither is used here: arrays are named
-# by variable (see the module docstring) and dtypes are checked rather than
-# cast. Nor is `parallelism.shard_module_states(model, mesh=None)`, which
+# dtypes of the model built at load, whereas here arrays are named by variable
+# (see the module docstring) and dtypes are checked rather than cast. Nor is `parallelism.shard_module_states(model, mesh=None)`, which
 # terrax uses to unshard arrays onto one device before saving: `np.asarray`
 # copies them to the host, which serves as well, and both need arrays that the
 # process can address in full.
@@ -153,12 +156,14 @@ def _name(parts: Any) -> str:
   """Returns the name of the array at path `parts`, the parts joined by `/`.
 
   Raises:
-    ValueError: If a part contains `/`, so that the name would be ambiguous.
+    ValueError: If a part is empty or contains `/`, so that the name would be
+      ambiguous.
   """
   parts = [str(p) for p in parts]
-  if bad := [p for p in parts if '/' in p]:
+  if bad := [p for p in parts if not p or '/' in p]:
     raise ValueError(
-        f'Cannot name an array at path {parts}: parts {bad} contain "/".'
+        f'Cannot name an array at path {parts}: parts {bad} are empty or'
+        ' contain "/".'
     )
   return '/'.join(parts)
 
@@ -202,8 +207,18 @@ def _flat(arrays: _Arrays, prefix: str = '') -> dict[str, Any]:
 
 
 def _entries(value: Any, path: tuple[Any, ...]) -> dict[str, _Entry]:
-  """Returns the arrays and fields of the value of a variable at `path`."""
+  """Returns the arrays and fields of the value of a variable at `path`.
+
+  Raises:
+    ValueError: If a dict value has a key that is not a string, since keys
+      such as `1` and `'1'` would give the same name.
+  """
   if isinstance(value, Mapping):
+    if bad := [k for k in value if not isinstance(k, str)]:
+      raise ValueError(
+          f'Cannot name the arrays of variable {_name(path)!r}: its keys'
+          f' {bad} are not strings.'
+      )
     return {_name([*path, k]): v for k, v in value.items()}
   return {_name(path): value}
 
@@ -510,6 +525,10 @@ def load(
       config=dacite.Config(strict=True),
   )
   # All constants, which may be drawn from this seed, are replaced below.
-  model = config.build(mesh or parallelism.Mesh(), model_data, nnx.Rngs(0))
+  model = config.build(
+      mesh if mesh is not None else parallelism.Mesh(),
+      model_data,
+      nnx.Rngs(0),
+  )
   _set_constants(model, metadata[_VARIABLES], arrays[_VARIABLES])
   return model

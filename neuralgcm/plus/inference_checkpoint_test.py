@@ -231,6 +231,16 @@ class InferenceCheckpointTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'collide'):
       inference_checkpoint._nested({'a/b/c': 1, 'a/b': 2})
 
+  def test_keys_that_name_arrays_ambiguously_raise(self):
+    array = np.zeros(2)
+    with self.subTest('not a string'):
+      # 1 and '1' would both give the name 'v/1'.
+      with self.assertRaisesRegex(ValueError, 'not strings'):
+        inference_checkpoint._entries({1: array}, ('v',))
+    with self.subTest('empty'):
+      with self.assertRaisesRegex(ValueError, 'empty'):
+        inference_checkpoint._entries({'': array}, ('v',))
+
   def test_model_saved_from_a_sharded_mesh_loads_on_the_default_mesh(self):
     path = self._path()
     mesh = train.Parallelism().build(ensemble_size=2)
@@ -323,19 +333,27 @@ class GoldenCheckpointTest(absltest.TestCase):
         model = inference_checkpoint.load(
             os.path.join(directory, test_utils.CHECKPOINT), 'none'
         )
+        # Every constant is exactly that of the model the checkpoint was
+        # written from, whether or not a step's outputs depend on it.
+        self.assertEqual(
+            test_utils.digests(model), test_utils.expected_digests(directory)
+        )
+        # The rebuilt model also runs and gives the outputs it gave then.
         actual = test_utils.outputs(
             model, *test_utils.expected_inputs(directory)
         )
         expected = test_utils.expected_outputs(directory)
         self.assertEqual(actual.keys(), expected.keys())
         for key, value in expected.items():
-          # Other versions of jax and XLA, or other CPUs, may order float32
-          # operations differently, changing each result by a few units in
-          # the last place, relative 1e-7, which a step's thousands of
-          # operations may grow to 1e-4. A constant loaded wrongly changes
-          # outputs at a relative 1e-2 or more: each constant was changed
-          # from its built value by 1% plus 0.01 when the file was written.
-          scale = np.nanmax(np.abs(value))
+          self.assertTrue(np.isfinite(value).all(), msg=key)
+          self.assertTrue(np.isfinite(actual[key]).all(), msg=key)
+          # The tolerance is an allowance, not a derived bound: other versions
+          # of jax and XLA, or other CPUs, may order float32 operations
+          # differently, changing each result by a few units in the last
+          # place, relative 1e-7, and 1e-4 allows that to grow a thousandfold
+          # over a step of outputs of the size of its inputs. Constants are
+          # checked exactly above.
+          scale = np.max(np.abs(value))
           np.testing.assert_allclose(
               actual[key], value, rtol=1e-4, atol=1e-4 * scale, err_msg=key
           )

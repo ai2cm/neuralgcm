@@ -1,10 +1,12 @@
 """Models for tests of inference checkpoints, and golden checkpoints of them.
 
 A golden checkpoint is a small inference checkpoint committed to the
-repository, in `testdata/inference_checkpoint_v<version>`, with the inputs and
-outputs of a step of its model when it was written. Tests load it with current
-code, checking that checkpoints of its format version still load and give the
-same model. Write one for a new format version with
+repository, in `testdata/inference_checkpoint_v<version>`, with a digest of
+each of its model's constants and the inputs and outputs of a step of its
+model, all taken from the model in memory when it was written. Tests load it
+with current code, checking that checkpoints of its format version still load
+and give the same model: every constant exactly, and a step that runs and
+gives the same outputs. Write one for a new format version with
 
   python -m neuralgcm.plus.inference_checkpoint_test_utils
 
@@ -14,6 +16,8 @@ existing version: it would then no longer test that old checkpoints load.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from typing import Any
 
@@ -39,6 +43,7 @@ from terrax.core import typing
 PRESSURE_KEY = 'era5:pressure'
 CHECKPOINT = 'checkpoint'
 EXPECTED = 'expected.npz'
+DIGESTS = 'digests.json'
 # Grids of golden checkpoints: coarser than the tiny model's, to keep the
 # stored inputs and outputs small.
 GOLDEN_GRIDS = {
@@ -102,6 +107,14 @@ def model_data(
   return test_utils.model_data(grid, make_demo_model_data.scale_tables())
 
 
+# Change of constants other than parameters and statistics. Some of them are
+# tiny, such as scales of tendencies (1e-11 and up), and some are zero, such
+# as shifts of tendencies, so an absolute change must be tiny too: 0.01 makes
+# a step's outputs overflow.
+_RELATIVE_CHANGE = 1.01
+_ABSOLUTE_CHANGE = 1e-12
+
+
 def _scaled(value):
   """Returns a variable's value, an array, field or dict of them, changed."""
   # Values of variables are untyped; `jax.tree.map` would not scale the numpy
@@ -110,8 +123,9 @@ def _scaled(value):
     return {k: _scaled(v) for k, v in value.items()}
   if isinstance(value, cx.Field):
     data: Any = value.data  # A numpy or jax array.
-    return cx.Field(data * 1.01 + 0.01, value.dims, value.axes)
-  return value * 1.01 + 0.01
+    changed = data * _RELATIVE_CHANGE + _ABSOLUTE_CHANGE
+    return cx.Field(changed, value.dims, value.axes)
+  return value * _RELATIVE_CHANGE + _ABSOLUTE_CHANGE
 
 
 def trained_model(
@@ -124,7 +138,8 @@ def trained_model(
   builds from the config before setting constants: parameters are drawn from
   another seed (and stand for the parameters being optimized, from which their
   moving average differs in every array), normalization statistics are
-  random, and other constants are changed by about 1% (by 0.01 if zero).
+  random, and other constants are changed by about 1% (by 1e-12 if zero),
+  which keeps a step's outputs finite and of the size of its inputs.
 
   Args:
     mesh: Mesh the model is built for. Defaults to an unsharded mesh.
@@ -239,8 +254,47 @@ def outputs(model: model_lib.Model, prognostics, forcings):
   )
 
 
+def digests(model: model_lib.Model) -> dict[str, dict[str, Any]]:
+  """Returns the shape, dtype and sha256 of each constant of `model`.
+
+  Keys are the variable paths joined by `/`, with the key of each entry of a
+  dict-valued variable; a field's digest is that of its data.
+  """
+  result = {}
+  for path, variable in nnx.to_flat_state(
+      nnx.state(model, nnx_adapter.CONSTANTS)
+  ):
+    value = variable.get_value()
+    # Values are arrays, fields or dicts of them.
+    entries = value.items() if isinstance(value, dict) else [(None, value)]
+    for key, entry in entries:
+      data = np.asarray(entry.data if isinstance(entry, cx.Field) else entry)
+      name = '/'.join(
+          [str(p) for p in path] + ([key] if key is not None else [])
+      )
+      result[name] = {
+          'shape': list(data.shape),
+          'dtype': str(data.dtype),
+          'sha256': hashlib.sha256(
+              np.ascontiguousarray(data).tobytes()
+          ).hexdigest(),
+      }
+  return result
+
+
+def expected_digests(directory: str) -> dict[str, dict[str, Any]]:
+  """Returns the digests of a golden checkpoint's constants."""
+  with open(os.path.join(directory, DIGESTS)) as f:
+    return json.load(f)
+
+
 def write_golden(directory: str) -> None:
-  """Writes a golden checkpoint, and the inputs and outputs of a step."""
+  """Writes a golden checkpoint, digests of its constants, and a step.
+
+  Raises:
+    ValueError: If the step's outputs are not all finite, so that comparing
+      them would check little.
+  """
   os.makedirs(directory)
   model_config = config(GOLDEN_GRIDS)
   model, average = trained_model(model_config=model_config)
@@ -257,6 +311,9 @@ def write_golden(directory: str) -> None:
   for root, _, files in os.walk(directory):
     if 'commit_success.txt' in files:
       os.remove(os.path.join(root, 'commit_success.txt'))
+  with open(os.path.join(directory, DIGESTS), 'w') as f:
+    json.dump(digests(model), f, indent=1, sort_keys=True)
+    f.write('\n')
   prognostics, forcings = inputs(golden_grids())
   stored = _arrays(_INPUTS, prognostics) | _arrays(
       _FORCINGS, forcings[demo_test_utils.OCEAN_KEY]
@@ -265,6 +322,8 @@ def write_golden(directory: str) -> None:
   # from the values as stored.
   stored = {k: v.astype(np.float32) for k, v in stored.items()}
   step_outputs = outputs(model, *_stored_inputs(stored))
+  if bad := [k for k, v in step_outputs.items() if not np.isfinite(v).all()]:
+    raise ValueError(f'Outputs {bad} of the golden step are not all finite.')
   path = os.path.join(directory, EXPECTED)
   # numpy's stubs let unpacked arrays match its `allow_pickle` argument.
   arrays = stored | step_outputs

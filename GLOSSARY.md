@@ -167,8 +167,9 @@ and its model data. A model is built from one without any other file.
 Training cannot resume from one.
 
 **Golden checkpoint**: a small inference checkpoint of each format version,
-committed with the outputs its model gave when written, which tests load to
-check that old checkpoints still load and give the same model.
+committed with digests of its model's constants and the outputs of a step of
+its model when written, which tests load to check that old checkpoints still
+load and give the same model.
 
 **Scale table**: the physical scale of each output variable, a scalar or a
 vertical profile, which maps network outputs of unit scale to physical values.
