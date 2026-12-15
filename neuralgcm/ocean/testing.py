@@ -32,6 +32,14 @@ AIR_KEY = 'air'
 # The air's temperature (K) at each hour from the start, which the forcing
 # holds over that hour.
 AIR_TEMPERATURES = (288.0, 278.0, 298.0)
+# The rest of the near-surface air, held over the hours: moist air and
+# radiation near balance with a sea of about 15 degC, in SI units.
+MOIST_AIR = {
+    'specific_humidity': 0.008,  # kg/kg
+    'downward_shortwave': 150.0,  # W/m^2
+    'downward_longwave': 330.0,  # W/m^2
+    'precipitation': 2e-5,  # kg/m^2/s
+}
 START = '2000-01-01T00'
 
 
@@ -312,27 +320,35 @@ def air_inputs(
   """Hourly air from `START`, as dynamic inputs.
 
   The air's temperature is each of `temperatures` (K) in turn, and its wind
-  blows south-east, strengthening by 1 m/s each hour.
+  blows south-east, strengthening by 1 m/s each hour; any of `MOIST_AIR` the
+  stepper takes holds its value.
 
   Args:
     stepper: the stepper the air forces, whose forcing is the air's
-      temperature and wind on its nodes.
+      temperature, its wind and some of `MOIST_AIR` on its nodes.
     temperatures: the air's temperature at each hour.
 
   Returns:
     The forcing under `AIR_KEY`, with its times.
+
+  Raises:
+    ValueError: the stepper takes a forcing this air has no values of.
   """
   hours = np.arange(len(temperatures)) * np.timedelta64(1, 'h')
   timedelta = terrax_coordinates.TimeDelta(hours)
   times = jdt.to_datetime(START) + jdt.to_timedelta(hours)
   fields = {'time': _time_field(times, timedelta)}
   for name, coordinate in stepper.forcing_coordinates.items():
-    per_hour = (
-        np.asarray(temperatures)
-        if name == 'air_temperature'
-        # a wind that strengthens by 1 m/s each hour, so each hour's differs
-        else (5.0 if name == 'u_wind' else -2.0) + np.arange(len(temperatures))
-    )
+    if name == 'air_temperature':
+      per_hour = np.asarray(temperatures)
+    elif name in ('u_wind', 'v_wind'):
+      # a wind that strengthens by 1 m/s each hour, so each hour's differs
+      start = 5.0 if name == 'u_wind' else -2.0
+      per_hour = start + np.arange(len(temperatures))
+    elif name in MOIST_AIR:
+      per_hour = np.full(len(temperatures), MOIST_AIR[name])
+    else:
+      raise ValueError(f'air_inputs has no values of {name}')
     values = np.broadcast_to(
         per_hour.reshape((-1,) + (1,) * coordinate.ndim),
         timedelta.shape + coordinate.shape,
