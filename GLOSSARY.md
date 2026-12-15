@@ -152,8 +152,18 @@ wrapped by separate NNX adapters cannot share state, so the model passes
 these values to them with the forcings.
 
 **Model data** (`ModelData`): values read from data files that a model is
-built from: orography, the land/sea mask and scale tables. They are meant to
-be saved with a checkpoint so that loading the model needs no data files.
+built from: orography, the land/sea mask and scale tables. An inference
+checkpoint holds them, so that loading the model needs no data files.
+
+**Training checkpoint**: what a training run needs to continue: the parameters
+being optimized, the moving average of them, the optimizer state and the
+normalization statistics. Reading one also needs the training config and the
+model data files, which it does not hold.
+
+**Inference checkpoint** (`inference_checkpoint`): what is needed to run a
+trained model, and nothing else: its config, the moving average of its
+parameters, its normalization statistics and its model data. A model is built
+from one without any other file. Training cannot resume from one.
 
 **Scale table**: the physical scale of each output variable, a scalar or a
 vertical profile, which maps network outputs of unit scale to physical values.

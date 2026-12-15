@@ -3,8 +3,8 @@
 A model's orography, land/sea mask and output scales come from data files.
 They are read and checked before the model is built, into a `ModelData`, which
 builders take as an argument. Built modules are therefore complete when
-returned, and a model checkpoint can store the `ModelData` alongside the model
-configuration, so loading the model needs no data files.
+returned, and an inference checkpoint stores the `ModelData` alongside the
+model configuration, so loading the model needs no data files.
 """
 
 from __future__ import annotations
