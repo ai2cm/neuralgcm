@@ -2,10 +2,12 @@
 
 dinosaur's `FastSphericalHarmonics` does the longitude (Fourier) part of every
 spherical harmonic transform either with an FFT or as a matrix product with a
-DFT basis. Left unset (`fourier_method=None`), it picks the FFT on GPU when no
-spatial dimension is sharded. XLA cannot partition an FFT along batch
-dimensions, so when the batch or ensemble is split across GPUs it gathers the
-whole array onto every GPU before each FFT and transforms all of it there.
+DFT basis. Left unset (`fourier_method=None`), it picks the FFT on GPU when it
+is given no mesh, and plus never gives it one: plus's grids set no
+`partition_schema_key`, so they use FFTs on GPU even with longitude or latitude
+sharded. XLA cannot partition an FFT along batch dimensions, so when the batch
+or ensemble is split across GPUs it gathers the whole array onto every GPU
+before each FFT and transforms all of it there.
 
 The matrix product partitions along the batch like any other dot. Measured with
 the baseline demo training (TL63 demo config, RTX PRO 6000 GPUs, 2 starts x 2
@@ -44,3 +46,12 @@ def use_matmul_fourier_transforms() -> None:
   spherical_harmonic.FastSphericalHarmonics.__post_init__ = (
       _post_init_with_matmul_default
   )
+
+
+def use_dinosaur_default_fourier_transforms() -> None:
+  """Undoes `use_matmul_fourier_transforms`, for tests.
+
+  `FastSphericalHarmonics` constructed while the patch was on keep the method
+  it gave them.
+  """
+  spherical_harmonic.FastSphericalHarmonics.__post_init__ = _post_init

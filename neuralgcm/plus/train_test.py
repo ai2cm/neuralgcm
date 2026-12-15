@@ -14,7 +14,6 @@ from absl.testing import absltest
 from absl.testing import flagsaver
 import coordax as cx
 import dacite
-from dinosaur import spherical_harmonic
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -33,6 +32,7 @@ import pytest
 from terrax.core import coordinates
 from terrax.core import normalizations
 from terrax.core import parallelism
+from terrax.core import spherical_harmonics
 from terrax.core import xarray_utils
 from terrax.training import data_loading
 from terrax.training import model_calibrators
@@ -360,23 +360,26 @@ def _primitives(jaxpr: jax.extend.core.Jaxpr) -> set[str]:
   return names
 
 
+def _clear_ylm_mapper_caches():
+  spherical_harmonics.YlmMapper.dinosaur_grid.cache_clear()
+  spherical_harmonics.YlmMapper.ylm_map.cache_clear()
+
+
 class FourierTransformTest(absltest.TestCase):
 
   @pytest.mark.slow
   def test_train_step_on_gpu_transforms_by_matmul(self):
-    # On a GPU without spatial sharding, dinosaur's spherical harmonics
-    # default to FFTs, which XLA cannot partition over the batch or ensemble
-    # axes of a mesh. Building the training makes matrix products the default.
-    # That default is process-wide, so it is restored after the test.
-    restore = mock.patch.object(
-        spherical_harmonic.FastSphericalHarmonics,
-        '__post_init__',
-        spherical_harmonic.FastSphericalHarmonics.__post_init__,
-    )
-    restore.start()
-    self.addCleanup(restore.stop)
-    # Dinosaur resolves the method on first use and caches it with the grid,
-    # so grids traced as on a GPU are not left for other tests to reuse.
+    # Given no mesh, as plus's grids give it none, dinosaur's spherical
+    # harmonics default to FFTs on a GPU, which XLA cannot partition over the
+    # batch or ensemble axes of a mesh. Building the model makes matrix
+    # products the default; `conftest.py` restores dinosaur's default after.
+    # The spectral loss's `YlmMapper` caches dinosaur grids, and with them
+    # the method each resolved on first use, across tests. Those of earlier
+    # tests would hide FFTs, and this test's are not left to later ones.
+    _clear_ylm_mapper_caches()
+    self.addCleanup(_clear_ylm_mapper_caches)
+    # Traces made while the backend is mocked as a GPU are not left for
+    # other tests to reuse.
     self.addCleanup(jax.clear_caches)
     path = _write_config(self.create_tempdir().full_path)
     with open(path) as f:
