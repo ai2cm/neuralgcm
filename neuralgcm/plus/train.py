@@ -20,8 +20,11 @@ to the experiment directory, and resumes
 from the latest checkpoint there if there is one. A checkpoint is saved every
 ``checkpoint_every`` steps and at the end of every stage. The two latest
 checkpoints are kept, those at the ends of stages, and those every
-``keep_checkpoint_every`` steps if that is set. A resumed stage draws batches
-from the start of its sample order, as terrax's `RolloutTrainer` does.
+``keep_checkpoint_every`` steps if that is set, for as long as runs in the
+experiment directory keep the same stages and settings: a run resumed with
+different ones deletes the checkpoints they do not keep, and warns of those
+older than the two latest. A resumed stage draws batches from the start of its
+sample order, as terrax's `RolloutTrainer` does.
 """
 
 from __future__ import annotations
@@ -936,9 +939,10 @@ class TrainConfig:
     log_every: Interval in steps between logs of the loss.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
       also saved at the end of every stage.
-    keep_checkpoint_every: Interval in steps between checkpoints kept for
-      good, a multiple of `checkpoint_every`, if any. The two latest
-      checkpoints and those at the ends of stages are always kept as well.
+    keep_checkpoint_every: Interval in steps between checkpoints kept besides
+      the two latest and those at the ends of stages, a multiple of
+      `checkpoint_every`, if any. A run resumed with a different value deletes
+      the checkpoints that value does not keep.
   """
 
   experiment_dir: str
@@ -1403,14 +1407,20 @@ class Training:
     schedule = checkpointing.CheckpointSchedule(
         save_every=self.checkpoint_every,
         keep_every=self.keep_checkpoint_every,
-        boundaries=[
+        boundaries=tuple(
             int(end) for end in np.cumsum([s.steps for s in self.stages])
-        ],
+        ),
     )
     with schedule.manager(self.checkpoint_dir) as checkpoints:
       start = checkpoints.latest_step() or 0
       if start:
         logging.info('Resuming from the checkpoint of step %d.', start)
+        if unkept := schedule.unkept(checkpoints.all_steps()):
+          logging.warning(
+              'The checkpoints of steps %s are not kept by the current'
+              ' checkpoint settings and will be deleted at the next save.',
+              unkept,
+          )
         leaves = checkpoints.restore(
             start,
             args=ocp.args.StandardRestore(
