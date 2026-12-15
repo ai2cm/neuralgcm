@@ -39,6 +39,7 @@ import dataclasses
 import functools
 import logging
 import math
+from typing import Any, TypeVar
 
 import coordax as cx
 from flax import nnx
@@ -63,6 +64,12 @@ ChunkData = Callable[[int, int], tuple[Datasets | None, Datasets]]
 # The equatorial Pacific trade winds, as the offline test's `TRADE_WIND_BOX`.
 TRADE_WIND_BOX = {'latitude': (-5.0, 5.0), 'longitude': (160.0, 250.0)}
 TRADE_WIND = 'trade_wind'
+
+# Numpy (reference) or jax (run) arrays of `Statistics.series_values`.
+_ArrayT = TypeVar('_ArrayT', np.ndarray, jax.Array)
+
+# Running sums of a run, a pytree of arrays: see `zeros_accumulator`.
+Accumulator = dict[str, Any]
 # The quarters kept, as the report's figures keep them.
 MAX_QUARTERS = 4
 _DAY = np.timedelta64(1, 'D')
@@ -134,13 +141,13 @@ class Statistics:
         _in(self.latitude, TRADE_WIND_BOX['latitude']),
     )
 
-  def series_values(self, maps: Mapping[str, jax.Array]) -> dict[str, object]:
+  def series_values(self, maps: Mapping[str, _ArrayT]) -> dict[str, _ArrayT]:
     """Returns the values of `series` of maps, by series.
 
     Args:
       maps: Maps with trailing longitude and latitude axes, by field name.
     """
-    values = {}
+    values: dict[str, _ArrayT] = {}
     for name in self.drift:
       values[name] = area_mean(maps[name], self.weights())
     if self.trade_wind is not None:
@@ -274,7 +281,7 @@ def reference_statistics(
   quarters = schedule.quarters()
   count = schedule.quarter_count()
   needed = set(statistics.series) | set(statistics.time_mean_rmse)
-  if TRADE_WIND in needed:
+  if TRADE_WIND in needed and statistics.trade_wind is not None:
     needed = (needed - {TRADE_WIND}) | {statistics.trade_wind}
   fields = {name: statistics.fields[name] for name in sorted(needed)}
   series_sums = {name: np.zeros(count) for name in statistics.series}
@@ -307,7 +314,7 @@ def reference_statistics(
 
 def zeros_accumulator(
     member_shape: tuple[int, ...], statistics: Statistics, quarters: int
-) -> dict[str, object]:
+) -> Accumulator:
   """Returns the running sums of a run before its first output.
 
   Sums are over the outputs at which a member is still finite:
@@ -351,13 +358,13 @@ def device_reference(reference: Reference) -> dict[str, dict[str, jax.Array]]:
 
 
 def accumulate(
-    accumulator: dict[str, object],
+    accumulator: Accumulator,
     finite: jax.Array,
     maps: Mapping[str, jax.Array],
     quarter: jax.Array,
     reference: dict[str, dict[str, jax.Array]],
     statistics: Statistics,
-) -> dict[str, object]:
+) -> Accumulator:
   """Returns `accumulator` with the output of a run added, see `zeros_accumulator`.
 
   Args:
@@ -393,7 +400,7 @@ def _member_values(values: np.ndarray, members: int) -> np.ndarray:
 
 def metric_values(
     name: str,
-    accumulator: Mapping[str, object],
+    accumulator: Accumulator,
     members: int,
     reference: Reference,
     schedule: Schedule,
@@ -775,7 +782,7 @@ class FreeRun:
 
   def run(
       self, params: nnx.State
-  ) -> tuple[model_lib.ModelState, dict[str, object], int]:
+  ) -> tuple[model_lib.ModelState, Accumulator, int]:
     """Runs the members with `params`, until the end or all are non-finite.
 
     Returns:
@@ -789,7 +796,7 @@ class FreeRun:
 
   def _run(
       self, params: nnx.State
-  ) -> tuple[model_lib.ModelState, dict[str, object], int]:
+  ) -> tuple[model_lib.ModelState, Accumulator, int]:
     replicated = jax.sharding.PartitionSpec()
     quarters = self.schedule.quarters()
     reference = self._placed(device_reference(self.reference), replicated)
@@ -830,6 +837,7 @@ class FreeRun:
       )
       if not (alive & scored).any():
         break
+    assert state is not None  # `Schedule.chunks()` is never empty.
     return state, jax.device_get(acc), chunks
 
 
@@ -846,7 +854,8 @@ def check_times(
   )
   for key in keys:
     times = datasets[key].indexes['time']
-    if missing := len(needed.difference(times)):
+    # pandas-stubs types `other` too narrowly; any Index works.
+    if missing := len(needed.difference(times)):  # pyrefly: ignore[bad-argument-type]
       raise ValueError(
           f'Dataset {key!r} lacks {missing} of the times from {start} to {end}'
           f' every {interval} of the free run; it has {times[0]} to'

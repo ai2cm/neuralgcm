@@ -64,7 +64,7 @@ def _trainer(datasets, **kwargs) -> training.Trainer:
   return training.Trainer(
       optimizer=kwargs.pop('optimizer', optax.adam(1e-3)),
       loss=loss,
-      queries_spec=train._target_coords(datasets, TARGETS),  # pylint: disable=protected-access
+      queries_spec=train._queries_spec(train._target_coords(datasets, TARGETS)),  # pylint: disable=protected-access
       ensemble_axis=training_test_utils.ENSEMBLE,
       ema_num_steps=10,
       **kwargs,

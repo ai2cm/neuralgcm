@@ -35,6 +35,12 @@ def _config(root: str, **changes) -> dict:
   return config | {'evals': [], 'wandb': None} | changes
 
 
+def _calibrate(run: train.Training) -> None:
+  """Sets the normalization statistics of `run`, whose config calibrates."""
+  assert run.calibrate is not None
+  run.calibrate()
+
+
 def _leaves(tree) -> list[np.ndarray]:
   """Returns the arrays of `tree` on the host, keys as their data."""
 
@@ -100,7 +106,7 @@ class FreeRunTest(absltest.TestCase):
   # Batch slots, ensemble members, and devices of the batch and ensemble axes:
   # six members are the 2 ensemble members of 4 copies of the initial
   # condition, one on each device of the batch axis.
-  LAYOUT = (4, 2, 4, 2)
+  LAYOUT: tuple[int, int, int, int] = (4, 2, 4, 2)
 
   @classmethod
   def setUpClass(cls):
@@ -117,8 +123,11 @@ class FreeRunTest(absltest.TestCase):
         ],
     )
     cls.training = train.TrainConfig.from_dict(config).build()
-    cls.training.calibrate()
-    cls.chunked, cls.whole = cls.training.evaluations()
+    _calibrate(cls.training)
+    chunked, whole = cls.training.evaluations()
+    assert isinstance(chunked, train._FreeRunEvaluation)  # pylint: disable=protected-access
+    assert isinstance(whole, train._FreeRunEvaluation)  # pylint: disable=protected-access
+    cls.chunked, cls.whole = chunked, whole
     cls.state = cls.training.trainer.init(cls.training.model)
 
   @classmethod
@@ -130,7 +139,9 @@ class FreeRunTest(absltest.TestCase):
   def _member_layout(self) -> tuple[int, int, int, int]:
     """Returns the batch and ensemble sizes, and their devices."""
     run = self.chunked.run
-    shape = run.mesh.spmd_mesh.shape
+    spmd_mesh = run.mesh.spmd_mesh
+    assert spmd_mesh is not None
+    shape = spmd_mesh.shape
     return run.batch_size, run.ensemble_size, shape['batch'], shape['ensemble']
 
   def test_chunks_match_one_rollout(self):
