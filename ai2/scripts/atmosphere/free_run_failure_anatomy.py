@@ -744,6 +744,9 @@ def main() -> None:
   )
   args = parser.parse_args()
   logging.basicConfig(level=logging.INFO)
+  logging.getLogger().setLevel(
+      logging.INFO
+  )  # absl may have installed a handler first
   first_year, last_year = map(int, args.climatology_years.split('-'))
   years = list(range(first_year, last_year + 1))
   cache_dir = pathlib.Path(args.cache_dir or tempfile.mkdtemp())
