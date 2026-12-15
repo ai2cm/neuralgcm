@@ -171,6 +171,11 @@ initial time that is given only forcings afterwards, for months to years, to
 test stability and climate drift rather than forecast skill. Training can
 score its checkpoints with one, as the offline one-year test does.
 
+**Rematerialization** (remat, `training.RematConfig`): computing the
+intermediate values of a part of a rollout again in the backward pass, rather
+than keeping them in memory from the forward pass. It trades computation for
+memory, so that longer rollouts fit on a device.
+
 **Selector**: YAML that chooses one of several config types by name, as in
 `{type: epd, config: {hidden_size: 384}}`, where `config` holds that type's
 options. Each kind of config has a `registry.Registry` of its types.

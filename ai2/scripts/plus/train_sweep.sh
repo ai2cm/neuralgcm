@@ -7,15 +7,18 @@
 # (gs://ngcm-intermediate/plus/runs/plus-muon5e-4-pf0), whose stage 1 is that of every arm. Gradients are clipped to a
 # global norm of 150 (MAX_GRAD_NORM below), and steps with a non-finite gradient are skipped. The pushforward of stage 2
 # grows from 0 over its first 500 steps (in at most 8 levels, each compiling its own training step); stages 3-4 have
-# their full pushforward from their start. The first runs of the pf48h and pf120h arms, which switched to their full
-# pushforward at step 2500 without clipping, went NaN about 250 steps later.
+# their full pushforward from their start. In stages 2-4 each step has the pushforward with probability 0.5 and none
+# otherwise, so that the initializer, whose initial state the pushforward computes without a gradient, keeps training.
+# The first runs of the pf48h and pf120h arms, which switched to their full pushforward at step 2500 without clipping,
+# went NaN about 250 steps later; the clipramp runs, with the pushforward on every step, left the initializer
+# untrained from about step 2600 on, and their forecasts started far from the analysis.
 #
 #   WANDB_USERNAME=... ai2/scripts/plus/train_sweep.sh ARM [--dry-run]
 #   N_GPUS=4 WANDB_USERNAME=... ai2/scripts/plus/train_sweep.sh ...   (GPUs of the job; 8 if unset)
 #
 # ARM is the pushforward of stages 2-4: pf0 (control), pf24h, pf48h or pf120h. The run is named
-# plus-muon5e-4-ARM-clipramp in the wandb project ai2cm/ngcm-plus, and trains on N_GPUS GPUs (1, 2, 4 or 8, see
-# train_demo.sh) into gs://ngcm-intermediate/plus/runs/plus-muon5e-4-ARM-clipramp, from which it resumes, wandb run
+# plus-muon5e-4-ARM-pfmix in the wandb project ai2cm/ngcm-plus, and trains on N_GPUS GPUs (1, 2, 4 or 8, see
+# train_demo.sh) into gs://ngcm-intermediate/plus/runs/plus-muon5e-4-ARM-pfmix, from which it resumes, wandb run
 # included, when beaker restarts it after preemption. Submitting an arm again also resumes its run there; delete the
 # directory to start over.
 #
@@ -53,7 +56,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/gantry_common.sh"
 
 N_GPUS="${N_GPUS:-8}"
 STAMP="$COMMIT-$(date -u +%Y%m%d-%H%M)"
-NAME="plus-muon5e-4-$ARM-clipramp"
+NAME="plus-muon5e-4-$ARM-pfmix"
 OUT="gs://ngcm-intermediate/plus/runs/$NAME"
 DESCRIPTION=""
 FREE_RUN_EVAL="{name: free_run, cadence: 2500, members: 6, start: '2020-01-01T00', duration: 366d}"
@@ -101,11 +104,11 @@ if [[ "${FREE_RUN:-1}" != 0 ]]; then
 fi
 if [[ -n "$PUSHFORWARD" ]]; then
   for stage in "${PUSHFORWARD_STAGES[@]}"; do
-    OVERRIDES+=("stages.$stage.pushforward=$PUSHFORWARD")
+    OVERRIDES+=("stages.$stage.pushforward=$PUSHFORWARD" "stages.$stage.pushforward_probability=0.5")
   done
   OVERRIDES+=("stages.${PUSHFORWARD_STAGES[0]}.pushforward_ramp_steps=$RAMP_STEPS")
 fi
-OVERRIDE_FLAGS=(--remat "{step_policy: remat, observe_policy: remat, process_policy: remat}")
+OVERRIDE_FLAGS=(--remat all)
 if [[ "${SMOKE:-0}" == 1 ]]; then
   # Python tracebacks of every thread every 10 minutes, to locate a hang.
   OVERRIDE_FLAGS+=(--traceback_every 600)
@@ -117,7 +120,7 @@ done
 # Beaker resumes a preempted job by default; --retries also restarts it after failures, such as NCCL errors.
 gantry run "${GANTRY_ARGS[@]}" \
   --name "ngcm-$NAME-$STAMP" \
-  --description "${DESCRIPTION}neuralgcm/plus/configs/demo.yaml, Muon 5e-4, max_grad_norm $MAX_GRAD_NORM, pushforward ${PUSHFORWARD:-0} from stage 2${PUSHFORWARD:+ ramped over $RAMP_STEPS steps}, from pf0 step 2500, on $N_GPUS GPUs (commit $COMMIT), output in $OUT" \
+  --description "${DESCRIPTION}neuralgcm/plus/configs/demo.yaml, Muon 5e-4, max_grad_norm $MAX_GRAD_NORM, pushforward ${PUSHFORWARD:-0} from stage 2${PUSHFORWARD:+ on half the steps, ramped over $RAMP_STEPS steps}, from pf0 step 2500, on $N_GPUS GPUs (commit $COMMIT), output in $OUT" \
   --gpus "$N_GPUS" \
   --shared-memory 32GiB \
   --min-runtime 2h \

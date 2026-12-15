@@ -55,12 +55,26 @@ RematPolicy = Literal['remat', 'offload']
 
 @dataclasses.dataclass(frozen=True)
 class RematConfig:
-  """Rematerialization of rollouts in the backward pass.
+  """Rematerialization of rollouts, which saves memory in the backward pass.
 
-  The policies are those of terrax's `RematConfig`. Unset keeps the values a
-  function computes for the backward pass, 'remat' recomputes them from the
-  function's inputs, and 'offload' recomputes all but the function's outputs,
-  which are offloaded to host memory.
+  The gradient of the loss is computed by a backward pass through the rollout,
+  which needs the intermediate values of every model step, observation and
+  processing of the forward pass. Keeping them all takes memory that grows
+  with the length of the rollout.
+
+  Rematerialization keeps only the inputs of a part of the rollout in the
+  forward pass, and computes its intermediate values again when the backward
+  pass reaches it, so that only one part's intermediate values are in memory
+  at a time. It trades about one more evaluation of the part for that memory,
+  and changes results only by rounding.
+
+  Each part of a rollout has one of the policies of terrax's `RematConfig`:
+
+  - Unset: not rematerialized. Its intermediate values are kept in device
+    memory, which is fastest.
+  - 'remat': rematerialized, as by `jax.checkpoint`.
+  - 'offload': rematerialized, except that its outputs are kept for the
+    backward pass, in host memory rather than device memory.
 
   Parameters:
     step_policy: Policy of each model step.

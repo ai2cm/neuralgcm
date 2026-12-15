@@ -10,8 +10,9 @@ Each override sets the entry of the configuration at dotted path KEY, such as
 Sharding over devices and rematerialization depend on the devices of a
 launch, not the experiment, so they are flags rather than part of the
 configuration, see `Parallelism`: ``--z_shards``, ``--x_shards``,
-``--y_shards``, ``--field_partitions`` and ``--remat``. Ensembles are sharded
-over as many devices as their size allows, and batches over the rest.
+``--y_shards``, ``--field_partitions`` and ``--remat``, e.g. ``--remat all``
+or ``--remat step,observe``. Ensembles are sharded over as many devices as
+their size allows, and batches over the rest.
 
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
@@ -53,6 +54,7 @@ from neuralgcm.plus import training
 import numpy as np
 import optax
 import orbax.checkpoint as ocp
+import pandas as pd
 from terrax.core import coordinates
 from terrax.core import field_utils
 from terrax.core import module_utils
@@ -112,11 +114,21 @@ _TRACEBACK_EVERY = flags.DEFINE_integer(
     'If positive, logs the Python traceback of every thread every this many'
     ' seconds, to locate a run that hangs. 0 logs none.',
 )
-_REMAT = flags.DEFINE_string(
+_REMAT_PARTS = ('step', 'observe', 'process')
+_REMAT = flags.DEFINE_list(
     'remat',
-    '{}',
-    'YAML mapping of the fields of training.RematConfig, e.g.'
-    ' "{step_policy: remat}". Unset fields keep values for the backward pass.',
+    [],
+    'Parts of a rollout to rematerialize, which saves memory by computing'
+    ' their intermediate values again in the backward pass: "all", or a'
+    ' comma-separated list of "step" (each model step), "observe" (each'
+    ' observation of model states) and "process" (each processing of'
+    ' predictions and targets). Other parts keep their values in device'
+    ' memory, which is fastest. See training.RematConfig.',
+)
+flags.register_validator(
+    'remat',
+    lambda parts: set(parts) <= {'all', *_REMAT_PARTS},
+    message=f'--remat must be "all" or a list of {", ".join(_REMAT_PARTS)}.',
 )
 
 Specs = dict[str, dict[str, cx.Coordinate]]
@@ -171,6 +183,34 @@ def _levels(
 
 
 @dataclasses.dataclass
+class TimeSlice:
+  """Range of times of a dataset, which includes both of its ends.
+
+  Times are dates or datetimes as pandas reads them, such as '1979',
+  '2005-01-30' or '2020-01-01T06'. A time that names a whole period includes all
+  of it, so that '1979' to '2023' is from the start of 1979 to the end of 2023.
+
+  Parameters:
+    start: First time of the range.
+    end: Last time of the range.
+  """
+
+  start: str
+  end: str
+
+  def __post_init__(self):
+    for name, value in (('start', self.start), ('end', self.end)):
+      try:
+        pd.Timestamp(value)
+      except ValueError as e:
+        raise ValueError(f'{name} must be a time, got {value!r}.') from e
+
+  def as_tuple(self) -> tuple[str, str]:
+    """Returns the start and end, as terrax's data loaders take a slice."""
+    return (self.start, self.end)
+
+
+@dataclasses.dataclass
 class DataConfig:
   """Datasets read in training.
 
@@ -188,17 +228,13 @@ class DataConfig:
   """
 
   datasets: dict[str, str]
-  time_slice: list[str] | None = None
+  time_slice: TimeSlice | None = None
   time_sample_offset: str = '6h'
   batch_size: int = 1
   shuffle_buffer_size: int = 2**30
   seed: int = 0
 
   def __post_init__(self):
-    if self.time_slice is not None and len(self.time_slice) != 2:
-      raise ValueError(
-          f'time_slice must be [start, end], got {self.time_slice}.'
-      )
     if self.batch_size < 1:
       raise ValueError(f'batch_size must be positive, got {self.batch_size}.')
 
@@ -223,7 +259,9 @@ class DataConfig:
         time_sample_offset=timesteps_lib.parse_timedelta(
             self.time_sample_offset
         ),
-        dataset_time_slice=tuple(self.time_slice) if self.time_slice else None,
+        dataset_time_slice=(
+            self.time_slice.as_tuple() if self.time_slice else None
+        ),
     )
 
 
@@ -580,6 +618,8 @@ class Stage:
     ramp_steps: Number of steps from the stage's start over which the
       pushforward grows to `pushforward`, see `pushforward_at`.
     ramp_levels: Most pushforwards of the ramp, `pushforward` excluded.
+    pushforward_probability: Probability that a step has the pushforward of
+      `pushforward_at`; the other steps have none, see `step_pushforward`.
   """
 
   steps: int
@@ -587,6 +627,7 @@ class Stage:
   pushforward: np.timedelta64 = np.timedelta64(0, 's')
   ramp_steps: int = 0
   ramp_levels: int = 8
+  pushforward_probability: float = 1.0
 
   @property
   def rollout(self) -> np.timedelta64:
@@ -610,6 +651,23 @@ class Stage:
     levels = min(self.ramp_levels, intervals)
     level = offset * levels // self.ramp_steps
     return interval * (level * intervals // levels)
+
+  def step_pushforward(
+      self, step: int, offset: int, seed: int
+  ) -> np.timedelta64:
+    """Returns the pushforward of training step `step`, `offset` into the stage.
+
+    With probability `pushforward_probability` it is `pushforward_at(offset)`,
+    and otherwise 0. The draw depends only on `seed` and `step`, so a resumed
+    run repeats it.
+    """
+    pushforward = self.pushforward_at(offset)
+    if self.pushforward_probability >= 1 or not pushforward:
+      return pushforward
+    draw = np.random.default_rng([seed, step]).random()
+    if draw < self.pushforward_probability:
+      return pushforward
+    return np.timedelta64(0, 's')
 
 
 @dataclasses.dataclass
@@ -637,6 +695,14 @@ class StageConfig:
       pushforward.
     pushforward_ramp_levels: Most pushforwards of the ramp, the full
       pushforward excluded.
+    pushforward_probability: Probability that a step has the pushforward (or
+      the ramp's); the other steps score the rollout from the initial time,
+      on data cut to the rollout. The pushforward computes the initial state
+      under `jax.lax.stop_gradient`, so only steps without one train the
+      initializer (the encoder). Steps draw it independently, see
+      `Stage.step_pushforward`, as Brandstetter et al. 2022 sample the
+      unrolling length. Each of the two pushforwards compiles a training
+      step.
   """
 
   steps: int
@@ -645,6 +711,7 @@ class StageConfig:
   pushforward: str = '0h'
   pushforward_ramp_steps: int = 0
   pushforward_ramp_levels: int = 8
+  pushforward_probability: float = 0.5
 
   def __post_init__(self):
     if self.steps < 1:
@@ -662,6 +729,11 @@ class StageConfig:
       raise ValueError(
           'pushforward_ramp_levels must be positive, got'
           f' {self.pushforward_ramp_levels}.'
+      )
+    if not 0 < self.pushforward_probability <= 1:
+      raise ValueError(
+          'pushforward_probability must be in (0, 1], got'
+          f' {self.pushforward_probability}.'
       )
 
   def _timedelta(self) -> coordinates.TimeDelta:
@@ -697,6 +769,7 @@ class StageConfig:
         self._pushforward(),
         self.pushforward_ramp_steps,
         self.pushforward_ramp_levels,
+        self.pushforward_probability,
     )
 
 
@@ -715,15 +788,11 @@ class CalibrationConfig:
     seed: Seed of the keys of the model's random processes.
   """
 
-  time_slice: list[str]
+  time_slice: TimeSlice
   batch_count: int = 10
   seed: int = 0
 
   def __post_init__(self):
-    if len(self.time_slice) != 2:
-      raise ValueError(
-          f'time_slice must be [start, end], got {self.time_slice}'
-      )
     if self.batch_count < 1:
       raise ValueError(f'batch_count must be positive, got {self.batch_count}.')
 
@@ -760,7 +829,7 @@ class CalibrationConfig:
         train_time_slice=None,
         eval_time_slice=None,
     )
-    start, end = self.time_slice
+    start, end = self.time_slice.as_tuple()
     calibrator = model_calibrators.CollectNormalizationStats(
         train_stage_idx=0,
         rng_seed=self.seed,
@@ -959,7 +1028,7 @@ class EvalConfig:
   cadence: int
   rollout: str
   target_interval: str
-  time_slice: list[str]
+  time_slice: TimeSlice
   metrics: dict[str, EvalMetricsConfig]
   batches: int = 1
   batch_size: int = 1
@@ -969,10 +1038,6 @@ class EvalConfig:
       raise ValueError('Evaluation name "loss" is the loss evaluation\'s.')
     if self.cadence < 1 or self.batches < 1 or self.batch_size < 1:
       raise ValueError('cadence, batches and batch_size must be positive.')
-    if len(self.time_slice) != 2:
-      raise ValueError(
-          f'time_slice must be [start, end], got {self.time_slice}.'
-      )
     if not self.metrics:
       raise ValueError('An evaluation needs metrics of at least one dataset.')
     # A lead time that is not a target time would weight no observation.
@@ -1419,11 +1484,11 @@ class TrainConfig:
       )
       evaluated = [e for e in (metrics, loss) if e is not None]
 
-      def data(time_slice):
+      def data(time_slice: TimeSlice | None):
         return loader.build_eval_inputs(
             inputs_spec,
             forcings_spec,
-            dataset_time_slice=tuple(time_slice) if time_slice else None,
+            dataset_time_slice=time_slice.as_tuple() if time_slice else None,
             batch_size_per_device=batch_size_per_device(
                 samples.batch_size, mesh
             ),
@@ -1995,7 +2060,8 @@ class Training:
             stage_evaluations.insert(0, self.loss_evaluation(stage))
           min_cadence = min((e.cadence for e in stage_evaluations), default=0)
           batches = self.batches(stage.timedelta)
-          pushforward, train_step = None, None
+          # Training steps by pushforward: none and the ramp's current one.
+          train_step_fns = {}
           for step in range(max(start, stage_start), stage_end):
             # `state` is the state after `step` training steps.
             if due := [e for e in stage_evaluations if e.is_due(step)]:
@@ -2008,20 +2074,25 @@ class Training:
             # evaluated its step.
             if step > start and step % self.checkpoint_every == 0:
               save_checkpoint(step)
-            if pushforward != (
-                step_pushforward := stage.pushforward_at(step - stage_start)
-            ):
-              # A ramp's pushforwards each compile a training step, on data
-              # cut to the pushforward and the rollout.
-              pushforward = step_pushforward
+            pushforward = stage.step_pushforward(
+                step, step - stage_start, self.trainer.random_process_rng_seed
+            )
+            key = int(pushforward // np.timedelta64(1, 's'))
+            if key not in train_step_fns:
+              # Each pushforward compiles a training step, on data cut to the
+              # pushforward and the rollout. A ramp's earlier ones are dropped.
               logging.info('Pushforward %s from step %d.', pushforward, step)
-              train_step = self.trainer.train_step_fn(
+              train_step_fns = {
+                  k: v for k, v in train_step_fns.items() if not k
+              }
+              train_step_fns[key] = self.trainer.train_step_fn(
                   self.model,
                   pushforward,
                   data_end=None
                   if pushforward == stage.pushforward
                   else pushforward + stage.rollout,
               )
+            train_step = train_step_fns[key]
             begin = time.time()
             inputs, forcings = next(batches)
             state, loss, grad_norm = train_step(state, step, inputs, forcings)
@@ -2033,9 +2104,13 @@ class Training:
                   'loss': float(loss),
                   'grad_norm': float(grad_norm),
                   'skipped_steps': int(state.skipped_steps),
+                  'pushforward_hours': float(
+                      pushforward / np.timedelta64(1, 'h')
+                  ),
               }
               logging.info(
-                  'step %d loss %.6g grad_norm %.6g skipped_steps %d',
+                  'step %d loss %.6g grad_norm %.6g skipped_steps %d'
+                  ' pushforward_hours %g',
                   step,
                   *values.values(),
               )
@@ -2122,28 +2197,32 @@ def apply_overrides(config: dict, overrides: Sequence[str]) -> dict:
   return config
 
 
+def parallelism_from_flags() -> Parallelism:
+  """Returns the sharding and rematerialization the launch flags describe."""
+  parts = _REMAT_PARTS if 'all' in _REMAT.value else _REMAT.value
+  return Parallelism(
+      z_shards=_Z_SHARDS.value,
+      x_shards=_X_SHARDS.value,
+      y_shards=_Y_SHARDS.value,
+      field_partitions=yaml.safe_load(_FIELD_PARTITIONS.value),
+      remat=training.RematConfig(
+          **{f'{part}_policy': 'remat' for part in parts}
+      ),
+  )
+
+
 def main(argv: Sequence[str]) -> None:
   if len(argv) != 2:
     raise app.UsageError(
         'Usage: python -m neuralgcm.plus.train config.yaml'
-        ' [--override KEY=VALUE ...] [--remat YAML] [--z_shards N ...]'
+        ' [--override KEY=VALUE ...] [--remat all] [--z_shards N ...]'
     )
   if _TRACEBACK_EVERY.value > 0:
     faulthandler.dump_traceback_later(_TRACEBACK_EVERY.value, repeat=True)
   with open(argv[1]) as f:
     config = yaml.safe_load(f)
   config = TrainConfig.from_dict(apply_overrides(config, _OVERRIDES.value))
-  options = Parallelism(
-      z_shards=_Z_SHARDS.value,
-      x_shards=_X_SHARDS.value,
-      y_shards=_Y_SHARDS.value,
-      field_partitions=yaml.safe_load(_FIELD_PARTITIONS.value),
-      remat=dacite.from_dict(
-          training.RematConfig,
-          yaml.safe_load(_REMAT.value),
-          config=dacite.Config(strict=True),
-      ),
-  )
+  options = parallelism_from_flags()
   if _FREE_RUN_ONLY.value:
     logging.info(
         'Free runs on %d devices with %s.', jax.device_count(), options
