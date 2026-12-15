@@ -162,9 +162,7 @@ def _synthetic_era5(
 
   precip = 1e-3 * np.cos(lat) ** 2
   precip_ds = xarray.Dataset({
-      'total_precipitation_6hr': _array(
-          np.abs(_noisy(precip, 1e-4)), surface
-      ),
+      'total_precipitation_6hr': _array(np.abs(_noisy(precip, 1e-4)), surface),
   })
   return {
       'era5:pressure': pressure_ds,
@@ -289,9 +287,7 @@ def _rollout(
   eb_model = b_model.to_vectorized({typing.SimulationVariable: ensemble})
   eb_model.initialize_random_processes(rng)
   eb_model.assimilate(in_data)
-  in_t0 = transforms.NestedTransform(transforms.Isel({'timedelta': 0}))(
-      in_data
-  )
+  in_t0 = transforms.NestedTransform(transforms.Isel({'timedelta': 0}))(in_data)
   queries = data_specs.construct_query(in_t0, stage.queries_spec)
   eb = cx.coords.compose(ensemble, batch)
   return eb_model.run_vectorized(_unroll, eb, queries)
@@ -382,9 +378,7 @@ class DemoHybridAtmosphereConfigTest(absltest.TestCase):
     targets_struct = nnx.eval_shape(
         lambda x: _targets(process, stage, x), in_data
     )
-    self.assertCountEqual(
-        predictions_struct.keys(), _EXPECTED_OBSERVATION_KEYS
-    )
+    self.assertCountEqual(predictions_struct.keys(), _EXPECTED_OBSERVATION_KEYS)
 
     loss_struct = nnx.eval_shape(
         stage.loss.evaluate_total, predictions_struct, targets_struct
@@ -458,16 +452,13 @@ class DemoHybridAtmosphereConfigTest(absltest.TestCase):
     self.assertCountEqual(predictions.keys(), _EXPECTED_OBSERVATION_KEYS)
     for key in ('era5:pressure', 'era5:surface', 'era5:precip'):
       with self.subTest(key):
-        self.assertCountEqual(
-            predictions[key].keys(), targets[key].keys()
-        )
+        self.assertCountEqual(predictions[key].keys(), targets[key].keys())
         for name, field in predictions[key].items():
           self.assertSequenceEqual(
               field.dims, ('ensemble',) + targets[key][name].dims, msg=name
           )
           self.assertTrue(np.all(np.isfinite(field.data)), msg=name)
     self.assertTrue(np.isfinite(loss), msg=loss)
-
 
   def test_run_training_end_to_end(self):
     tiny = _tiny_model_kwargs()
@@ -542,6 +533,7 @@ class DemoHybridAtmosphereConfigTest(absltest.TestCase):
         os.listdir(metrics_dir),
         ['metrics_000000.json', 'metrics_000001.json'],
     )
+
 
 if __name__ == '__main__':
   jax.config.update('jax_traceback_filtering', 'off')
