@@ -201,3 +201,9 @@ corrections of observation operators.
 processes declared once for a model, advanced once per physics step and read
 as features by several components, each under its key. A component's own
 `randomness` holds random fields that only it reads.
+
+**Coupled model**, **component** and **coupling** (`coupled.CoupledModel`):
+a coupled model steps several named component models, such as an atmosphere
+and an ocean, in the order they are listed. A coupling supplies one forcing
+dataset of a target component with observations of a source component, taken
+after each step of the source, in place of data.

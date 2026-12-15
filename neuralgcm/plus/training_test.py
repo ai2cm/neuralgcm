@@ -152,6 +152,14 @@ class _Clock(model_api.ModelABC[cx.Field]):
   def forcings_spec(self):
     return {}
 
+  @property
+  def initial_forcings_spec(self):
+    return {}
+
+  @property
+  def observation_keys(self):
+    return frozenset()
+
   def initial_state(self, inputs, forcings, rng):
     return cx.field(jnp.zeros(()))
 
