@@ -34,6 +34,7 @@ dependencies = [
     "dm-haiku",
     "fiddle>=0.3.1",
     "flax>=0.12.0",
+    "fsspec",
     "gin-config",
     "jax<0.11.2",
     "jax-datetime>=0.1.2",
@@ -44,6 +45,7 @@ dependencies = [
     "pandas",
     "pyyaml",
     "terrax @ git+https://github.com/neuralgcm/terrax.git",
+    "wandb",
     "xarray",
 ]
 

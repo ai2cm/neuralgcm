@@ -15,9 +15,12 @@ dependencies = [
     "terrax[tests]",
     "dacite",
     "fesom-jax[dev]",
+    "fsspec",
+    "gcsfs",
     "pytest-xdist",
     "pyyaml",
     "scipy",
+    "wandb",
 ]
 
 [tool.uv]
