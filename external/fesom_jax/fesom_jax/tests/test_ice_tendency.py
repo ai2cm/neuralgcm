@@ -1,5 +1,5 @@
-"""Tests for the held sea-ice tendency, ``step(ice_tendency=)``, on pi with seeded sea ice, mEVP and a cold constant
-atmosphere (no forcing files).
+"""Tests for the held sea-ice tendencies, ``a_ice``, ``m_ice`` and ``m_snow`` of ``step``'s ``tendencies``, on pi
+with seeded sea ice, mEVP and a cold constant atmosphere (no forcing files).
 
 The main checks: an ice or snow volume tendency must add ``ice_dt·rate`` where the ice is thick, and the cut-off
 must keep the cover within [0, 1]. Without ``IceConfig.tendency_creates_ice`` a tendency makes no new ice; with it,
@@ -7,6 +7,7 @@ new ice gets the tendency's volume and the lead-closing cover."""
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ from fesom_jax.ice import IceConfig
 from fesom_jax.mesh import DEFAULT_PI_MESH_DIR, load_mesh
 from fesom_jax.params import Params
 from fesom_jax.phc_ic import PACKAGED_PI_IC_DIR, cold_start_state
+from fesom_jax.step import HeldTendencies
 from fesom_jax.surface_forcing import _static_from_mesh
 from fesom_jax.tests._checks import assert_matches_central_differences, assert_state_unchanged
 from fesom_jax.tests._constant_air import constant_air
@@ -52,7 +54,7 @@ def pi():
 def _advance(state, params, tendency, mesh, op, sf, static, *, n_steps, ice_cfg):
     for i in range(n_steps):
         state = stepmod.step(state, mesh, op, None, params, dt=DT, is_first_step=(i == 0), step_forcing=sf,
-                             forcing_static=static, ice_cfg=ice_cfg, ice_tendency=tendency)
+                             forcing_static=static, ice_cfg=ice_cfg, tendencies=tendency)
     return state
 
 
@@ -66,9 +68,9 @@ def _on_nodes(pi, value):
 
 
 def test_a_zero_tendency_leaves_the_state_unchanged(pi):
-    zero = {key: _on_nodes(pi, 0.0) for key in stepmod.ICE_TENDENCY_KEYS}
+    zero = HeldTendencies(a_ice=_on_nodes(pi, 0.0), m_ice=_on_nodes(pi, 0.0), m_snow=_on_nodes(pi, 0.0))
     assert_state_unchanged(pi.stock, _run(pi, zero), "a zero tendency",
-                           probe=lambda: _run(pi, {**zero, "m_ice": _on_nodes(pi, 1e-8 * RATE_M)}))
+                           probe=lambda: _run(pi, dataclasses.replace(zero, m_ice=_on_nodes(pi, 1e-8 * RATE_M))))
 
 
 def _varying(pi, rate):
@@ -81,7 +83,7 @@ def _varying(pi, rate):
 def test_a_volume_tendency_adds_ice_dt_times_its_rate(pi, key):
     stock = pi.stock
     rate = _varying(pi, RATE_M)
-    held = _run(pi, {key: jnp.asarray(rate)})
+    held = _run(pi, HeldTendencies(**{key: jnp.asarray(rate)}))
     added = np.asarray(getattr(held, key)) - np.asarray(getattr(stock, key))
     # on thick ice with cover above 0.5, the extra 3.6 mm changes the ice's own growth (under 1 mm a step, inversely
     # proportional to thickness) by under 0.2 % of what was added, well inside the 1 % tolerance
@@ -95,7 +97,7 @@ def test_a_volume_tendency_adds_ice_dt_times_its_rate(pi, key):
 def test_a_negative_snow_tendency_is_floored_at_zero(pi):
     # on ice, the cut-off leaves the snow alone. The thermodynamics also floors snow at zero, so the check that bites
     # is the last: without the floor, negative snow going into the thermodynamics melts the ice
-    cleared = _run(pi, {"m_snow": _on_nodes(pi, CLEAR)})
+    cleared = _run(pi, HeldTendencies(m_snow=_on_nodes(pi, CLEAR)))
     snow = np.asarray(cleared.m_snow)
     assert snow.min() == 0.0
     np.testing.assert_array_equal(snow[pi.a0 > 0], 0.0)
@@ -103,8 +105,8 @@ def test_a_negative_snow_tendency_is_floored_at_zero(pi):
 
 
 def test_a_cover_tendency_is_bounded_by_the_cut_off(pi):
-    filled = _run(pi, {"a_ice": _on_nodes(pi, FILL)})
-    cleared = _run(pi, {"a_ice": _on_nodes(pi, CLEAR)})
+    filled = _run(pi, HeldTendencies(a_ice=_on_nodes(pi, FILL)))
+    cleared = _run(pi, HeldTendencies(a_ice=_on_nodes(pi, CLEAR)))
     iced = pi.a0 > 0
     a_stock, a_filled, a_cleared = (np.asarray(state.a_ice) for state in (pi.stock, filled, cleared))
     for a in (a_filled, a_cleared):
@@ -131,7 +133,7 @@ def _beyond_reach_of_the_ice(pi):
 
 
 def test_only_tendency_creates_ice_makes_ice_beyond_the_ice(pi):
-    tendency = {"a_ice": _on_nodes(pi, 1e-4), "m_ice": _on_nodes(pi, 1e-4)}       # 0.18 of cover and 0.18 m a step
+    tendency = HeldTendencies(a_ice=_on_nodes(pi, 1e-4), m_ice=_on_nodes(pi, 1e-4))   # 0.18 of cover, 0.18 m a step
     away = _beyond_reach_of_the_ice(pi)
     kept = _run(pi, tendency)
     created = _run(pi, tendency, ice_cfg=ICE._replace(tendency_creates_ice=True))
@@ -169,7 +171,7 @@ def test_the_gradient_reaches_the_tendency_and_agrees_with_central_differences(p
     area = np.asarray(pi.mesh.areasvol)[:, 0]
 
     def loss(amplitude):
-        state = _run(pi, {"m_ice": amplitude * jnp.ones(pi.a0.shape)}, n_steps=2)
+        state = _run(pi, HeldTendencies(m_ice=amplitude * jnp.ones(pi.a0.shape)), n_steps=2)
         return jnp.sum(area * state.m_ice ** 3) / area.sum()
 
     gradient = float(jax.grad(loss)(jnp.asarray(RATE_M)))
@@ -178,28 +180,29 @@ def test_the_gradient_reaches_the_tendency_and_agrees_with_central_differences(p
 
 
 def test_the_guards_raise(pi):
-    nodes = pi.a0.shape
-    with pytest.raises(ValueError, match="needs the sea ice"):
-        stepmod._ice_tendency_fields({"a_ice": jnp.zeros(nodes)}, None, nodes, pi.sf, halo_ctx=None)
-    with pytest.raises(ValueError, match="unknown keys"):
-        stepmod._ice_tendency_fields({"u_ice": jnp.zeros(nodes)}, ICE, nodes, pi.sf, halo_ctx=None)
+    cover = HeldTendencies(a_ice=jnp.zeros(pi.a0.shape))
+
+    def check(tendencies=cover, ice_cfg=ICE, step_forcing=pi.sf, halo_ctx=None):
+        return stepmod._checked_tendencies(tendencies, pi.s0, halo_ctx=halo_ctx, ice_cfg=ice_cfg,
+                                           step_forcing=step_forcing)
+
+    assert check() is cover
+    with pytest.raises(ValueError, match="need the sea ice"):
+        check(ice_cfg=None)
     with pytest.raises(ValueError, match="has shape"):
-        stepmod._ice_tendency_fields({"a_ice": jnp.zeros((3,))}, ICE, nodes, pi.sf, halo_ctx=None)
-    with pytest.raises(TypeError, match="must be a dict"):
-        stepmod._ice_tendency_fields([jnp.zeros(nodes)], ICE, nodes, pi.sf, halo_ctx=None)
-    with pytest.raises(ValueError, match="needs a forcing"):
-        stepmod._ice_tendency_fields({"a_ice": jnp.zeros(nodes)}, ICE, nodes, None, halo_ctx=None)
-    with pytest.raises(ValueError, match="is None"):
-        stepmod._ice_tendency_fields({"a_ice": None}, ICE, nodes, pi.sf, halo_ctx=None)
+        check(HeldTendencies(a_ice=jnp.zeros((3,))))
+    with pytest.raises(ValueError, match="need a forcing"):
+        check(step_forcing=None)
     with pytest.raises(ValueError, match="tendency_creates_ice"):
-        stepmod._ice_tendency_fields({"a_ice": jnp.zeros(nodes)}, ICE._replace(tendency_creates_ice=True), nodes,
-                                     pi.sf, halo_ctx=None)
+        check(ice_cfg=ICE._replace(tendency_creates_ice=True))
 
     class _Coupled:
         COUPLED_FLUX = True
 
     with pytest.raises(NotImplementedError, match="coupled"):
-        stepmod._ice_tendency_fields({"a_ice": jnp.zeros(nodes)}, ICE, nodes, _Coupled(), halo_ctx=None)
+        check(step_forcing=_Coupled())
     with pytest.raises(NotImplementedError, match="dense"):
-        stepmod._ice_tendency_fields({"a_ice": jnp.zeros(nodes)}, ICE, nodes, pi.sf, halo_ctx=object())
-    assert stepmod._ice_tendency_fields(None, None, nodes, pi.sf, halo_ctx=None) is None
+        check(halo_ctx=object())
+    # the other fields need none of this
+    warming = HeldTendencies(T=jnp.zeros(pi.s0.T.shape))
+    assert check(warming, ice_cfg=None, step_forcing=None) is warming

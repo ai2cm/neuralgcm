@@ -1,4 +1,4 @@
-"""Tests for the held momentum tendency, ``step(uv_tendency=)``, on pi.
+"""Tests for the held momentum tendency, ``uv`` of ``step``'s ``tendencies``, on pi.
 
 The main check: a field equal to the extra harmonic viscosity ``gamma0_h = nu`` on the start state must reproduce
 ``ViscConfig(gamma0_h=nu)`` over a step, which holds only if the hook adds its term where the viscosity's goes.
@@ -21,6 +21,7 @@ from fesom_jax.config import ViscConfig
 from fesom_jax.mesh import DEFAULT_PI_MESH_DIR, load_mesh
 from fesom_jax.params import Params
 from fesom_jax.phc_ic import PACKAGED_PI_IC_DIR, cold_start_state
+from fesom_jax.step import HeldTendencies
 from fesom_jax.surface_forcing import _static_from_mesh
 from fesom_jax.tests._checks import (assert_matches_central_differences, assert_same_change, assert_single_state,
                                      assert_state_unchanged, implicit_promotions)
@@ -42,15 +43,20 @@ def harmonic_acceleration(mesh, uv, nu):
     return (raised - stock) / DT
 
 
+def _tendencies(held):
+    """``step``'s ``tendencies`` for the momentum field `held`, or for none."""
+    return None if held is None else HeldTendencies(uv=held)
+
+
 @functools.partial(jax.jit, static_argnames=("visc_cfg", "n_steps", "cold_start"))
 def _advance(state, held, mesh, op, stress, *, visc_cfg, n_steps, cold_start=False):
-    params = Params.defaults()
+    params, tendencies = Params.defaults(), _tendencies(held)
     if cold_start:
         state = stepmod.step(state, mesh, op, stress, params, dt=DT, is_first_step=True,
-                             visc_cfg=visc_cfg, uv_tendency=held)
+                             visc_cfg=visc_cfg, tendencies=tendencies)
         n_steps -= 1
     body = lambda s, _: (stepmod.step(s, mesh, op, stress, params, dt=DT,      # noqa: E731
-                                      visc_cfg=visc_cfg, uv_tendency=held), None)
+                                      visc_cfg=visc_cfg, tendencies=tendencies), None)
     return jax.lax.scan(body, state, None, length=n_steps)[0]
 
 
@@ -122,7 +128,7 @@ def _single_steps(setup, held, check_mixing=False):
     def go(st, held):
         for i in range(2):
             st = stepmod.step(st, m32, op, None, p, dt=DT, is_first_step=(i == 0), step_forcing=sf,
-                              forcing_static=fs, uv_tendency=held)
+                              forcing_static=fs, tendencies=_tendencies(held))
         return st
 
     if check_mixing:
@@ -157,13 +163,15 @@ def test_the_increment_is_masked_to_the_wet_layers_and_takes_the_right_hand_side
 
 
 def test_guards():
-    shape = (2, 3, 2)
-    field = jnp.zeros(shape)
-    assert stepmod._uv_tendency_field(None, shape, halo_ctx=None) is None
-    assert stepmod._uv_tendency_field(field, shape, halo_ctx=None) is field
+    field = jnp.zeros((2, 3, 2))
+    state = SimpleNamespace(uv=field)
+    check = functools.partial(stepmod._checked_tendencies, st=state, ice_cfg=None, step_forcing=None)
+    held = HeldTendencies(uv=field)
+    assert check(held, halo_ctx=None) is held
+    # nothing set is accepted anywhere, and adds nothing
+    assert check(None, halo_ctx=object()) == HeldTendencies()
+    assert check(HeldTendencies(), halo_ctx=object()) == HeldTendencies()
     with pytest.raises(NotImplementedError, match="dense"):
-        stepmod._uv_tendency_field(field, shape, halo_ctx=object())
+        check(held, halo_ctx=object())
     with pytest.raises(ValueError, match="shape"):
-        stepmod._uv_tendency_field(field[..., 0], shape, halo_ctx=None)
-    with pytest.raises(TypeError, match="array"):
-        stepmod._uv_tendency_field({"u": field}, shape, halo_ctx=None)
+        check(HeldTendencies(uv=field[..., 0]), halo_ctx=None)
