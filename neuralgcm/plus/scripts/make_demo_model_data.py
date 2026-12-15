@@ -91,7 +91,11 @@ def write(
   for name, dataset in files.items():
     with fsspec.open(posixpath.join(output_dir, name), 'wb') as f:
       # `fsspec.open` gives a list of files only for glob paths.
-      f.write(dataset.to_netcdf())  # pyrefly: ignore[missing-attribute]
+      # netCDF3, which `model_data` reads from file objects with scipy. The
+      # default engine writes netCDF4 if netCDF4 is installed, and reading
+      # that from a file object needs h5netcdf.
+      data = dataset.to_netcdf(engine='scipy')
+      f.write(data)  # pyrefly: ignore[missing-attribute]
 
 
 def main(argv: Sequence[str]) -> None:
