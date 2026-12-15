@@ -24,6 +24,14 @@ overridden and these extra keys (`EXTRA_KEYS`):
                         after (`optimizers.with_final_linear_decay`). The
                         optimizer's state is unchanged, so a run can switch it
                         on when resuming from a checkpoint.
+  level_taper           [F0, F1, ...]: multiplies the learned physics'
+                        tendencies on the top sigma level by F0, the next by
+                        F1, and so on, leaving the levels below at 1 and log
+                        surface pressure alone (`level_taper.TaperTopLevels`
+                        as the physics' `tendency_taper`). It holds no
+                        variable, so a run can switch it on when resuming
+                        from a checkpoint; the model config saved with the
+                        run's checkpoints records it.
 """
 
 import copy
@@ -33,6 +41,7 @@ import fiddle as fdl
 from fiddle import selectors
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 from ngcm_tools import era5
+from ngcm_tools import level_taper
 from ngcm_tools import optimizers
 import optax
 
@@ -42,6 +51,7 @@ EXTRA_KEYS = {
     'grad_clip_norm': None,
     'muon_learning_rate': None,
     'lr_final_decay_steps': None,
+    'level_taper': None,
 }
 
 
@@ -129,6 +139,13 @@ def _add_lr_final_decay(config: fdl.Config, start: int, end: int) -> None:
     )
 
 
+def _add_level_taper(config: fdl.Config, factors: tuple[float, ...]) -> None:
+  physics = config.model.learned_physics
+  physics.tendency_taper = fdl.Config(
+      level_taper.TaperTopLevels, levels=physics.levels, factors=factors
+  )
+
+
 def split_overrides(
     overrides: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -153,6 +170,8 @@ def split_overrides(
   decay = extras['lr_final_decay_steps']
   if decay is not None and len(decay) != 2:
     raise ValueError(f'lr_final_decay_steps is [START, END], got {decay}')
+  if extras['level_taper'] is not None and not extras['level_taper']:
+    raise ValueError('level_taper is [F0, F1, ...], got []')
   if fixed := set(overrides) & set(era5.STORES):
     raise ValueError(f'{sorted(fixed)} are fixed to era5.STORES')
   return overrides, extras
@@ -180,4 +199,6 @@ def build_config(
     _use_muon(config, extras['muon_learning_rate'])
   if extras['lr_final_decay_steps'] is not None:
     _add_lr_final_decay(config, *extras['lr_final_decay_steps'])
+  if extras['level_taper'] is not None:
+    _add_level_taper(config, extras['level_taper'])
   return config
