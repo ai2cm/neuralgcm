@@ -17,8 +17,10 @@ their size allows, and batches over the rest.
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
 to the experiment directory, and resumes
-from the latest checkpoint there if there is one. The two latest checkpoints
-are kept, and those every ``keep_checkpoint_every`` steps if that is set. A resumed stage draws batches
+from the latest checkpoint there if there is one. A checkpoint is saved every
+``checkpoint_every`` steps and at the end of every stage. The two latest
+checkpoints are kept, those at the ends of stages, and those every
+``keep_checkpoint_every`` steps if that is set. A resumed stage draws batches
 from the start of its sample order, as terrax's `RolloutTrainer` does.
 """
 
@@ -933,10 +935,10 @@ class TrainConfig:
     seed: Seed of the model's initial parameters and ensemble keys.
     log_every: Interval in steps between logs of the loss.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
-      also saved after the last step.
+      also saved at the end of every stage.
     keep_checkpoint_every: Interval in steps between checkpoints kept for
-      good, a multiple of `checkpoint_every`. The two latest checkpoints are
-      always kept as well. If unset, only those are kept.
+      good, a multiple of `checkpoint_every`, if any. The two latest
+      checkpoints and those at the ends of stages are always kept as well.
   """
 
   experiment_dir: str
@@ -1330,9 +1332,9 @@ class Training:
       normalization statistics.
     log_every: Interval in steps between logs of the loss.
     checkpoint_every: Interval in steps between checkpoints. A checkpoint is
-      also saved after the last step.
+      also saved at the end of every stage.
     keep_checkpoint_every: Interval in steps between checkpoints kept besides
-      the two latest, if any.
+      the two latest and those at the ends of stages, if any.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
@@ -1399,7 +1401,11 @@ class Training:
     treedef = jax.tree.structure((state, self.statistics()))
     total_steps = sum(stage.steps for stage in self.stages)
     schedule = checkpointing.CheckpointSchedule(
-        save_every=self.checkpoint_every, keep_every=self.keep_checkpoint_every
+        save_every=self.checkpoint_every,
+        keep_every=self.keep_checkpoint_every,
+        boundaries=[
+            int(end) for end in np.cumsum([s.steps for s in self.stages])
+        ],
     )
     with schedule.manager(self.checkpoint_dir) as checkpoints:
       start = checkpoints.latest_step() or 0
@@ -1418,10 +1424,10 @@ class Training:
       if start >= total_steps:
         return state
 
-      def save_checkpoint(step, force=False):
-        # Saves at the steps of the schedule only, unless forced.
+      def save_checkpoint(step):
+        # Saves at the steps of the schedule only.
         leaves = jax.tree.leaves((state, self.statistics()))
-        checkpoints.save(step, args=ocp.args.StandardSave(leaves), force=force)
+        checkpoints.save(step, args=ocp.args.StandardSave(leaves))
 
       def evaluate(step, evaluations):
         nonlocal train_seconds, train_steps
@@ -1481,8 +1487,7 @@ class Training:
       state = jax.block_until_ready(state)
       train_seconds, train_steps = 0.0, 0
       evaluate(total_steps, stage_evaluations)
-      # The last step need not be one of the schedule's.
-      save_checkpoint(total_steps, force=True)
+      save_checkpoint(total_steps)
       checkpoints.wait_until_finished()
     return state
 

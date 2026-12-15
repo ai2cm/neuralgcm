@@ -32,6 +32,13 @@ class CheckpointScheduleTest(absltest.TestCase):
     # Those every 4 steps, and the two latest.
     self.assertEqual(steps, [4, 8, 12, 14])
 
+  def test_saves_and_keeps_checkpoints_at_boundaries(self):
+    schedule = checkpointing.CheckpointSchedule(save_every=4, boundaries=(3, 9))
+    steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 13)
+    # The boundaries, and the two latest of the checkpoints of steps 3, 4, 8,
+    # 9 and 12.
+    self.assertEqual(steps, [3, 9, 12])
+
   def test_forced_save_is_off_schedule(self):
     schedule = checkpointing.CheckpointSchedule(save_every=2)
     directory = self.create_tempdir().full_path
