@@ -45,10 +45,14 @@ class CheckpointSchedule:
   def unkept(self, steps: Sequence[int]) -> list[int]:
     """Returns those of `steps` this schedule does not keep.
 
+    These are deleted at the next save, and are there only if a different
+    schedule saved and kept them. The two latest are always kept at first, so
+    they are never returned, although they are deleted as later checkpoints
+    are saved if this schedule does not keep their steps, whichever schedule
+    saved them.
+
     Args:
-      steps: Steps of the checkpoints in a directory. Those this schedule does
-        not keep are deleted at the next save, and are there only if a
-        different schedule saved and kept them.
+      steps: Steps of the checkpoints in a directory.
     """
     steps = sorted(steps)
     # Which checkpoints are kept depends on their steps only.
