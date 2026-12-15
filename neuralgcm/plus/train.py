@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 import dataclasses
 import os
 import time
+import types
 from typing import Literal
 
 from absl import app
@@ -38,6 +39,7 @@ from terrax.core import parallelism
 from terrax.core import scales
 from terrax.core import spherical_harmonics
 from terrax.core import transforms
+from terrax.core import typing
 from terrax.core import xarray_utils
 from terrax.metrics import aggregation
 from terrax.metrics import evaluators
@@ -201,14 +203,15 @@ class TargetsConfig:
 
   def _scales(
       self,
+      table_name: str,
       coords: dict[str, cx.Coordinate],
       model_data: model_data_lib.ModelData,
   ) -> dict[str, cx.Field]:
-    table = model_data.scale_table(self.scales)
+    table = model_data.scale_table(table_name)
     scales = {}
     for name in self.variables:
       if name not in table:
-        raise ValueError(f'Scale table {self.scales!r} has no {name!r}.')
+        raise ValueError(f'Scale table {table_name!r} has no {name!r}.')
       levels = _levels(coords[name])
       scale = model_data_lib.scale_field(
           table[name], levels, self.scale_interpolation
@@ -232,10 +235,12 @@ class TargetsConfig:
       scale_by: Sequence[scaling.ScaleFactor],
   ) -> evaluators.Evaluator:
     """Returns the evaluator of the loss of targets on `coords`."""
-    getters = None
+    getters: dict[str, typing.Transform] | None = None
     if self.scales is not None:
       getters = {
-          'crps': transforms.ScaleFields(self._scales(coords, model_data))
+          'crps': transforms.ScaleFields(
+              self._scales(self.scales, coords, model_data)
+          )
       }
     return evaluators.Evaluator(
         metrics={'crps': probabilistic_losses.CRPS(dict(self.variables))},
@@ -347,10 +352,10 @@ class LossConfig:
       self, coords: Specs, model_data: model_data_lib.ModelData
   ) -> evaluators.NestedEvaluators:
     """Returns the loss evaluator for targets on `coords`."""
-    weight_by = [weighting.GridAreaWeighting()]
+    weight_by: list[weighting.Weighting] = [weighting.GridAreaWeighting()]
     if self.wavenumber_weighting is not None:
       weight_by.append(self.wavenumber_weighting.build())
-    scale_by = []
+    scale_by: list[scaling.ScaleFactor] = []
     if self.wavenumber_scaling_power is not None:
       scale_by.append(scaling.WavenumberScaler(self.wavenumber_scaling_power))
     if self.lead_time_scaling is not None:
@@ -381,7 +386,9 @@ class LossConfig:
             basis_as_jax_arrays=True,
         )
     )
-    process_map = {}
+    process_map: dict[
+        types.EllipsisType | str, transforms.TransformWithOptionalKey
+    ] = {}
     for key in self.targets:
       process_map[key] = (key, transforms.Identity())
       process_map[f'modal_{key}'] = (key, to_modal)
@@ -573,7 +580,9 @@ class TrainConfig:
     trainer = training.Trainer(
         optimizer=self.optimizer.build(),
         loss=self.loss.build(coords, model_data),
-        queries_spec=coords,
+        queries_spec={
+            k: {n: c for n, c in v.items()} for k, v in coords.items()
+        },
         ensemble_axis=cx.SizedAxis('ensemble', self.ensemble_size),
         ema_num_steps=self.ema_num_steps,
         random_process_rng_seed=self.seed,

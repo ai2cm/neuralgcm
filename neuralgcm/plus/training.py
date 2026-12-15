@@ -176,7 +176,9 @@ def rollout_loss(
   advance = _vectorized(advance, axes)
   observe = _vectorized(lambda m, *args: m.observe(*args), axes)
 
-  def observe_step(model, state, targets_slice):
+  # Returns `Any` observations: whether they are flat or nested datasets
+  # depends on `process_observations` and the type of `loss`.
+  def observe_step(model, state, targets_slice) -> tuple[Any, Any, Any]:
     state = advance(model, state, forcings)
     queries = data_specs.construct_query(targets_slice, queries_spec)
     prediction = observe(model, state, queries, forcings)

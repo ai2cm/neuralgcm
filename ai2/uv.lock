@@ -1987,7 +1987,9 @@ dependencies = [
     { name = "jaxlib" },
     { name = "numpy" },
     { name = "optax" },
+    { name = "orbax-checkpoint" },
     { name = "pandas" },
+    { name = "pyyaml" },
     { name = "terrax" },
     { name = "xarray" },
 ]
@@ -2016,8 +2018,10 @@ requires-dist = [
     { name = "jaxlib" },
     { name = "numpy" },
     { name = "optax" },
+    { name = "orbax-checkpoint" },
     { name = "pandas" },
     { name = "pytest", marker = "extra == 'tests'" },
+    { name = "pyyaml" },
     { name = "terrax", git = "https://github.com/neuralgcm/terrax.git" },
     { name = "xarray" },
 ]
