@@ -3,14 +3,16 @@
 from unittest import mock
 
 from absl.testing import absltest
+import coordax as cx
 from flax import nnx
 import jax
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import train
 from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
+import numpy as np
 import optax
-from terrax.core import transforms
+from terrax.core import coordinates
 
 
 def _primitives(jaxpr) -> set[str]:
@@ -61,19 +63,26 @@ class FourierMethodTest(absltest.TestCase):
     # An FFT is the `fft` primitive.
     self.assertNotIn('fft', primitives)
 
-  def test_spectral_loss_transforms_by_matrix_products(self):
+  def test_spectral_targets_on_gpu_have_no_fft(self):
     loss = train.LossConfig(
         targets={'era5:pressure': train.TargetsConfig({'temperature': 1.0})},
         spectral=True,
     )
-    to_modal = [
-        module
-        for _, module in nnx.iter_graph(loss.process_observations())
-        if isinstance(module, transforms.ToModal)
-    ]
-    self.assertNotEmpty(to_modal)
-    for module in to_modal:
-      self.assertEqual(module.ylm_map.fourier_method, 'matmul')
+    grid = coordinates.LonLatGrid.TL31()
+
+    def spectral_targets(values):
+      observations = {'era5:pressure': {'temperature': cx.field(values, grid)}}
+      # Terrax types transforms on a dict of fields, but this one is a
+      # `NestedTransform`, which takes and returns fields nested by dataset.
+      processed = process(observations)  # pyrefly: ignore[bad-argument-type]
+      return jax.tree.leaves(processed)
+
+    with mock.patch.object(jax, 'default_backend', return_value='gpu'):
+      process = loss.process_observations()
+      jaxpr = jax.make_jaxpr(spectral_targets)(np.zeros(grid.shape))
+    primitives = _primitives(jaxpr.jaxpr)
+    self.assertIn('dot_general', primitives)
+    self.assertNotIn('fft', primitives)
 
 
 if __name__ == '__main__':

@@ -16,8 +16,9 @@ from terrax.core import spherical_harmonics
 # defaults to FFTs on GPUs when no spatial dimension is sharded, but XLA cannot
 # partition an FFT over devices: with batches or ensembles sharded, it gathers
 # the whole array onto every device for each transform. Matrix products
-# partition, and are no slower on one GPU at the demo's resolution.
-FOURIER_METHOD: Literal['matmul'] = 'matmul'
+# partition. Dinosaur measured FFTs to be the faster of the two on one GPU at
+# T170; the two have not been compared at the demo's resolution.
+FOURIER_METHOD: spherical_harmonics.FourierMethods = 'matmul'
 
 
 def _make_ylm_map(
