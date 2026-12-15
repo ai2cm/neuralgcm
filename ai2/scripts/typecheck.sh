@@ -13,11 +13,22 @@
 # Needs .venv (`make venv`). Set PYREFLY to override the pyrefly command.
 set -euo pipefail
 
+# Git hooks (e.g. pre-commit) run with GIT_DIR and GIT_INDEX_FILE set to the
+# calling repository's. Left set, the git commands below would apply to it
+# instead: `worktree add` would overwrite the index being committed, and
+# `submodule update` would repoint its submodules at the temporary worktree.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+
 base_ref=${1:-origin/main}
 pyrefly=${PYREFLY:-uvx pyrefly@1.5.3}
 root=$(git rev-parse --show-toplevel)
 python=$root/.venv/bin/python
-[[ -x $python ]] || { echo "$python not found; run 'make venv' first." >&2; exit 1; }
+[[ -x $python ]] || {
+  echo "$python not found; run 'make venv' first (or skip this check once with" \
+    "'SKIP=pyrefly-new-errors git commit ...')." >&2
+  exit 1
+}
 
 tmp=$(mktemp -d)
 cleanup() {

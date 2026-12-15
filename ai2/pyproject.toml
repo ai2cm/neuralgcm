@@ -13,9 +13,14 @@ dependencies = [
     "coordax[complete,tests]",
     "dinosaur[tests]",
     "terrax[tests]",
+    "dacite",
     "fesom-jax[dev]",
+    "fsspec",
+    "gcsfs",
     "pytest-xdist",
+    "pyyaml",
     "scipy",
+    "wandb",
     "ngcm-tools",
 ]
 
