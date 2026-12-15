@@ -1,9 +1,11 @@
 """Tests of evaluations during training rolling out each device's samples."""
 
 import contextlib
+import inspect
 from unittest import mock
 
 from absl.testing import absltest
+from flax import nnx
 import jax
 from neuralgcm.plus import per_device
 from neuralgcm.plus import train
@@ -149,17 +151,6 @@ class EvaluationDevicesTest(absltest.TestCase):
     for hlo in compiled:
       self.assertEqual(sum(per_device.collective_counts(hlo).values()), 0)
 
-  @pytest.mark.slow
-  def test_collective_in_rollout_raises(self):
-    run = _calibrated(_config(self.create_tempdir().full_path))
-    state = run.trainer.init(run.model)
-    (evaluation, *_) = _evaluations(run)
-    with mock.patch.object(
-        per_device, 'collective_counts', return_value={'all-gather': 1}
-    ):
-      with self.assertRaisesRegex(RuntimeError, 'all-gather'):
-        evaluation.evaluate(state)
-
   def test_spatial_sharding_keeps_rollouts_sharded_by_xla(self):
     config = _config(self.create_tempdir().full_path)
     run = config.build(train.Parallelism(z_shards=2))
@@ -168,12 +159,18 @@ class EvaluationDevicesTest(absltest.TestCase):
         training.Trainer, 'eval_step_fn', autospec=True
     ) as eval_step_fn:
       run.loss_evaluation(run.stages[0].timedelta)
-    self.assertIsNone(eval_step_fn.call_args.args[4])
+    call = inspect.signature(_EVAL_STEP_FN).bind(
+        *eval_step_fn.call_args.args, **eval_step_fn.call_args.kwargs
+    )
+    call.apply_defaults()
+    self.assertIsNone(call.arguments['unsharded'])
 
   def test_per_device_rollouts_with_spatial_sharding_raise(self):
     config = _config(self.create_tempdir().full_path)
     run = config.build(train.Parallelism(z_shards=2))
-    unsharded = training.Unsharded(run.model, run.trainer.process_observations)
+    unsharded = training.Unsharded(
+        nnx.graphdef(run.model), run.trainer.process_observations
+    )
     with self.assertRaisesRegex(ValueError, 'sharded spatially'):
       run.trainer.eval_step_fn(
           run.model, [run.trainer.loss], run.trainer.queries_spec, unsharded

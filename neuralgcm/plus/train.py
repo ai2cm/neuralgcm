@@ -1020,10 +1020,13 @@ class TrainConfig:
     if options.z_shards == options.x_shards == options.y_shards == 1:
       # Evaluations roll out each device's samples, see `per_device`. With
       # fields sharded spatially, a rollout spans devices and stays sharded
-      # as training shards it.
+      # as training shards it. Only the structure of the unsharded model is
+      # kept, so that its variables are freed.
       unsharded = training.Unsharded(
-          model=self.model.build(
-              parallelism.Mesh(), model_data, nnx.Rngs(self.seed)
+          graphdef=nnx.graphdef(
+              self.model.build(
+                  parallelism.Mesh(), model_data, nnx.Rngs(self.seed)
+              )
           ),
           process_observations=self.loss.process_observations(),
       )

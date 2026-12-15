@@ -23,24 +23,41 @@ import re
 import coordax as cx
 import jax
 
-# Ops that exchange data between devices, as named in compiled HLO.
+# Ops that exchange data between devices, as named in compiled HLO. XLA
+# compiles `send` and `recv` from collective permutes, and from transfers to
+# and from the host, which are not between devices.
 _COLLECTIVES = (
     'all-gather',
     'all-reduce',
     'all-to-all',
+    'ragged-all-to-all',
     'collective-permute',
-    'reduce-scatter',
     'collective-broadcast',
+    'reduce-scatter',
+    'send',
+    'recv',
 )
+# An instruction's op follows its result shape, as in
+# `%x = f32[8]{0} all-gather(%y), ...`; asynchronous ops are counted by their
+# start, as in `all-gather-start(`, not their `-done`.
 _COLLECTIVE_OP = re.compile(r'\s(' + '|'.join(_COLLECTIVES) + r')(-start)?\(')
+
+
+def _collective(line: str) -> str | None:
+  """Returns the collective of a line of HLO text, if it has one."""
+  match = _COLLECTIVE_OP.search(line)
+  if match is None or 'is_host_transfer=true' in line:
+    return None
+  return match.group(1)
 
 
 def collective_counts(hlo_text: str) -> dict[str, int]:
   """Returns the number of each collective op in compiled HLO text."""
-  return {
-      op: len(re.findall(rf'\s{op}(-start)?\(', hlo_text))
-      for op in _COLLECTIVES
-  }
+  counts = dict.fromkeys(_COLLECTIVES, 0)
+  for line in hlo_text.splitlines():
+    if op := _collective(line):
+      counts[op] += 1
+  return counts
 
 
 def collective_sources(hlo_text: str, limit: int = 10) -> list[str]:
@@ -50,7 +67,7 @@ def collective_sources(hlo_text: str, limit: int = 10) -> list[str]:
   """
   sources = []
   for line in hlo_text.splitlines():
-    if not (match := _COLLECTIVE_OP.search(line)):
+    if not (op := _collective(line)):
       continue
     op_name = re.search(r'op_name="([^"]*)"', line)
     source_file = re.search(r'source_file="([^"]*)"', line)
@@ -60,7 +77,7 @@ def collective_sources(hlo_text: str, limit: int = 10) -> list[str]:
       where += f' at {source_file.group(1)}'
       if source_line:
         where += f':{source_line.group(1)}'
-    sources.append(f'{match.group(1)}: {where}')
+    sources.append(f'{op}: {where}')
     if len(sources) == limit:
       break
   return sources

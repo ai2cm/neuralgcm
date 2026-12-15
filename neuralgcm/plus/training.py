@@ -373,18 +373,20 @@ def rollout_loss(
 
 @dataclasses.dataclass(frozen=True)
 class Unsharded:
-  """A model and a processing of observations built without a mesh.
+  """The structure of a model, and a processing of observations, without a mesh.
 
   They roll out one device's samples under `jax.shard_map`, which does not
   allow the sharding constraints of modules built with a mesh.
 
   Attributes:
-    model: The model, whose parameters and other variables are replaced by
-      those of the model built with the mesh.
+    graphdef: The structure of the model built without a mesh
+      (`nnx.graphdef`), merged with the parameters and other variables of the
+      model built with the mesh. Only the structure is kept, so the unsharded
+      model's own variables need not stay in memory.
     process_observations: The processing of predictions and targets.
   """
 
-  model: model_lib.Model
+  graphdef: nnx.GraphDef[model_lib.Model]
   process_observations: ProcessObservations
 
 
@@ -617,7 +619,7 @@ class Trainer:
       )
     batch_devices = shape.get('batch', 1)
     _, _, non_params = nnx.split(model, nnx.Param, ...)
-    unsharded_graphdef, _, _ = nnx.split(unsharded.model, nnx.Param, ...)
+    unsharded_graphdef = unsharded.graphdef
     process_def, process_state = nnx.split(
         _as_transform(unsharded.process_observations)
     )
