@@ -446,6 +446,126 @@ class ApplyOverridesTest(absltest.TestCase):
       train.apply_overrides({}, ['data.seed=1'])
 
 
+class SeedsTest(absltest.TestCase):
+  """One `seed` sets every seed of training, each independent of the others."""
+
+  def _build(self, seed: int):
+    """Returns the training of `seed` and the seeds its parts were given."""
+    with open(_write_config(self.create_tempdir().full_path)) as f:
+      config = yaml.safe_load(f)
+    config = train.TrainConfig.from_dict(config | {'seed': seed})
+    given = {}
+    with mock.patch.object(train.nnx, 'Rngs', wraps=nnx.Rngs) as rngs:
+      run = config.build()
+    [call] = rngs.call_args_list
+    (given['initialization'],) = call.args
+    given['train_ensemble'] = run.trainer.random_process_rng_seed
+    given['eval_ensemble'] = run.trainer.eval_random_process_rng_seed
+    with mock.patch.object(
+        data_loading.DataLoader, 'build_train_inputs'
+    ) as build_train_inputs:
+      run.batches(run.stages[0].timedelta)
+    given['data_order'] = build_train_inputs.call_args.kwargs[
+        'dataset_rng_seed'
+    ]
+    with mock.patch.object(
+        model_calibrators, 'CollectNormalizationStats'
+    ) as calibrator:
+      assert run.calibrate is not None
+      run.calibrate()
+    given['calibration'] = calibrator.call_args.kwargs['rng_seed']
+    return config, run, given
+
+  def test_every_use_is_given_its_own_seed(self):
+    config, run, given = self._build(seed=7)
+    seeds = config.seeds()
+    self.assertEqual(
+        given,
+        {
+            'initialization': seeds.initialization,
+            'train_ensemble': seeds.train_ensemble,
+            'eval_ensemble': seeds.eval_ensemble,
+            'data_order': seeds.data_order,
+            'calibration': seeds.calibration,
+        },
+    )
+    self.assertLen(set(given.values()), len(given))
+    with self.subTest('same_seed_same_initial_parameters'):
+      _, again, given_again = self._build(seed=7)
+      self.assertEqual(given_again, given)
+      for x, y in zip(
+          jax.tree.leaves(nnx.state(run.model, nnx.Param)),
+          jax.tree.leaves(nnx.state(again.model, nnx.Param)),
+          strict=True,
+      ):
+        np.testing.assert_array_equal(x, y)
+    with self.subTest('other_seed_changes_every_seed'):
+      _, other, given_other = self._build(seed=8)
+      for use, value in given.items():
+        self.assertNotEqual(given_other[use], value, use)
+      differs = [
+          (x != y).any()
+          for x, y in zip(
+              jax.tree.leaves(nnx.state(run.model, nnx.Param)),
+              jax.tree.leaves(nnx.state(other.model, nnx.Param)),
+              strict=True,
+          )
+      ]
+      self.assertTrue(any(differs))
+
+  def test_seeds_are_stable_and_in_range(self):
+    uses = (
+        'initialization',
+        'train_ensemble',
+        'eval_ensemble',
+        'data_order',
+        'calibration',
+    )
+    for seed in (0, 1, 42, 2**40):
+      seeds = train.Seeds(seed)
+      values = [getattr(seeds, use) for use in uses]
+      # `jax.random.key` keeps the low 32 bits of a seed, and terrax's data
+      # loader combines seeds as 32-bit integers.
+      self.assertTrue(all(0 <= v < 2**31 for v in values), values)
+      # The i-th use has the seed of the i-th child that SeedSequence spawns,
+      # whatever the number of uses.
+      children = np.random.SeedSequence(seed).spawn(len(uses))
+      self.assertEqual(
+          values,
+          [int(c.generate_state(1, np.uint32)[0] >> 1) for c in children],
+      )
+
+  def test_negative_seed_raises(self):
+    with self.assertRaisesRegex(ValueError, 'must not be negative'):
+      train.TrainConfig.from_dict(DEMO_TRAINING | {'seed': -1})
+
+  def test_removed_seeds_are_ignored_with_a_warning(self):
+    for section in ('data', 'calibration'):
+      config = copy.deepcopy(DEMO_TRAINING)
+      config[section]['seed'] = 3
+      with self.assertWarnsRegex(DeprecationWarning, f'{section}.seed'):
+        loaded = train.TrainConfig.from_dict(config)
+      self.assertEqual(loaded, train.TrainConfig.from_dict(DEMO_TRAINING))
+      self.assertFalse(hasattr(getattr(loaded, section), 'seed'))
+      # The caller's config is left as it was.
+      self.assertEqual(config[section]['seed'], 3)
+
+  def test_initialization_and_ensemble_keys_differ(self):
+    for seed in (0, 1, 42):
+      _, _, given = self._build(seed)
+      rngs = nnx.Rngs(given['initialization'])
+      ensemble = jax.random.key(given['train_ensemble'])
+      for step in range(3):
+        # `Trainer` splits this key into those of the ensemble at `step`.
+        step_key = jax.random.fold_in(ensemble, step)
+        self.assertFalse(
+            (
+                jax.random.key_data(rngs()) == jax.random.key_data(step_key)
+            ).all(),
+            msg=f'seed {seed}, step {step}',
+        )
+
+
 class DemoConfigTest(absltest.TestCase):
 
   def test_parses(self):
@@ -722,7 +842,7 @@ class DemoCalibrationTest(absltest.TestCase):
         demo_calibrator,
         model_calibrators.CollectNormalizationStats(
             train_stage_idx=0,
-            rng_seed=calibration.seed,
+            rng_seed=demo_calibrator.rng_seed,
             time_start=start,
             time_end=end,
             batch_count=calibration.batch_count,
@@ -764,6 +884,7 @@ class DemoCalibrationTest(absltest.TestCase):
         {k: list(v) for k, v in _DEMO_TARGETS.items()},
         stage.timedelta,
         timesteps.parse_timedelta(data.time_sample_offset),
+        demo_calibrator.rng_seed,
     )
 
     expected = dict(
