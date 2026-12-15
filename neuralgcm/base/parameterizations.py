@@ -217,7 +217,7 @@ class ModalParameterization(transforms.TransformABC):
       `u_key, v_key` in place of `'divergence'` and `'vorticity'` when
       `div_curl_from_uv=True`, or `'divergence'` and `'vorticity'` directly when
       `div_curl_from_uv=False`), followed by optional `tendency_transform` (e.g.
-      output rescaling).
+      output rescaling) and optional `tendency_taper`.
     3. Converts tendencies of modal prognostics on `ylm_map.ylm_grid` to modal
       space (converting `(u_key, v_key)` to modal `('divergence', 'vorticity')`
       when `div_curl_from_uv=True`, or transforming all modal variables directly
@@ -243,6 +243,12 @@ class ModalParameterization(transforms.TransformABC):
     features_transform: Optional transform mapping `inputs` to nodal features.
     tendency_transform: Optional transform applied to nodal tendencies before
       modal conversion.
+    tendency_taper: Optional transform applied to nodal tendencies after
+      `tendency_transform`, e.g. scaling them down on some levels. It is kept
+      apart from `tendency_transform` so that adding it to a model leaves the
+      paths of `tendency_transform`'s variables unchanged: a checkpoint saved
+      without it restores into a model with it, provided it holds no
+      variables of its own.
     div_curl_from_uv: If `True` (default), `nodal_tendency_transform` predicts
       horizontal velocity tendencies `(u_key, v_key)` which are transformed to
       modal `('divergence', 'vorticity')` via `ToModalWithDivCurl`. If `False`,
@@ -262,6 +268,7 @@ class ModalParameterization(transforms.TransformABC):
   )
   features_transform: typing.Transform | None = nnx.data(default=None)
   tendency_transform: typing.Transform | None = nnx.data(default=None)
+  tendency_taper: typing.Transform | None = nnx.data(kw_only=True, default=None)
   div_curl_from_uv: bool = nnx.static(kw_only=True, default=True)
   u_key: str = nnx.static(kw_only=True, default='u_component_of_wind')
   v_key: str = nnx.static(kw_only=True, default='v_component_of_wind')
@@ -294,6 +301,8 @@ class ModalParameterization(transforms.TransformABC):
     )
     if self.tendency_transform is not None:
       tendencies = self.tendency_transform(tendencies)
+    if self.tendency_taper is not None:
+      tendencies = self.tendency_taper(tendencies)
     tendencies = dict(tendencies)
 
     prognostic_targets = {k: v for k, v in inputs.items() if k != 'time'}
@@ -363,6 +372,7 @@ class ModalParameterization(transforms.TransformABC):
       modal_filter: spatial_filters.ModalSpatialFilter | None = None,
       features_transform: typing.Transform | None = None,
       tendency_transform: typing.Transform | None = None,
+      tendency_taper: typing.Transform | None = None,
       volume_field_names: Sequence[str] = (
           'divergence',
           'vorticity',
@@ -401,6 +411,8 @@ class ModalParameterization(transforms.TransformABC):
         `input_shapes`.
       tendency_transform: Optional transform applied to nodal tendencies
         returned by `nodal_tendency_transform` before modal conversion.
+      tendency_taper: Optional transform applied to nodal tendencies after
+        `tendency_transform`.
       volume_field_names: Names of 3D fields whose tendencies are predicted.
       surface_field_names: Names of 2D surface fields whose tendencies are
         predicted.
@@ -466,6 +478,7 @@ class ModalParameterization(transforms.TransformABC):
         modal_filter=modal_filter,
         features_transform=features_transform,
         tendency_transform=tendency_transform,
+        tendency_taper=tendency_taper,
         div_curl_from_uv=div_curl_from_uv,
         u_key=u_key,
         v_key=v_key,
