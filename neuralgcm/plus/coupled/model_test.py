@@ -125,6 +125,20 @@ def _two_way(order: tuple[str, ...] = ('a', 'b')) -> coupled.CoupledModel:
   )
 
 
+def _mean_coupled(
+    order: tuple[str, ...], mean_interval: np.timedelta64 = 2 * _HOUR
+) -> coupled.CoupledModel:
+  """`a` grows 1 a step from 1; `b` adds the mean of `a` over an interval."""
+  components = {
+      'a': _Adder('a', 1.0, reads=('data',)),
+      'b': _Adder('b', 0.0, reads=('a',)),
+  }
+  return coupled.CoupledModel(
+      {name: components[name] for name in order},
+      [coupled.Coupling('a', 'b', key='a', mean_interval=mean_interval)],
+  )
+
+
 def _values(model, state, forcings=None) -> dict[str, float]:
   """Returns the observed state of each component of `model`."""
   queries = {name: {'x': cx.Scalar()} for name in model.components}
@@ -380,6 +394,38 @@ class CoupledModelTest(absltest.TestCase):
     )
     self.assertEqual(_rollout(model, 1), {'a': 1.0, 'b': 11.0})
 
+  def test_target_reads_mean_over_interval(self):
+    # `a` is 2, 3, 4, 5 after its steps. `b`, listed after it, adds the
+    # initial 1 until the first two-hour interval is whole, then the mean of
+    # that interval, 2.5, twice, then the mean of the next, 4.5.
+    model = _mean_coupled(('a', 'b'))
+    forcings = {'data': _forcing(1.0)}
+    expected = [1.0, 3.5, 6.0, 10.5]
+    for steps, b in enumerate(expected, start=1):
+      with self.subTest(steps=steps):
+        actual = _rollout(model, steps, forcings)
+        self.assertEqual(actual, {'a': 1.0 + steps, 'b': b})
+
+  def test_target_listed_first_reads_mean_a_step_later(self):
+    # `b` steps before `a` is observed, so adds 1, 1, 2.5, 2.5.
+    model = _mean_coupled(('b', 'a'))
+    forcings = {'data': _forcing(1.0)}
+    for steps, b in enumerate([1.0, 2.0, 4.5, 7.0], start=1):
+      with self.subTest(steps=steps):
+        self.assertEqual(_rollout(model, steps, forcings)['b'], b)
+
+  def test_mean_over_one_step_is_the_latest_observation(self):
+    # `b` adds `a` at the end of each step: 2, then 3.
+    model = _mean_coupled(('a', 'b'), mean_interval=_HOUR)
+    actual = _rollout(model, 2, {'data': _forcing(1.0)})
+    self.assertEqual(actual, {'a': 3.0, 'b': 5.0})
+
+  def test_invalid_mean_intervals_raise(self):
+    with self.assertRaisesRegex(ValueError, 'not a multiple of the timestep'):
+      _mean_coupled(('a', 'b'), mean_interval=np.timedelta64(90, 'm'))
+    with self.assertRaisesRegex(ValueError, 'must be positive'):
+      coupled.Coupling('a', 'b', key='a', mean_interval=0 * _HOUR)
+
   def test_observes_queried_components_only(self):
     model = _two_way()
     state = model.initial_state({}, {}, cx.field(jax.random.key(0)))
@@ -456,6 +502,33 @@ class CoupledModelTest(absltest.TestCase):
     actual = agg_states['a']['mse'].mean_statistics()['SquaredError']['x']
     # Integers that float32 represents exactly, whose mean it rounds.
     np.testing.assert_allclose(actual.data, (11**2 + 32**2) / 2, rtol=1e-6)
+
+  def test_trains_with_mean_couplings(self):
+    # As above, scoring `b` of the mean-coupled model, which is 1 and 3.5
+    # after one and two steps, against zeros.
+    hours = coordinates.TimeDelta(np.arange(3) * _HOUR)
+    batch = cx.SizedAxis('batch', 1)
+    ensemble = cx.SizedAxis('ensemble', 2)
+    inputs = {'b': {'x': cx.field(np.zeros((1, 3), np.float32), batch, hours)}}
+    evaluator = evaluators.Evaluator(
+        metrics={'mse': deterministic_losses.MSE()},
+        aggregators={
+            'mse': aggregation.Aggregator(
+                dims_to_reduce=('ensemble', 'batch'), weight_by=[], scale_by=[]
+            )
+        },
+    )
+    (agg_states,) = training.rollout_aggregations(
+        _mean_coupled(('a', 'b')),
+        inputs,
+        {'data': _forcing(1.0)},
+        cx.field(jax.random.split(jax.random.key(0), (1, 2)), batch, ensemble),
+        [evaluators.NestedEvaluators({'b': evaluator})],
+        {'b': {'x': cx.Scalar()}},
+    )
+    actual = agg_states['b']['mse'].mean_statistics()['SquaredError']['x']
+    # 1 and 12.25 are exact in float32, as is their mean.
+    np.testing.assert_allclose(actual.data, (1.0**2 + 3.5**2) / 2, rtol=1e-6)
 
 
 if __name__ == '__main__':

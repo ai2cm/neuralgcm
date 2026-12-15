@@ -207,3 +207,5 @@ a coupled model steps several named component models, such as an atmosphere
 and an ocean, in the order they are listed. A coupling supplies one forcing
 dataset of a target component with observations of a source component, taken
 once the source is initialized and after each of its steps, in place of data.
+The target reads the latest observation, or with a mean interval the mean of
+the observations over the latest whole interval.
