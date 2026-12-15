@@ -40,6 +40,7 @@ import coordax as cx
 import dacite
 from flax import nnx
 import jax
+from neuralgcm.plus import fourier_matmul
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
@@ -986,6 +987,12 @@ class TrainConfig:
         Defaults to sharding batches and ensembles only, without
         rematerialization.
     """
+    # Before any grid is built, so that batches and ensembles split across
+    # GPUs stay split through spherical harmonic transforms. This is
+    # process-wide: it also affects other dinosaur grids built in this
+    # process. Remove it once terrax has a `fourier_method` option
+    # (neuralgcm/terrax#213).
+    fourier_matmul.use_matmul_fourier_transforms()
     options = options or Parallelism()
     mesh = options.build(self.ensemble_size)
     # Checks that batches divide over the devices before loading anything.

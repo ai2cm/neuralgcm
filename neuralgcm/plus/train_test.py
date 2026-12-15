@@ -14,6 +14,7 @@ from absl.testing import absltest
 from absl.testing import flagsaver
 import coordax as cx
 import dacite
+from dinosaur import spherical_harmonic
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -343,6 +344,54 @@ class TrainTest(absltest.TestCase):
     config = dataclasses.replace(config, calibration=None, wandb=None)
     with self.assertRaisesRegex(ValueError, 'calibration'):
       config.run()
+
+
+def _primitives(jaxpr: jax.extend.core.Jaxpr) -> set[str]:
+  """Returns the names of the primitives of `jaxpr` and its sub-programs."""
+  names = set()
+  for eqn in jaxpr.eqns:
+    names.add(eqn.primitive.name)
+    for param in eqn.params.values():
+      for sub in param if isinstance(param, (tuple, list)) else (param,):
+        # Sub-programs are closed or open, depending on the primitive.
+        sub = getattr(sub, 'jaxpr', sub)
+        if hasattr(sub, 'eqns'):
+          names |= _primitives(sub)
+  return names
+
+
+class FourierTransformTest(absltest.TestCase):
+
+  @pytest.mark.slow
+  def test_train_step_on_gpu_transforms_by_matmul(self):
+    # On a GPU without spatial sharding, dinosaur's spherical harmonics
+    # default to FFTs, which XLA cannot partition over the batch or ensemble
+    # axes of a mesh. Building the training makes matrix products the default.
+    # That default is process-wide, so it is restored after the test.
+    restore = mock.patch.object(
+        spherical_harmonic.FastSphericalHarmonics,
+        '__post_init__',
+        spherical_harmonic.FastSphericalHarmonics.__post_init__,
+    )
+    restore.start()
+    self.addCleanup(restore.stop)
+    # Dinosaur resolves the method on first use and caches it with the grid,
+    # so grids traced as on a GPU are not left for other tests to reuse.
+    self.addCleanup(jax.clear_caches)
+    path = _write_config(self.create_tempdir().full_path)
+    with open(path) as f:
+      config = train.TrainConfig.from_dict(yaml.safe_load(f))
+    with mock.patch.object(jax, 'default_backend', return_value='gpu'):
+      run = config.build()
+      state = run.trainer.init(run.model)
+      inputs, forcings = next(run.batches(run.stages[0].timedelta))
+      jaxpr = jax.make_jaxpr(run.trainer.train_step_fn(run.model))(
+          state, 0, inputs, forcings
+      )
+    primitives = _primitives(jaxpr.jaxpr)
+    # The step transforms by the matrix products of `dot_general`.
+    self.assertIn('dot_general', primitives)
+    self.assertNotIn('fft', primitives)
 
 
 class ConfigTest(absltest.TestCase):
