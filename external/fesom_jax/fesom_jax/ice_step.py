@@ -257,7 +257,8 @@ def init_ice_avg(state: State, cfg, *, xp=None) -> State:
     return dataclasses.replace(state, **new)
 
 
-def _add_ice_tendency(cfg: IceConfig, tendency, a_ice, m_ice, m_snow, lid_clo):
+def _add_ice_tendency(cfg: IceConfig, tendency: dict[str, jax.Array], a_ice: jax.Array, m_ice: jax.Array,
+                      m_snow: jax.Array, lid_clo: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Add ``step``'s ice tendency to the advected ice.
 
     Where there is ice, each field with an entry changes by ``ice_dt·tendency``, kept at zero or above. Where the
@@ -493,7 +494,7 @@ def ice_surface_step(cfg: IceConfig, mesh: Mesh, state: State, sf, fs, *,
         _th_u, _th_v = _cut(("advect",), u_ice, v_ice)
         if ice_tendency is not None:            # the cut-off below keeps the result in bounds
             a_adv, m_adv, ms_adv = _add_ice_tendency(cfg, ice_tendency, a_adv, m_adv, ms_adv,
-                                                     ice_thermo.lead_closing(cfg, geo_lat))
+                                                     ice_thermo.lead_closing(cfg.h0, cfg.h0_s, geo_lat))
         a_co, m_co, ms_co = ice_thermo.cut_off(a_adv, m_adv, ms_adv)
         _oc_t, _oc_s = _cut(("ocean_ts",), srf.temp, srf.salt)
         _warm = (float(getattr(cfg, "adjoint_warm_ts", 0.0))

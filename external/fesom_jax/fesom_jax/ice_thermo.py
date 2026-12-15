@@ -308,10 +308,10 @@ class ThermoState(NamedTuple):
     real_salt_flux: jax.Array   # rsf [PSU·m/s] (0 under use_virt_salt=True)
 
 
-def lead_closing(cfg: IceConfig, geo_lat):
+def lead_closing(h0: float, h0_s: float, geo_lat: jax.Array) -> jax.Array:
     """``lid_clo`` [m], the thickness of ice that freezes in open water, which sets its concentration (volume /
-    ``lid_clo``): ``h0`` in the northern hemisphere, ``h0_s`` in the southern."""
-    return jnp.where(geo_lat > 0.0, cfg.h0, cfg.h0_s)
+    ``lid_clo``): ``h0`` in the northern hemisphere, ``h0_s`` in the southern (``IceConfig.h0``, ``.h0_s``)."""
+    return jnp.where(geo_lat > 0.0, h0, h0_s)
 
 
 def thermodynamics(cfg: IceConfig, *, m_ice, m_snow, a_ice, u_ice, v_ice, t_skin,
@@ -326,7 +326,7 @@ def thermodynamics(cfg: IceConfig, *, m_ice, m_snow, a_ice, u_ice, v_ice, t_skin
     ustar = compute_ustar(cfg, u_ice, v_ice, srfoce_u, srfoce_v)
     ug = _safe_sqrt(u_wind * u_wind + v_wind * v_wind)
     rsss = srfoce_salt if cfg.ref_sss_local else jnp.full_like(srfoce_salt, cfg.ref_sss)
-    lid_clo = lead_closing(cfg, geo_lat)
+    lid_clo = lead_closing(cfg.h0, cfg.h0_s, geo_lat)
 
     out = jax.vmap(lambda *a: therm_ice_cell(cfg, *a, use_virt_salt=use_virt_salt))(
         m_ice, m_snow, a_ice, fsh, flo, Tair, qa, rain, snow, runo,
