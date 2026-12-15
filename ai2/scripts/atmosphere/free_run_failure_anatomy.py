@@ -1,7 +1,7 @@
 """Where, at which level and in which variable free runs first leave ERA5's range before they go non-finite.
 
   python ai2/scripts/atmosphere/free_run_failure_anatomy.py OUTPUT_DIR RUN_DIR [RUN_DIR ...]
-      [--climatology-years 2010-2019] [--cache-dir DIR]
+      [--climatology-years 2010-2019] [--cache-dir DIR] [--climatology PATH]
 
 Reads each RUN_DIR's (free_run.py's OUTPUT_DIR, run with --save-state-before-failure) `summary.json` and, for each
 seed that went non-finite, `seed{N}/pre_failure.nc`. Each output's fields (z, t, u, v, q on the 37 levels, t2m, 6 h
@@ -24,9 +24,9 @@ the equator. Observation space: the field-levels already beyond their threshold 
 biases), and those that cross it later and stay beyond it to the last finite output, in order, each with the point
 most beyond it then, its value against ERA5's range and what is under it.
 
-Written to OUTPUT_DIR (local or gs://): `climatology.nc` (reused if present), `anatomy.json` (everything above, per
-seed), `anatomy.md` (the table across seeds), per seed `<run>_seed{N}_{modal_growth,modal_maps,spectra,obs}.png`, and
-`onsets_map.png` across seeds.
+Written to OUTPUT_DIR (local or gs://): `climatology.nc` (reused if present, else started from `--climatology`; only
+the months it lacks are built), `anatomy.json` (everything above, per seed), `anatomy.md` (the table across seeds),
+per seed `<run>_seed{N}_{modal_growth,modal_maps,spectra,obs}.png`, and `onsets_map.png` across seeds.
 """
 
 import argparse
@@ -742,6 +742,13 @@ def main() -> None:
   parser.add_argument(
       '--cache-dir', help='where gs:// inputs are copied; default a temp dir'
   )
+  parser.add_argument(
+      '--climatology',
+      help=(
+          "an earlier run's climatology.nc (local or gs://) to start from when"
+          ' OUTPUT_DIR has none; months it lacks are built and added'
+      ),
+  )
   args = parser.parse_args()
   logging.basicConfig(level=logging.INFO)
   logging.getLogger().setLevel(
@@ -773,15 +780,26 @@ def main() -> None:
       {int(month) for w in windows.values() for month in w.time.dt.month.values}
   )
   clim_path = f'{output_dir}/climatology.nc'
+  source = clim_path if epath.Path(clim_path).exists() else args.climatology
   clim = None
-  if epath.Path(clim_path).exists():
-    clim = xarray.open_dataset(_read_bytes(clim_path, cache_dir))
-    if set(months) - set(clim.month.values) or clim.attrs['years'] != (
-        f'{years[0]}-{years[-1]}'
-    ):
+  if source:
+    clim = xarray.open_dataset(_read_bytes(source, cache_dir)).load()
+    if clim.attrs['years'] != f'{years[0]}-{years[-1]}':
       clim = None
-  if clim is None:
-    clim = climatology(data, months, years)
+  missing = sorted(
+      set(months) - set(clim.month.values if clim is not None else [])
+  )
+  if missing:
+    logging.info('climatology: building months %s', missing)
+    new = climatology(data, missing, years)
+    clim = (
+        new
+        if clim is None
+        else xarray.concat([clim, new], 'month')
+        .sortby('month')
+        .assign_attrs(clim.attrs)
+    )
+  if missing or source != clim_path:
     local = figures_dir / 'climatology.nc'
     clim.to_netcdf(local)
     epath.Path(clim_path).parent.mkdir(parents=True, exist_ok=True)
