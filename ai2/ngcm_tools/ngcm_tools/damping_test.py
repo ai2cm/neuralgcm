@@ -89,6 +89,7 @@ class DampingTest(absltest.TestCase):
         dict(timescale_minutes=10.0, order=0),
         dict(timescale_minutes=10.0, cutoff=1.0),
         dict(timescale_minutes=10.0, top_levels=0),
+        dict(timescale_minutes=10.0, target='nodal'),
     ):
       with self.subTest(**kwargs), self.assertRaises(ValueError):
         damping.DampingSpec(**kwargs)
@@ -124,6 +125,25 @@ class AddDampingTest(absltest.TestCase):
         jax.tree.leaves(nnx.state(model, nnx.Param)), params
     ):
       self.assertIs(after, before)
+
+  def test_tendency_target_joins_the_learned_physics_filter(self):
+    model = api.Model.from_fiddle_config(self.config)
+    dycore_filters = list(model.modal_filter.filters)
+    original = model.learned_physics.modal_filter
+    damping.add_damping(
+        model,
+        damping.DampingSpec(
+            5.0, order=4, top_levels=3, target=damping.TENDENCY
+        ),
+    )
+    self.assertEqual(list(model.modal_filter.filters), dycore_filters)
+    physics_filter = model.learned_physics.modal_filter
+    self.assertIsInstance(physics_filter, spatial_filters.SequentialModalFilter)
+    kept, added = physics_filter.filters
+    self.assertIs(kept, original)
+    # the demo's parameterization step is 1 h, so a 5 min timescale is 12 per step
+    self.assertAlmostEqual(added.attenuation, 12.0)
+    self.assertEqual(added.top_levels, 3)
 
   def test_refuses_more_top_levels_than_the_model_has(self):
     model = api.Model.from_fiddle_config(self.config)

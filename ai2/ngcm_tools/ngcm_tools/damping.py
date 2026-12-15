@@ -1,14 +1,18 @@
-"""Extra small-scale damping in a demo-config model's dynamical core, added at inference time.
+"""Extra small-scale damping of a demo-config model, added at inference time.
 
 A demo-config model (`neuralgcm.hybrid.atmosphere.LearnedParameterizationSpectralDycore`) applies its `modal_filter`
-to every modal prognostic after each dycore step: two exponential filters, the same on every sigma level. `add_damping`
-appends a `ModalDamping` to that sequence. It holds no parameters, so the learned weights are untouched; it changes only
-how fast the dycore's state loses its smallest scales, everywhere or on the top sigma levels only (a sponge).
+to every modal prognostic after each dycore step: two exponential filters, the same on every sigma level. Its learned
+physics applies a third (`learned_physics.modal_filter`) to the tendencies it gives once per parameterization step.
+`add_damping` appends a `ModalDamping` to one of them (`DampingSpec.target`): to the dycore's (`STATE`), damping the
+state's smallest scales faster, or to the learned physics' (`TENDENCY`), passing less of the tendencies' smallest
+scales to the dycore. Either way everywhere or on the top sigma levels only (a sponge). It holds no parameters, so the
+learned weights are untouched.
 
-`ModalDamping` multiplies each modal field, once per dycore step, by `exp(-rate(l) * dt)` with
+`ModalDamping` multiplies each modal field, once per step `dt` of the filter it joins, by `exp(-rate(l) * dt)` with
 `rate(l) = shape(l / l_max) / timescale`, `shape(k) = ((k - cutoff) / (1 - cutoff)) ** (2 * order)` for `k > cutoff`,
-else 0, as `terrax.core.spatial_filters.ExponentialModalFilter` does. `timescale` is thus the e-folding time of the
-highest total wavenumber. With `top_levels`, the damping applies only to sigma levels `0 .. top_levels - 1` (level 0 is
+else 0, as `terrax.core.spatial_filters.ExponentialModalFilter` does (and as its `from_timescale` sets the learned
+physics' filter, with `dt` the parameterization step). For the state, `timescale` is thus the e-folding time of the
+highest total wavenumber; for the tendencies, that wavenumber's tendency is multiplied by `exp(-dt / timescale)`. With `top_levels`, the damping applies only to sigma levels `0 .. top_levels - 1` (level 0 is
 the top of the model) and fields without sigma levels (log surface pressure) are left as they are.
 """
 
@@ -24,19 +28,29 @@ from terrax.core import coordinates
 from terrax.core import spatial_filters
 from terrax.core import spherical_harmonics
 
+# `DampingSpec.target`s: the dycore's state after each dycore step, or the learned physics' tendencies
+STATE = 'state'
+TENDENCY = 'tendency'
+
 
 @dataclasses.dataclass(frozen=True)
 class DampingSpec:
-  """`add_damping`'s settings: the e-folding time in minutes of the highest total wavenumber, the filter's order and
-  cutoff (`ModalDamping`), and the number of top sigma levels damped (None: all).
+  """`add_damping`'s settings: the timescale in minutes of the highest total wavenumber, the filter's order and
+  cutoff (`ModalDamping`), the number of top sigma levels damped (None: all), and what is damped (`STATE` or
+  `TENDENCY`).
   """
 
   timescale_minutes: float
   order: int = 4
   cutoff: float = 0.0
   top_levels: int | None = None
+  target: str = STATE
 
   def __post_init__(self):
+    if self.target not in (STATE, TENDENCY):
+      raise ValueError(
+          f'target must be {STATE!r} or {TENDENCY!r}, got {self.target!r}'
+      )
     if not self.timescale_minutes > 0:
       raise ValueError(
           f'timescale_minutes must be positive, got {self.timescale_minutes}'
@@ -51,7 +65,8 @@ class DampingSpec:
   def rate_per_hour(
       self, total_wavenumber: np.ndarray, max_total_wavenumber: int
   ) -> np.ndarray:
-    """The damping rate (1/h) of each total wavenumber, on the levels it applies to."""
+    """The damping rate (1/h) of each total wavenumber, on the levels it applies to; for `TENDENCY`, the log of the
+    factor its tendency is multiplied by, per hour of parameterization step."""
     k = np.asarray(total_wavenumber, dtype=float) / max_total_wavenumber
     shape = np.where(
         k > self.cutoff,
@@ -60,7 +75,7 @@ class DampingSpec:
     )
     return shape * 60 / self.timescale_minutes
 
-  def to_json(self) -> dict[str, float | int | None]:
+  def to_json(self) -> dict[str, float | int | str | None]:
     return dataclasses.asdict(self)
 
 
@@ -117,18 +132,20 @@ def dycore_step_seconds(model: api.Model) -> float:
   ) / model.dycore_substeps
 
 
+def parameterization_step_seconds(model: api.Model) -> float:
+  """The length in seconds of a demo-config model's parameterization step, after each of which its learned physics
+  filters its tendencies."""
+  return model.parameterization_timestep / np.timedelta64(1, 's')
+
+
 def add_damping(model: api.Model, spec: DampingSpec) -> None:
-  """Appends a `ModalDamping` of `spec` to the `modal_filter` of a demo-config `model`, in place.
+  """Appends a `ModalDamping` of `spec` to the dycore's `modal_filter` (`STATE`) or the learned physics'
+  (`TENDENCY`) of a demo-config `model`, in place.
 
   Raises:
-    ValueError: the model's `modal_filter` is not a `SequentialModalFilter`, or it has fewer sigma levels than
-      `spec.top_levels`.
+    ValueError: the dycore's `modal_filter` is not a `SequentialModalFilter` or the learned physics' is neither an
+      `ExponentialModalFilter` nor unset, or the model has fewer sigma levels than `spec.top_levels`.
   """
-  current = model.modal_filter
-  if not isinstance(current, spatial_filters.SequentialModalFilter):
-    raise ValueError(
-        f'expected a SequentialModalFilter modal_filter, got {type(current)}'
-    )
   levels = model.model_levels
   if spec.top_levels is not None and (
       not isinstance(levels, coordinates.SigmaLevels)
@@ -138,13 +155,44 @@ def add_damping(model: api.Model, spec: DampingSpec) -> None:
         f'top_levels {spec.top_levels} needs at least that many sigma levels,'
         f' the model has {levels}'
     )
-  damping = ModalDamping(
-      ylm_map=current.ylm_map,
-      attenuation=dycore_step_seconds(model) / (spec.timescale_minutes * 60),
-      order=spec.order,
-      cutoff=spec.cutoff,
-      top_levels=spec.top_levels,
-  )
-  model.modal_filter = spatial_filters.SequentialModalFilter(
-      filters=[*current.filters, damping], ylm_map=current.ylm_map
+
+  def damping(ylm_map, dt_seconds: float) -> ModalDamping:
+    return ModalDamping(
+        ylm_map=ylm_map,
+        attenuation=dt_seconds / (spec.timescale_minutes * 60),
+        order=spec.order,
+        cutoff=spec.cutoff,
+        top_levels=spec.top_levels,
+    )
+
+  if spec.target == STATE:
+    current = model.modal_filter
+    if not isinstance(current, spatial_filters.SequentialModalFilter):
+      raise ValueError(
+          f'expected a SequentialModalFilter modal_filter, got {type(current)}'
+      )
+    model.modal_filter = spatial_filters.SequentialModalFilter(
+        filters=[
+            *current.filters,
+            damping(current.ylm_map, dycore_step_seconds(model)),
+        ],
+        ylm_map=current.ylm_map,
+    )
+    return
+  physics = model.learned_physics
+  current = physics.modal_filter
+  if current is not None and not isinstance(
+      current, spatial_filters.ExponentialModalFilter
+  ):
+    raise ValueError(
+        'expected an ExponentialModalFilter learned_physics.modal_filter, got'
+        f' {type(current)}'
+    )
+  ylm_map = physics.ylm_map
+  physics.modal_filter = spatial_filters.SequentialModalFilter(
+      filters=[
+          *([current] if current is not None else []),
+          damping(ylm_map, parameterization_step_seconds(model)),
+      ],
+      ylm_map=ylm_map,
   )

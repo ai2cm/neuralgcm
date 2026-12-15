@@ -3,7 +3,8 @@ forced by ERA5's observed sea surface, to test its stability; and logs it to Wei
 
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
       [--model-config CONFIG.json] [--allow-model-config-mismatch] [--save-state-before-failure DAYS]
-      [--damping-timescale-minutes M [--damping-order P] [--damping-cutoff C] [--damping-top-levels N]]
+      [--damping-timescale-minutes M [--damping-order P] [--damping-cutoff C] [--damping-top-levels N]
+       [--damping-target state|tendency]]
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --released CKPT.pkl
       [--name NAME] [--start 2020-01-01T00] [--days 366] [--seeds 0,1,2,3,4,5] [--chunk-days 61]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
@@ -29,10 +30,11 @@ every field it is observed in (geopotential, temperature, winds and specific hum
 layout). The window is kept on the host, about 10 MB per output at TL63; the model's outputs grow by the same on the
 device, per output of a chunk.
 
-With --damping-timescale-minutes M (training checkpoints only), the model's dycore damps its smallest scales more
-than it was trained with: `ngcm_tools.damping` appends to its modal filter an exponential filter whose highest total
-wavenumber e-folds in M minutes, of order --damping-order (default 4) and cutoff --damping-cutoff (default 0), on every
-sigma level or, with --damping-top-levels N, on the top N only. The learned parameters are unchanged; the config and
+With --damping-timescale-minutes M (training checkpoints only), the model damps its smallest scales more than it was
+trained with (`ngcm_tools.damping`): an exponential filter of timescale M at the highest total wavenumber, order
+--damping-order (default 4) and cutoff --damping-cutoff (default 0), on every sigma level or, with
+--damping-top-levels N, on the top N only. With --damping-target state (the default) it joins the dycore's modal filter,
+after every dycore step; with tendency, the learned physics' filter of its tendencies, once per parameterization step. The learned parameters are unchanged; the config and
 summary.json record the damping as `damping`.
 
 The wandb run (job type inference; in a beaker job, noted with the experiment's page) is named and grouped as
@@ -170,6 +172,15 @@ def main() -> None:
       help='add the damping on the top N sigma levels only; default all',
   )
   parser.add_argument(
+      '--damping-target',
+      choices=(damping.STATE, damping.TENDENCY),
+      default=damping.STATE,
+      help=(
+          "add the damping to the dycore's state or to the learned physics'"
+          ' tendencies'
+      ),
+  )
+  parser.add_argument(
       '--wandb-entity', help='wandb user or team; default WANDB_ENTITY'
   )
   parser.add_argument(
@@ -218,6 +229,7 @@ def main() -> None:
           order=args.damping_order,
           cutoff=args.damping_cutoff,
           top_levels=args.damping_top_levels,
+          target=args.damping_target,
       )
     except ValueError as error:
       parser.error(f'damping: {error}')
