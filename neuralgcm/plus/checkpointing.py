@@ -33,8 +33,8 @@ class CheckpointSchedule:
   """
 
   save_every: int
-  keep_every: int | None = None
-  boundaries: tuple[int, ...] = ()
+  keep_every: int | None
+  boundaries: tuple[int, ...]
 
   def preservation_policy(self) -> ocp.checkpoint_managers.PreservationPolicy:
     """Returns the policy deciding which checkpoints are kept."""

@@ -33,18 +33,24 @@ def _checkpoint_steps(
 class CheckpointScheduleTest(absltest.TestCase):
 
   def test_keeps_the_two_latest_checkpoints(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=2)
+    schedule = checkpointing.CheckpointSchedule(
+        save_every=2, keep_every=None, boundaries=()
+    )
     steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 9)
     self.assertEqual(steps, [6, 8])
 
   def test_keeps_checkpoints_every_keep_every(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=2, keep_every=4)
+    schedule = checkpointing.CheckpointSchedule(
+        save_every=2, keep_every=4, boundaries=()
+    )
     steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 14)
     # Those every 4 steps, and the two latest.
     self.assertEqual(steps, [4, 8, 12, 14])
 
   def test_saves_and_keeps_checkpoints_at_boundaries(self):
-    schedule = checkpointing.CheckpointSchedule(save_every=4, boundaries=(3, 9))
+    schedule = checkpointing.CheckpointSchedule(
+        save_every=4, keep_every=None, boundaries=(3, 9)
+    )
     steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 13)
     # The boundaries, and the two latest of the checkpoints of steps 3, 4, 8,
     # 9 and 12.
@@ -52,12 +58,16 @@ class CheckpointScheduleTest(absltest.TestCase):
 
   def test_unkept_lists_the_checkpoints_a_changed_schedule_deletes(self):
     directory = self.create_tempdir().full_path
-    kept_every_4 = checkpointing.CheckpointSchedule(save_every=2, keep_every=4)
+    kept_every_4 = checkpointing.CheckpointSchedule(
+        save_every=2, keep_every=4, boundaries=()
+    )
     steps = _checkpoint_steps(directory, kept_every_4, 9)
     self.assertEqual(steps, [4, 6, 8])
     self.assertEmpty(kept_every_4.unkept(steps))
     # A run resumed with a schedule keeping the two latest only.
-    latest_only = checkpointing.CheckpointSchedule(save_every=2)
+    latest_only = checkpointing.CheckpointSchedule(
+        save_every=2, keep_every=None, boundaries=()
+    )
     self.assertEqual(latest_only.unkept(steps), [4])
     steps = _checkpoint_steps(directory, latest_only, 10, start=9)
     self.assertEqual(steps, [8, 10])
