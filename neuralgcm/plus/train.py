@@ -1016,6 +1016,17 @@ class TrainConfig:
     loader = data_loading.DataLoader(
         datasets, parallelism_mesh=mesh, loading_partition_schema='horizontal'
     )
+    unsharded = None
+    if options.z_shards == options.x_shards == options.y_shards == 1:
+      # Evaluations roll out each device's samples, see `per_device`. With
+      # fields sharded spatially, a rollout spans devices and stays sharded
+      # as training shards it.
+      unsharded = training.Unsharded(
+          model=self.model.build(
+              parallelism.Mesh(), model_data, nnx.Rngs(self.seed)
+          ),
+          process_observations=self.loss.process_observations(),
+      )
     stages = [stage.build() for stage in self.stages]
     time_sample_offset = timesteps_lib.parse_timedelta(
         self.data.time_sample_offset
@@ -1071,7 +1082,10 @@ class TrainConfig:
           metrics=metrics,
           loss=loss,
           step_fn=trainer.eval_step_fn(
-              model, evaluated, _queries_spec(_target_coords(datasets, targets))
+              model,
+              evaluated,
+              _queries_spec(_target_coords(datasets, targets)),
+              unsharded,
           ),
           train_data=data(self.data.time_slice),
           eval_data=data(samples.time_slice),

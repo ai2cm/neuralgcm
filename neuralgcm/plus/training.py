@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import dataclasses
+import functools
 from typing import Any, Literal, get_args
 
 import coordax as cx
@@ -26,6 +27,7 @@ from jax import checkpoint_policies
 from jax.ad_checkpoint import checkpoint_name  # pylint: disable=g-importing-member
 import jax.numpy as jnp
 from neuralgcm.plus import model as model_lib
+from neuralgcm.plus import per_device
 import numpy as np
 import optax
 from terrax.core import coordinates
@@ -369,6 +371,23 @@ def rollout_loss(
   return jnp.asarray(loss.evaluate_total({}, {}, agg_states).data)
 
 
+@dataclasses.dataclass(frozen=True)
+class Unsharded:
+  """A model and a processing of observations built without a mesh.
+
+  They roll out one device's samples under `jax.shard_map`, which does not
+  allow the sharding constraints of modules built with a mesh.
+
+  Attributes:
+    model: The model, whose parameters and other variables are replaced by
+      those of the model built with the mesh.
+    process_observations: The processing of predictions and targets.
+  """
+
+  model: model_lib.Model
+  process_observations: ProcessObservations
+
+
 # Merges parameters and other states into copies of a model and a processing
 # of observations, see `Trainer._split`.
 _Merge = Callable[
@@ -528,19 +547,36 @@ class Trainer:
       model: model_lib.Model,
       evaluations: Sequence[LossEvaluator],
       queries_spec: data_specs.QueriesSpec,
+      unsharded: Unsharded | None = None,
   ) -> EvalStepFn:
-    """Returns a jitted function evaluating rollouts of `model`.
+    """Returns a function evaluating rollouts of `model`.
 
     The function takes parameters of the model, the index of the batch, from
     which the keys of the ensemble are drawn with seed 0 as in terrax's
     `RolloutTrainer`, and the inputs and forcings of a batch. It returns the
     aggregations of each of `evaluations`, see `rollout_aggregations`.
 
+    With `unsharded`, each device rolls out its own samples, under
+    `jax.shard_map` over the mesh's batch axis, with every member of their
+    ensembles (devices of the ensemble axis repeat the rollouts of their
+    batch shard), and the rollout program is checked for collectives, see
+    `per_device`. The aggregations of the devices are then summed, as those
+    of batches are. Without it, the rollouts are sharded as training shards
+    them, and XLA may compile collectives into their loops, which can
+    deadlock.
+
     Args:
       model: Model whose parameters are replaced by those given.
       evaluations: Evaluators of each observation.
       queries_spec: Queries of the targets.
+      unsharded: The model and processing of observations built without a
+        mesh, to roll out each device's samples. Fields must not be sharded
+        spatially, over the z, x or y axes of the mesh.
     """
+    if unsharded is not None:
+      return self._per_device_eval_step_fn(
+          model, evaluations, queries_spec, unsharded
+      )
     merge, states = self._split(model)
 
     @jax.jit
@@ -561,5 +597,114 @@ class Trainer:
 
     def eval_step(params, batch, inputs, forcings):
       return jitted_step(params, batch, inputs, forcings, states)
+
+    return eval_step
+
+  def _per_device_eval_step_fn(
+      self,
+      model: model_lib.Model,
+      evaluations: Sequence[LossEvaluator],
+      queries_spec: data_specs.QueriesSpec,
+      unsharded: Unsharded,
+  ) -> EvalStepFn:
+    """Returns `eval_step_fn`'s function rolling out each device's samples."""
+    spmd_mesh = self.mesh.spmd_mesh
+    shape = dict(spmd_mesh.shape) if spmd_mesh is not None else {}
+    if spatial := {a: n for a, n in shape.items() if a in 'zxy' and n > 1}:
+      raise ValueError(
+          "Evaluations cannot roll out each device's samples with fields"
+          f' sharded spatially, over mesh axes {spatial}.'
+      )
+    batch_devices = shape.get('batch', 1)
+    _, _, non_params = nnx.split(model, nnx.Param, ...)
+    unsharded_graphdef, _, _ = nnx.split(unsharded.model, nnx.Param, ...)
+    process_def, process_state = nnx.split(
+        _as_transform(unsharded.process_observations)
+    )
+    states = self._replicated((non_params, process_state))
+    replicated = jax.sharding.PartitionSpec()
+
+    # The structure and coordinates of the aggregations, set when the
+    # rollout is traced.
+    structure = {}
+
+    def local_rollout(treedef, coords, params, states, batch, arrays):
+      """Returns the aggregations of one device's samples, as arrays."""
+      non_params, process_state = states
+      model = nnx.merge(unsharded_graphdef, params, non_params, copy=True)
+      process_observations = nnx.merge(process_def, process_state, copy=True)
+      inputs, forcings = per_device.join_fields(treedef, coords, arrays)
+      field = jax.tree.leaves(inputs, is_leaf=cx.is_field)[0]
+      local_batch = field.axes['batch']
+      # This device's share of the keys of all samples, as `_rng` draws them.
+      keys = train_utils.batch_and_ensemble_parallel_rng_key(
+          batch_size=local_batch.size * batch_devices,
+          ensemble_size=self.ensemble_axis.size,
+          seeds=(0, batch),
+          mesh=None,
+      )
+      if spmd_mesh is not None:
+        first = jax.lax.axis_index('batch') * local_batch.size
+        keys = jax.lax.dynamic_slice_in_dim(keys, first, local_batch.size)
+      rng = cx.field(keys, local_batch, self.ensemble_axis)
+      aggregations = rollout_aggregations(
+          model,
+          inputs,
+          forcings,
+          rng,
+          evaluations,
+          queries_spec,
+          process_observations,
+      )
+      agg_treedef, agg_coords, agg_arrays = per_device.split_fields(
+          aggregations
+      )
+      for coord in agg_coords:
+        if {'batch', 'ensemble'} & set(coord.dims):
+          raise ValueError(f'An aggregation has samples or members: {coord}')
+      structure['aggregations'] = agg_treedef, agg_coords
+      # A leading axis of the devices of the batch axis.
+      return [x[None] for x in agg_arrays]
+
+    @jax.jit
+    def rollout(params, states, batch, inputs, forcings):
+      treedef, coords, arrays = per_device.split_fields((inputs, forcings))
+      field = jax.tree.leaves(inputs, is_leaf=cx.is_field)[0]
+      size = field.axes['batch'].size // batch_devices
+      local_axes = {'batch': cx.SizedAxis('batch', size)}
+      local_coords = [per_device.resized(c, local_axes) for c in coords]
+      return per_device.shard_map(
+          functools.partial(local_rollout, treedef, local_coords),
+          spmd_mesh,
+          in_specs=(
+              replicated,
+              replicated,
+              replicated,
+              [per_device.field_spec(c, ('batch',)) for c in coords],
+          ),
+          out_specs=jax.sharding.PartitionSpec('batch'),
+      )(params, states, batch, arrays)
+
+    @jax.jit
+    def summed(arrays):
+      return [x.sum(axis=0) for x in arrays]
+
+    # Compiled rollouts, by the structure and shapes of the batch.
+    compiled = {}
+
+    def eval_step(params, batch, inputs, forcings):
+      args = (params, states, np.int32(batch), inputs, forcings)
+      data = (inputs, forcings)
+      key = jax.tree.structure(data), tuple(
+          (x.shape, x.dtype) for x in jax.tree.leaves(data)
+      )
+      if key not in compiled:
+        program = per_device.compile_without_collectives(
+            rollout, args, 'Evaluation rollout'
+        )
+        compiled[key] = program, structure.pop('aggregations')
+      program, (agg_treedef, agg_coords) = compiled[key]
+      arrays = summed(program(*args))
+      return per_device.join_fields(agg_treedef, agg_coords, arrays)
 
     return eval_step
