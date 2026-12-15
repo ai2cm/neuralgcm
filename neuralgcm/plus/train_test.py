@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import shutil
+import signal
 from typing import Any, TypeVar
 from unittest import mock
 
@@ -18,6 +19,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import jax_datetime as jdt
+from neuralgcm.plus import checkpointing
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import nnx_adapter
@@ -359,6 +361,57 @@ class TrainTest(absltest.TestCase):
       resume()
       self.assertCountEqual(os.listdir(checkpoints), ['1', '2'])
 
+  @pytest.mark.slow
+  def test_stops_on_sigterm_and_resumes(self):
+    path = _write_config(self.create_tempdir().full_path)
+    with open(path) as f:
+      config = yaml.safe_load(f)
+    # No checkpoint is due by steps or by time before the end of the first
+    # stage, at step 2.
+    config |= {
+        'stages': [
+            {'steps': 2, 'rollout': '2h'},
+            {'steps': 1, 'rollout': '2h'},
+        ],
+        'wandb': None,
+        'checkpoint_every': 100,
+        'checkpoint_every_seconds': None,
+    }
+    config = train.TrainConfig.from_dict(config)
+    uninterrupted = dataclasses.replace(
+        config, experiment_dir=config.experiment_dir + '_uninterrupted'
+    )
+    expected = uninterrupted.build().run()
+    run = config.build()
+
+    def batches(timedelta):
+      # The request to terminate comes during the second step.
+      stage_batches = run.batches(timedelta)
+      yield next(stage_batches)
+      signal.raise_signal(signal.SIGTERM)
+      yield from stage_batches
+
+    handler = signal.getsignal(signal.SIGTERM)
+    with self.assertRaisesRegex(checkpointing.TrainingInterrupted, 'step 2'):
+      dataclasses.replace(run, batches=batches).run()
+    self.assertIs(signal.getsignal(signal.SIGTERM), handler)
+    checkpoints = os.path.join(config.experiment_dir, 'checkpoints')
+    metrics_dir = os.path.join(config.experiment_dir, 'metrics')
+    self.assertEqual(os.listdir(checkpoints), ['2'])
+    # The run stopped before the evaluations of step 2.
+    self.assertCountEqual(
+        os.listdir(metrics_dir), ['metrics_000000.json', 'metrics_000001.json']
+    )
+    resumed = config.build().run()
+    # Resuming at the end of a stage continues to the same state, and the
+    # resumed run evaluates the step it stopped at.
+    jax.tree.map(np.testing.assert_array_equal, resumed, expected)
+    self.assertCountEqual(
+        os.listdir(metrics_dir),
+        os.listdir(os.path.join(uninterrupted.experiment_dir, 'metrics')),
+    )
+    self.assertIn('metrics_000002.json', os.listdir(metrics_dir))
+
   def test_model_with_normalization_needs_calibration(self):
     path = _write_config(self.create_tempdir().full_path)
     with open(path) as f:
@@ -392,6 +445,7 @@ class ConfigTest(absltest.TestCase):
         'keep_checkpoint_every', checkpoint_every=2, keep_checkpoint_every=3
     )
     self._assert_raises('keep_checkpoint_every', keep_checkpoint_every=0)
+    self._assert_raises('checkpoint_every_seconds', checkpoint_every_seconds=0)
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
 

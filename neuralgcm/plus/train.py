@@ -18,10 +18,16 @@ The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
 to the experiment directory, and resumes
 from the latest checkpoint there if there is one. A checkpoint is saved every
-``checkpoint_every`` steps and at the end of every stage. The two latest
+``checkpoint_every`` steps, at the end of every stage, and once
+``checkpoint_every_seconds`` have passed since the latest one. The two latest
 checkpoints are kept, those at the ends of stages, and those every
-``keep_checkpoint_every`` steps if that is set. A resumed stage draws batches
-from the start of its sample order, as terrax's `RolloutTrainer` does.
+``keep_checkpoint_every`` steps if that is set.
+
+On SIGTERM, which cluster managers commonly send before killing a preempted
+job, training saves a checkpoint at its next step and exits with status 143,
+so that the job counts as interrupted and a relaunch resumes from that step.
+A resumed stage draws batches from the start of its sample order, as terrax's
+`RolloutTrainer` does.
 """
 
 from __future__ import annotations
@@ -32,6 +38,8 @@ import dataclasses
 import functools
 import math
 import os
+import signal
+import sys
 import time
 import types
 from typing import Literal
@@ -939,6 +947,12 @@ class TrainConfig:
     keep_checkpoint_every: Interval in steps between checkpoints kept for
       good, a multiple of `checkpoint_every`, if any. The two latest
       checkpoints and those at the ends of stages are always kept as well.
+    checkpoint_every_seconds: Seconds after the latest checkpoint from which
+      a checkpoint is also saved at the next step, as terrax's
+      `RolloutTrainer` saves, or unset to save by steps only. A run without
+      checkpoints then also saves one after its first step. These checkpoints
+      are kept like any other: while among the two latest, unless their step
+      is one that is kept for good.
   """
 
   experiment_dir: str
@@ -959,6 +973,7 @@ class TrainConfig:
   log_every: int = 10
   checkpoint_every: int = 1000
   keep_checkpoint_every: int | None = None
+  checkpoint_every_seconds: int | None = 1000
 
   def __post_init__(self):
     if not self.stages:
@@ -976,6 +991,11 @@ class TrainConfig:
       raise ValueError(
           'keep_checkpoint_every must be a positive multiple of'
           f' checkpoint_every {self.checkpoint_every}, got {keep}.'
+      )
+    seconds = self.checkpoint_every_seconds
+    if seconds is not None and seconds < 1:
+      raise ValueError(
+          f'checkpoint_every_seconds must be positive, got {seconds}.'
       )
     if missing := sorted(set(self.loss.targets) - set(self.data.datasets)):
       raise ValueError(f'Loss targets {missing} have no dataset in data.')
@@ -1145,6 +1165,7 @@ class TrainConfig:
         log_every=self.log_every,
         checkpoint_every=self.checkpoint_every,
         keep_checkpoint_every=self.keep_checkpoint_every,
+        checkpoint_every_seconds=self.checkpoint_every_seconds,
         evaluations=evaluations,
         loss_evaluation=loss_evaluation,
         savers=functools.partial(self._savers, options),
@@ -1319,6 +1340,17 @@ class Training:
   A stage resumed partway draws batches from the start of its sample order,
   as terrax's `RolloutTrainer` does.
 
+  A checkpoint of step `step` is saved after the evaluations of that step, and
+  a run resumed from it starts by evaluating whatever is due at `step`. So no
+  evaluation is skipped whichever step a checkpoint is of, and an evaluation
+  already run before the checkpoint is run again on the same samples, replacing
+  its saved metrics.
+
+  On SIGTERM, the run stops at its next step, before that step's evaluations:
+  it saves a checkpoint, waits for it to be written and raises
+  `checkpointing.TrainingInterrupted`. After the last step it instead finishes,
+  as a run resumed from a checkpoint of the last step evaluates nothing.
+
   Attributes:
     model: The model, whose parameters are the initial ones. Its
       normalization statistics are set by calibration or from a checkpoint.
@@ -1335,6 +1367,8 @@ class Training:
       also saved at the end of every stage.
     keep_checkpoint_every: Interval in steps between checkpoints kept besides
       the two latest and those at the ends of stages, if any.
+    checkpoint_every_seconds: Seconds after the latest checkpoint from which a
+      checkpoint is also saved at the next step, if any.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
@@ -1353,6 +1387,7 @@ class Training:
   log_every: int
   checkpoint_every: int
   keep_checkpoint_every: int | None = None
+  checkpoint_every_seconds: int | None = None
   evaluations: Callable[[], Sequence[_Evaluation]] = list
   loss_evaluation: Callable[[coordinates.TimeDelta], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
@@ -1386,7 +1421,8 @@ class Training:
     """
     savers, wandb_saver = self.savers()
     try:
-      return self._run(savers, wandb_saver)
+      with checkpointing.termination_requests() as terminating:
+        return self._run(savers, wandb_saver, terminating.is_set)
     finally:
       if wandb_saver is not None:
         wandb_saver.finish()
@@ -1395,6 +1431,7 @@ class Training:
       self,
       savers: Sequence[metrics_lib.OnlineMetricsSaver],
       wandb_saver: metrics_lib.WandbMetricsSaver | None,
+      terminating: Callable[[], bool],
   ) -> training.TrainState:
     state = self.trainer.init(self.model)
     # Checkpoints hold the training state and the normalization statistics.
@@ -1406,6 +1443,7 @@ class Training:
         boundaries=[
             int(end) for end in np.cumsum([s.steps for s in self.stages])
         ],
+        save_after_seconds=self.checkpoint_every_seconds,
     )
     with schedule.manager(self.checkpoint_dir) as checkpoints:
       start = checkpoints.latest_step() or 0
@@ -1424,10 +1462,29 @@ class Training:
       if start >= total_steps:
         return state
 
-      def save_checkpoint(step):
-        # Saves at the steps of the schedule only.
+      saved_step = start
+
+      def save_checkpoint(step, force=False):
+        # Saves when the schedule does only, unless forced.
+        nonlocal saved_step
         leaves = jax.tree.leaves((state, self.statistics()))
-        checkpoints.save(step, args=ocp.args.StandardSave(leaves))
+        if checkpoints.save(
+            step, args=ocp.args.StandardSave(leaves), force=force
+        ):
+          saved_step = step
+
+      def stop_if_terminating(step):
+        if not terminating():
+          return
+        if step > saved_step:
+          save_checkpoint(step, force=True)
+        checkpoints.wait_until_finished()
+        message = (
+            f'Asked to terminate: stopped at step {step} of {total_steps},'
+            f' and a relaunch resumes from step {saved_step}.'
+        )
+        logging.warning(message)
+        raise checkpointing.TrainingInterrupted(message)
 
       def evaluate(step, evaluations):
         nonlocal train_seconds, train_steps
@@ -1458,6 +1515,9 @@ class Training:
           batches = self.batches(stage.timedelta)
           for step in range(max(start, stage_start), stage_end):
             # `state` is the state after `step` training steps.
+            # A run resumed from this step evaluates what is due at it, so
+            # stopping here skips no evaluation.
+            stop_if_terminating(step)
             if due := [
                 e
                 for e in stage_evaluations
@@ -1468,10 +1528,12 @@ class Training:
               state = jax.block_until_ready(state)
               train_seconds += time.time() - begin
               evaluate(step, due)
-            # Checkpoints follow evaluations, so a run resumed from one has
-            # evaluated its step.
+            # Checkpoints follow the evaluations of their step, which a run
+            # resumed from one repeats.
             if step > start:
               save_checkpoint(step)
+            # Evaluations take a while, during which the request may come.
+            stop_if_terminating(step)
             begin = time.time()
             inputs, forcings = next(batches)
             state, loss = train_step(state, step, inputs, forcings)
@@ -1544,7 +1606,12 @@ def main(argv: Sequence[str]) -> None:
   config = TrainConfig.from_dict(apply_overrides(config, _OVERRIDES.value))
   options = parallelism_from_flags()
   logging.info('Training on %d devices with %s.', jax.device_count(), options)
-  config.run(options)
+  try:
+    config.run(options)
+  except checkpointing.TrainingInterrupted:
+    # The conventional status of a process ended by SIGTERM, so that the job
+    # counts as interrupted rather than as finished or failed.
+    sys.exit(128 + signal.SIGTERM)
 
 
 if __name__ == '__main__':
