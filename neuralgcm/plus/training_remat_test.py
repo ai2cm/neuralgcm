@@ -8,10 +8,12 @@ import optax
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
+import pytest
 
 
 class RematTest(absltest.TestCase):
 
+  @pytest.mark.slow
   def test_policies_keep_updates(self):
     model = training_test_utils.tiny_model()
     reference = training_test_utils.rollout_trainer(

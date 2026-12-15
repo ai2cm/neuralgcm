@@ -28,6 +28,7 @@ from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 import numpy as np
+import pytest
 from terrax.core import coordinates
 from terrax.core import normalizations
 from terrax.core import parallelism
@@ -240,6 +241,7 @@ def _write_config(root: str) -> str:
 
 class TrainTest(absltest.TestCase):
 
+  @pytest.mark.slow
   def test_trains_and_resumes(self):
     path = _write_config(self.create_tempdir().full_path)
     with open(path) as f:
@@ -705,6 +707,7 @@ class DemoParityTest(absltest.TestCase):
 class DemoCalibrationTest(absltest.TestCase):
   """`DEMO_TRAINING` collects the statistics the demo configuration does."""
 
+  @pytest.mark.slow
   def test_matches_demo_calibrator(self):
     with demo_test_utils.small_grid_patches():
       kwargs = _demo_trainer_kwargs()
