@@ -20,6 +20,8 @@ from terrax.core import transforms
 from terrax.core import typing
 
 _PROGNOSTICS = 'prognostics'
+# Default name of evaporation predicted by a surface operator.
+DEFAULT_EVAPORATION_KEY = 'mean_evaporation_rate'
 
 
 class OperatorConfig(abc.ABC):
@@ -112,7 +114,7 @@ class PressureLevelsOperatorConfig(OperatorConfig):
       default_factory=dict
   )
   shared_randomness: list[str] = dataclasses.field(default_factory=list)
-  input_clip: float = 15.0
+  input_clip: float = features_lib.DEFAULT_INPUT_CLIP
 
   def __post_init__(self):
     features_lib.check_input_names(
@@ -179,7 +181,7 @@ class WaterBudgetConfig:
 
   constrain: str
   precipitation: str = 'precipitation'
-  evaporation: str = 'mean_evaporation_rate'
+  evaporation: str = DEFAULT_EVAPORATION_KEY
 
   def __post_init__(self):
     if self.constrain not in (self.precipitation, self.evaporation):
@@ -232,7 +234,7 @@ class SurfaceOperatorConfig(OperatorConfig):
       default_factory=dict
   )
   shared_randomness: list[str] = dataclasses.field(default_factory=list)
-  input_clip: float = 15.0
+  input_clip: float = features_lib.DEFAULT_INPUT_CLIP
 
   def __post_init__(self):
     features_lib.check_input_names(

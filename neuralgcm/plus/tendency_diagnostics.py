@@ -18,8 +18,6 @@ from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.core import diagnostics
 from terrax.core import typing
 
-P_PLUS_E_KEY = 'precipitation_plus_evaporation_rate'
-
 
 class TendencyDiagnosticConfig(abc.ABC):
   """Configuration of a diagnostic of physics step tendencies."""
@@ -64,7 +62,7 @@ class PrecipitationPlusEvaporationConfig(TendencyDiagnosticConfig):
   def build(self, parts, operators):
     del operators  # unused
     return diagnostics.InstantDiagnostic(
-        _extract_p_plus_e(parts), {P_PLUS_E_KEY: parts.grid}
+        _extract_p_plus_e(parts), {shared_values_lib.P_PLUS_E_KEY: parts.grid}
     )
 
 
@@ -88,7 +86,7 @@ class PrecipitationAndEvaporationConfig(TendencyDiagnosticConfig):
   operator: str
   intervals: dict[str, str]
   resolution: str
-  evaporation_key: str = 'mean_evaporation_rate'
+  evaporation_key: str = operators_lib.DEFAULT_EVAPORATION_KEY
 
   def __post_init__(self):
     if not self.intervals:

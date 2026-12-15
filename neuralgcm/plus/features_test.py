@@ -134,7 +134,9 @@ class FeaturesTest(absltest.TestCase):
 
   def test_select_duplicate_raises(self):
     with self.assertRaisesRegex(ValueError, r"lists features \['lon_lat'\]"):
-      features.select(self.features, ['lon_lat', 'lon_lat'], 'Physics')
+      features.select(
+          self.features, ['lon_lat', 'lon_lat'], 'Physics', reads_state=True
+      )
 
   def test_shared_module_is_built_once(self):
     surface_embedding = self.features['surface_embedding'].transform
@@ -146,7 +148,7 @@ class FeaturesTest(absltest.TestCase):
 
   def test_select_unknown_raises(self):
     with self.assertRaisesRegex(ValueError, r"Physics reads features \['x'\]"):
-      features.select(self.features, ['x'], 'Physics')
+      features.select(self.features, ['x'], 'Physics', reads_state=True)
 
   def test_select_state_feature_without_state_raises(self):
     with self.assertRaisesRegex(ValueError, 'cnn_embedding'):

@@ -48,7 +48,7 @@ class LearnedPhysicsConfig:
   )
   shared_randomness: list[str] = dataclasses.field(default_factory=list)
   filter: dycore_lib.ModalFilterConfig | None = None
-  input_clip: float = 15.0
+  input_clip: float = features_lib.DEFAULT_INPUT_CLIP
 
   def __post_init__(self):
     features_lib.check_input_names(

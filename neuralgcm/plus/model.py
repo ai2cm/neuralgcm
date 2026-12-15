@@ -136,8 +136,8 @@ class Model(nnx.Module):
       mesh: parallelism.Mesh,
       shared_randomness: (
           Mapping[str, shared_values_lib.SharedRandomProcess] | None
-      ) = None,
-      remat: Remat = 'none',
+      ),
+      remat: Remat,
   ):
     """Initializes the model.
 
@@ -441,18 +441,10 @@ class _ModelComponents:
   """
 
   learned_physics: nnx.Module
-  tendency_diagnostics: dict[str, diagnostics.DiagnosticModule] = (
-      dataclasses.field(default_factory=dict)
-  )
-  operators: dict[str, typing.ObservationOperator] = dataclasses.field(
-      default_factory=dict
-  )
-  assimilation_corrections: dict[
-      str, initializers_lib.AssimilationCorrection
-  ] = dataclasses.field(default_factory=dict)
-  shared_randomness: dict[str, shared_values_lib.SharedRandomProcess] = (
-      dataclasses.field(default_factory=dict)
-  )
+  tendency_diagnostics: dict[str, diagnostics.DiagnosticModule]
+  operators: dict[str, typing.ObservationOperator]
+  assimilation_corrections: dict[str, initializers_lib.AssimilationCorrection]
+  shared_randomness: dict[str, shared_values_lib.SharedRandomProcess]
 
 
 @dataclasses.dataclass

@@ -34,6 +34,9 @@ from terrax.core import typing
 
 # Forcings key under which a model passes shared values to its components.
 _SHARED_VALUES_KEY = 'model:shared'
+# Name of the shared precipitation plus evaporation, a tendency diagnostic
+# that `ConstrainWaterBudget` reads.
+P_PLUS_E_KEY = 'precipitation_plus_evaporation_rate'
 
 
 def with_shared_values(
@@ -217,7 +220,6 @@ class ConstrainWaterBudget(transforms.TransformABC):
       var_to_constrain: str,
       precipitation_key: str,
       evaporation_key: str,
-      p_plus_e_key: str = 'precipitation_plus_evaporation_rate',
   ):
     if var_to_constrain not in (precipitation_key, evaporation_key):
       raise ValueError(
@@ -228,15 +230,14 @@ class ConstrainWaterBudget(transforms.TransformABC):
     self.var_to_constrain = var_to_constrain
     self.precipitation_key = precipitation_key
     self.evaporation_key = evaporation_key
-    self.p_plus_e_key = p_plus_e_key
 
   @property
   def shared_keys(self) -> tuple[str, ...]:
     """Names of the shared values read."""
-    return (self.p_plus_e_key,)
+    return (P_PLUS_E_KEY,)
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    [p_plus_e] = self.shared.get([self.p_plus_e_key]).values()
+    [p_plus_e] = self.shared.get([P_PLUS_E_KEY]).values()
     if self.var_to_constrain not in inputs:
       raise ValueError(f'{self.var_to_constrain} not in {inputs.keys()=}')
     observation = inputs[self.var_to_constrain]

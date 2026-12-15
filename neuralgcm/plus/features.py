@@ -43,6 +43,8 @@ import jax_datetime as jdt
 
 _HORIZONTAL_DIMS = ('longitude', 'latitude')
 _SURFACE_PRESSURE = 'log_surface_pressure'
+# Default magnitude normalized inputs of column networks are clipped to.
+DEFAULT_INPUT_CLIP = 15.0
 
 
 def volume_variables(tracers: Sequence[str]) -> tuple[str, ...]:
@@ -338,7 +340,7 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
   size: int
   network: networks.NetworkSelector
   forcing_key: str
-  input_clip: float = 15.0
+  input_clip: float = DEFAULT_INPUT_CLIP
 
   def __post_init__(self):
     networks.check_positive(size=self.size, input_clip=self.input_clip)
@@ -578,7 +580,7 @@ def select(
     features: Mapping[str, Feature],
     names: Sequence[str],
     component: str,
-    reads_state: bool = True,
+    reads_state: bool,
 ) -> dict[str, Feature]:
   """The features a component reads, checked to be available to it.
 
@@ -622,7 +624,7 @@ def normalized_keys(
 def stream_norm(
     feature_shapes: dict[str, cx.Field],
     independent_axes: tuple[cx.Coordinate, ...],
-    skip: Collection[str] = (),
+    skip: Collection[str],
 ) -> transforms.StreamNorm:
   """Normalizes features by statistics accumulated over training data.
 

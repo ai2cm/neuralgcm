@@ -287,6 +287,7 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
               precip_features
           ),
       },
+      assimilation_corrections={},
       shared_randomness=(
           {_SHARED_GRF: shared_values.SharedRandomProcess(grf, grid)}
           if shared
@@ -340,7 +341,9 @@ def _components(
               resolution=np.timedelta64(1, 'h'),
           ),
       },
+      operators={},
       assimilation_corrections=corrections,
+      shared_randomness={},
   )
 
 

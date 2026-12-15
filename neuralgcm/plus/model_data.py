@@ -40,7 +40,7 @@ class ModelData:
   """
 
   surface: xarray.Dataset
-  scales: Mapping[str, xarray.Dataset] = dataclasses.field(default_factory=dict)
+  scales: Mapping[str, xarray.Dataset]
 
   def __post_init__(self):
     if not any(k in self.surface.data_vars for k in _OROGRAPHY_KEYS):

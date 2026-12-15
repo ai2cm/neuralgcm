@@ -157,8 +157,8 @@ class AssimilationInitializer(Initializer):
       grids: grids_lib.ModelGrids,
       orography: orographies.ModalOrography,
       units: model_units.ModelUnits,
-      correction: nnx_adapter.NnxAdapter | None = None,
-      correction_timedelta: coordinates.TimeDelta | None = None,
+      correction: nnx_adapter.NnxAdapter | None,
+      correction_timedelta: coordinates.TimeDelta | None,
   ):
     """Initializes the initializer.
 
@@ -388,7 +388,7 @@ class AssimilationCorrection:
   """
 
   module: nnx.Module
-  timedelta: coordinates.TimeDelta | None = None
+  timedelta: coordinates.TimeDelta | None
 
 
 @dataclasses.dataclass

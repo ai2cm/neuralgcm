@@ -71,8 +71,8 @@ class SpectralDycore(DynamicalCore):
       substeps: int,
       modal_filter: spatial_filters.ModalSpatialFilter,
       step_filter: step_filters.StepFilter,
-      to_dycore: interpolators.SpectralRegridder | None = None,
-      to_model: interpolators.SpectralRegridder | None = None,
+      to_dycore: interpolators.SpectralRegridder | None,
+      to_model: interpolators.SpectralRegridder | None,
   ):
     """Initializes the dynamical core.
 
