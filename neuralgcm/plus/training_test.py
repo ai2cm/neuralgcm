@@ -137,9 +137,12 @@ class TrainerTest(absltest.TestCase):
 class _Clock(model_api.ModelABC[cx.Field]):
   """A model whose state and observations are the hours since initialization."""
 
+  def __init__(self, timestep_hours: int = 1):
+    self.timestep_hours = timestep_hours
+
   @property
   def timestep(self):
-    return np.timedelta64(1, 'h')
+    return np.timedelta64(self.timestep_hours, 'h')
 
   @property
   def inputs_spec(self):
@@ -153,7 +156,7 @@ class _Clock(model_api.ModelABC[cx.Field]):
     return cx.field(jnp.zeros(()))
 
   def step(self, state, forcings):
-    return state + 1
+    return state + self.timestep_hours
 
   def observe(self, state, queries, forcings):
     return {
@@ -164,11 +167,18 @@ class _Clock(model_api.ModelABC[cx.Field]):
     return state
 
 
-def _clock_mean_squared_hours(hours_by_key: dict[str, list[int]]):
-  """Returns the mean squared hour at which `_Clock` observes each dataset.
+def _clock_mean_squared_hours(
+    hours_by_key: dict[str, list[int]], timestep_hours: int = 1
+):
+  """Returns the mean squared error of `_Clock` against twice the target hour.
+
+  A target is twice its hour, so an observation at the hour of its target has
+  that hour as its error, and one paired with the target of another hour does
+  not.
 
   Args:
     hours_by_key: Target times of each dataset, in hours.
+    timestep_hours: Timestep of the model, in hours.
   """
   batch = cx.SizedAxis('batch', 1)
   inputs = {}
@@ -176,8 +186,8 @@ def _clock_mean_squared_hours(hours_by_key: dict[str, list[int]]):
     timedelta = coordinates.TimeDelta(
         np.array([0, *hours]) * np.timedelta64(1, 'h')
     )
-    zeros = np.zeros((1, len(hours) + 1), np.float32)
-    inputs[key] = {'x': cx.field(zeros, batch, timedelta)}
+    values = 2 * np.array([[0, *hours]], np.float32)
+    inputs[key] = {'x': cx.field(values, batch, timedelta)}
   evaluator = evaluators.Evaluator(
       metrics={'mse': deterministic_losses.MSE()},
       aggregators={
@@ -194,15 +204,13 @@ def _clock_mean_squared_hours(hours_by_key: dict[str, list[int]]):
       jax.random.split(jax.random.key(0), (1, ensemble.size)), batch, ensemble
   )
   (agg_states,) = training.rollout_aggregations(
-      _Clock(),
+      _Clock(timestep_hours),
       inputs,
       {},
       rng,
       [evaluation],
       {key: {'x': cx.Scalar()} for key in hours_by_key},
   )
-  # Targets are zero, so the squared error of an observation is its squared
-  # hour.
   return {
       key: float(state['mse'].mean_statistics()['SquaredError']['x'].data)
       for key, state in agg_states.items()
@@ -225,11 +233,13 @@ class RolloutTargetTimesTest(absltest.TestCase):
     actual = _clock_mean_squared_hours({
         'hourly': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
         'six_hourly': [6, 12],
-        'two_hourly': [2, 4, 6, 8, 10, 12],
+        'three_hourly': [3, 6, 9, 12],
     })
+    # Levels of 3, 2 and 2 target times each, so that no order of nesting
+    # them but the right one pairs observations with their targets.
     expected = {
         'hourly': sum(h**2 for h in range(1, 13)) / 12,
-        'two_hourly': sum(h**2 for h in range(2, 13, 2)) / 6,
+        'three_hourly': (9 + 36 + 81 + 144) / 4,
         'six_hourly': (36 + 144) / 2,
     }
     self._assert_close(actual, expected)
@@ -246,6 +256,10 @@ class RolloutTargetTimesTest(absltest.TestCase):
     for hours in ([1, 3], [2, 3], [3, 6, 12]):
       with self.subTest(hours=hours):
         self._raises('evenly spaced', {'data': hours})
+
+  def test_targets_between_model_steps_raise(self):
+    with self.assertRaisesRegex(ValueError, 'multiple of the model timestep'):
+      _clock_mean_squared_hours({'data': [3, 6]}, timestep_hours=2)
 
   def test_target_times_that_do_not_nest_raise(self):
     for name, hours_by_key in [

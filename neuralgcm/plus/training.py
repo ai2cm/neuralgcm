@@ -191,7 +191,10 @@ def _rollout_levels(
   Datasets may have different target times, as long as they nest: the spacing
   of each is a multiple of the next finer spacing, and all end at the same
   timedelta. A rollout then observes each dataset at its own times in nested
-  scans, as terrax's `RolloutTrainer` does.
+  scans, as terrax's `RolloutTrainer` does. terrax's `scan_utils` groups the
+  variables of a flat spec and adds a level for the model timestep, whereas
+  the levels here are of datasets, which evaluators are keyed by, and the
+  finest level takes the model steps between its target times.
 
   Args:
     targets: Datasets of targets, each with one `TimeDelta` axis.
@@ -240,7 +243,7 @@ def _rollout_levels(
   spacings = [axis.deltas[0] for axis in axes]
   ends = {axis.deltas[-1] for axis in axes}
   nest = all(not b % a for a, b in zip(spacings, spacings[1:]))
-  if len(ends) > 1 or len(set(spacings)) < len(spacings) or not nest:
+  if len(ends) > 1 or not nest:
     raise ValueError(
         'Target times of datasets must nest: each spacing a multiple of the'
         ' next finer one, all ending at the same timedelta. Got'

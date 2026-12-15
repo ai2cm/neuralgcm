@@ -577,8 +577,9 @@ def _rollout_times(
     target_intervals: Intervals of datasets with their own, by data key.
 
   Raises:
-    ValueError: If `rollout` is not a positive multiple of an interval, or
-      the intervals do not nest, each a multiple of the next shorter one.
+    ValueError: If `rollout` is not a positive multiple of an interval, the
+      intervals do not nest, each a multiple of the next shorter one, or
+      `target_interval` is not the shortest.
   """
   length = timesteps_lib.parse_timedelta(rollout)
 
@@ -609,6 +610,12 @@ def _rollout_times(
         'Target intervals must nest, each a multiple of the next shorter one,'
         f' got {target_interval} and {dict(target_intervals)}.'
     )
+  if intervals[0] != times.default.deltas[1]:
+    raise ValueError(
+        'target_interval must be the shortest target interval, since forcings'
+        f' are loaded at it, got {target_interval} and'
+        f' {dict(target_intervals)}.'
+    )
   return times
 
 
@@ -637,8 +644,8 @@ class StageConfig:
     target_intervals: Intervals between target times of datasets that differ
       from `target_interval`, by data key, e.g. of a dataset of daily means
       among six-hourly ones. The intervals and `target_interval` must nest,
-      each a multiple of the next shorter one. Forcings are loaded every
-      `target_interval`.
+      each a multiple of the next shorter one, and `target_interval` must be
+      the shortest, since forcings are loaded every `target_interval`.
   """
 
   steps: int
@@ -915,6 +922,8 @@ class EvalConfig:
     batch_size: Number of samples in a batch, over all devices. A multiple
       of the size of the batch axis of the parallelism mesh, see
       `Parallelism`.
+    target_intervals: Intervals between target times of datasets that differ
+      from `target_interval`, by data key, as for `StageConfig`.
   """
 
   name: str
@@ -1298,7 +1307,8 @@ def rollout_specs(
 
   for key in forcings:
     if key in targets and times.of(key) != times.default:
-      # The data loader loads a dataset at the times of one axis.
+      # The data loader loads a dataset at the times of one axis. Configs
+      # cannot check this, since forcings are known once the model is built.
       raise ValueError(
           f'Dataset {key!r} is a forcing of the model, loaded at the default'
           ' target interval, so it cannot have its own target interval.'

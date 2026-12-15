@@ -415,6 +415,15 @@ class ConfigTest(absltest.TestCase):
             'must nest',
         ),
         (
+            # Forcings are loaded every `target_interval`, here the rollout.
+            {
+                'steps': 1,
+                'rollout': '6h',
+                'target_intervals': {'era5:pressure': '2h'},
+            },
+            'target_interval must be the shortest',
+        ),
+        (
             {
                 'steps': 1,
                 'rollout': '6h',
@@ -985,6 +994,9 @@ class EvalConfigTest(absltest.TestCase):
         ),
         r"target_intervals of \['era5:surface'\] have no metrics": dict(
             target_intervals={'era5:surface': '12h'}
+        ),
+        'target_interval must be the shortest': dict(
+            target_intervals={'era5:pressure': '3h'}
         ),
         'must nest': dict(
             rollout='48h',

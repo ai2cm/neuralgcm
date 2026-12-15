@@ -167,6 +167,10 @@ a record of how the model was trained.
 `era5:pressure`. Model inputs and queries, observation operators and the
 datasets of a training config are keyed by it.
 
+**Target interval** and **target times**: the times after the start of a
+rollout at which predictions are compared with a dataset of targets, one
+target interval apart. Datasets may have their own target intervals.
+
 **Training stage** (`StageConfig`): a number of optimizer steps on rollouts of
 one length. Training runs its stages in order, usually with longer rollouts in
 later stages.
