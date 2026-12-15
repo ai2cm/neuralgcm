@@ -40,7 +40,9 @@ dependencies = [
     "jaxlib",
     "numpy",
     "optax",
+    "orbax-checkpoint",
     "pandas",
+    "pyyaml",
     "terrax @ git+https://github.com/neuralgcm/terrax.git",
     "xarray",
 ]

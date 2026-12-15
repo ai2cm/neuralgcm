@@ -153,6 +153,19 @@ be saved with a checkpoint so that loading the model needs no data files.
 **Scale table**: the physical scale of each output variable, a scalar or a
 vertical profile, which maps network outputs of unit scale to physical values.
 
+**Loss scale table**: a scale table of the factors targets and predictions
+are multiplied by before their loss is taken, about the inverse of a typical
+error of each variable. It is kept in the model data, with the checkpoint, as
+a record of how the model was trained.
+
+**Data key**: the name of one dataset of inputs, forcings or targets, such as
+`era5:pressure`. Model inputs and queries, observation operators and the
+datasets of a training config are keyed by it.
+
+**Training stage** (`StageConfig`): a number of optimizer steps on rollouts of
+one length. Training runs its stages in order, usually with longer rollouts in
+later stages.
+
 **Selector**: YAML that chooses one of several config types by name, as in
 `{type: epd, config: {hidden_size: 384}}`, where `config` holds that type's
 options. Each kind of config has a `registry.Registry` of its types.
