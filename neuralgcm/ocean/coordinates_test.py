@@ -6,15 +6,9 @@ import coordax as cx
 import jax
 import jax.numpy as jnp
 from neuralgcm.ocean import coordinates
+from neuralgcm.ocean import testing
 import numpy as np
 import xarray
-
-
-def some_nodes(size: int = 5) -> coordinates.MeshNodes:
-  """Nodes spread over the globe, at distinct positions."""
-  return coordinates.MeshNodes(
-      np.linspace(0.0, 288.0, size), np.linspace(-80.0, 80.0, size)
-  )
 
 
 class AxesTest(absltest.TestCase):
@@ -38,13 +32,13 @@ class AxesTest(absltest.TestCase):
 class MeshNodesTest(parameterized.TestCase):
 
   def test_nodes_have_one_dimension_of_one_entry_per_node(self):
-    nodes = some_nodes(size=5)
+    nodes = testing.some_nodes(size=5)
     self.assertEqual(nodes.dims, (coordinates.NODES,))
     self.assertEqual(nodes.shape, (5,))
 
   def test_nodes_compare_by_value(self):
-    nodes = some_nodes()
-    again = some_nodes()
+    nodes = testing.some_nodes()
+    again = testing.some_nodes()
     self.assertIsNot(again.longitude, nodes.longitude)
     self.assertEqual(again, nodes)
     self.assertEqual(hash(again), hash(nodes))
@@ -56,11 +50,11 @@ class MeshNodesTest(parameterized.TestCase):
     )
 
   def test_nodes_are_not_equal_to_another_coordinate_of_their_size(self):
-    nodes = some_nodes(size=5)
+    nodes = testing.some_nodes(size=5)
     self.assertNotEqual(nodes, cx.SizedAxis(coordinates.NODES, 5))
 
   def test_nodes_accept_positions_as_lists(self):
-    nodes = some_nodes()
+    nodes = testing.some_nodes()
     from_lists = coordinates.MeshNodes(
         nodes.longitude.tolist(), nodes.latitude.tolist()
     )
@@ -80,14 +74,14 @@ class MeshNodesTest(parameterized.TestCase):
   def test_nodes_pass_through_jit(self):
     # A module holding the nodes passes them to jit as part of a pytree, which
     # must keep the nodes static rather than trace their positions.
-    nodes = some_nodes()
+    nodes = testing.some_nodes()
     values = jnp.arange(nodes.shape[0], dtype=jnp.float32)
     doubled = jax.jit(lambda coord, x: cx.field(x * 2, coord))(nodes, values)
     self.assertEqual(cx.get_coordinate(doubled), nodes)
     np.testing.assert_array_equal(doubled.data, values * 2)
 
   def test_field_on_nodes_survives_xarray(self):
-    nodes = some_nodes()
+    nodes = testing.some_nodes()
     values = jnp.arange(nodes.shape[0], dtype=jnp.float32)
     read = cx.from_xarray(
         cx.field(values, nodes).to_xarray(),
@@ -99,7 +93,7 @@ class MeshNodesTest(parameterized.TestCase):
   def test_nodes_survive_a_dataset_shared_with_a_longitude_latitude_grid(self):
     # An atmosphere's grid names its dimensions longitude and latitude, which
     # must not replace the nodes' positions when both are in one dataset.
-    nodes = some_nodes()
+    nodes = testing.some_nodes()
     values = np.arange(nodes.shape[0], dtype=np.float32)
     ocean = cx.field(values, nodes).to_xarray().rename('ocean')
     grid = cx.coords.compose(
