@@ -16,6 +16,7 @@ highest total wavenumber; for the tendencies, that wavenumber's tendency is mult
 the top of the model) and fields without sigma levels (log surface pressure) are left as they are.
 """
 
+import argparse
 import dataclasses
 
 import coordax as cx
@@ -196,3 +197,64 @@ def add_damping(model: api.Model, spec: DampingSpec) -> None:
       ],
       ylm_map=ylm_map,
   )
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+  """Adds the `--damping-*` options that `spec_from_args` reads to `parser`."""
+  parser.add_argument(
+      '--damping-timescale-minutes',
+      type=float,
+      metavar='M',
+      help=(
+          'add damping of timescale M minutes at the highest total wavenumber'
+          ' (training checkpoints only); default none'
+      ),
+  )
+  parser.add_argument(
+      '--damping-order',
+      type=int,
+      default=4,
+      help="the added damping's order: its rate goes as l**(2*order)",
+  )
+  parser.add_argument(
+      '--damping-cutoff',
+      type=float,
+      default=0.0,
+      help='the added damping is zero up to this fraction of the highest l',
+  )
+  parser.add_argument(
+      '--damping-top-levels',
+      type=int,
+      metavar='N',
+      help='add the damping on the top N sigma levels only; default all',
+  )
+  parser.add_argument(
+      '--damping-target',
+      choices=(STATE, TENDENCY),
+      default=STATE,
+      help=(
+          "add the damping to the dycore's state or to the learned physics'"
+          ' tendencies'
+      ),
+  )
+
+
+def spec_from_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> DampingSpec | None:
+  """The `DampingSpec` `add_arguments`' options give, None without `--damping-timescale-minutes`; calls
+  `parser.error` on invalid settings."""
+  if args.damping_timescale_minutes is None:
+    if args.damping_top_levels is not None:
+      parser.error('--damping-top-levels needs --damping-timescale-minutes')
+    return None
+  try:
+    return DampingSpec(
+        args.damping_timescale_minutes,
+        order=args.damping_order,
+        cutoff=args.damping_cutoff,
+        top_levels=args.damping_top_levels,
+        target=args.damping_target,
+    )
+  except ValueError as error:
+    parser.error(f'damping: {error}')

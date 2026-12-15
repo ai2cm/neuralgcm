@@ -144,42 +144,7 @@ def main() -> None:
           ' seed{N}/pre_failure.nc (with --checkpoints-dir); default off'
       ),
   )
-  parser.add_argument(
-      '--damping-timescale-minutes',
-      type=float,
-      metavar='M',
-      help=(
-          'add dycore damping whose highest total wavenumber e-folds in M'
-          ' minutes (with --checkpoints-dir); default none'
-      ),
-  )
-  parser.add_argument(
-      '--damping-order',
-      type=int,
-      default=4,
-      help="the added damping's order: its rate goes as l**(2*order)",
-  )
-  parser.add_argument(
-      '--damping-cutoff',
-      type=float,
-      default=0.0,
-      help='the added damping is zero up to this fraction of the highest l',
-  )
-  parser.add_argument(
-      '--damping-top-levels',
-      type=int,
-      metavar='N',
-      help='add the damping on the top N sigma levels only; default all',
-  )
-  parser.add_argument(
-      '--damping-target',
-      choices=(damping.STATE, damping.TENDENCY),
-      default=damping.STATE,
-      help=(
-          "add the damping to the dycore's state or to the learned physics'"
-          ' tendencies'
-      ),
-  )
+  damping.add_arguments(parser)
   parser.add_argument(
       '--wandb-entity', help='wandb user or team; default WANDB_ENTITY'
   )
@@ -219,22 +184,9 @@ def main() -> None:
     parser.error('--save-state-before-failure must be at least 6 h')
   if recent_steps and args.released:
     parser.error('--save-state-before-failure is for --checkpoints-dir')
-  damping_spec = None
-  if args.damping_timescale_minutes is not None:
-    if args.released:
-      parser.error('--damping-timescale-minutes is for --checkpoints-dir')
-    try:
-      damping_spec = damping.DampingSpec(
-          args.damping_timescale_minutes,
-          order=args.damping_order,
-          cutoff=args.damping_cutoff,
-          top_levels=args.damping_top_levels,
-          target=args.damping_target,
-      )
-    except ValueError as error:
-      parser.error(f'damping: {error}')
-  elif args.damping_top_levels is not None:
-    parser.error('--damping-top-levels needs --damping-timescale-minutes')
+  damping_spec = damping.spec_from_args(parser, args)
+  if damping_spec and args.released:
+    parser.error('--damping-timescale-minutes is for --checkpoints-dir')
 
   jobs.log_progress()
   jax.config.update('jax_default_matmul_precision', args.matmul_precision)

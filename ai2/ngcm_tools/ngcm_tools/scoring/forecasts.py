@@ -336,8 +336,12 @@ class TrainingCheckpointForecaster(Forecaster):
       data: Era5,
       check_fallback: FallbackCheck,
       model_config: str | None = None,
+      transform_model: Callable[[api.Model], None] | None = None,
   ):
     """Restores the EMA weights at `step` from `checkpoints_dir`, a training run's `checkpoints`.
+
+    `transform_model`, if given, changes the restored model in place before it is run (e.g.
+    `ngcm_tools.damping.add_damping`).
 
     `model_config` is the config to build the model from if the run has lost its own, once `check_fallback` passes
     it (`model_from_training_checkpoint`). The attributes `model_config_source` and `model_config_check` name the
@@ -349,6 +353,8 @@ class TrainingCheckpointForecaster(Forecaster):
             checkpoints_dir, step, check_fallback, model_config
         )
     )
+    if transform_model is not None:
+      transform_model(model)
     self._model = api.InferenceModel.from_model_api(model)
     self._queries = training_queries()
 

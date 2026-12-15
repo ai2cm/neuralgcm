@@ -3,6 +3,8 @@ ERA5, and logs the scores to Weights & Biases as an inference run.
 
   python ai2/scripts/atmosphere/score_checkpoint.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
       [--model-config CONFIG.json] [--allow-model-config-mismatch]
+      [--damping-timescale-minutes M [--damping-order P] [--damping-cutoff C] [--damping-top-levels N]
+       [--damping-target state|tendency]]
   python ai2/scripts/atmosphere/score_checkpoint.py OUTPUT_DIR --released CKPT.pkl
       [--name NAME] [--n-starts 64] [--members 2] [--first K] [--start-dates ISO,ISO,...]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
@@ -23,6 +25,9 @@ config's `model_config_check`. The scores
 RMSE, CRPS and global-mean bias by field and lead), `scores_per_start.nc` (the area means of each start date)
 and `bias_maps.nc` (forecast minus ERA5 at days 1, 3 and 7).
 
+The `--damping-*` options (training checkpoints only) add inference-time damping as free_run.py's do
+(`ngcm_tools.damping`); the wandb config records it as `damping`.
+
 The wandb run (`ngcm_tools.scoring.wandb_logging`, keyed as ACE's inference runs) is named NAME (default: the group and the step, or the
 released checkpoint's file name) and grouped under the training run's name: `--group`, or else the name of the wandb
 run whose id the training run directory (the parent of DIR) keeps. Google's released model is grouped as
@@ -32,6 +37,7 @@ WANDB_ENTITY and WANDB_PROJECT. --no-wandb writes only the files.
 """
 
 import argparse
+import functools
 import json
 import logging
 import os
@@ -40,6 +46,7 @@ import time
 
 import jax
 import numpy as np
+from ngcm_tools import damping
 from ngcm_tools import jobs
 from ngcm_tools import provenance
 from ngcm_tools.scoring import fields
@@ -120,6 +127,7 @@ def main() -> None:
           ' (jax_default_matmul_precision)'
       ),
   )
+  damping.add_arguments(parser)
   parser.add_argument(
       '--wandb-entity', help='wandb user or team; default WANDB_ENTITY'
   )
@@ -139,6 +147,9 @@ def main() -> None:
   args = parser.parse_args()
   if args.checkpoints_dir and args.step is None:
     parser.error('--checkpoints-dir needs --step')
+  damping_spec = damping.spec_from_args(parser, args)
+  if damping_spec and args.released:
+    parser.error('--damping-timescale-minutes is for --checkpoints-dir')
   if args.released and (
       args.step is not None
       or args.model_config
@@ -183,7 +194,16 @@ def main() -> None:
         allow_mismatch=args.allow_model_config_mismatch,
     )
     forecaster = forecasts.TrainingCheckpointForecaster(
-        args.checkpoints_dir, args.step, data, check_fallback, args.model_config
+        args.checkpoints_dir,
+        args.step,
+        data,
+        check_fallback,
+        args.model_config,
+        transform_model=(
+            functools.partial(damping.add_damping, spec=damping_spec)
+            if damping_spec
+            else None
+        ),
     )
     name = (
         args.name
@@ -225,6 +245,7 @@ def main() -> None:
           None if args.released else forecaster.model_config_check
       ),
       'use_ema': not args.released,
+      'damping': damping_spec.to_json() if damping_spec else None,
       'training_run_id': training_run_id,
       'start_dates': [start.isoformat() for start in starts],
       'n_ensemble_members': args.members,
