@@ -13,8 +13,10 @@ dependencies = [
     "coordax[complete,tests]",
     "dinosaur[tests]",
     "terrax[tests]",
+    "dacite",
     "fesom-jax[dev]",
     "pytest-xdist",
+    "pyyaml",
     "scipy",
 ]
 
