@@ -15,6 +15,7 @@ import optax
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import test_utils
+from neuralgcm.plus import training
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 from terrax.core import api
 from terrax.core import coordinates
@@ -156,6 +157,32 @@ TINY_NETWORK = {
     'config': {'hidden_size': 8, 'num_process_blocks': 1},
 }
 TINY_FEATURES = ['lon_lat', 'orography', 'surface_embedding']
+
+
+def plus_trainer(
+    stage: trainer.TrainStage,
+    optimizer: optax.GradientTransformation,
+    **kwargs,
+) -> training.Trainer:
+  """Returns a `Trainer` of `stage` of a `rollout_trainer`.
+
+  It does not skip non-finite steps, as `RolloutTrainer` does not.
+
+  Args:
+    stage: Stage whose loss, queries and ensemble seed the trainer uses.
+    optimizer: Optimizer of the trainer.
+    **kwargs: Other arguments of `Trainer`, which needs `ema_num_steps`.
+  """
+  return training.Trainer(
+      optimizer=optimizer,
+      # Typed to allow nested evaluators; this stage's loss is not nested.
+      loss=stage.loss,  # pyrefly: ignore[bad-argument-type]
+      queries_spec=stage.queries_spec,
+      ensemble_axis=ENSEMBLE,
+      random_process_rng_seed=stage.random_process_rng_seed,
+      skip_non_finite=False,
+      **kwargs,
+  )
 
 
 def tiny_model_config() -> dict:

@@ -44,7 +44,20 @@ def _batch(model, hours):
   return next(iter(data))
 
 
-def _trainer(datasets, skip_non_finite: bool) -> training.Trainer:
+# Each update element is the sign of the gradient times twice the float32
+# maximum, which overflows to an infinite update where the gradient is not zero.
+OVERFLOW = optax.chain(
+    optax.scale_by_sign(),
+    optax.scale(-float(np.finfo(np.float32).max)),
+    optax.scale(2.0),
+)
+
+
+def _trainer(
+    datasets,
+    skip_non_finite: bool,
+    optimizer: optax.GradientTransformation | None = None,
+) -> training.Trainer:
   aggregator = aggregation.Aggregator(
       dims_to_reduce=('ensemble', 'batch', 'pressure', 'longitude', 'latitude'),
       weight_by=[],
@@ -57,7 +70,7 @@ def _trainer(datasets, skip_non_finite: bool) -> training.Trainer:
       )
   )
   return training.Trainer(
-      optimizer=optax.adam(1e-3),
+      optimizer=optimizer or optax.adam(1e-3),
       loss=loss,
       queries_spec=train._queries_spec(train._target_coords(datasets, TARGETS)),  # pylint: disable=protected-access
       ensemble_axis=training_test_utils.ENSEMBLE,
@@ -83,13 +96,13 @@ class SkipNonFiniteTest(absltest.TestCase):
     cls.datasets = training_test_utils.training_data()
     cls.inputs, cls.forcings = _batch(cls.model, 1)
 
-  def _step(self, inputs, skip_non_finite):
-    trainer = _trainer(self.datasets, skip_non_finite)
+  def _step(self, inputs, skip_non_finite, optimizer=None):
+    trainer = _trainer(self.datasets, skip_non_finite, optimizer)
     initial = trainer.init(self.model)
-    state, loss, grad_norm = trainer.train_step_fn(self.model)(
+    state, loss, grad_norm, updated_finite = trainer.train_step_fn(self.model)(
         initial, 0, inputs, self.forcings
     )
-    return initial, state, loss, grad_norm
+    return initial, state, loss, grad_norm, updated_finite
 
   def _with_nan(self, initial: bool):
     return training_test_utils.with_nan(self.inputs, TARGETS, initial)
@@ -108,35 +121,51 @@ class SkipNonFiniteTest(absltest.TestCase):
 
   def test_nan_gradient_leaves_state_unchanged(self):
     # NaN initial conditions make the gradient NaN.
-    initial, state, loss, grad_norm = self._step(
+    initial, state, loss, grad_norm, updated_finite = self._step(
         self._with_nan(initial=True), skip_non_finite=True
     )
     self.assertFalse(np.isfinite(loss))
     self.assertFalse(np.isfinite(grad_norm))
+    self.assertFalse(updated_finite)
     self._assert_unchanged(initial, state)
 
   def test_nan_loss_leaves_state_unchanged(self):
     # NaN targets make the loss NaN, but not its gradient.
-    initial, state, loss, grad_norm = self._step(
+    initial, state, loss, grad_norm, updated_finite = self._step(
         self._with_nan(initial=False), skip_non_finite=True
     )
     self.assertFalse(np.isfinite(loss))
     self.assertTrue(np.isfinite(grad_norm))
+    # The finite gradient makes a finite update, which is skipped all the same.
+    self.assertTrue(updated_finite)
     self._assert_unchanged(initial, state)
 
   def test_nan_gradient_is_applied_without_skipping(self):
-    _, state, _, _ = self._step(
+    _, state, _, _, _ = self._step(
         self._with_nan(initial=True), skip_non_finite=False
     )
     self.assertEqual(int(state.skipped_steps), 0)
     self.assertFalse(all(np.isfinite(x).all() for x in _host(state.params)))
 
+  def test_overflowing_update_leaves_state_unchanged(self):
+    initial, state, loss, grad_norm, updated_finite = self._step(
+        self.inputs, skip_non_finite=True, optimizer=OVERFLOW
+    )
+    self.assertTrue(np.isfinite(loss))
+    # A finite gradient with a positive norm has a nonzero element, whose
+    # update overflows.
+    self.assertTrue(np.isfinite(grad_norm))
+    self.assertGreater(float(grad_norm), 0)
+    self.assertFalse(updated_finite)
+    self._assert_unchanged(initial, state)
+
   def test_finite_gradient_is_applied(self):
-    initial, state, loss, grad_norm = self._step(
+    initial, state, loss, grad_norm, updated_finite = self._step(
         self.inputs, skip_non_finite=True
     )
     self.assertTrue(np.isfinite(loss))
     self.assertGreater(float(grad_norm), 0)
+    self.assertTrue(updated_finite)
     self.assertEqual(int(state.skipped_steps), 0)
     self.assertTrue(
         any(

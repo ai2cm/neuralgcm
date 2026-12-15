@@ -18,14 +18,21 @@ import yaml
 NAN_STEP = 1
 
 
-def _run(root: str, name: str, initial: bool, **changes) -> train.Training:
-  """Returns a run of three steps whose step `NAN_STEP` is not finite.
+def _run(
+    root: str,
+    name: str,
+    initial: bool,
+    nan_step: int | None = NAN_STEP,
+    **changes,
+) -> train.Training:
+  """Returns a run of three steps whose step `nan_step` has NaN data.
 
   Args:
     root: Directory of the data and of experiment directories.
     name: Name of the experiment directory.
     initial: Whether the gradient of the step is NaN, as well as its loss,
       see `training_test_utils.with_nan`.
+    nan_step: Step whose batch has NaN values, or None for no such step.
     **changes: Changes to the config of `train_test`.
   """
   with open(train_test._write_config(root)) as f:  # pylint: disable=protected-access
@@ -41,7 +48,7 @@ def _run(root: str, name: str, initial: bool, **changes) -> train.Training:
 
   def batches(timedelta):
     for step, (inputs, forcings) in enumerate(run.batches(timedelta)):
-      if step == NAN_STEP:
+      if step == nan_step:
         inputs = training_test_utils.with_nan(
             inputs, ['era5:pressure'], initial
         )
@@ -58,27 +65,38 @@ class FiniteCheckTest(absltest.TestCase):
 
   def _check(self, *steps):
     check = train._FiniteCheck()  # pylint: disable=protected-access
-    for step, (loss, grad_norm) in enumerate(steps):
-      check.record(step, jnp.asarray(loss), jnp.asarray(grad_norm))
+    for step, (loss, grad_norm, updated_finite) in enumerate(steps):
+      check.record(
+          step,
+          jnp.asarray(loss),
+          jnp.asarray(grad_norm),
+          jnp.asarray(updated_finite),
+      )
     check.check()
 
   def test_passes_finite_steps(self):
-    self._check((1.0, 2.0), (3.0, 4.0))
+    self._check((1.0, 2.0, True), (3.0, 4.0, True))
 
   def test_passes_without_steps(self):
     self._check()
 
   def test_raises_for_the_first_non_finite_step(self):
     cases = {
-        'loss': (np.nan, 2.0),
-        'gradient': (1.0, np.inf),
-        'both': (-np.inf, np.nan),
+        'loss': (np.nan, 2.0, True),
+        'gradient': (1.0, np.inf, True),
+        'update': (1.0, 2.0, False),
+        'all': (-np.inf, np.nan, False),
     }
     for name, values in cases.items():
       with self.subTest(name):
         # Later steps, finite or not, do not hide or replace the first.
         with self.assertRaisesRegex(train.NonFiniteLossError, 'step 1 '):
-          self._check((1.0, 2.0), values, (3.0, 4.0), (np.nan, np.nan))
+          self._check(
+              (1.0, 2.0, True),
+              values,
+              (3.0, 4.0, True),
+              (np.nan, np.nan, False),
+          )
 
 
 # Each test trains a model, which takes about as long as `train_test`'s slow
@@ -92,7 +110,7 @@ class NonFiniteTrainingTest(absltest.TestCase):
     # after the step is what finds it.
     run = _run(root, 'gradient', initial=True, log_every=10)
     with self.assertRaisesRegex(
-        train.NonFiniteLossError, f'step {NAN_STEP} has loss nan'
+        train.NonFiniteLossError, f'step {NAN_STEP} .*has loss nan'
     ):
       run.run()
     # Only the state before the step was saved.
@@ -102,10 +120,29 @@ class NonFiniteTrainingTest(absltest.TestCase):
     root = self.create_tempdir().full_path
     run = _run(root, 'loss', initial=False, log_every=1)
     with self.assertRaisesRegex(
-        train.NonFiniteLossError, f'step {NAN_STEP} has loss nan'
+        train.NonFiniteLossError, f'step {NAN_STEP} .*has loss nan'
     ):
       run.run()
     self.assertEqual(_saved_steps(run), [str(NAN_STEP)])
+
+  def test_stops_before_saving_an_overflowed_state(self):
+    root = self.create_tempdir().full_path
+    run = _run(
+        root,
+        'overflow',
+        initial=False,
+        log_every=10,
+        # Every step's loss and gradient are finite, but a learning rate
+        # beyond the float32 maximum makes the first update infinite.
+        optimizer={'learning_rate': 1e39},
+        nan_step=None,
+    )
+    with self.assertRaisesRegex(
+        train.NonFiniteLossError, 'Training step 0 .* is not finite'
+    ):
+      run.run()
+    # No checkpoint follows the first step, and none comes before it.
+    self.assertEqual(_saved_steps(run), [])
 
   def test_skips_non_finite_steps_if_asked(self):
     root = self.create_tempdir().full_path
@@ -135,6 +172,11 @@ class NonFiniteTrainingTest(absltest.TestCase):
       return dataclasses.replace(run, checkpoint_dir=path)
 
     with self.subTest('restores_checkpoints_without_skipped_steps'):
+      # The old checkpoint is made from a new state by dropping its last leaf,
+      # which `_restore` also assumes is `skipped_steps`; a checkpoint written
+      # by the code before `skipped_steps` (about 430 KB at this resolution)
+      # is too big to keep as a fixture, so the assumption is not checked
+      # against one.
       leaves = jax.device_get(jax.tree.leaves((state, run.statistics())))
       # Leaves of the training state, then of the statistics; the state's
       # last leaf is `skipped_steps`.
