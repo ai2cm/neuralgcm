@@ -2,7 +2,9 @@
 forced by ERA5's observed sea surface, to test its stability; and logs it to Weights & Biases as an inference run.
 
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
-      [--model-config CONFIG.json] [--allow-model-config-mismatch]
+      [--model-config CONFIG.json] [--allow-model-config-mismatch] [--save-state-before-failure DAYS]
+      [--damping-timescale-minutes M [--damping-order P] [--damping-cutoff C] [--damping-top-levels N]
+       [--damping-target state|tendency]] [--track-state]
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --released CKPT.pkl
       [--name NAME] [--start 2020-01-01T00] [--days 366] [--seeds 0,1,2,3,4,5] [--chunk-days 61]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
@@ -21,6 +23,26 @@ and whether each output was finite), `seed{N}/monthly_maps.nc` (monthly means of
 over the finite outputs), the same of ERA5 at the same times in `era5/`, and `summary.json` (per seed, the hours run
 and the first hour not finite, null if none), rewritten as each seed ends.
 
+With --save-state-before-failure DAYS (training checkpoints only), each seed that goes non-finite also writes
+`seed{N}/pre_failure.nc`: its last DAYS of 6-hourly outputs up to and including the first that is not finite, with
+every field it is observed in (geopotential, temperature, winds and specific humidity on all 37 pressure levels,
+2 m temperature, 6 h precipitation) and its modal prognostics (`modal_*`, on its sigma levels, in its spectral
+layout). The window is kept on the host, about 10 MB per output at TL63; the model's outputs grow by the same on the
+device, per output of a chunk.
+
+With --damping-timescale-minutes M (training checkpoints only), the model damps its smallest scales more than it was
+trained with (`ngcm_tools.damping`): an exponential filter of timescale M at the highest total wavenumber, order
+--damping-order (default 4) and cutoff --damping-cutoff (default 0), on every sigma level or, with
+--damping-top-levels N, on the top N only. With --damping-target state (the default) it joins the dycore's modal filter,
+after every dycore step; with tendency, the learned physics' filter of its tendencies, once per parameterization step. The learned parameters are unchanged; the config and
+summary.json record the damping as `damping`.
+
+With --track-state (training checkpoints only), each seed also writes `seed{N}/track.nc`, survived or not: at every
+6-hourly output to the last checked, its grid-scale (l >= 42) divergence by sigma level, total wavenumber and, at
+sigma level 0, on the grid and in the equatorial band; its temperature's global and zonal means on every sigma level
+and on ERA5's pressure levels; and daily temperature maps at four sigma levels (`ngcm_tools.free_run.StateTrack`),
+about 80 MB per seed-year. `era5/track.nc` holds ERA5's pressure-level temperature means at the same times.
+
 The wandb run (job type inference; in a beaker job, noted with the experiment's page) is named and grouped as
 score_checkpoint.py's, keeps each seed's `days_finite/seed{N}` and their `min_days_finite` in its summary, and logs
 the time series against the 6-hourly step: `inference/seed{N}/weighted_mean/<field>` and, for ERA5,
@@ -35,6 +57,7 @@ import os
 import pathlib
 
 import jax
+from ngcm_tools import damping
 from ngcm_tools import free_run
 from ngcm_tools import jobs
 from ngcm_tools import provenance
@@ -118,6 +141,25 @@ def main() -> None:
       help="jax's float32 matmul precision (jax_default_matmul_precision)",
   )
   parser.add_argument(
+      '--save-state-before-failure',
+      type=float,
+      default=0,
+      metavar='DAYS',
+      help=(
+          "write each failing seed's last DAYS of full outputs to"
+          ' seed{N}/pre_failure.nc (with --checkpoints-dir); default off'
+      ),
+  )
+  damping.add_arguments(parser)
+  parser.add_argument(
+      '--track-state',
+      action='store_true',
+      help=(
+          "write each seed's grid-scale divergence and temperature means at"
+          ' every output to seed{N}/track.nc (with --checkpoints-dir)'
+      ),
+  )
+  parser.add_argument(
       '--wandb-entity', help='wandb user or team; default WANDB_ENTITY'
   )
   parser.add_argument(
@@ -147,6 +189,20 @@ def main() -> None:
     )
   if args.days < 1 or args.chunk_days < 1:
     parser.error('--days and --chunk-days must be at least 1')
+  recent_steps = round(
+      args.save_state_before_failure * 24 / free_run.OUTPUT_HOURS
+  )
+  if args.save_state_before_failure < 0 or (
+      args.save_state_before_failure and recent_steps < 1
+  ):
+    parser.error('--save-state-before-failure must be at least 6 h')
+  if recent_steps and args.released:
+    parser.error('--save-state-before-failure is for --checkpoints-dir')
+  damping_spec = damping.spec_from_args(parser, args)
+  if damping_spec and args.released:
+    parser.error('--damping-timescale-minutes is for --checkpoints-dir')
+  if args.track_state and args.released:
+    parser.error('--track-state is for --checkpoints-dir')
 
   jobs.log_progress()
   jax.config.update('jax_default_matmul_precision', args.matmul_precision)
@@ -190,7 +246,15 @@ def main() -> None:
             args.checkpoints_dir, args.step, check_fallback, args.model_config
         )
     )
-    runner = free_run.training_runner(model, data, surface)
+    if damping_spec is not None:
+      damping.add_damping(model, damping_spec)
+    runner = free_run.training_runner(
+        model,
+        data,
+        surface,
+        full_outputs=bool(recent_steps),
+        track_state=args.track_state,
+    )
     name = (
         args.name
         or f'{group or pathlib.PurePath(args.checkpoints_dir.rstrip("/")).parent.name}-step{args.step}'
@@ -208,6 +272,9 @@ def main() -> None:
       'seeds': args.seeds,
       'chunk_days': args.chunk_days,
       'matmul_precision': args.matmul_precision,
+      'save_state_before_failure_days': args.save_state_before_failure,
+      'damping': damping_spec.to_json() if damping_spec else None,
+      'track_state': args.track_state,
       'fields': list(runner.names),
       'experiment_dir': output_dir,
       'sources': sources,
@@ -226,6 +293,8 @@ def main() -> None:
   )
   for seed in args.seeds:
     diagnostics = free_run.Diagnostics(longitude, latitude, runner.names)
+    recent = free_run.RecentOutputs(recent_steps) if recent_steps else None
+    track = free_run.StateTrack() if args.track_state else None
     outcome = free_run.run_seed(
         runner,
         start,
@@ -234,8 +303,23 @@ def main() -> None:
         chunk_steps,
         diagnostics,
         on_chunk=free_run.log_seed_progress(seed),
+        recent=recent,
+        track=track,
     )
     outcomes.append(outcome)
+    if recent is not None and outcome.first_non_finite_hour is not None:
+      pre_failure = recent.dataset(longitude, latitude)
+      pre_failure.attrs.update(
+          seed=seed,
+          start=start.isoformat(),
+          first_non_finite_hour=outcome.first_non_finite_hour,
+      )
+      jobs.write_netcdf(pre_failure, f'{output_dir}/seed{seed}/pre_failure.nc')
+    if track is not None:
+      jobs.write_netcdf(
+          track.dataset(longitude, latitude),
+          f'{output_dir}/seed{seed}/track.nc',
+      )
     series[f'seed{seed}'] = diagnostics.series()
     jobs.write_netcdf(
         series[f'seed{seed}'], f'{output_dir}/seed{seed}/timeseries.nc'
@@ -253,6 +337,11 @@ def main() -> None:
   series['era5'] = era5.series()
   jobs.write_netcdf(series['era5'], f'{output_dir}/era5/timeseries.nc')
   jobs.write_netcdf(era5.monthly_maps(), f'{output_dir}/era5/monthly_maps.nc')
+  if args.track_state:
+    jobs.write_netcdf(
+        free_run.era5_temperature_track(data, start, steps, chunk_steps),
+        f'{output_dir}/era5/track.nc',
+    )
   logging.info('wrote %s', output_dir)
   if args.no_wandb:
     return
