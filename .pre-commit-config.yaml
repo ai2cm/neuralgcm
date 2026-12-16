@@ -14,10 +14,8 @@ exclude: |
     # Upstream file that the public pyink formats differently from upstream's
     # internal formatter (it breaks before the `|` in `tx.Merge(a | {...})`).
     neuralgcm/training/ngcm_2_0/demo_hybrid_atmosphere_config\.py|
-    # Upstream files that don't end in exactly one newline.
-    CONTRIBUTING\.md|
-    docs/index\.md|
-    pyproject\.toml
+    # Upstream file that doesn't end in exactly one newline.
+    docs/index\.md
   )$
 repos:
 - repo: https://github.com/google/pyink
