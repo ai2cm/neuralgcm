@@ -74,8 +74,9 @@ class EpdConfig(ColumnNetworkConfig):
     )
     net_factory = functools.partial(
         standard_layers.Epd.build_using_factories,
-        encode_factory=nnx.Linear,
-        decode_factory=nnx.Linear,
+        # As in demo_hybrid_atmosphere_config: Linear is a valid layer factory.
+        encode_factory=nnx.Linear,  # pyrefly: ignore[bad-argument-type]
+        decode_factory=nnx.Linear,  # pyrefly: ignore[bad-argument-type]
         process_factory=mlp_factory,
         latent_size=self.hidden_size,
         num_process_blocks=self.num_process_blocks,

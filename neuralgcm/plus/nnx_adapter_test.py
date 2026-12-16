@@ -116,8 +116,8 @@ class NnxAdapterTest(absltest.TestCase):
       def advance(self):
         self.unknown.set_value(jnp.zeros(()))
 
-      def state_values(self, coord=None):
-        del coord  # unused
+      def state_values(self, coord: cx.Coordinate | None = None) -> cx.Field:
+        raise NotImplementedError('Not sampled by this test.')
 
     adapter = nnx_adapter.NnxAdapter(_AdvancesConstant())
     context = adapter.init_context(cx.field(jax.random.key(0)))
@@ -126,8 +126,9 @@ class NnxAdapterTest(absltest.TestCase):
 
   def test_context_holds_only_simulation_state(self):
     module = _Constants()
-    module.count = typing.Diagnostic(jnp.zeros(()))
-    module.dynamic = typing.DynamicInput(jnp.zeros(()))
+    # Adds variables of the kinds the context keeps and drops.
+    module.count = typing.Diagnostic(jnp.zeros(()))  # pyrefly: ignore[missing-attribute]
+    module.dynamic = typing.DynamicInput(jnp.zeros(()))  # pyrefly: ignore[missing-attribute]
     context = nnx_adapter.NnxAdapter(module).init_context(None)
     self.assertEqual(set(context.keys()), {'count'})
 
@@ -174,7 +175,9 @@ class NnxAdapterTest(absltest.TestCase):
 
     nnx.jit(change)(adapter)
     np.testing.assert_array_equal(
-        adapter.module.orography.get_value(), jnp.ones(())
+        # NnxAdapter.module is typed nnx.Module; here it is _Constants.
+        adapter.module.orography.get_value(),  # pyrefly: ignore[missing-attribute]
+        jnp.ones(()),
     )
 
   def test_shared_context_state_raises(self):

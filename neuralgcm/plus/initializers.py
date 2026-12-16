@@ -269,7 +269,9 @@ class AssimilationInitializer(Initializer):
     nodal_state = state_conversion.uvtz_to_primitive_equations(
         inputs=current,
         levels=self.grids.levels,
-        orography=self.orography,
+        # Typed as Orography, but reads only `nodal_orography`, which
+        # ModalOrography has too (the reference model ignores this as well).
+        orography=self.orography,  # pyrefly: ignore[bad-argument-type]
         sim_units=self.units.sim_units,
     )
     nodal_state = self._mesh.with_sharding_constraint(nodal_state, 'horizontal')

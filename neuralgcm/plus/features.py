@@ -58,7 +58,7 @@ def state_shapes(
   """Shapes of the prognostic state learned components read."""
   ylm_grid = grids.model.ylm_grid
   volume = cx.coords.compose(grids.levels, ylm_grid)
-  time = cx.field(jdt.to_datetime('1970-01-01T00'))
+  time = cx.field(jdt.to_datetime('1970-01-01T00'))  # pyrefly: ignore[bad-argument-type]
   return {
       k: cx.shape_struct_field(volume) for k in volume_variables(tracers)
   } | {
@@ -342,7 +342,8 @@ class LearnedFieldConfig(FeatureConfig):
     return Feature(
         feature_transforms.ParamFeatures(
             coords={name: cx.coords.compose(axis, parts.grid)},
-            param_type=nnx.Param,
+            # Annotated as an instance type, but called as a class.
+            param_type=nnx.Param,  # pyrefly: ignore[bad-argument-type]
             initializer=nnx.initializers.truncated_normal(stddev=1.0),
             rngs=parts.rngs,
         )
@@ -571,10 +572,11 @@ class RandomFieldConfig:
         dt=parts.physics_timestep,
         sim_units=parts.sim_units,
         n_fields=self.n_fields,
-        min_time_hrs=self.min_time_hours,
-        max_time_hrs=self.max_time_hours,
-        min_length_km=self.min_length_km,
-        max_length_km=self.max_length_km,
+        # Annotated as int, but used only as `x ** (1 / power)`.
+        min_time_hrs=self.min_time_hours,  # pyrefly: ignore[bad-argument-type]
+        max_time_hrs=self.max_time_hours,  # pyrefly: ignore[bad-argument-type]
+        min_length_km=self.min_length_km,  # pyrefly: ignore[bad-argument-type]
+        max_length_km=self.max_length_km,  # pyrefly: ignore[bad-argument-type]
         power=self.power,
         correlation_time_type=nnx.Param,
         correlation_length_type=nnx.Param,
@@ -745,9 +747,14 @@ def concat_dims(
   Every dimension other than the horizontal ones, which the network is
   repeated over, and `levels`, if the network operates along levels.
   """
+  for name, f in feature_shapes.items():
+    if len(f.named_dims) != len(f.dims):
+      raise ValueError(
+          f'Feature {name!r} has unnamed dimensions, dims: {f.dims}.'
+      )
   kept = set(_HORIZONTAL_DIMS) | set(levels.dims if levels else ())
   return tuple(
-      sorted({d for f in feature_shapes.values() for d in f.dims} - kept)
+      sorted({d for f in feature_shapes.values() for d in f.named_dims} - kept)
   )
 
 

@@ -17,8 +17,12 @@ their size allows, and batches over the rest.
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
 to the experiment directory, and resumes
-from the latest checkpoint there if there is one. A resumed stage draws batches
-from the start of its sample order, as terrax's `RolloutTrainer` does.
+from the latest checkpoint there if there is one. The two latest checkpoints
+are preserved, and those every ``checkpoints.preserve_every`` steps if that is
+set, for as long as runs in the experiment directory keep the same settings: a
+run resumed with different settings deletes the checkpoints they do not
+preserve, and warns which. A resumed stage draws batches from the start of its
+sample order, as terrax's `RolloutTrainer` does.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import math
 import os
 import secrets
 import time
+import types
 from typing import Literal, final
 
 from absl import app
@@ -40,6 +45,7 @@ import coordax as cx
 import dacite
 from flax import nnx
 import jax
+from neuralgcm.plus import checkpointing
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
@@ -53,12 +59,14 @@ import optax
 import orbax.checkpoint as ocp
 import pandas as pd
 from terrax.core import coordinates
+from terrax.core import data_specs
 from terrax.core import field_utils
 from terrax.core import module_utils
 from terrax.core import parallelism
 from terrax.core import scales
 from terrax.core import spherical_harmonics
 from terrax.core import transforms
+from terrax.core import typing
 from terrax.core import xarray_utils
 from terrax.metrics import aggregation
 from terrax.metrics import deterministic_metrics
@@ -155,6 +163,12 @@ def target_coords(
       key: {name: _coordinate(datasets[key], name) for name in names}
       for key, names in targets.items()
   }
+
+
+def _queries_spec(coords: Specs) -> data_specs.QueriesSpec:
+  """Returns queries of target variables of coordinates `coords`."""
+  # Copies the dicts, which are invariant in their value types.
+  return {k: {n: c for n, c in v.items()} for k, v in coords.items()}
 
 
 def _levels(
@@ -335,14 +349,15 @@ class TargetsConfig:
 
   def _scales(
       self,
+      table_name: str,
       coords: dict[str, cx.Coordinate],
       model_data: model_data_lib.ModelData,
   ) -> dict[str, cx.Field]:
-    table = model_data.scale_table(self.scales)
+    table = model_data.scale_table(table_name)
     scales = {}
     for name in self.variables:
       if name not in table:
-        raise ValueError(f'Scale table {self.scales!r} has no {name!r}.')
+        raise ValueError(f'Scale table {table_name!r} has no {name!r}.')
       levels = _levels(coords[name])
       scale = model_data_lib.scale_field(
           table[name], levels, self.scale_interpolation
@@ -366,10 +381,12 @@ class TargetsConfig:
       scale_by: Sequence[scaling.ScaleFactor],
   ) -> evaluators.Evaluator:
     """Returns the evaluator of the loss of targets on `coords`."""
-    getters = None
+    getters: dict[str, typing.Transform] | None = None
     if self.scales is not None:
       getters = {
-          'crps': transforms.ScaleFields(self._scales(coords, model_data))
+          'crps': transforms.ScaleFields(
+              self._scales(self.scales, coords, model_data)
+          )
       }
     return evaluators.Evaluator(
         metrics={'crps': probabilistic_losses.CRPS(dict(self.variables))},
@@ -485,10 +502,10 @@ class LossConfig:
       self, coords: Specs, model_data: model_data_lib.ModelData
   ) -> evaluators.NestedEvaluators:
     """Returns the loss evaluator for targets on `coords`."""
-    weight_by = [weighting.GridAreaWeighting()]
+    weight_by: list[weighting.Weighting] = [weighting.GridAreaWeighting()]
     if self.wavenumber_weighting is not None:
       weight_by.append(self.wavenumber_weighting.build())
-    scale_by = []
+    scale_by: list[scaling.ScaleFactor] = []
     if self.wavenumber_scaling_power is not None:
       scale_by.append(scaling.WavenumberScaler(self.wavenumber_scaling_power))
     if self.lead_time_scaling is not None:
@@ -530,7 +547,9 @@ class LossConfig:
         ),
         transforms.ShardFields(mesh=mesh, schema='horizontal'),
     ])
-    process_map = {}
+    process_map: dict[
+        types.EllipsisType | str, transforms.TransformWithOptionalKey
+    ] = {}
     for key in self.targets:
       process_map[key] = (key, transforms.Identity())
       process_map[f'modal_{key}'] = (key, to_modal)
@@ -694,8 +713,9 @@ class CalibrationConfig:
         duration=0,
         inputs_spec=inputs_spec,
         dynamic_inputs_spec=forcings_spec,
-        queries_spec=target_coords(datasets, targets),
-        loss=None,
+        queries_spec=_queries_spec(target_coords(datasets, targets)),
+        # Calibration evaluates no loss; terrax's annotation omits `None`.
+        loss=None,  # pyrefly: ignore[bad-argument-type]
         time_sample_offset=time_sample_offset,
         train_time_slice=None,
         eval_time_slice=None,
@@ -791,14 +811,17 @@ class Parallelism:
     return terrax_trainer.create_training_mesh(spmd_mesh, self.field_partitions)
 
 
-def batch_size_per_device(batch_size: int, mesh: parallelism.Mesh) -> int:
+def batch_size_per_device(
+    batch_size: int, mesh: parallelism.Mesh | None
+) -> int:
   """Returns the share of `batch_size` samples of each device of a batch axis.
 
   Args:
     batch_size: Number of samples in a batch, over all devices.
-    mesh: Mesh whose `batch` axis shards batches.
+    mesh: Mesh whose `batch` axis shards batches, if any.
   """
-  shape = mesh.spmd_mesh.shape if mesh.spmd_mesh is not None else {}
+  spmd_mesh = mesh.spmd_mesh if mesh is not None else None
+  shape = spmd_mesh.shape if spmd_mesh is not None else {}
   devices = shape.get('batch', 1)
   per_device, remainder = divmod(batch_size, devices)
   if remainder:
@@ -852,7 +875,7 @@ class EvalMetricsConfig:
     for level in self.levels:
       for hours in self.lead_times_in_hours:
         lead_time = weighting.CoordinateMaskWeighting(
-            coordinates.TimeDelta([np.timedelta64(hours, 'h')]),
+            coordinates.TimeDelta(np.array([np.timedelta64(hours, 'h')])),
             masked_value=1.0,
             unmasked_value=0.0,
         )
@@ -993,6 +1016,41 @@ class WandbConfig:
 
 
 @dataclasses.dataclass
+class CheckpointConfig:
+  """Configuration of when checkpoints are saved, and which are preserved.
+
+  A run resumed with different values deletes the checkpoints those values
+  do not preserve.
+
+  Parameters:
+    save_every: Interval in steps between checkpoints. A checkpoint is also
+      saved after the last step.
+    preserve_every: Interval in steps between checkpoints preserved besides
+      the two latest, a multiple of `save_every`, if any. If unset, only the
+      two latest are preserved.
+  """
+
+  save_every: int = 1000
+  preserve_every: int | None = None
+
+  def __post_init__(self):
+    if self.save_every < 1:
+      raise ValueError(f'save_every must be positive, got {self.save_every}.')
+    preserve = self.preserve_every
+    if preserve is not None and (preserve < 1 or preserve % self.save_every):
+      raise ValueError(
+          'preserve_every must be a positive multiple of save_every'
+          f' {self.save_every}, got {preserve}.'
+      )
+
+  def build(self) -> checkpointing.CheckpointSchedule:
+    """Returns the schedule of checkpoints this config describes."""
+    return checkpointing.CheckpointSchedule(
+        save_every=self.save_every, preserve_every=self.preserve_every
+    )
+
+
+@dataclasses.dataclass
 class TrainConfig:
   """Configuration of training a model.
 
@@ -1014,8 +1072,7 @@ class TrainConfig:
     ema_num_steps: Number of steps the moving average of parameters spans.
     seed: Seed of the model's initial parameters and ensemble keys.
     log_every: Interval in steps between logs of the loss.
-    checkpoint_every: Interval in steps between checkpoints. A checkpoint is
-      also saved after the last step.
+    checkpoints: When checkpoints are saved, and which are preserved.
   """
 
   experiment_dir: str
@@ -1034,7 +1091,9 @@ class TrainConfig:
   ema_num_steps: int = 100
   seed: int = 0
   log_every: int = 10
-  checkpoint_every: int = 1000
+  checkpoints: CheckpointConfig = dataclasses.field(
+      default_factory=CheckpointConfig
+  )
 
   def __post_init__(self):
     if not self.stages:
@@ -1044,7 +1103,7 @@ class TrainConfig:
       raise ValueError(
           f'ensemble_size must be at least 2, got {self.ensemble_size}.'
       )
-    for name in ('ema_num_steps', 'log_every', 'checkpoint_every'):
+    for name in ('ema_num_steps', 'log_every'):
       if getattr(self, name) < 1:
         raise ValueError(f'{name} must be positive, got {getattr(self, name)}.')
     if missing := sorted(set(self.loss.targets) - set(self.data.datasets)):
@@ -1089,7 +1148,7 @@ class TrainConfig:
     trainer = training.Trainer(
         optimizer=self.optimizer.build(),
         loss=self.loss.build(coords, model_data),
-        queries_spec=coords,
+        queries_spec=_queries_spec(coords),
         ensemble_axis=cx.SizedAxis('ensemble', self.ensemble_size),
         ema_num_steps=self.ema_num_steps,
         random_process_rng_seed=self.seed,
@@ -1155,7 +1214,7 @@ class TrainConfig:
           metrics=metrics,
           loss=loss,
           step_fn=trainer.eval_step_fn(
-              model, evaluated, target_coords(datasets, targets)
+              model, evaluated, _queries_spec(target_coords(datasets, targets))
           ),
           train_data=data(self.data.time_slice),
           eval_data=data(samples.time_slice),
@@ -1213,7 +1272,7 @@ class TrainConfig:
         calibrate=calibrate,
         checkpoint_dir=os.path.join(self.experiment_dir, 'checkpoints'),
         log_every=self.log_every,
-        checkpoint_every=self.checkpoint_every,
+        checkpoint_schedule=self.checkpoints.build(),
         evaluations=evaluations,
         loss_evaluation=loss_evaluation,
         savers=functools.partial(self.savers_for, options),
@@ -1241,7 +1300,7 @@ class TrainConfig:
     # Only the first process saves metrics, as terrax's `RolloutTrainer` does.
     if jax.process_index() != 0:
       return [], None
-    savers = [
+    savers: list[metrics_lib.OnlineMetricsSaver] = [
         metrics_lib.JsonMetricsSaver(
             os.path.join(self.experiment_dir, 'metrics')
         )
@@ -1559,8 +1618,8 @@ class Training:
     checkpoint_dir: Directory of checkpoints of the training state and the
       normalization statistics.
     log_every: Interval in steps between logs of the loss.
-    checkpoint_every: Interval in steps between checkpoints. A checkpoint is
-      also saved after the last step.
+    checkpoint_schedule: Steps at which checkpoints are saved, and which are
+      preserved. A checkpoint is also saved after the last step.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
@@ -1577,7 +1636,7 @@ class Training:
   calibrate: Callable[[], None] | None
   checkpoint_dir: str
   log_every: int
-  checkpoint_every: int
+  checkpoint_schedule: checkpointing.CheckpointSchedule
   evaluations: Callable[[], Sequence[_Evaluation]] = list
   loss_evaluation: Callable[[coordinates.TimeDelta], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
@@ -1625,13 +1684,17 @@ class Training:
     # Checkpoints hold the training state and the normalization statistics.
     treedef = jax.tree.structure((state, self.statistics()))
     total_steps = sum(stage.steps for stage in self.stages)
-    with ocp.CheckpointManager(
-        self.checkpoint_dir,
-        options=ocp.CheckpointManagerOptions(max_to_keep=2),
-    ) as checkpoints:
+    schedule = self.checkpoint_schedule
+    with schedule.manager(self.checkpoint_dir) as checkpoints:
       start = checkpoints.latest_step() or 0
       if start:
         logging.info('Resuming from the checkpoint of step %d.', start)
+        if unpreserved := schedule.unpreserved(checkpoints.all_steps()):
+          logging.warning(
+              'The checkpoints of steps %s are not preserved by the current'
+              ' checkpoint settings and will be deleted at the next save.',
+              unpreserved,
+          )
         leaves = checkpoints.restore(
             start,
             args=ocp.args.StandardRestore(
@@ -1645,9 +1708,10 @@ class Training:
       if start >= total_steps:
         return state
 
-      def save_checkpoint(step):
+      def save_checkpoint(step, force=False):
+        # Saves at the steps of the schedule only, unless forced.
         leaves = jax.tree.leaves((state, self.statistics()))
-        checkpoints.save(step, args=ocp.args.StandardSave(leaves))
+        checkpoints.save(step, args=ocp.args.StandardSave(leaves), force=force)
 
       def evaluate(step, evaluations):
         nonlocal train_seconds, train_steps
@@ -1690,7 +1754,7 @@ class Training:
               evaluate(step, due)
             # Checkpoints follow evaluations, so a run resumed from one has
             # evaluated its step.
-            if step > start and step % self.checkpoint_every == 0:
+            if step > start:
               save_checkpoint(step)
             begin = time.time()
             inputs, forcings = next(batches)
@@ -1707,7 +1771,8 @@ class Training:
       state = jax.block_until_ready(state)
       train_seconds, train_steps = 0.0, 0
       evaluate(total_steps, stage_evaluations)
-      save_checkpoint(total_steps)
+      # The last step need not be one of the schedule's.
+      save_checkpoint(total_steps, force=True)
       checkpoints.wait_until_finished()
     return state
 
@@ -1748,13 +1813,14 @@ def load_config(path: str) -> TrainConfig:
 def parallelism_from_flags() -> Parallelism:
   """Returns the sharding and rematerialization the launch flags describe."""
   parts = _REMAT_PARTS if 'all' in _REMAT.value else _REMAT.value
+  policy: training.RematPolicy = 'remat'
   return Parallelism(
       z_shards=_Z_SHARDS.value,
       x_shards=_X_SHARDS.value,
       y_shards=_Y_SHARDS.value,
       field_partitions=yaml.safe_load(_FIELD_PARTITIONS.value),
       remat=training.RematConfig(
-          **{f'{part}_policy': 'remat' for part in parts}
+          **{f'{part}_policy': policy for part in parts}
       ),
   )
 

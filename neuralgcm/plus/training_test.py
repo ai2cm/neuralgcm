@@ -9,6 +9,7 @@ import optax
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
+import pytest
 from terrax.core import coordinates
 
 
@@ -25,6 +26,7 @@ def _flat(
 
 class TrainerTest(absltest.TestCase):
 
+  @pytest.mark.slow
   def test_matches_rollout_trainer(self):
     model = training_test_utils.tiny_model()
     # Plain gradient descent, so that updates are proportional to gradients.
@@ -48,15 +50,18 @@ class TrainerTest(absltest.TestCase):
 
     trainer = training.Trainer(
         optimizer=optimizer,
-        loss=stage.loss,
+        # Typed to allow nested evaluators; this stage's loss is not nested.
+        loss=stage.loss,  # pyrefly: ignore[bad-argument-type]
         queries_spec=stage.queries_spec,
         ensemble_axis=training_test_utils.ENSEMBLE,
         ema_num_steps=training_test_utils.EMA_NUM_STEPS,
         random_process_rng_seed=stage.random_process_rng_seed,
     )
-    initial = trainer.init(model)
-    state, loss = trainer.train_step_fn(model)(initial, step, inputs, forcings)
-    initial = _flat(initial.params)
+    initial_state = trainer.init(model)
+    state, loss = trainer.train_step_fn(model)(
+        initial_state, step, inputs, forcings
+    )
+    initial = _flat(initial_state.params)
     params = _flat(state.params)
     ema = _flat(state.ema_params)
 
