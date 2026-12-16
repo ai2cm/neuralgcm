@@ -491,7 +491,7 @@ def check_interval_contract(
   )(start, forcing)
   for name, field in runs['continued'].items():
     with test.subTest(f'carries_the_history_of_{name}'):
-      _assert_close(test, field, unbroken[name], steps=2 * steps)
+      assert_close(field.data, unbroken[name].data, steps=2 * steps)
 
   def mean_value(tendencies):
     state = stepper.interval(start, forcing, steps=steps, tendencies=tendencies)
@@ -516,28 +516,33 @@ def _in_another_dtype(fields: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
   }
 
 
-def _assert_close(
-    test: unittest.TestCase, field: cx.Field, expected: cx.Field, steps: int
+def assert_close(
+    actual: jax.typing.ArrayLike,
+    expected: jax.typing.ArrayLike,
+    steps: int,
+    err_msg: str = '',
 ) -> None:
-  """Asserts `field` is `expected` to the rounding of `steps` steps.
+  """Asserts `actual` is `expected` to the rounding of `steps` steps.
 
   Programs compiled apart may round each step's few operations differently, by
-  an ulp or so of the field's dtype; this allows four per step, of the field's
+  an ulp or so of the array's dtype; this allows four per step, of the array's
   largest value. Other dtypes, such as a flag's, must be equal.
 
   Args:
-    test: the test case to assert with.
-    field: the field to check.
-    expected: the field it should be.
+    actual: the array to check.
+    expected: the array it should be.
     steps: the steps that made each.
+    err_msg: the message to fail with.
   """
-  actual, wanted = np.asarray(field.data), np.asarray(expected.data)
+  actual, expected = np.asarray(actual), np.asarray(expected)
   if np.issubdtype(actual.dtype, np.floating):
     rounding = 4 * steps * float(np.finfo(actual.dtype).eps)
-    largest = float(np.max(np.abs(wanted), initial=0.0))
-    np.testing.assert_allclose(actual, wanted, rtol=0, atol=rounding * largest)
+    largest = float(np.max(np.abs(expected), initial=0.0))
+    np.testing.assert_allclose(
+        actual, expected, rtol=0, atol=rounding * largest, err_msg=err_msg
+    )
   else:
-    test.assertTrue(np.array_equal(actual, wanted))
+    np.testing.assert_array_equal(actual, expected, err_msg=err_msg)
 
 
 def _assert_like(
