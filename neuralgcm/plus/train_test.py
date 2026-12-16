@@ -1133,7 +1133,7 @@ class DemoParityTest(absltest.TestCase):
     )
 
   def test_init_from(self):
-    # The demo starts from scratch, and a warm start resets the optimizer
+    # The demo starts from scratch, and a warm start continues the optimizer
     # state by default as terrax's does.
     self.assertIsNone(train.TrainConfig.from_dict(DEMO_TRAINING).init_from)
     initial = self.demo['initial_checkpoint']

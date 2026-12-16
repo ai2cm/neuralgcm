@@ -958,7 +958,8 @@ class WandbConfig:
 class InitialCheckpoint:
   """A training checkpoint of another run that a new run starts from.
 
-  See `InitFromConfig`, which builds it.
+  See `InitFromConfig`, which builds it. Unlike terrax's `InitialCheckpoint`,
+  it names a step that exists, resolved when the run is built.
 
   Attributes:
     checkpoint_dir: Directory of the other run's training checkpoints.
@@ -1004,7 +1005,9 @@ class InitFromConfig:
     experiment_dir: Experiment directory of the other run. Its training
       checkpoints are read from `train_checkpoints`, or from `checkpoints`
       for runs from before that name.
-    step: Step of the training checkpoint, or null for the latest.
+    step: Step of the training checkpoint, or null for the latest. Set it
+      when the other run is still training: a relaunch before the run's
+      first checkpoint would otherwise start from a newer one.
     reset_optimizer_state: Whether to start at step 0 from the moving average
       of parameters with a new optimizer state, as above. False by default,
       as in terrax's `InitialCheckpoint`.
@@ -1666,7 +1669,7 @@ class Training:
 
     As in terrax's `RolloutTrainer`, an evaluation evaluates the state after
     `step` training steps if its cadence divides `step + 1`, as well as the
-    state before the first step of a run that does not resume and the state
+    state before the first step of a run that starts at step 0 and the state
     after the last step, and its metrics are saved under `step`. With the
     metrics of the evaluations at their most frequent cadence is saved the
     mean duration of the training steps since the last such evaluation.
