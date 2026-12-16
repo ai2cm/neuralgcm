@@ -257,6 +257,43 @@ class LayoutTest(absltest.TestCase):
     jax.tree.map(np.testing.assert_array_equal, restored, (state, statistics))
     jax.tree.map(np.testing.assert_array_equal, latest, _state(2.0))
 
+  def test_restores_the_moving_average_of_parameters_of_both_layouts(self):
+    directory = self.create_tempdir().full_path
+    state, statistics = _state(1.0)
+    with ocp.CheckpointManager(directory) as checkpoints:
+      checkpoints.save(
+          1, args=ocp.args.StandardSave(jax.tree.leaves((state, statistics)))
+      )
+      checkpoints.wait_until_finished()
+    with _schedule(1).manager(directory) as checkpoints:
+      args = checkpointing.save_args(*_state(2.0), _tiny_model_config())
+      checkpoints.save(2, args=args)
+      checkpoints.wait_until_finished()
+      template, template_statistics = _state(0.0)
+
+      def unneeded():
+        raise AssertionError('Named items are read without the train state.')
+
+      flat = checkpointing.restore_ema_params(
+          checkpoints,
+          1,
+          template.ema_params,
+          template_statistics,
+          lambda: template,
+      )
+      named = checkpointing.restore_ema_params(
+          checkpoints, 2, template.ema_params, template_statistics, unneeded
+      )
+    jax.tree.map(
+        np.testing.assert_array_equal, flat, (state.ema_params, statistics)
+    )
+    latest, latest_statistics = _state(2.0)
+    jax.tree.map(
+        np.testing.assert_array_equal,
+        named,
+        (latest.ema_params, latest_statistics),
+    )
+
 
 class CheckModelConfigTest(absltest.TestCase):
 

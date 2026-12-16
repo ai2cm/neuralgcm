@@ -20,7 +20,8 @@ statistics and the model config to ``train_checkpoints/<step>`` in the
 experiment directory, and resumes from the latest one there if there is one
 (see `checkpointing` for their layout, and for runs from before that name,
 which kept them in ``checkpoints``). A run resumed with a model config other
-than its checkpoint's fails before loading any data. A checkpoint is saved
+than the one its checkpoint records fails before loading any data; checkpoints
+from before records are not checked. A checkpoint is saved
 every ``checkpoint_every`` steps, at the end of every stage, and once
 ``checkpoint_every_seconds`` have passed since the latest one. The two latest
 checkpoints are kept, those at the ends of stages, and those every

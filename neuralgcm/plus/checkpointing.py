@@ -342,6 +342,42 @@ def restore(
   )
 
 
+def restore_ema_params(
+    checkpoints: ocp.CheckpointManager,
+    step: int,
+    ema_params: nnx.State,
+    statistics: nnx.State,
+    train_state: Callable[[], training.TrainState],
+) -> tuple[nnx.State, nnx.State]:
+  """Returns the moving average of parameters and statistics of `step`.
+
+  Only those items are read, except from checkpoints of the flat layout (see
+  the module docstring), which are read in full.
+
+  Args:
+    checkpoints: Manager of the checkpoints, from `CheckpointSchedule.manager`
+      or `read_only_manager`.
+    step: Step of the checkpoint.
+    ema_params: Moving average of parameters of the structure and shardings
+      restored.
+    statistics: Normalization statistics of the structure and shardings
+      restored.
+    train_state: Returns the training state of the structure and shardings
+      restored, called for checkpoints of the flat layout only.
+  """
+  if _FLAT in checkpoints.item_metadata(step).keys():
+    state, statistics = restore(checkpoints, step, train_state(), statistics)
+    return state.ema_params, statistics
+  restored = checkpoints.restore(
+      step,
+      args=ocp.args.Composite(**{
+          _EMA_PARAMS: ocp.args.StandardRestore(ema_params),
+          _STATISTICS: ocp.args.StandardRestore(statistics),
+      }),
+  )
+  return restored[_EMA_PARAMS], restored[_STATISTICS]
+
+
 def model_config_record(
     checkpoints: ocp.CheckpointManager, step: int
 ) -> dict[str, Any] | None:
@@ -358,7 +394,7 @@ def model_config_record(
   return restored[_MODEL_CONFIG]
 
 
-def _differences(saved: Any, current: Any, path: str = '') -> list[str]:
+def _differences(saved: Any, current: Any, path: str) -> list[str]:
   """Returns the dotted paths of the entries of two JSON values that differ."""
   # Records are JSON: dicts are compared by key, other values as a whole.
   if isinstance(saved, dict) and isinstance(current, dict):
@@ -395,7 +431,7 @@ def check_model_config(
       version or cannot be read as a config.
   """
   version = record.get('format_version')
-  if isinstance(version, int) and version < inference_checkpoint.FORMAT_VERSION:
+  if version in range(inference_checkpoint.FORMAT_VERSION):
     logging.warning(
         'The model config of the training checkpoint %s is of format version'
         " %d, older than this code's %d, and is not compared with the"
@@ -415,6 +451,7 @@ def check_model_config(
   if differences := _differences(
       inference_checkpoint.model_config_record(saved)['model'],
       inference_checkpoint.model_config_record(config)['model'],
+      '',
   ):
     raise ValueError(
         'The model config differs from that of the training checkpoint'

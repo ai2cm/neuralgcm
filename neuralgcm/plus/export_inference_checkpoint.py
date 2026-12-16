@@ -50,6 +50,12 @@ _OUTPUT = flags.DEFINE_string(
 
 _LATEST = 'latest'
 
+flags.register_validator(
+    'step',
+    lambda value: value == _LATEST or value.isdigit(),
+    message='--step must be "latest" or a non-negative integer.',
+)
+
 
 def export(experiment_dir: str, step: int | None, output: str | None) -> str:
   """Saves an inference checkpoint of a training checkpoint, returning its path.
@@ -97,21 +103,17 @@ def export(experiment_dir: str, step: int | None, output: str | None) -> str:
         parallelism.Mesh(), model_data, nnx.Rngs(config.seed)
     )
     params = nnx.state(model, nnx.Param)
-    # The structure of the state restored, which checkpoints from before items
-    # were named need in full.
-    template = training.TrainState(
-        params, config.optimizer.build().init(params), params
-    )
-    state, statistics = checkpointing.restore(
+    ema_params, statistics = checkpointing.restore_ema_params(
         checkpoints,
         step,
-        template,
+        params,
         nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS),
+        lambda: training.TrainState(
+            params, config.optimizer.build().init(params), params
+        ),
     )
   nnx.update(model, statistics)
-  inference_checkpoint.save(
-      output, model_config, model_data, model, state.ema_params
-  )
+  inference_checkpoint.save(output, model_config, model_data, model, ema_params)
   return output
 
 
