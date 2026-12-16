@@ -20,8 +20,10 @@ the interface:
   inputs        temperature (K), salinity (psu) on the nodes' layers;
                 u_velocity, v_velocity (m/s, east and north) on the
                 elements' layers; sea_surface_height (m) on the nodes
-  forcing       the near-surface air on the nodes, `SURFACE_AIR`, which
-                fesom-jax's bulk formulae turn into the surface fluxes
+  forcing       the near-surface air on the nodes, `SURFACE_AIR`, and the
+                precipitation in the form the stepper takes
+                (`PRECIPITATION`), which fesom-jax's bulk formulae turn into
+                the surface fluxes
   tendencies    of the temperature (K/s), salinity (psu/s) and velocity
                 (m/s^2, east and north), held over every step
 
@@ -63,7 +65,6 @@ import jax
 import jax.numpy as jnp
 from neuralgcm.ocean import coordinates
 from neuralgcm.ocean import stepper as stepper_lib
-from neuralgcm.ocean.fesom import coordinates as fesom_coordinates
 import numpy as np
 
 PRECISIONS = fesom_precision.PRECISIONS
@@ -79,8 +80,15 @@ SURFACE_AIR = {
     'v_wind': 'm/s, north',
     'downward_shortwave': 'W/m^2',
     'downward_longwave': 'W/m^2',
-    # rain and snow: snow where the air is below freezing
-    'precipitation': 'kg/m^2/s',
+}
+
+# The precipitation the forcing also holds, on the nodes, in each form a
+# stepper can take it: "total", rain and snow together, which the stepper
+# takes as snow where the air is below freezing and rain elsewhere; or
+# "rain_and_snow", each given apart, as a dataset that splits them gives them.
+PRECIPITATION = {
+    'total': {'precipitation': 'kg/m^2/s'},
+    'rain_and_snow': {'rainfall': 'kg/m^2/s', 'snowfall': 'kg/m^2/s'},
 }
 
 # The state's flag, true until the first step after a cold start.
@@ -273,6 +281,7 @@ class FesomStepper(stepper_lib.OceanStepper):
       *,
       dt: np.timedelta64 = DEFAULT_TIMESTEP,
       precision: str = 'single',
+      precipitation: str = 'total',
   ):
     """Builds the stepper on the mesh in `mesh_dir`.
 
@@ -281,12 +290,21 @@ class FesomStepper(stepper_lib.OceanStepper):
         such as `fesom_jax.mesh.DEFAULT_PI_MESH_DIR`.
       dt: the step, a positive whole number of seconds.
       precision: the precision the stepper works in, one of `PRECISIONS`.
+      precipitation: the form its forcing gives the precipitation in, one of
+        `PRECIPITATION`.
 
     Raises:
-      ValueError: `dt` is not a positive whole number of seconds, or
-        `precision` is not one of `PRECISIONS`.
+      ValueError: `dt` is not a positive whole number of seconds, `precision`
+        is not one of `PRECISIONS`, or `precipitation` not one of
+        `PRECIPITATION`.
     """
     fesom_precision.check(precision)
+    if precipitation not in PRECIPITATION:
+      raise ValueError(
+          f'precipitation must be one of {sorted(PRECIPITATION)}, not'
+          f' {precipitation!r}'
+      )
+    self._precipitation = nnx.static(precipitation)
     seconds = dt / np.timedelta64(1, 's')
     if not (seconds > 0 and seconds == int(seconds)):
       raise ValueError(
@@ -296,10 +314,14 @@ class FesomStepper(stepper_lib.OceanStepper):
     self._precision = nnx.static(precision)
     with jax.enable_x64(True):
       mesh = fesom_mesh.load_mesh(mesh_dir)
-      self.nodes = nnx.static(fesom_coordinates.nodes(mesh))
-      self.elements = nnx.static(fesom_coordinates.elements(mesh))
-      self.levels = nnx.static(fesom_coordinates.levels(mesh))
-      self.interfaces = nnx.static(fesom_coordinates.interfaces(mesh))
+      # the nodes where they are on the Earth: fesom-jax holds their positions
+      # both geographic and in its rotated frame, in radians
+      longitude, latitude = np.degrees(np.asarray(mesh.geo_coord_nod2D)).T
+      self.nodes = nnx.static(coordinates.MeshNodes(longitude, latitude))
+      self.elements = nnx.static(coordinates.elements(mesh.elem2D))
+      # fesom-jax pads its nl - 1 layers to nl, as long as their interfaces
+      self.levels = nnx.static(coordinates.levels(mesh.nl))
+      self.interfaces = nnx.static(coordinates.interfaces(mesh.nl))
       # FESOM2's single-precision build takes the free surface's other
       # preconditioner (fesom_jax.run)
       operator = fesom_ssh.build_ssh_operator(
@@ -365,7 +387,8 @@ class FesomStepper(stepper_lib.OceanStepper):
 
   @property
   def forcing_coordinates(self) -> dict[str, cx.Coordinate]:
-    return {name: self.nodes for name in SURFACE_AIR}
+    names = SURFACE_AIR | PRECIPITATION[self._precipitation]
+    return {name: self.nodes for name in names}
 
   @property
   def tendency_coordinates(self) -> dict[str, cx.Coordinate]:
@@ -451,7 +474,7 @@ class FesomStepper(stepper_lib.OceanStepper):
 
     Args:
       state: the state to step from.
-      forcing: the air, `SURFACE_AIR`, held over every step.
+      forcing: the air, each of `forcing_coordinates`, held over every step.
       steps: the number of steps.
       tendencies: tendencies held over every step, some of
         `tendency_coordinates`; None for none.
@@ -592,26 +615,33 @@ class FesomStepper(stepper_lib.OceanStepper):
     return jnp.stack([u, v], axis=-1)
 
   def _air(self, forcing: Mapping[str, cx.Field]) -> dict[str, jax.Array]:
-    """The air as the fields of fesom-jax's record but its restoring target.
+    """`forcing` converted to the fields of fesom-jax's `StepForcing`.
 
-    fesom-jax takes the air temperature in degrees Celsius, the wind in the
-    rotated frame and the rain and snow apart, in m/s of water; the
-    precipitation falls as snow where the air is below freezing. Without sea
-    ice, fesom-jax only adds the two into the fresh-water flux, so the split
-    shows only once the ocean has sea ice to take snow onto. The
-    chlorophyll that sets how deep the shortwave reaches is FESOM2's constant
-    (`fesom_jax.config.CHL_CONST`).
+    All but `Ssurf_month`, the salinity restoring target, which `interval`
+    sets at each step. fesom-jax takes the air temperature in degrees
+    Celsius, the wind in the rotated frame and the rain and snow apart, in
+    m/s of water. A total precipitation falls as snow where the air is below
+    freezing. Without sea ice, fesom-jax only adds rain and snow into the
+    fresh-water flux, so how they are split shows only once the ocean has sea
+    ice to take snow onto. The chlorophyll that sets how deep the shortwave
+    reaches is FESOM2's constant (`fesom_jax.config.CHL_CONST`).
     """
     air = {
         name: jnp.asarray(forcing[name].data, self._dtype)
-        for name in SURFACE_AIR
+        for name in self.forcing_coordinates
     }
     celsius = air['air_temperature'] - CELSIUS_TO_KELVIN
     u, v = rotation.to_model_frame(
         air['u_wind'], air['v_wind'], self._node_frame.get_value()
     )
-    water = air['precipitation'] / FRESH_WATER_DENSITY
-    freezing = celsius < 0.0
+    if self._precipitation == 'rain_and_snow':
+      rain = air['rainfall'] / FRESH_WATER_DENSITY
+      snow = air['snowfall'] / FRESH_WATER_DENSITY
+    else:
+      water = air['precipitation'] / FRESH_WATER_DENSITY
+      freezing = celsius < 0.0
+      rain = jnp.where(freezing, 0.0, water)
+      snow = jnp.where(freezing, water, 0.0)
     return dict(
         u_air=u,
         v_air=v,
@@ -619,8 +649,8 @@ class FesomStepper(stepper_lib.OceanStepper):
         shortwave=air['downward_shortwave'],
         longwave=air['downward_longwave'],
         Tair=celsius,
-        prec_rain=jnp.where(freezing, 0.0, water),
-        prec_snow=jnp.where(freezing, water, 0.0),
+        prec_rain=rain,
+        prec_snow=snow,
         chl=jnp.full_like(celsius, fesom_config.CHL_CONST),
     )
 

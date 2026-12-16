@@ -19,6 +19,7 @@ from fesom_jax import surface_forcing
 from fesom_jax import tke as fesom_tke
 import jax
 import jax.numpy as jnp
+from neuralgcm.ocean import coordinates
 from neuralgcm.ocean import testing
 from neuralgcm.ocean.fesom import stepper as stepper_lib
 import numpy as np
@@ -49,9 +50,13 @@ _ROUND_TRIP = {
 
 
 @functools.cache
-def _pi_stepper(precision: str) -> stepper_lib.FesomStepper:
+def _pi_stepper(
+    precision: str, precipitation: str = 'total'
+) -> stepper_lib.FesomStepper:
   """A stepper on fesom-jax's pi mesh, with its default step of 30 minutes."""
-  return stepper_lib.FesomStepper(PI_MESH, precision=precision)
+  return stepper_lib.FesomStepper(
+      PI_MESH, precision=precision, precipitation=precipitation
+  )
 
 
 @functools.cache
@@ -78,8 +83,9 @@ def _air(
   """A record of the near-surface air, varying from node to node.
 
   The air is below freezing toward the poles and above it in the tropics, so
-  that precipitation falls as both rain and snow, and the wind blows mostly
-  northward, so that an unrotated or swapped component shows.
+  that a total precipitation falls as both rain and snow, and the wind blows
+  mostly northward, so that an unrotated or swapped component shows. Rain
+  and snow given apart differ from each other and from the total.
 
   Args:
     stepper: the stepper the air forces.
@@ -95,6 +101,8 @@ def _air(
       'downward_shortwave': 100.0 + 150.0 * np.cos(latitude),
       'downward_longwave': 280.0 + 70.0 * np.cos(latitude),
       'precipitation': 1e-5 * (2.0 + np.sin(2.0 * longitude)),
+      'rainfall': 1e-5 * (1.5 + np.cos(longitude)),
+      'snowfall': 1e-6 * (1.0 + np.sin(latitude) ** 2),
   }
   if other:
     air = {
@@ -105,10 +113,12 @@ def _air(
         'downward_shortwave': 2.0 * air['downward_shortwave'],
         'downward_longwave': air['downward_longwave'] + 40.0,
         'precipitation': 3.0 * air['precipitation'],
+        'rainfall': 0.5 * air['rainfall'],
+        'snowfall': 4.0 * air['snowfall'],
     }
   return {
-      name: cx.field(jnp.asarray(values, jnp.float32), stepper.nodes)
-      for name, values in air.items()
+      name: cx.field(jnp.asarray(air[name], jnp.float32), stepper.nodes)
+      for name in stepper.forcing_coordinates
   }
 
 
@@ -148,8 +158,9 @@ def _fesom_jax_interval(precision: str):
     precision: the precision fesom-jax runs in.
 
   Returns:
-    A function of the State, the air (`SURFACE_AIR`, in its units) and
-    tendency rates (the stepper's, in its units), giving the State after.
+    A function of the State, the air (`SURFACE_AIR` and the precipitation in
+    either form of `PRECIPITATION`, in their units) and tendency rates (the
+    stepper's, in its units), giving the State after.
   """
   mesh = _pi_mesh()
   seconds = 1800.0
@@ -170,20 +181,26 @@ def _fesom_jax_interval(precision: str):
 
   def interval(ocean, air, rates):
     # the air in fesom-jax's units and frame: degrees Celsius, the wind in
-    # the rotated frame, the precipitation in m/s of water (1000 kg/m^3), as
-    # snow where the air is below freezing and rain elsewhere, and FESOM2's
-    # constant chlorophyll
+    # the rotated frame, the rain and snow in m/s of water (1000 kg/m^3), a
+    # total as snow where the air is below freezing and rain elsewhere, and
+    # FESOM2's constant chlorophyll
     celsius = air['air_temperature'] - 273.15
     u_air, v_air = rotation.to_model_frame(
         air['u_wind'], air['v_wind'], node_frame
     )
-    water = air['precipitation'] / 1000.0
+    if 'precipitation' in air:
+      water = air['precipitation'] / 1000.0
+      rain = jnp.where(celsius < 0.0, 0.0, water)
+      snow = jnp.where(celsius < 0.0, water, 0.0)
+    else:
+      rain = air['rainfall'] / 1000.0
+      snow = air['snowfall'] / 1000.0
     forcing = dict(
         Tair=celsius,
         u_air=u_air,
         v_air=v_air,
-        prec_rain=jnp.where(celsius < 0.0, 0.0, water),
-        prec_snow=jnp.where(celsius < 0.0, water, 0.0),
+        prec_rain=rain,
+        prec_snow=snow,
         shum=air['specific_humidity'],
         shortwave=air['downward_shortwave'],
         longwave=air['downward_longwave'],
@@ -231,6 +248,33 @@ def _floats(fields) -> dict[str, np.dtype]:
 
 
 class FesomStepperTest(parameterized.TestCase):
+
+  def test_its_coordinates_are_the_meshs(self):
+    stepper = _pi_stepper('single')
+    mesh = _pi_mesh()
+    # the nodes are where they are on the Earth, in degrees: fesom-jax's
+    # rotation takes their rotated positions back to the geographic
+    rotated = np.asarray(mesh.coord_nod2D)
+    longitude, latitude = rotation.geographic_coordinates(
+        rotated[:, 0], rotated[:, 1]
+    )
+    np.testing.assert_allclose(
+        np.deg2rad(stepper.nodes.latitude), latitude, atol=1e-9
+    )
+    # longitudes agree around the circle, whichever turn each is given in
+    turns = np.deg2rad(stepper.nodes.longitude) - longitude
+    np.testing.assert_allclose(np.sin(turns), 0.0, atol=1e-9)
+    np.testing.assert_allclose(np.cos(turns), 1.0, atol=1e-9)
+    # fesom-jax pads its nl - 1 layers to nl, as many as their interfaces
+    for axis, name, size in (
+        (stepper.nodes, coordinates.NODES, mesh.nod2D),
+        (stepper.elements, coordinates.ELEMENTS, mesh.elem2D),
+        (stepper.levels, coordinates.LEVELS, mesh.nl),
+        (stepper.interfaces, coordinates.INTERFACES, mesh.nl),
+    ):
+      with self.subTest(name):
+        self.assertEqual(axis.dims, (name,))
+        self.assertEqual(axis.shape, (size,))
 
   # Compiling its several intervals takes over a minute on CI's runners.
   @_EACH_PRECISION
@@ -399,7 +443,21 @@ class FesomStepperTest(parameterized.TestCase):
 
   @_EACH_PRECISION
   def test_steps_as_fesom_jax_steps(self, precision):
-    stepper = _pi_stepper(precision)
+    self._assert_steps_as_fesom_jax_steps(_pi_stepper(precision))
+
+  def test_steps_given_rain_and_snow_apart_as_fesom_jax_steps(self):
+    # without sea ice fesom-jax takes only their sum, so this shows that the
+    # stepper takes both, in fesom-jax's units, but not which is which
+    stepper = _pi_stepper('single', precipitation='rain_and_snow')
+    self.assertContainsSubset(
+        {'rainfall', 'snowfall'}, stepper.forcing_coordinates
+    )
+    self.assertNotIn('precipitation', stepper.forcing_coordinates)
+    self._assert_steps_as_fesom_jax_steps(stepper)
+
+  def _assert_steps_as_fesom_jax_steps(self, stepper):
+    """Asserts that `stepper` steps as `_fesom_jax_interval` does."""
+    precision = stepper.precision
     start = stepper.cold_start(_ocean(stepper))
     air = _air(stepper)
     tendencies = _tendencies(stepper)
@@ -444,6 +502,10 @@ class FesomStepperTest(parameterized.TestCase):
         (
             'a_precision_fesom_jax_lacks',
             lambda: stepper_lib.FesomStepper(PI_MESH, precision='half'),
+        ),
+        (
+            'a_form_of_precipitation_it_lacks',
+            lambda: stepper_lib.FesomStepper(PI_MESH, precipitation='hail'),
         ),
     ):
       with self.subTest(name):
