@@ -486,6 +486,29 @@ class FesomStepper(stepper_lib.OceanStepper):
     inputs = self.input_coordinates
     return {name: inputs[name] for name in tuple(_TRACERS) + _VELOCITY}
 
+  @property
+  def wet_areas(self) -> stepper_lib.WetAreas:
+    """fesom-jax's areas of the water in the cells of each column.
+
+    A node column's cells take its control volume's area (`areasvol`), an
+    element column's its triangle's (`elem_area`), each where fesom-jax's
+    masks hold water and zero elsewhere, as fesom-jax leaves its padded last
+    level dry.
+    """
+    mesh = self.mesh
+    nodes = np.where(
+        np.asarray(mesh.node_layer_mask, bool), np.asarray(mesh.areasvol), 0.0
+    )
+    elements = np.where(
+        np.asarray(mesh.elem_layer_mask, bool),
+        np.asarray(mesh.elem_area)[:, None],
+        0.0,
+    )
+    return stepper_lib.WetAreas(
+        cx.field(nodes, self.input_coordinates['temperature']),
+        cx.field(elements, self.input_coordinates['u_velocity']),
+    )
+
   def cold_start(self, inputs: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
     """fesom-jax's state at rest but for `inputs`, on its wet cells.
 

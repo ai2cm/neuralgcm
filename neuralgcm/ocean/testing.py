@@ -91,6 +91,7 @@ class LightStepper(stepper_lib.OceanStepper):
       levels: int,
       dt: np.timedelta64 = np.timedelta64(600, 's'),
       dtype: jnp.dtype = jnp.float32,
+      wet_areas: stepper_lib.WetAreas | None = None,
   ):
     """Builds the stepper.
 
@@ -100,6 +101,9 @@ class LightStepper(stepper_lib.OceanStepper):
       levels: the number of layers.
       dt: the step, positive.
       dtype: the dtype of the state.
+      wet_areas: the area of the water in each cell, on the stepper's
+        coordinates; None for every cell wet, each column of one square
+        metre. The stepper steps dry cells as wet ones.
     """
     if not dt > np.timedelta64(0, 's'):
       raise ValueError(f'the step must be a positive time, not {dt}')
@@ -108,6 +112,7 @@ class LightStepper(stepper_lib.OceanStepper):
     self.levels = nnx.static(coordinates.levels(levels))
     self._dt = nnx.static(dt)
     self.dtype = nnx.static(jnp.dtype(dtype))
+    self._wet_areas = nnx.static(wet_areas)
 
   @property
   def dt(self) -> np.timedelta64:
@@ -139,6 +144,17 @@ class LightStepper(stepper_lib.OceanStepper):
   def tendency_coordinates(self) -> dict[str, cx.Coordinate]:
     inputs = self.input_coordinates
     return {name: inputs[name] for name in _TRACERS + _VELOCITY}
+
+  @property
+  def wet_areas(self) -> stepper_lib.WetAreas:
+    if self._wet_areas is not None:
+      return self._wet_areas
+    node_volume = self.input_coordinates['temperature']
+    element_volume = self.input_coordinates['u_velocity']
+    return stepper_lib.WetAreas(
+        cx.field(np.ones(node_volume.shape), node_volume),
+        cx.field(np.ones(element_volume.shape), element_volume),
+    )
 
   def cold_start(self, inputs: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
     coordinates_of = self.input_coordinates

@@ -61,6 +61,11 @@ shipped inside fesom-jax so that tests can run without downloading data.
 components in it are along the frame's local x and y, not east and north;
 `fesom_jax.rotation` turns them between the two.
 
+**Wet cell** and **dry cell**: a cell of an ocean mesh's columns, one node or
+element on one level, that holds water, and one that does not, below the sea
+floor or on land. A model holds values on dry cells too (fesom-jax holds
+zero), so a loss weighs them by zero (`neuralgcm.ocean.losses`).
+
 ## Model structure
 
 **Dynamical core** (dycore): the numerical solver of the primitive equations,
