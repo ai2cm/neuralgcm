@@ -790,7 +790,8 @@ def _reference_ema(state: trainer.ExperimentState) -> Any:
 class ReferenceInitialCheckpointTest(absltest.TestCase):
   """terrax's warm start takes what `InitFromTest` checks a run takes.
 
-  But for the moving average terrax resets to, see below.
+  But for the moving average terrax resets to, which a terrax bug makes
+  differ, see below.
   """
 
   @pytest.mark.slow
@@ -807,9 +808,13 @@ class ReferenceInitialCheckpointTest(absltest.TestCase):
     step = 10
     source.save_checkpoint(step, auto_restart, state)
     source.checkpoint_manager.wait_until_finished()
-    # terrax checkpoints, evaluates and resets to its moving average updated
-    # once more with the current parameters, not the moving average it trains
-    # with, which `training.Trainer`'s equals and plus resets to.
+    # A terrax bug, fixed by https://github.com/neuralgcm/terrax/pull/204,
+    # updates the moving average once more with the latest parameters before
+    # saving it, so its reset starts from that rather than from the moving
+    # average it trains with, which `training.Trainer`'s equals and plus
+    # resets to.
+    # TODO: once the pinned terrax has that fix, expect
+    # `_reference_ema(state)` here, compared exactly below.
     decay = 1 - 2 / (training_test_utils.EMA_NUM_STEPS + 1)
     ema_params = jax.tree.map(
         lambda ema, params: decay * ema + (1 - decay) * params,
@@ -837,8 +842,10 @@ class ReferenceInitialCheckpointTest(absltest.TestCase):
     with self.subTest('resets_to_the_moving_average'):
       start, initial_state = initial(reset_optimizer_state=True)
       self.assertEqual(start, 0)
-      # Computed here eagerly and by terrax jitted, so equal to float32
-      # rounding, a few units in the last place.
+      # The expected value, computed here eagerly to match the terrax bug
+      # above that terrax computes jitted, is equal to float32 rounding, a few
+      # units in the last place. TODO: compare exactly once the pinned terrax
+      # has https://github.com/neuralgcm/terrax/pull/204.
       close = functools.partial(np.testing.assert_allclose, rtol=1e-6, atol=0)
       jax.tree.map(close, initial_state.params, ema_params)
       jax.tree.map(close, _reference_ema(initial_state), ema_params)

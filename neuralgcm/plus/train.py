@@ -994,10 +994,12 @@ class InitFromConfig:
   checkpoint's moving average of parameters, as both its parameters and
   their moving average, with the new optimizer state of the run's optimizer,
   which may differ from the other run's. That moving average is the one the
-  run trains, evaluates and exports; terrax instead resets to the one it
-  evaluates and saves for inference, updated once more with the current
-  parameters. Either way the run saves its own
-  checkpoints, from its first step on, in its own experiment directory.
+  run trains, evaluates and exports. terrax's differs: a bug updates its
+  moving average once more with the latest parameters before it evaluates
+  or saves it, so it counts them twice, and it resets to that value. The fix
+  is https://github.com/neuralgcm/terrax/pull/204. Either way the run saves
+  its own checkpoints, from its first step on, in its own experiment
+  directory.
 
   The checkpoint is checked to be of the run's model: the model config it
   records must equal the run's, but for `remat`, as on resuming. Checkpoints
