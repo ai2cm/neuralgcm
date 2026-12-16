@@ -115,10 +115,7 @@ needs on top is passed on the command line by
 [`ai2/scripts/typecheck.sh`](scripts/typecheck.sh):
 
 - the version, pyrefly 1.4.0, which is the one upstream runs;
-- `.venv`'s interpreter and the submodule sources as search paths;
-- the excludes: test files, as upstream has, and all of `neuralgcm/legacy/`.
-  Upstream checks `legacy/` apart from its `reference_code`, but it has about
-  160 errors in our environment.
+- `.venv`'s interpreter and the submodule sources as search paths.
 
 A few errors remain in our environment under those settings, so we only fail
 on new ones:
