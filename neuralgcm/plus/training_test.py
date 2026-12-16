@@ -206,7 +206,7 @@ class InitialLossTest(absltest.TestCase):
     np.testing.assert_allclose(loss(True, variables), rollout / 2, rtol=1e-5)
     with self.subTest('unmasked'):
       # The CRPS of two members is at least zero by the triangle inequality,
-      # and positive unless the members straddle every target exactly.
+      # and positive unless every target lies between the two members.
       self.assertGreater(loss(True, []), rollout / 2 * (1 + 1e-5))
 
 

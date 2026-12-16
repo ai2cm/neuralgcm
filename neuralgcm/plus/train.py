@@ -275,7 +275,8 @@ class TargetsConfig:
       timedelta 0, such as accumulations, which have no value at the initial
       time. As for NaN values, their weights still count in the loss's mean.
       The loss scores timedelta 0 only with
-      `TrainConfig.include_initial_loss`.
+      `TrainConfig.include_initial_loss`. Metric evaluations are not masked,
+      as in the demo.
   """
 
   variables: dict[str, float]

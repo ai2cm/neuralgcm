@@ -262,6 +262,7 @@ def rollout_aggregations(
       timedeltas.
     queries_spec: Queries of the targets.
     include_initial_loss: Whether to also evaluate the initial model states.
+      If so, `inputs` must hold every queried target at timedelta 0.
     process_observations: Transform of predictions and targets before they are
       evaluated, e.g. adding spectral copies of datasets. Defaults to none.
     mesh: Mesh sharding the rollout. Defaults to an unsharded mesh.
