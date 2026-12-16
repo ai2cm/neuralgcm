@@ -547,11 +547,12 @@ class ModelConfig:
     summary = self._summary()
     for diagnostic in self.tendency_diagnostics.values():
       diagnostic.check(summary)
-    for fixer in self.tendency_fixers:
+    for fixer in [*self.tendency_fixers, *self.state_fixers]:
       fixer.check(summary)
 
   def _summary(self) -> model_summary.ModelSummary:
     return model_summary.ModelSummary(
+        physics_timestep=self.timesteps.build().physics_timestep,
         tracers=tuple(self.tracers),
         operator_variables={
             k: op.operator.surface_variables for k, op in self.operators.items()

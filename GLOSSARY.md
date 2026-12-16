@@ -153,8 +153,10 @@ energy imbalance. Tendency diagnostics see the tendencies before the fixers.
 **State fixer** (`fixers.StateFixer`, `state_fixers` in a model config): a
 correction applied to the prognostics at the end of every physics step, after
 the dynamical core and on the model grid, to restore a global quantity the
-step should conserve, such as global dry air mass. It compares the state with
-a value computed from the prognostics at the start of the step.
+step should conserve, such as global dry air mass, or a global budget, such
+as global energy. It compares the state with a value computed from the
+prognostics at the start of the step, which may also read an operator, with
+the forcings and shared values of the step.
 
 **Dry air mass**: the mass of air excluding its moisture species, the tracers
 whose mass is water, such as specific humidity. A column's dry air mass is
@@ -174,6 +176,13 @@ diagnostic): the net energy flux into a column, top of atmosphere minus
 surface, less the rate of change of its column energy implied by the
 tendencies of learned physics. Zero when learned physics conserves energy
 given the fluxes an operator predicts.
+
+**Column energy budget** (`column_energy_budget`, read by a `global_energy`
+state fixer): the column energy at the start of a physics step plus the net
+energy flux into the column over the step, top of atmosphere minus surface,
+as an operator predicts it. The global energy fixer shifts temperature so the
+global integral of column energy at the end of the step equals that of the
+budget.
 
 **Model units** (`ModelUnits`): sim units together with the physical units of
 each variable entering or leaving the model. Datasets and queries whose keys

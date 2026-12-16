@@ -11,7 +11,7 @@ step with a value computed from the prognostics at its start.
 from __future__ import annotations
 
 import abc
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 import dataclasses
 from typing import Any, final
 
@@ -19,8 +19,11 @@ import coordax as cx
 from flax import nnx
 from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model_summary
+from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import registry
+from neuralgcm.plus import shared_values as shared_values_lib
 from neuralgcm.plus import tendency_diagnostics as tendency_diagnostics_lib
+import numpy as np
 from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.atmosphere import fixers as atm_fixers
 from terrax.core import coordinates
@@ -174,13 +177,16 @@ class StateFixer(nnx.Module):
 
   `diagnose_start` computes values from the prognostics at the start of the
   step, such as column dry air mass, and `fixer` adjusts the state at the end
-  of the step to agree with them.
+  of the step to agree with them. `diagnose_start` may call an operator, such
+  as one predicting energy fluxes, so it is called with the forcings and the
+  shared values of the step, those of every tendency diagnostic included. It
+  must hold no random processes, since it carries no context between steps.
   """
 
   def __init__(
       self,
       *,
-      diagnose_start: Callable[[State], State],
+      diagnose_start: nnx.Module,
       fixer: atm_fixers.FixerModule,
   ):
     """Initializes the fixer.
@@ -190,21 +196,41 @@ class StateFixer(nnx.Module):
         `fixer` reads, keyed as in its `diagnostics_query`.
       fixer: Adjusts the state at the end of a step given those values.
     """
-    self.diagnose_start = diagnose_start
+    self.diagnose_start = nnx_adapter.NnxAdapter(diagnose_start)
+    if self.diagnose_start.has_random_processes:
+      raise ValueError(
+          f'{type(diagnose_start).__name__} of a state fixer has random'
+          ' processes, which it cannot advance; share them with'
+          ' shared_randomness instead.'
+      )
     self.fixer = fixer
 
-  def __call__(self, start: State, end: State) -> State:
+  def __call__(
+      self,
+      start: State,
+      end: State,
+      forcings: nnx_adapter.Forcings,
+      shared: State,
+  ) -> State:
     """Returns `end` adjusted.
 
     Args:
       start: Prognostics at the start of the step, including `time`.
       end: Nondimensional prognostics at the end of the step on the model
         grid, excluding `time`.
+      forcings: Dynamic inputs covering the step.
+      shared: Shared values of the step, including those of every tendency
+        diagnostic.
 
     Returns:
       The adjusted `end`.
     """
-    return self.fixer(self.diagnose_start(start), end)
+    values, _ = self.diagnose_start.apply(
+        self.diagnose_start.init_context(None),
+        shared_values_lib.with_shared_values(forcings, shared),
+        lambda m: m(start),
+    )
+    return self.fixer(values, end)
 
 
 class StateFixerConfig(abc.ABC):
@@ -214,6 +240,10 @@ class StateFixerConfig(abc.ABC):
   @abc.abstractmethod
   def adjusted_prognostics(self) -> frozenset[str]:
     """Names of the prognostics the fixer changes."""
+
+  @abc.abstractmethod
+  def check(self, summary: model_summary.ModelSummary) -> None:
+    """Raises if the model config lacks a component the fixer reads."""
 
   @abc.abstractmethod
   def build(
@@ -271,6 +301,9 @@ class GlobalDryAirMassConfig(StateFixerConfig):
   def adjusted_prognostics(self) -> frozenset[str]:
     return frozenset({'log_surface_pressure'})
 
+  def check(self, summary):
+    del summary  # Reads only the prognostics.
+
   def build(
       self,
       parts: features_lib.FeatureParts,
@@ -283,6 +316,101 @@ class GlobalDryAirMassConfig(StateFixerConfig):
             *args, moisture_species=parts.tracers
         ),
         fixer=_terrax_dry_air_mass_fixer(*args, parts.tracers),
+    )
+
+
+_ONE_HOUR = np.timedelta64(1, 'h')
+
+
+@STATE_FIXERS.register('global_energy')
+@dataclasses.dataclass
+class GlobalEnergyConfig(StateFixerConfig):
+  """Restores the global energy budget of every physics step.
+
+  At the start of a step, the column energy of the prognostics plus the net
+  energy flux into each column over the step, top of atmosphere minus
+  surface, gives the column energy budget, see `ExtractColumnEnergyBudget` of
+  `terrax.atmosphere.diagnostics`. After the dynamical core, temperature is
+  shifted by the same amount everywhere so that the global integral of
+  column energy equals that of the budget, see `GlobalEnergyFixer` of
+  `terrax.atmosphere.fixers`.
+
+  The fluxes are predicted by an operator from the prognostics at the start
+  of the step, see `tendency_diagnostics.energy_flux_names` for their names,
+  in the units `energy_residuals` reads: radiative, sensible and latent heat
+  fluxes and snowfall accumulated over one hour, and evaporation as a rate.
+  The budget adds the accumulations unscaled, so the physics timestep must be
+  one hour. The dynamical core must not also hold the global mean of
+  `temperature` fixed, see `DycoreConfig.conserve_global_mean`.
+
+  Parameters:
+    operator: Key of the operator predicting the energy fluxes.
+    use_evaporation_for_latent_heat: Whether the latent heat flux is
+      derived from `mean_evaporation_rate` rather than read as
+      `surface_latent_heat_flux`.
+    use_liquid_ice_moist_static_energy: Whether column energy includes the
+      latent heat of fusion of cloud ice, which also reads `snowfall`. Needs
+      a `specific_cloud_ice_water_content` tracer.
+  """
+
+  operator: str
+  use_evaporation_for_latent_heat: bool = False
+  use_liquid_ice_moist_static_energy: bool = False
+
+  @property
+  def adjusted_prognostics(self) -> frozenset[str]:
+    return frozenset({'temperature'})
+
+  def check(self, summary):
+    if summary.physics_timestep != _ONE_HOUR:
+      raise ValueError(
+          'Global energy fixer reads energy fluxes accumulated over one hour'
+          ' as the flux of one physics step, so the physics timestep must be'
+          f' 1 hour, got {summary.physics_timestep}.'
+      )
+    tendency_diagnostics_lib.check_energy_fluxes(
+        'Global energy fixer',
+        self.operator,
+        self.use_evaporation_for_latent_heat,
+        self.use_liquid_ice_moist_static_energy,
+        summary,
+    )
+
+  def build(self, parts, operators):
+    if self.operator not in operators:
+      raise ValueError(
+          f'Global energy fixer reads operator {self.operator!r}, available:'
+          f' {sorted(operators)}.'
+      )
+    names = tendency_diagnostics_lib.energy_flux_names(
+        self.use_evaporation_for_latent_heat,
+        self.use_liquid_ice_moist_static_energy,
+    )
+    args = (
+        parts.grids.model,
+        parts.grids.levels,
+        parts.sim_units,
+        parts.orography.model,
+    )
+    return StateFixer(
+        diagnose_start=atm_diagnostics.ExtractColumnEnergyBudget(
+            *args,
+            observation_operator=operators[self.operator],
+            energy_fluxes_query={k: parts.grid for k in names},
+            dt=parts.physics_timestep,
+            use_evaporation_for_latent_heat=(
+                self.use_evaporation_for_latent_heat
+            ),
+            use_liquid_ice_moist_static_energy=(
+                self.use_liquid_ice_moist_static_energy
+            ),
+        ),
+        fixer=atm_fixers.GlobalEnergyFixer(
+            *args,
+            use_liquid_ice_moist_static_energy=(
+                self.use_liquid_ice_moist_static_energy
+            ),
+        ),
     )
 
 
@@ -306,9 +434,14 @@ class StateFixerSelector:
     """Names of the prognostics the fixer changes."""
     return self._fixer.adjusted_prognostics
 
+  def check(self, summary: model_summary.ModelSummary) -> None:
+    """Raises if the model config lacks a component the fixer reads."""
+    self._fixer.check(summary)
+
   def build(
       self,
       parts: features_lib.FeatureParts,
       operators: Mapping[str, typing.ObservationOperator],
   ) -> StateFixer:
+    """Builds the fixer from parts of the model and its operators."""
     return self._fixer.build(parts, operators)

@@ -53,7 +53,7 @@ class PhysicsStep(nnx.Module):
   Components read shared values, see `shared_values`: those given to the step,
   and values of the tendency diagnostics updated earlier in the same step, in
   order. Learned physics therefore reads only the shared values given, and
-  tendency fixers read the values of every tendency diagnostic.
+  tendency and state fixers read the values of every tendency diagnostic.
   """
 
   def __init__(
@@ -79,7 +79,8 @@ class PhysicsStep(nnx.Module):
         given their values and the prognostics at the start of the step, in
         order.
       state_fixers: Adjust the state after the dynamical core, on the model
-        grid, given the prognostics at the start of the step, in order.
+        grid, given the prognostics at the start of the step and the shared
+        values of the step, in order.
     """
     for name, diagnostic in tendency_diagnostics.items():
       if diagnostic.has_random_processes:
@@ -94,7 +95,11 @@ class PhysicsStep(nnx.Module):
 
   def adapters(self) -> list[nnx_adapter.NnxAdapter]:
     """Returns the adapters of every wrapped component of the step."""
-    return [self.learned_physics, *self.tendency_diagnostics.values()]
+    return [
+        self.learned_physics,
+        *self.tendency_diagnostics.values(),
+        *(f.diagnose_start for f in self.state_fixers),
+    ]
 
   def init_context(self, rng: cx.Field | None) -> PhysicsStepContext:
     """Returns the initial context, sampling random processes from `rng`."""
@@ -156,7 +161,7 @@ class PhysicsStep(nnx.Module):
     state = {k: v for k, v in prognostics.items() if k != 'time'}
     state = self.dycore.step(state, tendencies)
     for fixer in self.state_fixers:
-      state = fixer(prognostics, state)
+      state = fixer(prognostics, state, forcings, shared)
     state['time'] = prognostics['time'] + self.timestep
 
     diagnostics_context = {
@@ -195,6 +200,10 @@ class PhysicsStep(nnx.Module):
             f'Tendency fixer {i} reads shared values {missing}, which no'
             f' tendency diagnostic computes, available: {sorted(available)}.'
         )
+    for i, fixer in enumerate(self.state_fixers):
+      shared_values_lib.check_shared_keys(
+          fixer.diagnose_start.module, available, f'State fixer {i}'
+      )
     return available
 
   def diagnostic_values(self, context: PhysicsStepContext) -> State:

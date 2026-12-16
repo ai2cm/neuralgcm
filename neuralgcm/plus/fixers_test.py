@@ -25,6 +25,18 @@ class StateFixerSelectorTest(absltest.TestCase):
     with self.assertRaises(dacite.UnexpectedDataError):
       fixers.StateFixerSelector('global_dry_air_mass', {'bogus': 1})
 
+  def test_global_energy_from_dict(self):
+    selector = dacite.from_dict(
+        fixers.StateFixerSelector,
+        {'type': 'global_energy', 'config': {'operator': 'fluxes'}},
+        config=dacite.Config(strict=True),
+    )
+    self.assertEqual(selector.adjusted_prognostics, frozenset({'temperature'}))
+
+  def test_global_energy_without_operator_raises(self):
+    with self.assertRaises(dacite.MissingValueError):
+      fixers.StateFixerSelector('global_energy')
+
 
 class TendencyFixerSelectorTest(absltest.TestCase):
 
