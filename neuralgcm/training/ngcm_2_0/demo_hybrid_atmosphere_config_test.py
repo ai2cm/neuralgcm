@@ -40,7 +40,6 @@ from terrax.training import data_loading
 from terrax.training import train_utils
 import xarray
 
-
 _GAS_CONSTANT_DRY_AIR = 287.0  # J / (kg K)
 
 
