@@ -1361,12 +1361,12 @@ class _FiniteCheck:
     if int(step) >= 0:
       updated = 'finite' if bool(updated_finite) else 'not finite'
       raise NonFiniteLossError(
-          f'Training step {int(step)} (counting from 0, so logged as step'
-          f' {int(step) + 1}) has loss {float(loss)} and gradient global norm'
-          f' {float(grad_norm)}, and the state its update makes (parameters,'
-          f' optimizer state and moving average) is {updated}. No checkpoint'
-          ' has been saved since that step. Set optimizer.skip_non_finite to'
-          ' skip such steps instead.'
+          f'Training step {int(step)} (counting from 0, so logged to wandb as'
+          f' step {int(step) + 1}) has loss {float(loss)} and gradient global'
+          f' norm {float(grad_norm)}, and the state its update makes'
+          f' (parameters, optimizer state and moving average) is {updated}. No'
+          ' checkpoint has been saved since that step. Set'
+          ' optimizer.skip_non_finite to skip such steps instead.'
       )
 
 
@@ -1476,6 +1476,8 @@ class Training:
     with ocp.CheckpointManager(
         self.checkpoint_dir,
         options=ocp.CheckpointManagerOptions(max_to_keep=2),
+        # Registered so that `_restore` can read a checkpoint's metadata.
+        item_handlers=ocp.StandardCheckpointHandler(),
     ) as checkpoints:
       start = checkpoints.latest_step() or 0
       if start:
@@ -1588,16 +1590,17 @@ def _restore(
   skipped.
 
   Args:
-    checkpoints: Manager of the checkpoints.
+    checkpoints: Manager of the checkpoints, with a
+      `StandardCheckpointHandler` as its item handler.
     step: Step of the checkpoint.
     state: Training state of the structure and shardings to restore.
     statistics: Normalization statistics of the structure and shardings to
       restore.
   """
-  path = os.path.join(str(checkpoints.directory), str(step), 'default')
-  metadata = ocp.StandardCheckpointer().metadata(path).item_metadata
+  name = f'of step {step} in {checkpoints.directory}'
+  metadata = checkpoints.metadata(step).item_metadata
   if metadata is None:
-    raise ValueError(f'The checkpoint {path} has no metadata of its arrays.')
+    raise ValueError(f'The checkpoint {name} has no metadata of its arrays.')
   saved = len(metadata.tree)
 
   def restore(tree):
@@ -1620,7 +1623,7 @@ def _restore(
         statistics,
     )
   raise ValueError(
-      f'The checkpoint {path} has {saved} arrays, which do not match the'
+      f'The checkpoint {name} has {saved} arrays, which do not match the'
       f' {len(jax.tree.leaves(current))} of the training state and'
       ' normalization statistics.'
   )
