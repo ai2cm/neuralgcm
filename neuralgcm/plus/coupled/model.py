@@ -7,8 +7,8 @@ observations of a source component, in place of data:
 ```
 components = {'atmosphere': atmosphere, 'ocean': ocean}
 couplings = [
-    Coupling('atmosphere', 'ocean', key='atmosphere:surface'),
-    Coupling('ocean', 'atmosphere', key='ocean:surface'),
+    Coupling('atmosphere', 'ocean', data_key='atmosphere:surface'),
+    Coupling('ocean', 'atmosphere', data_key='ocean:surface'),
 ]
 model = CoupledModel(components, couplings)
 ```
@@ -65,8 +65,9 @@ class Coupling:
   Parameters:
     source: Name of the component that is observed.
     target: Name of the component whose forcing dataset is supplied.
-    key: Data key of the forcing dataset of the target.
-    source_key: Data key of the observations of the source. Defaults to `key`.
+    data_key: Data key of the forcing dataset of the target.
+    source_data_key: Data key of the observations of the source. Defaults to
+      `data_key`.
     mean_interval: Interval that observations are averaged over, a multiple
       of the timestep of the coupled model. By default the target reads the
       latest observation.
@@ -74,8 +75,8 @@ class Coupling:
 
   source: str
   target: str
-  key: str
-  source_key: str | None = None
+  data_key: str
+  source_data_key: str | None = None
   mean_interval: np.timedelta64 | None = None
 
   def __post_init__(self):
@@ -83,19 +84,21 @@ class Coupling:
         0, 's'
     ):
       raise ValueError(
-          f'Coupling of {self.key!r} has a mean_interval of'
+          f'Coupling of {self.data_key!r} has a mean_interval of'
           f' {self.mean_interval}, which must be positive.'
       )
     if self.source == self.target:
       raise ValueError(
-          f'Coupling of {self.key!r} has component {self.source!r} as both'
-          ' its source and its target.'
+          f'Coupling of {self.data_key!r} has component {self.source!r} as'
+          ' both its source and its target.'
       )
 
   @property
-  def observed_key(self) -> str:
+  def observed_data_key(self) -> str:
     """Data key of the observations of the source."""
-    return self.key if self.source_key is None else self.source_key
+    return (
+        self.data_key if self.source_data_key is None else self.source_data_key
+    )
 
 
 @jax.tree_util.register_dataclass
@@ -105,10 +108,11 @@ class CoupledState:
 
   Attributes:
     components: State of each component, by name.
-    couplings: What the target of each coupling reads, in the order of the
-      model's couplings: the latest observation of the source, or the mean of
-      its observations over the latest whole `mean_interval`, before the
-      first of which it is the observation of the initial state.
+    coupled_forcings: The forcing variables that each coupling supplies to
+      its target, in the order of the model's couplings: the latest
+      observation of the source, or the mean of its observations over the
+      latest whole `mean_interval`, before the first of which it is the
+      observation of the initial state.
     sums: Sum of the observations of each coupling in its `mean_interval` so
       far, in the order of the model's couplings. Empty for a coupling
       without one.
@@ -116,7 +120,7 @@ class CoupledState:
   """
 
   components: dict[str, Any]
-  couplings: tuple[dict[str, cx.Field], ...]
+  coupled_forcings: tuple[dict[str, cx.Field], ...]
   sums: tuple[dict[str, cx.Field], ...]
   steps: cx.Field
 
@@ -151,7 +155,7 @@ def _queries(
     coupling: Coupling, components: Mapping[str, model_api.ModelABC]
 ) -> typing.Queries:
   """Returns the queries of the source that supply the target's dataset."""
-  spec = components[coupling.target].forcings_spec[coupling.key]
+  spec = components[coupling.target].forcings_spec[coupling.data_key]
   query = {}
   for name, variable_spec in spec.items():
     if name == 'time':
@@ -162,9 +166,9 @@ def _queries(
       raise ValueError(
           f'Component {coupling.source!r} cannot be observed on the'
           f' coordinate that {coupling.target!r} reads'
-          f' {coupling.key}/{name} on: {e}.'
+          f' {coupling.data_key}/{name} on: {e}.'
       ) from e
-  return {coupling.observed_key: query}
+  return {coupling.observed_data_key: query}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -194,7 +198,7 @@ def _initialization_rounds(
   Raises:
     ValueError: If components or couplings are left that wait on each other.
   """
-  supplying = {(c.target, c.key): i for i, c in enumerate(couplings)}
+  supplying = {(c.target, c.data_key): i for i, c in enumerate(couplings)}
 
   def needed(name: str, spec: Mapping[str, Any]) -> set[int]:
     """Indices of the couplings that supply datasets of `spec` to `name`."""
@@ -218,7 +222,7 @@ def _initialization_rounds(
         and c.source in initialized
         and needed(
             c.source,
-            components[c.source].observation_forcings_spec[c.observed_key],
+            components[c.source].observation_forcings_spec[c.observed_data_key],
         )
         <= observed
     )
@@ -226,7 +230,7 @@ def _initialization_rounds(
     if not names and not indices:
       waiting = [name for name in components if name not in initialized]
       unobserved = [
-          f'{c.key!r} of {c.target!r} from {c.source!r}'
+          f'{c.data_key!r} of {c.target!r} from {c.source!r}'
           for i, c in enumerate(couplings)
           if i not in observed
       ]
@@ -297,33 +301,33 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
       for name in (coupling.source, coupling.target):
         if name not in components:
           raise ValueError(
-              f'Coupling of {coupling.key!r} names component {name!r}, which'
-              f' is not one of {list(components)}.'
+              f'Coupling of {coupling.data_key!r} names component {name!r},'
+              f' which is not one of {list(components)}.'
           )
-      if coupling.key not in components[coupling.target].forcings_spec:
+      if coupling.data_key not in components[coupling.target].forcings_spec:
         raise ValueError(
             f'Component {coupling.target!r} reads no forcing dataset'
-            f' {coupling.key!r}.'
+            f' {coupling.data_key!r}.'
         )
-      if owners.get(coupling.observed_key) != coupling.source:
+      if owners.get(coupling.observed_data_key) != coupling.source:
         raise ValueError(
             f'Component {coupling.source!r} does not observe'
-            f' {coupling.observed_key!r}.'
+            f' {coupling.observed_data_key!r}.'
         )
-      if (coupling.target, coupling.key) in supplied:
+      if (coupling.target, coupling.data_key) in supplied:
         raise ValueError(
-            f'Several couplings supply {coupling.key!r} of component'
+            f'Several couplings supply {coupling.data_key!r} of component'
             f' {coupling.target!r}.'
         )
-      supplied.add((coupling.target, coupling.key))
+      supplied.add((coupling.target, coupling.data_key))
     timestep = next(iter(timesteps.values()))
     interval_steps: list[int | None] = []
     for coupling in couplings:
       interval = coupling.mean_interval
       if interval is not None and interval % timestep != np.timedelta64(0, 's'):
         raise ValueError(
-            f'Coupling of {coupling.key!r} has a mean_interval of {interval},'
-            f' which is not a multiple of the timestep {timestep}.'
+            f'Coupling of {coupling.data_key!r} has a mean_interval of'
+            f' {interval}, which is not a multiple of the timestep {timestep}.'
         )
       interval_steps.append(
           None if interval is None else int(interval / timestep)
@@ -349,7 +353,7 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
 
   def _uncoupled(self, name: str, spec: model_api.Specs) -> model_api.Specs:
     """Returns the datasets of `spec` that no coupling supplies to `name`."""
-    coupled = {c.key for c in self.couplings if c.target == name}
+    coupled = {c.data_key for c in self.couplings if c.target == name}
     return {key: value for key, value in spec.items() if key not in coupled}
 
   @property
@@ -394,12 +398,12 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
       if coupling.target != name:
         continue
       # Data is not read in place of a coupling that is yet to be observed.
-      forcings.pop(coupling.key, None)
+      forcings.pop(coupling.data_key, None)
       if index in observations:
         # A dataset with one time, which is read at any time of the target.
         # coordax annotates `field` for arrays only, but takes a datetime.
         epoch = cx.field(jdt.to_datetime('1970-01-01T00'))  # pyrefly: ignore[bad-argument-type]
-        forcings[coupling.key] = {
+        forcings[coupling.data_key] = {
             k: f.broadcast_like(cx.coords.compose(_SNAPSHOT, f.coordinate))
             for k, f in (observations[index] | {'time': epoch}).items()
         }
@@ -426,7 +430,7 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
         self._coupling_queries[index],
         self._forcings(coupling.source, forcings, observations),
     )
-    return dict(observed[coupling.observed_key])
+    return dict(observed[coupling.observed_data_key])
 
   def _accumulate(
       self,
@@ -496,8 +500,8 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
             dtype, jnp.floating
         ):
           raise ValueError(
-              f'Coupling of {coupling.key!r} has a mean_interval and observes'
-              f' {name!r} of dtype {dtype}, which must be floating.'
+              f'Coupling of {coupling.data_key!r} has a mean_interval and'
+              f' observes {name!r} of dtype {dtype}, which must be floating.'
           )
     sums = tuple(
         {}
@@ -520,7 +524,7 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
       forcings: Forcings covering the timestep that no coupling supplies.
     """
     states = dict(state.components)
-    values = dict(enumerate(state.couplings))
+    values = dict(enumerate(state.coupled_forcings))
     sums = dict(enumerate(state.sums))
     steps = state.steps + 1
     for name, component in self.components.items():
@@ -564,7 +568,7 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
           f'No component observes {unknown}; components observe'
           f' {sorted(self._owners)}.'
       )
-    observations = dict(enumerate(state.couplings))
+    observations = dict(enumerate(state.coupled_forcings))
     observed = {}
     for name, component in self.components.items():
       component_queries = {
@@ -593,7 +597,7 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
             name: component.shard_state(state.components[name], mesh)
             for name, component in self.components.items()
         },
-        mesh.with_sharding_constraint(state.couplings, 'horizontal'),
+        mesh.with_sharding_constraint(state.coupled_forcings, 'horizontal'),
         mesh.with_sharding_constraint(state.sums, 'horizontal'),
         state.steps,
     )
