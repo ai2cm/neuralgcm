@@ -141,6 +141,8 @@ loss:
       weight: 2.0
       scales: precip_loss
       skip_nan: true
+      # Masked at timedelta 0, which only include_initial_loss scores, as in the demo.
+      masked_at_initial_time: [total_precipitation_6hr]
   spectral: true
   wavenumber_weighting:
     cutoff_wavenumber: 50.0

@@ -27,10 +27,17 @@ class EvaluationTest(absltest.TestCase):
 
   @pytest.mark.slow
   def test_matches_rollout_trainer(self):
+    self._assert_matches_rollout_trainer(include_initial_loss=False)
+
+  @pytest.mark.slow
+  def test_matches_rollout_trainer_with_initial_loss(self):
+    self._assert_matches_rollout_trainer(include_initial_loss=True)
+
+  def _assert_matches_rollout_trainer(self, include_initial_loss):
     model = training_test_utils.tiny_model()
     adapter = terrax_model.TerraxModel(nnx.clone(model))
     reference = training_test_utils.rollout_trainer(
-        adapter, self.create_tempdir().full_path
+        adapter, self.create_tempdir().full_path, include_initial_loss
     )
     stage = reference.train_schedule.stages[0]
     (eval_schema,) = reference.eval_schedule.stages
@@ -64,6 +71,7 @@ class EvaluationTest(absltest.TestCase):
         queries_spec=stage.queries_spec,
         ensemble_axis=training_test_utils.ENSEMBLE,
         ema_num_steps=training_test_utils.EMA_NUM_STEPS,
+        include_initial_loss=include_initial_loss,
         random_process_rng_seed=stage.random_process_rng_seed,
         mesh=loader.parallelism_mesh,
     )

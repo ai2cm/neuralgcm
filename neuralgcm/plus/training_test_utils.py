@@ -70,9 +70,14 @@ class _NoMetricsSaver(trainer.OnlineMetricsSaver):
 def rollout_trainer(
     model: api.Model,
     experiment_dir: str,
+    include_initial_loss: bool,
     optimizer: optax.GradientTransformation = DEMO_OPTIMIZER,
 ) -> trainer.RolloutTrainer:
-  """A trainer with one stage of two-step rollouts, scored by CRPS."""
+  """A trainer with one stage of two-step rollouts, scored by CRPS.
+
+  With `include_initial_loss`, it also scores the initial states, see
+  `RolloutTrainer.include_initial_loss`.
+  """
   grid = demo_test_utils.grids().model.lon_lat_grid
   pressure_volume = cx.coords.compose(
       coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS), grid
@@ -147,6 +152,7 @@ def rollout_trainer(
       remat_config=trainer.RematConfig(),
       ensemble_axis=ENSEMBLE,
       online_metrics_saver=_NoMetricsSaver(),
+      include_initial_loss=include_initial_loss,
   )
 
 
