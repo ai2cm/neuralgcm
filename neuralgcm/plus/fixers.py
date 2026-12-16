@@ -193,7 +193,9 @@ class StateFixer(nnx.Module):
 
     Args:
       diagnose_start: Maps prognostics at the start of a step to the values
-        `fixer` reads, keyed as in its `diagnostics_query`.
+        `fixer` reads, keyed as in its `diagnostics_query`. It is called as
+        `diagnose_start(start)`, with the forcings and shared values of the
+        step as dynamic inputs, and must have no random processes.
       fixer: Adjusts the state at the end of a step given those values.
     """
     self.diagnose_start = nnx_adapter.NnxAdapter(diagnose_start)
@@ -341,7 +343,18 @@ class GlobalEnergyConfig(StateFixerConfig):
   fluxes and snowfall accumulated over one hour, and evaporation as a rate.
   The budget adds the accumulations unscaled, so the physics timestep must be
   one hour. The dynamical core must not also hold the global mean of
-  `temperature` fixed, see `DycoreConfig.conserve_global_mean`.
+  `temperature` fixed, see `DycoreConfig.conserve_global_mean`. State fixers
+  run in order, so this fixer should come after any that change surface
+  pressure, such as `global_dry_air_mass`, which would otherwise change
+  global energy again.
+
+  The operator reads the shared values of the step, those of every tendency
+  diagnostic of the step included. The reference model computes the budget
+  before its tendency diagnostics, so an operator reading them, such as a
+  surface operator constraining the water budget by
+  `precipitation_plus_evaporation_rate`, sees values of the previous step
+  there. Only `mean_evaporation_rate`, read with
+  `use_evaporation_for_latent_heat`, can depend on that.
 
   Parameters:
     operator: Key of the operator predicting the energy fluxes.
@@ -377,6 +390,8 @@ class GlobalEnergyConfig(StateFixerConfig):
     )
 
   def build(self, parts, operators):
+    # `check` rejects an unknown operator in a config; this guards components
+    # built otherwise, as in tests.
     if self.operator not in operators:
       raise ValueError(
           f'Global energy fixer reads operator {self.operator!r}, available:'

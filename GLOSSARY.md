@@ -154,9 +154,9 @@ energy imbalance. Tendency diagnostics see the tendencies before the fixers.
 correction applied to the prognostics at the end of every physics step, after
 the dynamical core and on the model grid, to restore a global quantity the
 step should conserve, such as global dry air mass, or a global budget, such
-as global energy. It compares the state with a value computed from the
-prognostics at the start of the step, which may also read an operator, with
-the forcings and shared values of the step.
+as global energy. It compares the state with a value computed at the start of
+the step from the prognostics and, where an operator predicts part of it,
+from the forcings and shared values of the step.
 
 **Dry air mass**: the mass of air excluding its moisture species, the tracers
 whose mass is water, such as specific humidity. A column's dry air mass is

@@ -1245,13 +1245,17 @@ def _hourly_physics_config():
   )
 
 
-def _build_with_global_energy(state_fixers, watts=None, flux_scale=0.1):
+def _build_with_global_energy(
+    state_fixers, watts=None, flux_scale=0.1, components=_components
+):
   """Builds `_hourly_physics_config` with a flux operator `_FLUXES`.
 
   Args:
     state_fixers: Selectors of the state fixers of the model.
     watts: Energy fluxes of the operator in W m-2, by default `_FLUX_WATTS`.
     flux_scale: Scale of the operator's dependence on surface pressure.
+    components: Builds the components of the model from grids, timesteps and
+      sim units.
 
   Returns:
     The model and its parts.
@@ -1262,7 +1266,7 @@ def _build_with_global_energy(state_fixers, watts=None, flux_scale=0.1):
       test_utils.model_data(test_utils.small_grids(False).model.lon_lat_grid),
       nnx.Rngs(0),
   )
-  built = _components(parts.grids, parts.timesteps, parts.sim_units)
+  built = components(parts.grids, parts.timesteps, parts.sim_units)
   built.operators[_FLUXES] = _flux_operator(
       parts.grids, parts.sim_units, watts, flux_scale
   )
@@ -1276,7 +1280,9 @@ def _global_energy(prognostics, parts):
   """Global integral of the column energy of nondimensional `prognostics`.
 
   Column energy is p_s Φ_s / g + (p_s / g) Σ_k Δσ_k (Cp T + Lv q + k), with
-  surface geopotential Φ_s and kinetic energy per unit mass k.
+  surface geopotential Φ_s and kinetic energy per unit mass k. A float64
+  reference written from this formula, for sigma levels and without cloud
+  ice.
 
   Args:
     prognostics: Prognostics on sigma levels.
@@ -1402,8 +1408,13 @@ class GlobalEnergyFixerTest(absltest.TestCase):
 
     def budget_miss(state_fixers):
       """Relative miss of the global energy budget over one model step."""
+      # Learned physics without tendencies leaves the dynamical core, which
+      # conserves energy closely, as the only other change of energy.
       model, parts = _build_with_global_energy(
-          state_fixers, _STRONG_FLUX_WATTS, flux_scale=0.0
+          state_fixers,
+          _STRONG_FLUX_WATTS,
+          flux_scale=0.0,
+          components=_heating_components(0.0),
       )
       state = _initial_state(model, grids)
       start = _global_energy(state.prognostics, parts)
@@ -1421,7 +1432,7 @@ class GlobalEnergyFixerTest(absltest.TestCase):
       return (end - (start + flux)) / start
 
     # The flux adds 1.5e-3 of global energy, which a model without the fixer
-    # does not gain, and its learned physics changes energy further.
+    # does not gain.
     self.assertGreater(abs(budget_miss([])), 5e-4)
     # Global energy, about 2.8e9 J m-2 per column, is computed and adjusted
     # in float32, of relative spacing 1.2e-7, from sums over levels and the
