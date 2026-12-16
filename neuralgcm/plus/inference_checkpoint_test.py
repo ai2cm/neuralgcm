@@ -16,9 +16,13 @@ from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import train
+from neuralgcm.plus import training_test_utils
 from neuralgcm.plus.scripts import make_demo_model_data
+from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 import numpy as np
+import pytest
 from terrax.core import parallelism
+from terrax.training import data_loading
 import xarray
 
 
@@ -337,6 +341,34 @@ class InferenceCheckpointTest(absltest.TestCase):
     )
     with self.assertRaisesRegex(ValueError, 'type float16'):
       inference_checkpoint.load(path, 'none')
+
+  @pytest.mark.slow
+  def test_loads_a_model_calibrated_as_training_calibrates(self):
+    model_config = test_utils.config()
+    model = model_config.build(parallelism.Mesh(), _model_data(), nnx.Rngs(0))
+    datasets = training_test_utils.training_data()
+    calibration = train.CalibrationConfig(
+        time_slice=train.TimeSlice('2020-01-01T00', '2020-01-01T11'),
+        batch_count=1,
+    )
+    calibration.calibrate(
+        model,
+        data_loading.DataLoader(datasets),
+        datasets,
+        {'era5:pressure': list(demo.CORE_PRESSURE_VARS)},
+        training_test_utils.ROLLOUT,
+        np.timedelta64(1, 'h'),
+    )
+    path = self._path()
+    inference_checkpoint.save(
+        path,
+        model_config,
+        _model_data(),
+        model,
+        nnx.state(model, nnx.Param),
+    )
+    loaded = inference_checkpoint.load(path, 'none')
+    self.assert_constants_equal(loaded, model)
 
 
 class GoldenCheckpointTest(absltest.TestCase):
