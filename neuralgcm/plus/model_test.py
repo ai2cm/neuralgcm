@@ -984,15 +984,15 @@ _ENERGY_RESIDUALS = tendency_diagnostics_lib.TendencyDiagnosticSelector(
 _ENERGY_BALANCE = fixers.TendencyFixerSelector(
     'temperature_energy_balance', {'diagnostic': _ENERGY}
 )
-# Energy fluxes in W m-2, net downward at the top of the atmosphere and net
-# upward at the surface, of the order of global means.
+# Energy fluxes in W m-2, positive downward as in ERA5, of the order of
+# global means.
 _FLUX_WATTS = {
     'top_net_solar_radiation': 300.0,
     'top_net_thermal_radiation': -240.0,
     'surface_net_solar_radiation': 160.0,
     'surface_net_thermal_radiation': -60.0,
-    'surface_sensible_heat_flux': 20.0,
-    'surface_latent_heat_flux': 80.0,
+    'surface_sensible_heat_flux': -20.0,
+    'surface_latent_heat_flux': -80.0,
 }
 
 
@@ -1768,6 +1768,45 @@ class ModelConfigTest(absltest.TestCase):
     self.assertEqual(
         [f.type for f in config.tendency_fixers], ['temperature_energy_balance']
     )
+
+  def test_energy_balance_builds_from_config(self):
+    config = demo_test_utils.model_config(**_energy_balance_overrides())
+    data = demo_test_utils.model_data()
+    # The demo's surface scale tables have only its thermal radiation flux,
+    # whose scales stand in for the other fluxes'.
+    scales = dict(data.scales)
+    for name in ('surface_means', 'surface_stds'):
+      table = scales[name]
+      flux = table['top_net_thermal_radiation']
+      scales[name] = table.assign({
+          k: flux
+          for k in tendency_diagnostics_lib.energy_flux_names(False, False)
+      })
+    data = dataclasses.replace(data, scales=scales)
+    parts = config._build_parts(parallelism.Mesh(), data, nnx.Rngs(0))
+    model = config._assemble(parts, config._build_components(parts))
+    self.assertLen(model.physics_step.tendency_fixers, 1)
+    self.assertIn('energy', model.physics_step.tendency_diagnostics)
+
+  def test_two_energy_residuals_raise(self):
+    overrides = _energy_balance_overrides()
+    diagnostics_config = overrides['tendency_diagnostics']
+    diagnostics_config['energy2'] = diagnostics_config['energy']
+    with self.assertRaisesRegex(
+        ValueError, "at most one 'energy_residuals' tendency diagnostic"
+    ):
+      demo_test_utils.model_config(**overrides)
+
+  def test_precipitation_and_evaporation_of_diagnosed_evaporation(self):
+    # With precipitation constrained, the operator diagnoses evaporation from
+    # the water budget, without predicting it.
+    operators = copy.deepcopy(demo_test_utils.MODEL_CONFIG['operators'])
+    surface = operators['era5:surface']['config']
+    surface['variables'].remove('mean_evaporation_rate')
+    surface['variables'].append('precipitation')
+    surface['water_budget'] = {'constrain': 'precipitation'}
+    config = demo_test_utils.model_config(operators=operators)
+    self.assertIn('precip_and_evap', config.tendency_diagnostics)
 
   def test_energy_residuals_of_unknown_operator_raises(self):
     overrides = _energy_balance_overrides()

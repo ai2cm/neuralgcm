@@ -270,7 +270,8 @@ class EnergyResidualsConfig(TendencyDiagnosticConfig):
   of the step, see `energy_flux_names` for their names. terrax reads
   radiative, sensible and latent heat fluxes and snowfall as accumulations
   over one hour (J m-2, and m of water for snowfall), the units of ERA5's
-  hourly data, and evaporation as a rate.
+  hourly data, and evaporation as a rate. A model has at most one such
+  diagnostic.
 
   Parameters:
     operator: Key of the operator predicting the energy fluxes.
@@ -287,6 +288,13 @@ class EnergyResidualsConfig(TendencyDiagnosticConfig):
   use_liquid_ice_moist_static_energy: bool = False
 
   def check(self, summary):
+    types = list(summary.tendency_diagnostic_types.values())
+    if types.count(ENERGY_RESIDUALS) > 1:
+      raise ValueError(
+          f'A model has at most one {ENERGY_RESIDUALS!r} tendency diagnostic,'
+          f' since its value {IMBALANCE_KEY!r} is shared by name; the tendency'
+          f' diagnostics are {dict(summary.tendency_diagnostic_types)}.'
+      )
     check_energy_fluxes(
         'Energy residuals',
         self.operator,

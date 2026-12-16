@@ -166,7 +166,8 @@ physics step rather than from the state.
 **Column energy**: the energy of an atmospheric column per unit area,
 p_s Φ_s / g + (p_s / g) ∫ (Cp T + Lv q + k) dσ, with surface pressure p_s,
 surface geopotential Φ_s, specific humidity q and kinetic energy per unit
-mass k; the moist enthalpy form of `terrax.atmosphere.diagnostics`.
+mass k, less Lf q_i, the latent heat of fusion of cloud ice, when cloud ice is
+included; the moist enthalpy form of `terrax.atmosphere.diagnostics`.
 
 **Energy imbalance** (`imbalance`, of an `energy_residuals` tendency
 diagnostic): the net energy flux into a column, top of atmosphere minus

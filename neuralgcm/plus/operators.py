@@ -31,7 +31,7 @@ class OperatorConfig(abc.ABC):
     """Variables predicted on the model's horizontal grid, without levels.
 
     Other components may read these from the operator, such as energy fluxes
-    read by energy fixers.
+    read by energy residuals diagnostics.
     """
 
   @abc.abstractmethod
@@ -265,7 +265,14 @@ class SurfaceOperatorConfig(OperatorConfig):
 
   @property
   def surface_variables(self) -> frozenset[str]:
-    return frozenset(self.variables)
+    variables = set(self.variables)
+    if self.water_budget is not None:
+      # The variable not constrained is diagnosed from the water budget.
+      variables |= {
+          self.water_budget.precipitation,
+          self.water_budget.evaporation,
+      }
+    return frozenset(variables)
 
   def build(self, name, features, parts):
     network = _column_network(

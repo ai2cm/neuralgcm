@@ -106,8 +106,9 @@ class TemperatureEnergyBalanceConfig(TendencyFixerConfig):
   global mean of `temperature` fixed, see `DycoreConfig.conserve_global_mean`.
 
   Parameters:
-    diagnostic: Name of the `energy_residuals` tendency diagnostic whose
-      imbalance is removed.
+    diagnostic: Name of the model's `energy_residuals` tendency diagnostic,
+      whose imbalance is removed. A model has at most one, since its value
+      is shared by the name `imbalance`.
   """
 
   diagnostic: str
@@ -163,6 +164,7 @@ class TendencyFixerSelector:
     self._fixer.check(summary)
 
   def build(self, parts: features_lib.FeatureParts) -> TendencyFixer:
+    """Builds the fixer from parts of the model."""
     return self._fixer.build(parts)
 
 

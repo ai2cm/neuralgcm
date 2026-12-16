@@ -18,6 +18,8 @@ class ModelSummary:
     tracers: Names of the tracers in the prognostic state.
     operator_variables: Variables each configured operator predicts on the
       model's horizontal grid, without a vertical axis, by operator key.
+      Diagnostics observed as operators are not included, so components
+      checked with a summary read configured operators only.
     tendency_diagnostic_types: Registered type of each tendency diagnostic,
       by diagnostic name.
   """
