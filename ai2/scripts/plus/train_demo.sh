@@ -20,7 +20,8 @@
 # when it resumes a job is how ACE relies on it, not tested here, nor is that Beaker sends SIGTERM and leaves time
 # for a step and a checkpoint before killing the job. When training exits other than on SIGTERM, the job copies the
 # results directory to OUT, under gs://ngcm-intermediate/plus/runs/. After SIGTERM it skips the copy, which may not
-# finish before the job is killed and is not needed to resume.
+# finish before the job is killed and is not needed to resume. Training runs in its own process group, so that it gets
+# SIGTERM once whether Beaker signals the job's shell or its process group.
 set -euo pipefail
 
 N_GPUS="${1:?usage: train_demo.sh N_GPUS [--timing] [--dry-run]}"
@@ -63,8 +64,12 @@ gantry run "${GANTRY_ARGS[@]}" \
   -- bash -c '
     out="$1"; shift
     run="${RESULTS_DIR:?gantry sets RESULTS_DIR to the results directory of the job}"
-    # In the background, so that this shell, which Beaker signals, can forward SIGTERM to training.
-    python -m neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml --override "experiment_dir=$run" "$@" &
+    command -v setsid >/dev/null || { echo "ERROR: setsid, of util-linux, is not installed" >&2; exit 1; }
+    # In the background, so that this shell can forward SIGTERM to training, and in its own process group, so that
+    # training gets SIGTERM once, from this shell, whether Beaker signals this shell or its process group: training
+    # takes a second SIGTERM as a request to end at once. A background job of a shell without job control is not a
+    # process group leader, so setsid runs python in place, as process $!.
+    setsid python -m neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml --override "experiment_dir=$run" "$@" &
     pid=$!
     trap "kill -TERM $pid 2>/dev/null" TERM
     # A trapped signal ends wait early, so wait until training has exited, then for its status.

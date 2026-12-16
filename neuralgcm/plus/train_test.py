@@ -241,6 +241,13 @@ def _write_config(root: str) -> str:
   return path
 
 
+def _train_config(test: absltest.TestCase, **changes) -> train.TrainConfig:
+  """Returns the config `_write_config` writes for `test`, with `changes`."""
+  with open(_write_config(test.create_tempdir().full_path)) as f:
+    config = yaml.safe_load(f)
+  return train.TrainConfig.from_dict(config | changes)
+
+
 def _record_sigterm(test: absltest.TestCase) -> list[int]:
   """Records SIGTERM for the rest of `test` rather than ending the process.
 
@@ -393,21 +400,15 @@ class TrainTest(absltest.TestCase):
 
   @pytest.mark.slow
   def test_stops_on_sigterm_and_resumes(self):
-    path = _write_config(self.create_tempdir().full_path)
-    with open(path) as f:
-      config = yaml.safe_load(f)
     # No checkpoint is due by steps or by time before the end of the first
     # stage, at step 2.
-    config |= {
-        'stages': [
-            {'steps': 2, 'rollout': '2h'},
-            {'steps': 1, 'rollout': '2h'},
-        ],
-        'wandb': None,
-        'checkpoint_every': 100,
-        'checkpoint_every_seconds': None,
-    }
-    config = train.TrainConfig.from_dict(config)
+    config = _train_config(
+        self,
+        stages=[{'steps': 2, 'rollout': '2h'}, {'steps': 1, 'rollout': '2h'}],
+        wandb=None,
+        checkpoint_every=100,
+        checkpoint_every_seconds=None,
+    )
     uninterrupted = dataclasses.replace(
         config, experiment_dir=config.experiment_dir + '_uninterrupted'
     )
@@ -439,18 +440,15 @@ class TrainTest(absltest.TestCase):
 
   @pytest.mark.slow
   def test_saves_a_checkpoint_off_schedule_on_sigterm(self):
-    path = _write_config(self.create_tempdir().full_path)
-    with open(path) as f:
-      config = yaml.safe_load(f)
     # Step 2, at which the run stops, is not one at which the schedule saves.
-    config |= {
-        'stages': [{'steps': 4, 'rollout': '2h'}],
-        'evals': [],
-        'wandb': None,
-        'checkpoint_every': 100,
-        'checkpoint_every_seconds': None,
-    }
-    run = train.TrainConfig.from_dict(config).build()
+    run = _train_config(
+        self,
+        stages=[{'steps': 4, 'rollout': '2h'}],
+        evals=[],
+        wandb=None,
+        checkpoint_every=100,
+        checkpoint_every_seconds=None,
+    ).build()
     received = _record_sigterm(self)
     batches = _terminating_after_first_batch(run.batches)
     with self.assertRaisesRegex(checkpointing.TrainingInterrupted, 'step 2'):

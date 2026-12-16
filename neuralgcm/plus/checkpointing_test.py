@@ -8,6 +8,7 @@ import threading
 from unittest import mock
 
 from absl.testing import absltest
+import jax
 from neuralgcm.plus import checkpointing
 import numpy as np
 import orbax.checkpoint as ocp
@@ -189,6 +190,15 @@ class TerminationRequestsTest(absltest.TestCase):
     thread.start()
     thread.join()
     self.assertEqual(seen, [(False, before)])
+
+  def test_leaves_the_handler_of_a_multi_process_run(self):
+    handled = []
+    self.enter_context(_handler(lambda signum, frame: handled.append(signum)))
+    with mock.patch.object(jax, 'process_count', return_value=2):
+      with checkpointing.termination_requests() as requested:
+        signal.raise_signal(signal.SIGTERM)
+    self.assertFalse(requested())
+    self.assertEqual(handled, [signal.SIGTERM])
 
   def test_leaves_a_handler_installed_other_than_from_python(self):
     # Python reports such a handler, which it cannot restore, as None. One

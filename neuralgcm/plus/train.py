@@ -31,9 +31,10 @@ On SIGTERM, which cluster managers commonly send some time before they kill a
 preempted job, training saves a checkpoint at its next step and exits with
 status 143; a second SIGTERM ends it at once. A relaunch with the same
 experiment directory then resumes from that checkpoint, rather than from the
-latest scheduled one. This handling is for single-process training: it
-replaces any handler of SIGTERM installed from Python, such as the preemption
-notifier of a multi-process run initialized by `jax.distributed`.
+latest scheduled one. This handling is for single-process training, in
+which it replaces any handler of SIGTERM installed from Python. A
+multi-process run initialized by `jax.distributed` keeps jax's preemption
+notifier instead, which orbax's `PreemptionCheckpointingPolicy` follows.
 
 ``ai2/scripts/plus/train_demo.sh`` trains into the results directory of its
 Beaker job and forwards SIGTERM to training, so that a job that Beaker resumes
@@ -964,9 +965,10 @@ class TrainConfig:
     checkpoint_every_seconds: Seconds after the latest checkpoint from which
       a checkpoint is also saved at the next step, or null to save by steps
       only. 1000 by default, the interval terrax's `RolloutTrainer` uses. A
-      run without checkpoints then also saves one after its first step, and a
-      resumed run after its first step if its checkpoint is older than that,
-      as `RolloutTrainer` does. These checkpoints are kept like any other.
+      run without checkpoints then also saves one after its first step,
+      where `RolloutTrainer` saves one before its first step. A resumed run
+      saves one after its first step if its checkpoint is older than that, as
+      `RolloutTrainer` does. These checkpoints are kept like any other.
   """
 
   experiment_dir: str

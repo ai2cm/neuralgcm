@@ -9,6 +9,7 @@ import datetime
 import signal
 import threading
 
+import jax
 import orbax.checkpoint as ocp
 from orbax.checkpoint import checkpoint_manager
 
@@ -131,11 +132,12 @@ def termination_requests() -> Generator[Callable[[], bool]]:
   handler is restored on exit.
 
   This is for single-process training. SIGTERM is left to its current handler,
-  and the function always returns False, in the main thread if that handler
-  was installed other than from Python, which Python cannot restore, and in
-  any other thread, where Python cannot handle signals. A multi-process run
-  initialized by `jax.distributed` instead has jax's preemption notifier,
-  which orbax's `PreemptionCheckpointingPolicy` follows.
+  and the function always returns False, in a multi-process run, in the main
+  thread if that handler was installed other than from Python, which Python
+  cannot restore, and in any other thread, where Python cannot handle signals.
+  A multi-process run initialized by `jax.distributed` instead has jax's
+  preemption notifier, which orbax's `PreemptionCheckpointingPolicy` follows,
+  and which a handler here would replace in the process it runs in.
   """
   requested = False
 
@@ -144,7 +146,8 @@ def termination_requests() -> Generator[Callable[[], bool]]:
 
   previous = signal.getsignal(signal.SIGTERM)
   if (
-      previous is None
+      jax.process_count() > 1
+      or previous is None
       or threading.current_thread() is not threading.main_thread()
   ):
     yield is_requested
