@@ -41,11 +41,13 @@ def _assert_transforms_agree(actual, expected, terms: int):
       the Legendre parts of the transform.
   """
   # A float32 sum of n terms is within n * u * sum(|terms|) of the exact sum,
-  # with u the unit roundoff, and both transforms are within that of the exact
-  # transform. For these random inputs sum(|terms|) exceeds the largest output
-  # by a factor of order sqrt(n), but rounding errors of random sign also grow
-  # only as sqrt(n), not n. So the difference is of order terms * u times the
-  # largest output, and a margin of 10 is allowed over that.
+  # with u the unit roundoff. That worst case is not used as the tolerance:
+  # for these random inputs sum(|terms|) exceeds the largest output by a
+  # factor of order sqrt(n), but rounding errors of random sign typically grow
+  # only as sqrt(n), not n. So the expected size of the difference between
+  # the transforms is of order terms * u times the largest output, and the
+  # tolerance allows a margin of 10 over that estimate. It is not a strict
+  # bound.
   expected = np.asarray(expected)
   scale = np.abs(expected).max()
   atol = 10 * terms * _UNIT_ROUNDOFF * scale

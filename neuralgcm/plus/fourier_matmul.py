@@ -19,6 +19,12 @@ unaffected.
 terrax builds the dinosaur grids and offers no way to set `fourier_method`, so
 `use_matmul_fourier_transforms` patches dinosaur instead. Remove this module
 once terrax has a `fourier_method` option (neuralgcm/terrax#213).
+
+The patch reaches only `FastSphericalHarmonics` constructed after it. terrax's
+`YlmMapper.dinosaur_grid` is an lru_cache that lasts as long as the process and
+is keyed by value, so a dinosaur grid that a `YlmMapper` traced before
+`ModelConfig.build` would keep the FFT, also for equal `YlmMapper`s built
+later. No code path does that today.
 """
 
 from dinosaur import spherical_harmonic

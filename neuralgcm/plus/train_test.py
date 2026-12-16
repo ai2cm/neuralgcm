@@ -352,6 +352,8 @@ def _primitives(jaxpr: jax.extend.core.Jaxpr) -> set[str]:
   for eqn in jaxpr.eqns:
     names.add(eqn.primitive.name)
     for param in eqn.params.values():
+      # Parameters hold one sub-program or a sequence of them (e.g. the
+      # branches of `cond`), and jaxprs offer no common interface for both.
       for sub in param if isinstance(param, (tuple, list)) else (param,):
         # Sub-programs are closed or open, depending on the primitive.
         sub = getattr(sub, 'jaxpr', sub)
