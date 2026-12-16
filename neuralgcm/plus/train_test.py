@@ -389,19 +389,6 @@ class ConfigTest(absltest.TestCase):
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
 
-  def test_deprecated_checkpoint_every_sets_save_every(self):
-    config = self.config | {'checkpoint_every': 7}
-    del config['checkpoints']
-    with self.assertWarnsRegex(FutureWarning, 'checkpoints.save_every'):
-      config = train.TrainConfig.from_dict(config)
-    self.assertEqual(config.checkpoints.save_every, 7)
-    # The config written to the experiment directory is read again unchanged.
-    written = dataclasses.asdict(config)
-    self.assertEqual(train.TrainConfig.from_dict(written), config)
-
-  def test_checkpoint_every_with_checkpoints_raises(self):
-    self._assert_raises('checkpoint_every is deprecated', checkpoint_every=7)
-
   def test_invalid_time_slice_raises(self):
     for name in ('start', 'end'):
       with self.subTest(name=name):

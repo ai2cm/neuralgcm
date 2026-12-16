@@ -36,7 +36,6 @@ import os
 import time
 import types
 from typing import Literal
-import warnings
 
 from absl import app
 from absl import flags
@@ -972,7 +971,6 @@ class TrainConfig:
     seed: Seed of the model's initial parameters and ensemble keys.
     log_every: Interval in steps between logs of the loss.
     checkpoints: When checkpoints are saved, and which are preserved.
-    checkpoint_every: Deprecated, use `checkpoints.save_every`.
   """
 
   experiment_dir: str
@@ -994,24 +992,8 @@ class TrainConfig:
   checkpoints: CheckpointConfig = dataclasses.field(
       default_factory=CheckpointConfig
   )
-  checkpoint_every: int | None = None
 
   def __post_init__(self):
-    if self.checkpoint_every is not None:
-      if self.checkpoints != CheckpointConfig():
-        raise ValueError(
-            'checkpoint_every is deprecated and cannot be set together with'
-            ' checkpoints; set checkpoints.save_every only.'
-        )
-      warnings.warn(
-          'checkpoint_every is deprecated, use checkpoints.save_every.',
-          FutureWarning,
-          stacklevel=2,
-      )
-      # Unset so that the config written to the experiment directory names
-      # the interval once, and can be read again.
-      self.checkpoints = CheckpointConfig(save_every=self.checkpoint_every)
-      self.checkpoint_every = None
     if not self.stages:
       raise ValueError('Training needs at least one stage.')
     # CRPS estimates the spread of the ensemble from pairs of its members.
