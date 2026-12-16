@@ -1403,17 +1403,18 @@ class Training:
     treedef = jax.tree.structure((state, self.statistics()))
     total_steps = sum(stage.steps for stage in self.stages)
     schedule = checkpointing.CheckpointSchedule(
-        save_every=self.checkpoint_every, keep_every=self.keep_checkpoint_every
+        save_every=self.checkpoint_every,
+        preserve_every=self.keep_checkpoint_every,
     )
     with schedule.manager(self.checkpoint_dir) as checkpoints:
       start = checkpoints.latest_step() or 0
       if start:
         logging.info('Resuming from the checkpoint of step %d.', start)
-        if unkept := schedule.unkept(checkpoints.all_steps()):
+        if unpreserved := schedule.unpreserved(checkpoints.all_steps()):
           logging.warning(
-              'The checkpoints of steps %s are not kept by the current'
+              'The checkpoints of steps %s are not preserved by the current'
               ' checkpoint settings and will be deleted at the next save.',
-              unkept,
+              unpreserved,
           )
         leaves = checkpoints.restore(
             start,
