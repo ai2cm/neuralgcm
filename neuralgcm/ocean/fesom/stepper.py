@@ -231,6 +231,11 @@ def _differentiable_in(precision: str, fn: Callable[..., Any], *args) -> Any:
   outside, which truncates float64 to float32. As fesom-jax's own adjoint
   (`fesom_jax.adjoint`), the backward pass is traced in the scope too.
 
+  Under a jit, the forward pass's `jax.vjp` hands a constant scalar argument,
+  such as a cold start's first-step flag, to the function it differentiates
+  as a Python scalar, which a coordax field cannot hold, so `fn` is given
+  every leaf as an array.
+
   Args:
     precision: one of `PRECISIONS`.
     fn: a function of pytrees of arrays.
@@ -240,14 +245,17 @@ def _differentiable_in(precision: str, fn: Callable[..., Any], *args) -> Any:
     `fn(*args)`.
   """
 
+  def of_arrays(*args):
+    return fn(*jax.tree.map(jnp.asarray, args))
+
   @jax.custom_vjp
   def scoped(*args):
     with precision_scope(precision):
-      return fn(*args)
+      return of_arrays(*args)
 
   def forward(*args):
     with precision_scope(precision):
-      return jax.vjp(fn, *args)
+      return jax.vjp(of_arrays, *args)
 
   def backward(vjp, cotangent):
     with precision_scope(precision):
@@ -567,19 +575,13 @@ class FesomStepper(stepper_lib.OceanStepper):
     Returns:
       The state after `steps` steps.
     """
-    ocean = dict(state)
-    # the flag goes in as an array, not a field: under a jit, a custom_vjp
-    # passes a constant scalar such as a cold start's flag to its forward
-    # pass as a Python bool, which a coordax field cannot hold
-    first = jnp.asarray(ocean.pop(FIRST_STEP).data)
     # the values of the physics are an argument rather than closed over, since
     # a custom_vjp gives no gradient with respect to what it closes over;
     # nothing takes a gradient with respect to them until they are learned
     return _differentiable_in(
         self._precision,
         functools.partial(self._interval, steps=steps),
-        ocean,
-        first,
+        dict(state),
         dict(forcing),
         dict(tendencies or {}),
         self._params.get_value(),
@@ -588,23 +590,13 @@ class FesomStepper(stepper_lib.OceanStepper):
   def _interval(
       self,
       state: Mapping[str, cx.Field],
-      first: jax.typing.ArrayLike,
       forcing: Mapping[str, cx.Field],
       tendencies: Mapping[str, cx.Field],
       params: fesom_params.Params,
       *,
       steps: int,
   ) -> dict[str, cx.Field]:
-    """`interval`, in the stepper's precision, with `params`.
-
-    Args:
-      state: the state but for its first-step flag.
-      first: that flag.
-      forcing: as `interval`'s.
-      tendencies: as `interval`'s.
-      params: the values of the physics.
-      steps: as `interval`'s.
-    """
+    """`interval`, in the stepper's precision, with `params`."""
     start = self.as_fesom_state(state)
     air = self._air(forcing)
     held = self._held(tendencies)
@@ -633,9 +625,8 @@ class FesomStepper(stepper_lib.OceanStepper):
       )
       return (stepped, jnp.zeros_like(first)), None
 
-    (ocean, first), _ = jax.lax.scan(
-        one_step, (start, jnp.asarray(first)), length=steps
-    )
+    first = jnp.asarray(state[FIRST_STEP].data)
+    (ocean, first), _ = jax.lax.scan(one_step, (start, first), length=steps)
     return self._to_fields(ocean, first)
 
   def prognostic_values(

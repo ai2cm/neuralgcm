@@ -461,10 +461,12 @@ class FesomStepperTest(parameterized.TestCase):
 
     # a caller in the stepper's precision: in double, one with JAX's 64-bit
     # mode on, without which its own arithmetic, here the mean, would round
-    # the stepper's values to float32
+    # the stepper's values to float32; and under a jit, as a trainer takes a
+    # gradient, in which the cold start's flag reaches `prognostic_values` as
+    # a constant
     with jax.enable_x64(precision == 'double'):
       inputs = _in_dtype(_ocean(stepper), _DTYPES[precision])
-      gradients = jax.grad(mean_surface_temperature)(inputs)
+      gradients = jax.jit(jax.grad(mean_surface_temperature))(inputs)
     # the surface temperature of each wet node is its input's, and the mean
     # weighs each node by one over their number, which the precision rounds
     wet = np.asarray(_pi_mesh().node_layer_mask, bool)
@@ -478,6 +480,25 @@ class FesomStepperTest(parameterized.TestCase):
     )
     for name in ('salinity', 'u_velocity', 'v_velocity', 'sea_surface_height'):
       np.testing.assert_array_equal(gradients[name].data, 0.0, err_msg=name)
+
+  def test_differentiates_what_reads_a_constant_scalar_under_a_jit(self):
+    # Under a jit, a custom_vjp hands a constant scalar input, such as a cold
+    # start's first-step flag, to its forward pass as a Python scalar, which
+    # a coordax field cannot hold. Each of the stepper's methods takes its
+    # inputs through `_differentiable_in`, which must give them back as
+    # arrays.
+    def scaled(fields):
+      flag = jnp.asarray(fields['flag'].data)
+      return fields['x'].data * jnp.where(flag, 2.0, 1.0)
+
+    def total(x):
+      fields = {'x': cx.field(x), 'flag': cx.field(jnp.asarray(True))}
+      return jnp.sum(
+          stepper_lib._differentiable_in('single', scaled, fields)  # pylint: disable=protected-access
+      )
+
+    gradient = jax.jit(jax.grad(total))(jnp.ones(3, jnp.float32))
+    np.testing.assert_array_equal(gradient, 2.0)
 
   # Compiling an interval and its gradient in double precision takes 45 to 90
   # seconds on CI's runners.
