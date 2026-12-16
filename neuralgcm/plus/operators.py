@@ -25,6 +25,15 @@ _PROGNOSTICS = 'prognostics'
 class OperatorConfig(abc.ABC):
   """Configuration of an observation operator of nondimensional prognostics."""
 
+  @property
+  @abc.abstractmethod
+  def surface_variables(self) -> frozenset[str]:
+    """Variables predicted on the model's horizontal grid, without levels.
+
+    Other components may read these from the operator, such as energy fluxes
+    read by energy fixers.
+    """
+
   @abc.abstractmethod
   def build(
       self,
@@ -122,6 +131,10 @@ class PressureLevelsOperatorConfig(OperatorConfig):
         self.shared_randomness,
         reserved=(_PROGNOSTICS,),
     )
+
+  @property
+  def surface_variables(self) -> frozenset[str]:
+    return frozenset()  # Every variable is on pressure levels.
 
   def _levels(self) -> coordinates.PressureLevels:
     if self.pressure_levels is None:
@@ -249,6 +262,10 @@ class SurfaceOperatorConfig(OperatorConfig):
           f'Water budget constrains {self.water_budget.constrain!r}, which'
           f' is not a predicted variable of {self.variables}.'
       )
+
+  @property
+  def surface_variables(self) -> frozenset[str]:
+    return frozenset(self.variables)
 
   def build(self, name, features, parts):
     network = _column_network(

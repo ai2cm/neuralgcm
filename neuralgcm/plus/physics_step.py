@@ -44,14 +44,16 @@ class PhysicsStep(nnx.Module):
   """Advances prognostics by one physics timestep.
 
   A step computes tendencies of every prognostic with `learned_physics`,
-  updates the tendency diagnostics, integrates the tendencies with the
-  dynamical core, applies the state fixers, advances `time`, advances
-  diagnostic clocks and finally advances random processes, which therefore
-  take one value per physics step.
+  updates the tendency diagnostics, applies the tendency fixers, integrates
+  the tendencies with the dynamical core, applies the state fixers, advances
+  `time`, advances diagnostic clocks and finally advances random processes,
+  which therefore take one value per physics step. Tendency diagnostics see
+  the tendencies before the tendency fixers adjust them.
 
   Components read shared values, see `shared_values`: those given to the step,
   and values of the tendency diagnostics updated earlier in the same step, in
-  order. Learned physics therefore reads only the shared values given.
+  order. Learned physics therefore reads only the shared values given, and
+  tendency fixers read the values of every tendency diagnostic.
   """
 
   def __init__(
@@ -61,6 +63,7 @@ class PhysicsStep(nnx.Module):
       dycore: dycore_lib.DynamicalCore,
       timestep: np.timedelta64,
       tendency_diagnostics: Mapping[str, nnx_adapter.NnxAdapter],
+      tendency_fixers: Sequence[fixers_lib.TendencyFixer],
       state_fixers: Sequence[fixers_lib.StateFixer],
   ):
     """Initializes the physics step.
@@ -72,6 +75,9 @@ class PhysicsStep(nnx.Module):
       timestep: Duration of one physics step.
       tendency_diagnostics: Diagnostic modules called with the tendencies and
         `prognostics=` the prognostics at the start of the step, in order.
+      tendency_fixers: Adjust the tendencies after the tendency diagnostics,
+        given their values and the prognostics at the start of the step, in
+        order.
       state_fixers: Adjust the state after the dynamical core, on the model
         grid, given the prognostics at the start of the step, in order.
     """
@@ -82,6 +88,7 @@ class PhysicsStep(nnx.Module):
     self.dycore = dycore
     self.timestep = timestep
     self.tendency_diagnostics = nnx.data(dict(tendency_diagnostics))
+    self.tendency_fixers = nnx.data(list(tendency_fixers))
     self.state_fixers = nnx.data(list(state_fixers))
     nnx_adapter.check_no_shared_state(self.adapters())
 
@@ -143,6 +150,8 @@ class PhysicsStep(nnx.Module):
       )
       values = diagnostic.diagnostic_values(diagnostics_context[name])
       shared = shared_values_lib.merge_shared_values(shared, values, name)
+    for fixer in self.tendency_fixers:
+      tendencies = fixer(tendencies, prognostics, shared)
 
     state = {k: v for k, v in prognostics.items() if k != 'time'}
     state = self.dycore.step(state, tendencies)
@@ -180,6 +189,12 @@ class PhysicsStep(nnx.Module):
       available = shared_values_lib.add_shared_names(
           available, diagnostic.diagnostic_value_names(), name
       )
+    for i, fixer in enumerate(self.tendency_fixers):
+      if missing := [k for k in fixer.shared_keys if k not in available]:
+        raise ValueError(
+            f'Tendency fixer {i} reads shared values {missing}, which no'
+            f' tendency diagnostic computes, available: {sorted(available)}.'
+        )
     return available
 
   def diagnostic_values(self, context: PhysicsStepContext) -> State:

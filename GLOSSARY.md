@@ -140,9 +140,15 @@ simulation variables into an explicit context, passed in and returned by each
 call, so a model step is a function of its state.
 
 **Physics step** (`PhysicsStep`): one evaluation of learned physics, then the
-tendency diagnostics of its tendencies, then the dynamical core integrating
-over one physics timestep with those tendencies held fixed, then the state
-fixers.
+tendency diagnostics of its tendencies, then the tendency fixers, then the
+dynamical core integrating over one physics timestep with those tendencies
+held fixed, then the state fixers.
+
+**Tendency fixer** (`fixers.TendencyFixer`, `tendency_fixers` in a model
+config): a correction applied to the tendencies of learned physics in every
+physics step, after the tendency diagnostics and before the dynamical core,
+from values of those diagnostics, such as heating each column to remove its
+energy imbalance. Tendency diagnostics see the tendencies before the fixers.
 
 **State fixer** (`fixers.StateFixer`, `state_fixers` in a model config): a
 correction applied to the prognostics at the end of every physics step, after
@@ -156,6 +162,17 @@ the integral over pressure of one minus their sum, divided by gravity.
 
 **Tendency diagnostic**: a diagnostic computed from the tendencies of a
 physics step rather than from the state.
+
+**Column energy**: the energy of an atmospheric column per unit area,
+p_s Φ_s / g + (p_s / g) ∫ (Cp T + Lv q + k) dσ, with surface pressure p_s,
+surface geopotential Φ_s, specific humidity q and kinetic energy per unit
+mass k; the moist enthalpy form of `terrax.atmosphere.diagnostics`.
+
+**Energy imbalance** (`imbalance`, of an `energy_residuals` tendency
+diagnostic): the net energy flux into a column, top of atmosphere minus
+surface, less the rate of change of its column energy implied by the
+tendencies of learned physics. Zero when learned physics conserves energy
+given the fluxes an operator predicts.
 
 **Model units** (`ModelUnits`): sim units together with the physical units of
 each variable entering or leaving the model. Datasets and queries whose keys

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 import dataclasses
 from typing import Any
 
 from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import model_summary
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import operators as operators_lib
 from neuralgcm.plus import registry
@@ -19,10 +20,17 @@ from terrax.core import diagnostics
 from terrax.core import typing
 
 P_PLUS_E_KEY = 'precipitation_plus_evaporation_rate'
+ENERGY_RESIDUALS = 'energy_residuals'
+IMBALANCE_KEY = 'imbalance'
+_CLOUD_ICE = 'specific_cloud_ice_water_content'
 
 
 class TendencyDiagnosticConfig(abc.ABC):
   """Configuration of a diagnostic of physics step tendencies."""
+
+  @abc.abstractmethod
+  def check(self, summary: model_summary.ModelSummary) -> None:
+    """Raises if the model config lacks a component the diagnostic reads."""
 
   @abc.abstractmethod
   def build(
@@ -60,6 +68,9 @@ class PrecipitationPlusEvaporationConfig(TendencyDiagnosticConfig):
   Its value, `precipitation_plus_evaporation_rate`, is shared, as read by
   water budget constraints of operators.
   """
+
+  def check(self, summary):
+    del summary  # Reads nothing besides the tendencies.
 
   def build(self, parts, operators):
     del operators  # unused
@@ -111,6 +122,14 @@ class PrecipitationAndEvaporationConfig(TendencyDiagnosticConfig):
   def _resolution(self) -> np.timedelta64:
     return timesteps_lib.parse_timedelta(self.resolution)
 
+  def check(self, summary):
+    check_operator_variables(
+        'Precipitation and evaporation',
+        self.operator,
+        {self.evaporation_key},
+        summary,
+    )
+
   def build(self, parts, operators):
     if self.operator not in operators:
       raise ValueError(
@@ -139,6 +158,170 @@ class PrecipitationAndEvaporationConfig(TendencyDiagnosticConfig):
     )
 
 
+def check_operator_variables(
+    component: str,
+    operator: str,
+    variables: Collection[str],
+    summary: model_summary.ModelSummary,
+) -> None:
+  """Raises if `operator` is not configured or does not predict `variables`.
+
+  Args:
+    component: Description of the reading component used in errors.
+    operator: Key of the operator read.
+    variables: Variables read from the operator on the model's horizontal
+      grid.
+    summary: Summary of the model config.
+  """
+  if operator not in summary.operator_variables:
+    raise ValueError(
+        f'{component} reads operator {operator!r}, which is not configured;'
+        f' operators: {sorted(summary.operator_variables)}.'
+    )
+  predicted = summary.operator_variables[operator]
+  if missing := sorted(set(variables) - predicted):
+    raise ValueError(
+        f'{component} reads {missing} from operator {operator!r}, which'
+        f' predicts {sorted(predicted)} on the horizontal grid.'
+    )
+
+
+def energy_flux_names(
+    use_evaporation_for_latent_heat: bool,
+    use_liquid_ice_moist_static_energy: bool,
+) -> tuple[str, ...]:
+  """Names of the energy fluxes terrax's energy residuals and budget read.
+
+  These are the fields `ExtractEnergyResiduals` and
+  `ExtractColumnEnergyBudget` of `terrax.atmosphere.diagnostics` require of
+  their observation operator.
+
+  Args:
+    use_evaporation_for_latent_heat: Whether latent heat flux is derived from
+      `mean_evaporation_rate` rather than read as `surface_latent_heat_flux`.
+    use_liquid_ice_moist_static_energy: Whether column energy includes the
+      latent heat of fusion of cloud ice, which needs `snowfall`.
+
+  Returns:
+    The flux names.
+  """
+  names = (
+      'top_net_thermal_radiation',
+      'top_net_solar_radiation',
+      'surface_sensible_heat_flux',
+      'surface_net_solar_radiation',
+      'surface_net_thermal_radiation',
+  )
+  if use_evaporation_for_latent_heat:
+    names += ('mean_evaporation_rate',)
+  else:
+    names += ('surface_latent_heat_flux',)
+  if use_liquid_ice_moist_static_energy:
+    names += ('snowfall',)
+  return names
+
+
+def check_energy_fluxes(
+    component: str,
+    operator: str,
+    use_evaporation_for_latent_heat: bool,
+    use_liquid_ice_moist_static_energy: bool,
+    summary: model_summary.ModelSummary,
+) -> None:
+  """Raises if the model cannot provide what an energy budget reads.
+
+  Args:
+    component: Description of the reading component used in errors.
+    operator: Key of the operator predicting the energy fluxes.
+    use_evaporation_for_latent_heat: See `energy_flux_names`.
+    use_liquid_ice_moist_static_energy: See `energy_flux_names`.
+    summary: Summary of the model config.
+  """
+  check_operator_variables(
+      component,
+      operator,
+      energy_flux_names(
+          use_evaporation_for_latent_heat, use_liquid_ice_moist_static_energy
+      ),
+      summary,
+  )
+  tracers = ['specific_humidity']
+  if use_liquid_ice_moist_static_energy:
+    tracers.append(_CLOUD_ICE)
+  if missing := [k for k in tracers if k not in summary.tracers]:
+    raise ValueError(
+        f'{component} reads tracers {missing}, which are not among the'
+        f' model tracers {list(summary.tracers)}.'
+    )
+
+
+@TENDENCY_DIAGNOSTICS.register(ENERGY_RESIDUALS)
+@dataclasses.dataclass
+class EnergyResidualsConfig(TendencyDiagnosticConfig):
+  """Column energy imbalance of the learned physics tendencies.
+
+  Its value, `imbalance`, is the net energy flux into each column, top of
+  atmosphere minus surface, less the rate of change of column energy implied
+  by the tendencies, see `ExtractEnergyResiduals` of
+  `terrax.atmosphere.diagnostics`. A `temperature_energy_balance` tendency
+  fixer reads it from shared values.
+
+  The fluxes are predicted by an operator from the prognostics at the start
+  of the step, see `energy_flux_names` for their names. terrax reads
+  radiative, sensible and latent heat fluxes and snowfall as accumulations
+  over one hour (J m-2, and m of water for snowfall), the units of ERA5's
+  hourly data, and evaporation as a rate.
+
+  Parameters:
+    operator: Key of the operator predicting the energy fluxes.
+    use_evaporation_for_latent_heat: Whether the latent heat flux is
+      derived from `mean_evaporation_rate` rather than read as
+      `surface_latent_heat_flux`.
+    use_liquid_ice_moist_static_energy: Whether column energy includes the
+      latent heat of fusion of cloud ice, which also reads `snowfall`. Needs
+      a `specific_cloud_ice_water_content` tracer.
+  """
+
+  operator: str
+  use_evaporation_for_latent_heat: bool = False
+  use_liquid_ice_moist_static_energy: bool = False
+
+  def check(self, summary):
+    check_energy_fluxes(
+        'Energy residuals',
+        self.operator,
+        self.use_evaporation_for_latent_heat,
+        self.use_liquid_ice_moist_static_energy,
+        summary,
+    )
+
+  def build(self, parts, operators):
+    if self.operator not in operators:
+      raise ValueError(
+          f'Energy residuals reads operator {self.operator!r}, available:'
+          f' {sorted(operators)}.'
+      )
+    grid = parts.grid
+    names = energy_flux_names(
+        self.use_evaporation_for_latent_heat,
+        self.use_liquid_ice_moist_static_energy,
+    )
+    extract = atm_diagnostics.ExtractEnergyResiduals(
+        ylm_map=parts.grids.model,
+        levels=parts.grids.levels,
+        sim_units=parts.sim_units,
+        model_orography=parts.orography.model,
+        observation_operator=operators[self.operator],
+        energy_fluxes_query={k: grid for k in names},
+        prognostics_arg_key='prognostics',
+        use_evaporation_for_latent_heat=self.use_evaporation_for_latent_heat,
+        use_liquid_ice_moist_static_energy=(
+            self.use_liquid_ice_moist_static_energy
+        ),
+    )
+    return diagnostics.InstantDiagnostic(extract, {IMBALANCE_KEY: grid})
+
+
 @dataclasses.dataclass
 class TendencyDiagnosticSelector:
   """A tendency diagnostic chosen by type name.
@@ -156,6 +339,10 @@ class TendencyDiagnosticSelector:
 
   def __post_init__(self):
     self._diagnostic = TENDENCY_DIAGNOSTICS.from_dict(self.type, self.config)
+
+  def check(self, summary: model_summary.ModelSummary) -> None:
+    """Raises if the model config lacks a component the diagnostic reads."""
+    self._diagnostic.check(summary)
 
   def build(self, parts, operators) -> diagnostics.DiagnosticModule:
     return self._diagnostic.build(parts, operators)

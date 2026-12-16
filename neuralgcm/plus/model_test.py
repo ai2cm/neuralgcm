@@ -30,11 +30,13 @@ from neuralgcm.plus import networks
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import orography
 from neuralgcm.plus import shared_values
+from neuralgcm.plus import tendency_diagnostics as tendency_diagnostics_lib
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
 from neuralgcm.plus.scripts import make_demo_model_data
 import pytest
 from terrax.atmosphere import diagnostics as atm_diagnostics
+from terrax.atmosphere import fixers as atm_fixers
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
 from terrax.core import data_specs
@@ -279,6 +281,7 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
       learned_physics=_LearnedPhysics(
           grids.model, dt, sim_units, nnx.Rngs(seed)
       ),
+      tendency_fixers=[],
       state_fixers=[],
       tendency_diagnostics={
           'p_plus_e': p_plus_e,
@@ -327,6 +330,7 @@ def _components(
           sim_units,
           nnx.Rngs(seed),
       ),
+      tendency_fixers=[],
       state_fixers=[],
       tendency_diagnostics={
           'instant': diagnostics.InstantDiagnostic(
@@ -407,6 +411,7 @@ def _reference_model(
     source=None,
     components=None,
     step_start_diagnostics=None,
+    tendency_fixers=(),
     state_fixers=(),
 ):
   """The reference model with the same components and settings as `model`.
@@ -418,6 +423,7 @@ def _reference_model(
     components: Components of the reference, by default those of `_build`.
     step_start_diagnostics: Diagnostics of the reference's prognostics at
       the start of every physics step, by name.
+    tendency_fixers: Tendency fixers of the reference.
     state_fixers: State fixers of the reference.
 
   Returns:
@@ -470,6 +476,7 @@ def _reference_model(
       step_filter=dycore.step_filter,
       tendency_diagnostics=components.tendency_diagnostics,
       step_start_diagnostics=step_start_diagnostics or {},
+      tendency_fixers=tendency_fixers,
       state_fixers=state_fixers,
       # dict is invariant, and terrax types this with its operator Protocol.
       operators=components.operators,  # pyrefly: ignore[bad-argument-type]
@@ -969,6 +976,252 @@ class StateFixerTest(absltest.TestCase):
     self.assertLess(abs(mass_change([_DRY_AIR_MASS_FIXER])), 3e-5)
 
 
+_FLUXES = 'fluxes'
+_ENERGY = 'energy'
+_ENERGY_RESIDUALS = tendency_diagnostics_lib.TendencyDiagnosticSelector(
+    'energy_residuals', {'operator': _FLUXES}
+)
+_ENERGY_BALANCE = fixers.TendencyFixerSelector(
+    'temperature_energy_balance', {'diagnostic': _ENERGY}
+)
+# Energy fluxes in W m-2, net downward at the top of the atmosphere and net
+# upward at the surface, of the order of global means.
+_FLUX_WATTS = {
+    'top_net_solar_radiation': 300.0,
+    'top_net_thermal_radiation': -240.0,
+    'surface_net_solar_radiation': 160.0,
+    'surface_net_thermal_radiation': -60.0,
+    'surface_sensible_heat_flux': 20.0,
+    'surface_latent_heat_flux': 80.0,
+}
+
+
+def _hourly_accumulation(watts, sim_units):
+  """Nondimensional accumulation over one hour of a flux of `watts` W m-2."""
+  return sim_units.nondimensionalize(
+      watts * 3600 * typing.units.J / typing.units.m**2
+  )
+
+
+class _Fluxes(transforms.TransformABC):
+  """Energy fluxes, accumulated over an hour, scaled by surface pressure."""
+
+  def __init__(self, ylm_map, sim_units, watts, scale):
+    self.ylm_map = ylm_map
+    self.amounts = tuple(
+        (k, float(_hourly_accumulation(w, sim_units))) for k, w in watts.items()
+    )
+    self.scale = nnx.Param(jnp.array(scale))
+
+  def __call__(self, inputs):
+    grid = self.ylm_map.lon_lat_grid
+    lsp = jnp.asarray(
+        self.ylm_map.to_nodal(inputs['log_surface_pressure']).data
+    )
+    shape = 1 + self.scale.get_value() * (lsp - lsp.mean())
+    return {k: cx.field(a * shape, grid) for k, a in self.amounts}
+
+
+def _flux_operator(grids, sim_units, watts=None, scale=0.1):
+  return observation_operators.TransformObservationOperator(
+      _Fluxes(grids.model, sim_units, watts or _FLUX_WATTS, scale)
+  )
+
+
+def _build_with_energy_balance(model_config, components, tendency_fixers):
+  """Builds `model_config` with an `energy_residuals` diagnostic `_ENERGY`.
+
+  Args:
+    model_config: Config of the model, without operators or diagnostics.
+    components: Builds the components of the model from grids, timesteps and
+      sim units.
+    tendency_fixers: Selectors of the tendency fixers of the model.
+
+  Returns:
+    The model.
+  """
+  parts = model_config._build_parts(
+      parallelism.Mesh(),
+      test_utils.model_data(test_utils.small_grids(False).model.lon_lat_grid),
+      nnx.Rngs(0),
+  )
+  built = components(parts.grids, parts.timesteps, parts.sim_units)
+  built.operators[_FLUXES] = _flux_operator(parts.grids, parts.sim_units)
+  built.tendency_diagnostics[_ENERGY] = _ENERGY_RESIDUALS.build(
+      parts.feature_parts, built.operators
+  )
+  built.tendency_fixers = [
+      f.build(parts.feature_parts) for f in tendency_fixers
+  ]
+  return model_config._assemble(parts, built)
+
+
+class _UniformHeating(nnx.Module):
+  """Learned physics heating every level at a fixed nondimensional rate."""
+
+  def __init__(self, ylm_map, levels, rate):
+    self.ylm_map = ylm_map
+    self.levels = levels
+    self.rate = rate
+
+  def __call__(self, prognostics):
+    tendencies = {k: 0 * v for k, v in prognostics.items() if k != 'time'}
+    volume = cx.coords.compose(self.levels, self.ylm_map.lon_lat_grid)
+    heating = cx.field(jnp.full(volume.shape, self.rate), volume)
+    tendencies['temperature'] += self.ylm_map.to_modal(heating)
+    return tendencies
+
+
+def _heating_components(rate):
+  """Components with learned physics heating uniformly at `rate`."""
+
+  def components(grids, model_timesteps, sim_units):
+    del model_timesteps, sim_units  # unused
+    return model_lib._ModelComponents(
+        learned_physics=_UniformHeating(grids.model, grids.levels, rate),
+        tendency_fixers=[],
+        state_fixers=[],
+    )
+
+  return components
+
+
+class TendencyFixerTest(absltest.TestCase):
+
+  def test_energy_balance_matches_reference_model(self):
+    model = _build_with_energy_balance(
+        _config(False), _components, [_ENERGY_BALANCE]
+    )
+    grids = test_utils.small_grids(False)
+    sim_units = test_utils.SIM_UNITS
+    # The reference is built from terrax modules directly, with the same
+    # parameters and orography.
+    components = _components(grids, model.timesteps, sim_units)
+    flux_operator = _flux_operator(grids, sim_units)
+    components.operators[_FLUXES] = flux_operator
+    orographies = orography.OrographyConfig().build(
+        grids,
+        test_utils.model_data(grids.model.lon_lat_grid),
+        sim_units,
+        nnx.Rngs(0),
+    )
+    grid = grids.model.lon_lat_grid
+    components.tendency_diagnostics[_ENERGY] = diagnostics.InstantDiagnostic(
+        atm_diagnostics.ExtractEnergyResiduals(
+            ylm_map=grids.model,
+            levels=grids.levels,
+            sim_units=sim_units,
+            model_orography=orographies.model,
+            observation_operator=flux_operator,
+            energy_fluxes_query={k: grid for k in _FLUX_WATTS},
+        ),
+        {'imbalance': grid},
+    )
+    reference = _reference_model(
+        model,
+        components=components,
+        tendency_fixers=[
+            atm_fixers.TemperatureAdjustmentForEnergyBalance(
+                ylm_map=grids.model, levels=grids.levels, sim_units=sim_units
+            )
+        ],
+    )
+    inputs = _inputs(grids)
+    forcings = _forcings(grids)
+    rng = cx.field(jax.random.key(42))
+
+    state = model.initial_state(inputs, forcings, rng)
+    reference.assimilate(inputs)
+    demo_test_utils.sample_random_processes(
+        reference.learned_physics, demo_test_utils.model_rngs(rng).physics
+    )
+    reference.update_dynamic_inputs(forcings)
+    for step in range(3):
+      with self.subTest(step=step):
+        state = model.step(state, forcings)
+        reference.advance()
+        _assert_fields_equal(
+            self, state.prognostics, reference.prognostics.get_value()
+        )
+        _assert_fields_equal(
+            self,
+            model.physics_step.diagnostic_values(state.context.physics_step),
+            reference.diagnostic_values(),
+        )
+
+  def test_energy_balance_heats_columns_by_imbalance(self):
+    # With constant surface pressure p_s and no other tendencies, the
+    # imbalance of each column is the net flux into it, F. Heating the column
+    # uniformly at rate h changes its energy at Cp h p_s / g, so the fixer
+    # must heat at h = F g / (Cp p_s), here 1 K per hour.
+    sim_units = test_utils.SIM_UNITS
+    grids = test_utils.small_grids(False)
+    config = dataclasses.replace(
+        _config(False),
+        timesteps=timesteps.TimestepsConfig(
+            timestep='1h',
+            aggregate_every='1h',
+            physics_timestep='1h',
+            dycore_substeps=2,
+        ),
+    )
+    surface_pressure = sim_units.nondimensionalize(1e5 * typing.units.Pa)
+    kelvin = sim_units.nondimensionalize(1.0 * typing.units.K)
+    hour = sim_units.nondimensionalize_timedelta64(np.timedelta64(1, 'h'))
+    rate = kelvin / hour
+    flux = (
+        rate * sim_units.Cp * surface_pressure / sim_units.gravity_acceleration
+    )
+    watts = {k: 0.0 for k in _FLUX_WATTS}
+    watts['top_net_solar_radiation'] = float(
+        flux / _hourly_accumulation(1.0, sim_units) * hour
+    )
+
+    def temperature(heating_rate, tendency_fixers):
+      parts = config._build_parts(
+          parallelism.Mesh(),
+          test_utils.model_data(grids.model.lon_lat_grid),
+          nnx.Rngs(0),
+      )
+      components = _heating_components(heating_rate)(
+          parts.grids, parts.timesteps, parts.sim_units
+      )
+      components.operators[_FLUXES] = _flux_operator(
+          parts.grids, parts.sim_units, watts, scale=0.0
+      )
+      components.tendency_diagnostics[_ENERGY] = _ENERGY_RESIDUALS.build(
+          parts.feature_parts, components.operators
+      )
+      components.tendency_fixers = [
+          f.build(parts.feature_parts) for f in tendency_fixers
+      ]
+      model = config._assemble(parts, components)
+      inputs = _inputs(grids)
+      lsp = cx.field(
+          jnp.full(grids.model.lon_lat_grid.shape, jnp.log(surface_pressure)),
+          grids.model.lon_lat_grid,
+      )
+      inputs['nondim_atmosphere_prognostics']['log_surface_pressure'] = (
+          grids.model.to_modal(lsp)
+      )
+      forcings = _forcings(grids)
+      state = model.initial_state(inputs, forcings, cx.field(jax.random.key(0)))
+      state = model.step(state, forcings)
+      nodal = grids.model.to_nodal(state.prognostics['temperature'])
+      return np.asarray(nodal.data) / kelvin
+
+    fixed = temperature(0.0, [_ENERGY_BALANCE])
+    heated = temperature(rate, [])
+    unheated = temperature(0.0, [])
+    # Without heating, temperature differs by about 1 K.
+    self.assertGreater(np.abs(heated - unheated).max(), 0.5)
+    # The two runs differ only in roundings of the heating rate, of relative
+    # size 1e-7, and of temperature, up to about 310 K at float32 spacing
+    # 3e-5 K, each propagated through the dynamical core's substeps. 5e-4 K
+    # allows about 16 such roundings, and is 2000 times below the heating.
+    np.testing.assert_allclose(fixed, heated, rtol=0, atol=5e-4)
+
+
 @dataclasses.dataclass(frozen=True)
 class _Source:
   """An assimilation source and the input timedeltas of its toy correction."""
@@ -1403,6 +1656,40 @@ _DYCORE_WITHOUT_CONSERVATION = demo_test_utils.MODEL_CONFIG['dycore'] | {
 }
 
 
+_ENERGY_BALANCE_YAML = """
+tendency_fixers:
+  - type: temperature_energy_balance
+    config: {diagnostic: energy}
+"""
+
+
+def _energy_balance_overrides():
+  """Demo config overrides adding an energy balance fixer.
+
+  The demo's surface operator also predicts the energy fluxes, which an
+  `energy_residuals` diagnostic `energy` reads.
+  """
+  model = copy.deepcopy(demo_test_utils.MODEL_CONFIG)
+  variables = model['operators']['era5:surface']['config']['variables']
+  variables.extend(
+      k
+      for k in tendency_diagnostics_lib.energy_flux_names(False, False)
+      if k not in variables
+  )
+  model['tendency_diagnostics']['energy'] = {
+      'type': 'energy_residuals',
+      'config': {'operator': 'era5:surface'},
+  }
+  return {
+      'operators': model['operators'],
+      'tendency_diagnostics': model['tendency_diagnostics'],
+      'tendency_fixers': [{
+          'type': 'temperature_energy_balance',
+          'config': {'diagnostic': 'energy'},
+      }],
+  }
+
+
 class ModelConfigTest(absltest.TestCase):
 
   def test_diagnostic_observed_as_operator_key_raises(self):
@@ -1464,6 +1751,105 @@ class ModelConfigTest(absltest.TestCase):
         r" \['log_surface_pressure'\].*use one or the other",
     ):
       demo_test_utils.model_config(state_fixers=[{'type': _DRY_AIR_MASS}])
+
+  def test_config_without_tendency_fixers_has_none(self):
+    self.assertNotIn('tendency_fixers', demo_test_utils.MODEL_CONFIG)
+    self.assertEqual(demo_test_utils.model_config().tendency_fixers, [])
+
+  def test_energy_balance_from_yaml(self):
+    overrides = _energy_balance_overrides()
+    del overrides['tendency_fixers']
+    config = demo_test_utils.model_config(
+        **overrides, **yaml.safe_load(_ENERGY_BALANCE_YAML)
+    )
+    self.assertEqual(
+        config.tendency_diagnostics['energy'].type, 'energy_residuals'
+    )
+    self.assertEqual(
+        [f.type for f in config.tendency_fixers], ['temperature_energy_balance']
+    )
+
+  def test_energy_residuals_of_unknown_operator_raises(self):
+    overrides = _energy_balance_overrides()
+    overrides['tendency_diagnostics']['energy']['config']['operator'] = 'bogus'
+    with self.assertRaisesRegex(
+        ValueError, "Energy residuals reads operator 'bogus', which is not"
+    ):
+      demo_test_utils.model_config(**overrides)
+
+  def test_energy_residuals_of_operator_without_fluxes_raises(self):
+    overrides = _energy_balance_overrides()
+    del overrides['operators']
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Energy residuals reads \['surface_latent_heat_flux',"
+        r".*from operator 'era5:surface'",
+    ):
+      demo_test_utils.model_config(**overrides)
+
+  def test_energy_residuals_with_ice_needs_ice_tracer(self):
+    overrides = _energy_balance_overrides()
+    overrides['operators']['era5:surface']['config']['variables'].append(
+        'snowfall'
+    )
+    overrides['tendency_diagnostics']['energy']['config'][
+        'use_liquid_ice_moist_static_energy'
+    ] = True
+    with self.assertRaisesRegex(
+        ValueError,
+        r"reads tracers \['specific_cloud_ice_water_content'\], which are not",
+    ):
+      demo_test_utils.model_config(**overrides)
+
+  def test_precipitation_and_evaporation_of_operator_without_it_raises(self):
+    operators = copy.deepcopy(demo_test_utils.MODEL_CONFIG['operators'])
+    operators['era5:surface']['config']['variables'].remove(
+        'mean_evaporation_rate'
+    )
+    del operators['era5:surface']['config']['water_budget']
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Precipitation and evaporation reads \['mean_evaporation_rate'\]",
+    ):
+      demo_test_utils.model_config(operators=operators)
+
+  def test_energy_balance_of_other_diagnostic_raises(self):
+    for diagnostic in ('p_plus_e', 'bogus'):
+      with self.subTest(diagnostic):
+        overrides = _energy_balance_overrides()
+        overrides['tendency_fixers'][0]['config']['diagnostic'] = diagnostic
+        with self.assertRaisesRegex(
+            ValueError,
+            f"reads tendency diagnostic '{diagnostic}', which must be of type"
+            " 'energy_residuals'",
+        ):
+          demo_test_utils.model_config(**overrides)
+
+  def test_unknown_tendency_fixer_raises(self):
+    with self.assertRaisesRegex(
+        ValueError, "Unknown Tendency fixer type 'bogus'"
+    ):
+      demo_test_utils.model_config(tendency_fixers=[{'type': 'bogus'}])
+
+  def test_repeated_tendency_fixer_raises(self):
+    overrides = _energy_balance_overrides()
+    overrides['tendency_fixers'] *= 2
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Tendency fixers \['temperature_energy_balance'\] are given more",
+    ):
+      demo_test_utils.model_config(**overrides)
+
+  def test_energy_balance_with_conserved_temperature_raises(self):
+    dycore = demo_test_utils.MODEL_CONFIG['dycore'] | {
+        'conserve_global_mean': ['log_surface_pressure', 'temperature']
+    }
+    with self.assertRaisesRegex(
+        ValueError,
+        "Tendency fixer 'temperature_energy_balance' adjusts"
+        r" \['temperature'\].*use one or the other",
+    ):
+      demo_test_utils.model_config(dycore=dycore, **_energy_balance_overrides())
 
   def test_build_leaves_no_shared_values(self):
     config = demo_test_utils.model_config()

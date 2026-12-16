@@ -1,7 +1,9 @@
-"""Fixers that adjust the state at the end of every physics step, by type.
+"""Fixers that adjust the tendencies or state of every physics step, by type.
 
-A state fixer restores a global quantity of the prognostics, such as dry air
-mass, that the step should conserve but does not exactly. It runs after the
+A tendency fixer adjusts the tendencies of learned physics after the tendency
+diagnostics, from their values, such as removing an energy imbalance. A state
+fixer restores a global quantity of the prognostics, such as dry air mass,
+that the step should conserve but does not exactly. It runs after the
 dynamical core, on the model grid, and compares the state at the end of the
 step with a value computed from the prognostics at its start.
 """
@@ -16,7 +18,9 @@ from typing import Any, final
 import coordax as cx
 from flax import nnx
 from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import model_summary
 from neuralgcm.plus import registry
+from neuralgcm.plus import tendency_diagnostics as tendency_diagnostics_lib
 from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.atmosphere import fixers as atm_fixers
 from terrax.core import coordinates
@@ -25,6 +29,141 @@ from terrax.core import typing
 from terrax.core import units
 
 State = dict[str, cx.Field]
+
+
+@final
+class TendencyFixer(nnx.Module):
+  """Adjusts the tendencies of a physics step.
+
+  `fixer` reads values of the tendency diagnostics of the step, keyed as in
+  its `diagnostics_query`, from the shared values.
+  """
+
+  def __init__(self, *, fixer: atm_fixers.FixerModule):
+    """Initializes the fixer.
+
+    Args:
+      fixer: Adjusts tendencies given diagnostic values and `prognostics=`
+        the prognostics at the start of the step.
+    """
+    self.fixer = fixer
+
+  @property
+  def shared_keys(self) -> tuple[str, ...]:
+    """Names of the shared values read."""
+    return tuple(self.fixer.diagnostics_query)
+
+  def __call__(
+      self, tendencies: State, prognostics: State, shared: State
+  ) -> State:
+    """Returns `tendencies` adjusted.
+
+    Args:
+      tendencies: Nondimensional tendencies of learned physics.
+      prognostics: Prognostics at the start of the step, including `time`.
+      shared: Shared values, including those of every tendency diagnostic of
+        the step.
+
+    Returns:
+      The adjusted tendencies.
+    """
+    values = {k: shared[k] for k in self.shared_keys}
+    return self.fixer(values, tendencies, prognostics=prognostics)
+
+
+class TendencyFixerConfig(abc.ABC):
+  """Configuration of a tendency fixer."""
+
+  @property
+  @abc.abstractmethod
+  def adjusted_prognostics(self) -> frozenset[str]:
+    """Names of the prognostics whose tendencies the fixer changes."""
+
+  @abc.abstractmethod
+  def check(self, summary: model_summary.ModelSummary) -> None:
+    """Raises if the model config lacks a component the fixer reads."""
+
+  @abc.abstractmethod
+  def build(self, parts: features_lib.FeatureParts) -> TendencyFixer:
+    """Builds the fixer from parts of the model."""
+
+
+TENDENCY_FIXERS: registry.Registry[TendencyFixerConfig] = registry.Registry(
+    'Tendency fixer'
+)
+
+
+@TENDENCY_FIXERS.register('temperature_energy_balance')
+@dataclasses.dataclass
+class TemperatureEnergyBalanceConfig(TendencyFixerConfig):
+  """Removes the energy imbalance of each column by heating it uniformly.
+
+  Adds a temperature tendency, uniform in the vertical, whose column energy
+  rate (heat capacity times the tendency, integrated over pressure and
+  divided by gravity) equals the `imbalance` of an `energy_residuals`
+  tendency diagnostic, see `TemperatureAdjustmentForEnergyBalance` of
+  `terrax.atmosphere.fixers`. The dynamical core must not also hold the
+  global mean of `temperature` fixed, see `DycoreConfig.conserve_global_mean`.
+
+  Parameters:
+    diagnostic: Name of the `energy_residuals` tendency diagnostic whose
+      imbalance is removed.
+  """
+
+  diagnostic: str
+
+  @property
+  def adjusted_prognostics(self) -> frozenset[str]:
+    return frozenset({'temperature'})
+
+  def check(self, summary):
+    found = summary.tendency_diagnostic_types.get(self.diagnostic)
+    expected = tendency_diagnostics_lib.ENERGY_RESIDUALS
+    if found != expected:
+      raise ValueError(
+          'Temperature energy balance reads tendency diagnostic'
+          f' {self.diagnostic!r}, which must be of type {expected!r}; the'
+          ' tendency diagnostics are'
+          f' {dict(summary.tendency_diagnostic_types)}.'
+      )
+
+  def build(self, parts):
+    return TendencyFixer(
+        fixer=atm_fixers.TemperatureAdjustmentForEnergyBalance(
+            ylm_map=parts.grids.model,
+            levels=parts.grids.levels,
+            sim_units=parts.sim_units,
+            imbalance_diagnostic_key=tendency_diagnostics_lib.IMBALANCE_KEY,
+        )
+    )
+
+
+@dataclasses.dataclass
+class TendencyFixerSelector:
+  """A tendency fixer chosen by type name.
+
+  Parameters:
+    type: Registered tendency fixer type.
+    config: Parameters of the tendency fixer type.
+  """
+
+  type: str
+  config: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+
+  def __post_init__(self):
+    self._fixer = TENDENCY_FIXERS.from_dict(self.type, self.config)
+
+  @property
+  def adjusted_prognostics(self) -> frozenset[str]:
+    """Names of the prognostics whose tendencies the fixer changes."""
+    return self._fixer.adjusted_prognostics
+
+  def check(self, summary: model_summary.ModelSummary) -> None:
+    """Raises if the model config lacks a component the fixer reads."""
+    self._fixer.check(summary)
+
+  def build(self, parts: features_lib.FeatureParts) -> TendencyFixer:
+    return self._fixer.build(parts)
 
 
 @final

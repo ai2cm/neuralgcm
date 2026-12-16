@@ -1,4 +1,4 @@
-"""Tests for state fixer configuration."""
+"""Tests for tendency and state fixer configuration."""
 
 from absl.testing import absltest
 import dacite
@@ -24,6 +24,25 @@ class StateFixerSelectorTest(absltest.TestCase):
   def test_unexpected_field_raises(self):
     with self.assertRaises(dacite.UnexpectedDataError):
       fixers.StateFixerSelector('global_dry_air_mass', {'bogus': 1})
+
+
+class TendencyFixerSelectorTest(absltest.TestCase):
+
+  def test_from_dict(self):
+    selector = dacite.from_dict(
+        fixers.TendencyFixerSelector,
+        {'type': 'temperature_energy_balance', 'config': {'diagnostic': 'e'}},
+        config=dacite.Config(strict=True),
+    )
+    self.assertEqual(selector.adjusted_prognostics, frozenset({'temperature'}))
+
+  def test_unknown_type_raises(self):
+    with self.assertRaisesRegex(ValueError, "type 'bogus'"):
+      fixers.TendencyFixerSelector('bogus')
+
+  def test_missing_diagnostic_raises(self):
+    with self.assertRaises(dacite.MissingValueError):
+      fixers.TendencyFixerSelector('temperature_energy_balance')
 
 
 if __name__ == '__main__':

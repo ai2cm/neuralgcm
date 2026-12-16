@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import dataclasses
 from typing import Literal, final, get_args
 
@@ -17,6 +17,7 @@ from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import initializers as initializers_lib
 from neuralgcm.plus import learned_physics as learned_physics_lib
 from neuralgcm.plus import model_data as model_data_lib
+from neuralgcm.plus import model_summary
 from neuralgcm.plus import model_units as model_units_lib
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import operators as operators_lib
@@ -432,6 +433,8 @@ class _ModelComponents:
   Attributes:
     learned_physics: Maps nondimensional prognostics, including `time`, to
       tendencies of every other prognostic.
+    tendency_fixers: Adjust the tendencies of every physics step after the
+      tendency diagnostics, in order.
     state_fixers: Adjust the state at the end of every physics step, in
       order.
     tendency_diagnostics: Diagnostic modules called with the tendencies of
@@ -444,6 +447,7 @@ class _ModelComponents:
   """
 
   learned_physics: nnx.Module
+  tendency_fixers: list[fixers_lib.TendencyFixer]
   state_fixers: list[fixers_lib.StateFixer]
   tendency_diagnostics: dict[str, diagnostics.DiagnosticModule] = (
       dataclasses.field(default_factory=dict)
@@ -475,7 +479,11 @@ class ModelConfig:
       read, by sample name. Each advances once per physics step.
     tendency_diagnostics: Diagnostics of the tendencies of every physics
       step, in the order they are computed. A diagnostic's values are shared
-      with operators and with the diagnostics after it.
+      with operators, with the diagnostics after it and with the tendency
+      fixers.
+    tendency_fixers: Fixers adjusting the tendencies of every physics step
+      after the tendency diagnostics, in the order they are applied, see
+      `fixers`. Each type may be given once.
     state_fixers: Fixers adjusting the state after the dynamical core in
       every physics step, in the order they are applied, see `fixers`. Each
       type may be given once.
@@ -507,6 +515,9 @@ class ModelConfig:
   tendency_diagnostics: dict[
       str, tendency_diagnostics_lib.TendencyDiagnosticSelector
   ] = dataclasses.field(default_factory=dict)
+  tendency_fixers: list[fixers_lib.TendencyFixerSelector] = dataclasses.field(
+      default_factory=list
+  )
   state_fixers: list[fixers_lib.StateFixerSelector] = dataclasses.field(
       default_factory=list
   )
@@ -531,17 +542,40 @@ class ModelConfig:
           f'Operator keys {duplicates} are used more than once, by operators,'
           ' diagnostics observed as operators or the prognostics operator.'
       )
-    self._check_state_fixers()
+    self._check_fixers('Tendency fixer', self.tendency_fixers)
+    self._check_fixers('State fixer', self.state_fixers)
+    summary = self._summary()
+    for diagnostic in self.tendency_diagnostics.values():
+      diagnostic.check(summary)
+    for fixer in self.tendency_fixers:
+      fixer.check(summary)
 
-  def _check_state_fixers(self):
-    types = [f.type for f in self.state_fixers]
+  def _summary(self) -> model_summary.ModelSummary:
+    return model_summary.ModelSummary(
+        tracers=tuple(self.tracers),
+        operator_variables={
+            k: op.operator.surface_variables for k, op in self.operators.items()
+        },
+        tendency_diagnostic_types={
+            k: d.type for k, d in self.tendency_diagnostics.items()
+        },
+    )
+
+  def _check_fixers(
+      self,
+      kind: str,
+      fixers: Sequence[
+          fixers_lib.TendencyFixerSelector | fixers_lib.StateFixerSelector
+      ],
+  ):
+    types = [f.type for f in fixers]
     if duplicates := sorted({t for t in types if types.count(t) > 1}):
-      raise ValueError(f'State fixers {duplicates} are given more than once.')
+      raise ValueError(f'{kind}s {duplicates} are given more than once.')
     conserved = set(self.dycore.conserve_global_mean)
-    for fixer in self.state_fixers:
+    for fixer in fixers:
       if both := sorted(fixer.adjusted_prognostics & conserved):
         raise ValueError(
-            f'State fixer {fixer.type!r} adjusts {both}, whose global mean'
+            f'{kind} {fixer.type!r} adjusts {both}, whose global mean'
             ' dycore.conserve_global_mean holds fixed; use one or the other.'
         )
 
@@ -646,6 +680,7 @@ class ModelConfig:
       )
     return _ModelComponents(
         learned_physics=self.learned_physics.build(features, feature_parts),
+        tendency_fixers=[f.build(feature_parts) for f in self.tendency_fixers],
         state_fixers=[
             f.build(feature_parts, operators) for f in self.state_fixers
         ],
@@ -695,6 +730,7 @@ class ModelConfig:
             k: nnx_adapter.NnxAdapter(d)
             for k, d in components.tendency_diagnostics.items()
         },
+        tendency_fixers=components.tendency_fixers,
         state_fixers=components.state_fixers,
     )
     corrections = components.assimilation_corrections
