@@ -63,7 +63,7 @@ import numpy as np
 
 from . import forcing as _forcing
 from . import jra55, sss_runoff
-from .config import DENSITY_0, DT_DEFAULT, VCPW
+from .config import CHL_CONST, DENSITY_0, DT_DEFAULT, VCPW
 from .mesh import Mesh
 from .state import State
 
@@ -128,6 +128,23 @@ class StepForcing(NamedTuple):
 
 #: StepForcing fields that are per-step SCALARS (REcoM's calendar): replicated on every device, never partitioned
 STEP_SCALARS = ("daynew", "ndpyr", "co2_atm")
+
+
+class PrescribedFluxes(NamedTuple):
+    """A step's surface fluxes into the ocean, given by the caller in place of :class:`StepForcing`'s air state
+    (:func:`surface_fluxes_from_prescribed`). Each field is ``[nod2D]``, or ``[n_steps, nod2D]`` as an ``integrate``
+    stack. Fluxes are positive into the ocean, and the stress is in the model frame
+    (:func:`fesom_jax.rotation.to_model_frame`). For a run without FESOM's sea ice; with it, use mode F's
+    :class:`fesom_jax.coupled.flux.CplForcing`."""
+    tau_x: jnp.ndarray              # surface stress on the ocean, model-frame x [N/m²]
+    tau_y: jnp.ndarray              # model-frame y [N/m²]
+    heat_nonsolar: jnp.ndarray      # non-solar heat flux into the ocean [W/m²]
+    shortwave_net: jnp.ndarray      # net shortwave into the ocean [W/m²]
+    freshwater: jnp.ndarray         # fresh water into the ocean, precipitation + runoff − evaporation [m/s]
+    # Not a flux: the chlorophyll that sets how deep the shortwave reaches [mg/m³]. None = config.CHL_CONST
+    # everywhere, FESOM2's constant-chlorophyll option; FESOM2's default is the Sweeney monthly climatology.
+    chl: jnp.ndarray = None
+    PRESCRIBED_FLUXES = True        # step checks for this mark to apply the fluxes as given
 
 
 class ForcingTables(NamedTuple):
@@ -232,8 +249,8 @@ def combine_step_forcing(tables: ForcingTables, rdate, fidx, midx,
 
 
 class SurfaceFluxes(NamedTuple):
-    """Output of :func:`compute_surface_fluxes`. The step consumes ``stress_surf``
-    (momentum) and ``bc_T``/``bc_S``/``sw_3d`` (tracer diffusion); the rest are
+    """Output of :func:`compute_surface_fluxes` and :func:`surface_fluxes_from_prescribed`. The step consumes
+    ``stress_surf`` (momentum) and ``bc_T``/``bc_S``/``sw_3d`` (tracer diffusion); the rest are
     diagnostics retained for the per-substep dump gate."""
     stress_surf: jnp.ndarray        # (elem2D, 2) element wind stress [N/m²]
     bc_T: jnp.ndarray               # (nod2D,)  −dt·heat_flux/vcpw  [°C·... surface incr]
@@ -312,6 +329,59 @@ def compute_surface_fluxes(mesh: Mesh, state: State, sf: StepForcing,
         stress_surf=stress_surf, bc_T=bc_T, bc_S=bc_S, sw_3d=sw_3d,
         stress_node_surf=sns_b, heat_flux=heat_flux, water_flux=sss.water_flux,
         virtual_salt=virtual_salt, relax_salt=sss.relax_salt)
+
+
+def surface_fluxes_from_prescribed(mesh: Mesh, state: State, fluxes: PrescribedFluxes, *, dt: float = DT_DEFAULT,
+                                   use_virt_salt: bool = True, zbar3=None,
+                                   legacy_sw_depth: bool = False) -> SurfaceFluxes:
+    """Turn a :class:`PrescribedFluxes` into the step's surface boundary conditions.
+
+    It works like :func:`compute_surface_fluxes`, but without the bulk formulae, the runoff, the static sea-ice mask
+    and the salinity restoring. It is single-device only, since its global mean is a plain sum.
+
+    * Stress: used at the nodes as given, and averaged over each element's three nodes for ``stress_surf``.
+    * Heat: applied as given. 54 % of the net shortwave penetrates below the surface, as on the bulk path, to a
+      depth set by the chlorophyll (``chl``, or ``config.CHL_CONST`` everywhere when it is ``None``). The rest of
+      it, and the non-solar heat, go into the top layer.
+    * Fresh water: under zstar it is added as volume, as given. That water arrives at the model's surface
+      temperature (``step`` adds the term), so it changes the heat content as well. Under the linear free surface
+      the volume is fixed, so the model turns the fresh water into a virtual salt flux from its own surface
+      salinity, ``−S_top·freshwater`` less its global mean: a net gain or loss changes neither the total salt nor
+      the volume. The fresh water is not rebalanced; the caller owns the global water budget.
+
+    Nodes under an ice shelf (``ulevels_nod2D > 1``) take none of these, and elements under one (``ulevels > 1``)
+    take no stress. The ice-shelf melt fluxes and the shelf-base drag are not added, since only the sea-ice step
+    computes them, so ``step`` refuses a ``cavity_cfg`` with prescribed fluxes."""
+    open_water = mesh.ulevels_nod2D <= 1
+
+    def on_open(x):
+        return jnp.where(open_water, x, 0.0)
+
+    sns = jnp.stack([on_open(fluxes.tau_x), on_open(fluxes.tau_y)], axis=-1)
+    ev = mesh.elem_nodes
+    stress_surf = (sns[ev[:, 0]] + sns[ev[:, 1]] + sns[ev[:, 2]]) / 3.0
+    # an element under the shelf front has open-water nodes, so the element is masked too (as mode F's cavity_stress)
+    stress_surf = jnp.where((mesh.ulevels <= 1)[:, None], stress_surf, 0.0)
+
+    shortwave_net = on_open(fluxes.shortwave_net)
+    chl = jnp.full_like(shortwave_net, CHL_CONST) if fluxes.chl is None else fluxes.chl
+    # cal_shortwave_rad takes the downward shortwave and lets 0.54·(1 − albw) of it penetrate, so it is given the
+    # downward shortwave this net implies, and 54 % of the net penetrates (mode F passes the net itself: 48.6 %)
+    heat_flux, sw_3d = _forcing.cal_shortwave_rad(
+        mesh, -(on_open(fluxes.heat_nonsolar) + shortwave_net), shortwave_net / (1.0 - _forcing.BULK_ALBW), chl,
+        open_water, zbar3=zbar3, legacy_depth=legacy_sw_depth)
+
+    water_flux = -on_open(fluxes.freshwater)
+    S_top = state.S[:, 0]
+    # only the virtual salt flux is read from this. The restoring target and the runoff are placeholders: the
+    # restoring it returns is not used, and with balance_water_flux=False the water flux comes back as given
+    sss = sss_runoff.sss_runoff_fluxes(S_top, water_flux, S_top, None, mesh.areasvol[:, 0], mesh.ocean_area,
+                                       open_water, balance_water_flux=False)
+    virtual_salt = sss.virtual_salt if use_virt_salt else jnp.zeros_like(S_top)
+    return SurfaceFluxes(
+        stress_surf=stress_surf, bc_T=-dt * heat_flux / VCPW, bc_S=dt * virtual_salt,
+        sw_3d=sw_3d, stress_node_surf=sns, heat_flux=heat_flux, water_flux=water_flux,
+        virtual_salt=virtual_salt, relax_salt=jnp.zeros_like(S_top))
 
 
 # ==========================================================================
