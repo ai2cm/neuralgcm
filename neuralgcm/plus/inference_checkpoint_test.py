@@ -145,6 +145,22 @@ class InferenceCheckpointTest(absltest.TestCase):
     for a, b in pairs:
       self.assertFalse(np.array_equal(a, b))
 
+  def test_loads_constants_of_the_types_jax_computes_with(self):
+    # Calibration sets constants from a jitted computation, which turns
+    # float64 numpy constants of a built model into float32 jax ones.
+    path = self._path()
+    model, average = test_utils.trained_model()
+    nnx.update(model, average)
+    built_dtypes = [a.dtype for a in _constants(model)]
+    constants = nnx.state(model, nnx_adapter.CONSTANTS)
+    nnx.update(model, jax.jit(lambda state: state)(constants))
+    self.assertNotEqual([a.dtype for a in _constants(model)], built_dtypes)
+    inference_checkpoint.save(
+        path, test_utils.config(), _model_data(), model, average
+    )
+    loaded = inference_checkpoint.load(path, 'none')
+    self.assert_constants_equal(loaded, model)
+
   def test_saves_the_parameters_given(self):
     path = self._path()
     raw, average = test_utils.trained_model()

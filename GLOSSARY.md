@@ -155,16 +155,19 @@ these values to them with the forcings.
 built from: orography, the land/sea mask and scale tables. An inference
 checkpoint holds them, so that loading the model needs no data files.
 
-**Training checkpoint**: what a training run needs to continue: the parameters
-being optimized, the moving average of them, the optimizer state and the
-normalization statistics. Reading one also needs the training config and the
-model data files, which it does not hold.
+**Training checkpoint** (`neuralgcm.plus.checkpointing`): what a training run
+needs to continue: the parameters being optimized, the moving average of them,
+the optimizer state and the normalization statistics, as named items, with a
+record of the model config. Reading one also needs the model data files, which
+it does not hold. A run keeps them in `train_checkpoints/<step>` of its
+experiment directory.
 
 **Inference checkpoint** (`inference_checkpoint`): what is needed to run a
 trained model, and nothing else: its config, its constants (the moving
 average of its parameters, normalization statistics and the other constants)
 and its model data. A model is built from one without any other file.
-Training cannot resume from one.
+Training cannot resume from one. A run saves them in
+`inference_checkpoints/<step>` of its experiment directory.
 
 **Golden checkpoint**: a small inference checkpoint of each format version,
 committed with digests of its model's constants and the outputs of a step of

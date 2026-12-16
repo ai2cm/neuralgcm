@@ -132,10 +132,11 @@ _Entry = Any
 # Its keys are pytree paths, which for a field-valued variable end in the
 # indices of coordax's flattening of `Field`, and the restore casts to the
 # dtypes of the model built at load, whereas here arrays are named by variable
-# (see the module docstring) and dtypes are checked rather than cast. Nor is `parallelism.shard_module_states(model, mesh=None)`, which
-# terrax uses to unshard arrays onto one device before saving: `np.asarray`
-# copies them to the host, which serves as well, and both need arrays that the
-# process can address in full.
+# (see the module docstring) and dtypes are checked, as jax computes with them,
+# rather than cast. Nor is `parallelism.shard_module_states(model, mesh=None)`,
+# which terrax uses to unshard arrays onto one device before saving:
+# `np.asarray` copies them to the host, which serves as well, and both need
+# arrays that the process can address in full.
 
 
 def _json(value: Any) -> Any:
@@ -294,7 +295,12 @@ def _check_arrays(
           f'The checkpoint holds variable {name!r} of shape {found.shape},'
           f' but the model it describes has shape {array.shape}.'
       )
-    if found.dtype != array.dtype:
+    # A built model may hold numpy constants of types jax converts when it
+    # computes with them, as from float64 to float32, and so does training,
+    # whose calibration sets constants from a jitted computation.
+    if jax.dtypes.canonicalize_dtype(found.dtype) != (
+        jax.dtypes.canonicalize_dtype(array.dtype)
+    ):
       raise ValueError(
           f'The checkpoint holds variable {name!r} of type {found.dtype},'
           f' but the model it describes has type {array.dtype}.'
@@ -366,6 +372,45 @@ def _stored_config(config: model_lib.ModelConfig) -> dict[str, Any]:
   return stored
 
 
+def model_config_record(config: model_lib.ModelConfig) -> dict[str, Any]:
+  """Returns `config` as checkpoints record it, as JSON.
+
+  The record is the `format_version` and `model` entries of the `config` item
+  of an inference checkpoint, see the module docstring. Training checkpoints
+  record their model config the same way.
+  """
+  return {
+      'format_version': FORMAT_VERSION,
+      'model': _json(_stored_config(config)),
+  }
+
+
+def model_config_from_record(
+    record: Mapping[str, Any], remat: model_lib.Remat
+) -> model_lib.ModelConfig:
+  """Returns the config of a `model_config_record` of `FORMAT_VERSION`.
+
+  Args:
+    record: The record, read with strict dacite.
+    remat: Granularity of rematerialization of the config, which records do
+      not hold, see `load`.
+
+  Raises:
+    ValueError: If the record is of another format version: this reads only
+      records that need no migration.
+  """
+  if (version := record.get('format_version')) != FORMAT_VERSION:
+    raise ValueError(
+        f'The model config record has format version {version!r}, but this'
+        f' reads only version {FORMAT_VERSION}.'
+    )
+  return dacite.from_dict(
+      model_lib.ModelConfig,
+      record['model'] | {'remat': remat},
+      config=dacite.Config(strict=True),
+  )
+
+
 def save(
     path: str,
     config: model_lib.ModelConfig,
@@ -406,8 +451,7 @@ def save(
   surface_structure, surface_arrays = _dataset_parts(model_data.surface)
   scales = {k: _dataset_parts(v) for k, v in model_data.scales.items()}
   metadata = {
-      'format_version': FORMAT_VERSION,
-      'model': _stored_config(config),
+      **model_config_record(config),
       _MODEL_DATA: {
           _SURFACE: surface_structure,
           _SCALES: {k: structure for k, (structure, _) in scales.items()},
@@ -519,11 +563,7 @@ def load(
   """
   metadata, arrays = _restore(path)
   model_data = _model_data(metadata, arrays)
-  config = dacite.from_dict(
-      model_lib.ModelConfig,
-      metadata['model'] | {'remat': remat},
-      config=dacite.Config(strict=True),
-  )
+  config = model_config_from_record(metadata, remat)
   # All constants, which may be drawn from this seed, are replaced below.
   model = config.build(
       mesh if mesh is not None else parallelism.Mesh(),
