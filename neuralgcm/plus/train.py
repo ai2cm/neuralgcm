@@ -29,7 +29,9 @@ latest checkpoints are preserved, those at the ends of stages, and those every
 experiment directory keep the same stages and settings: a run resumed with
 different ones deletes the checkpoints they do not preserve, and warns of those
 older than the two latest. A resumed stage draws batches from the start of its
-sample order, as terrax's `RolloutTrainer` does.
+sample order, as terrax's `RolloutTrainer` does. Set
+``checkpoints.preserve_stage_ends`` to false for no checkpoints at the ends of
+stages other than the last.
 
 With each training checkpoint preserved for good, those at the ends of stages,
 including the last step, and every ``checkpoints.preserve_every`` steps,
@@ -77,7 +79,6 @@ import sys
 import time
 import types
 from typing import Literal
-import warnings
 
 from absl import app
 from absl import flags
@@ -1069,7 +1070,7 @@ class CheckpointConfig:
 
   Parameters:
     save_every: Interval in steps between checkpoints. A checkpoint is also
-      saved at the end of every stage.
+      saved after the last step.
     save_after_seconds: Seconds after the latest checkpoint from which a
       checkpoint is also saved at the next step, or null to save by steps
       only. 1000 by default, the interval terrax's `RolloutTrainer` uses. A
@@ -1080,12 +1081,16 @@ class CheckpointConfig:
     preserve_every: Interval in steps between checkpoints preserved besides
       the two latest and those at the ends of stages, a multiple of
       `save_every`, if any.
+    preserve_stage_ends: Whether a checkpoint is also saved at the end of
+      every stage, and preserved. If false, stages before the last end
+      without one unless `save_every` falls there.
   """
 
   save_every: int = 1000
   # The interval terrax's `RolloutTrainer` uses.
   save_after_seconds: int | None = 1000
   preserve_every: int | None = None
+  preserve_stage_ends: bool = True
 
   def __post_init__(self):
     if self.save_every < 1:
@@ -1108,11 +1113,13 @@ class CheckpointConfig:
     Args:
       stage_ends: Steps at which the stages of training end.
     """
+    # The last step is saved either way, as the result of the run.
+    ends = stage_ends if self.preserve_stage_ends else stage_ends[-1:]
     return checkpointing.CheckpointSchedule(
         save_every=self.save_every,
         save_after_seconds=self.save_after_seconds,
         preserve_every=self.preserve_every,
-        boundaries=tuple(stage_ends),
+        boundaries=tuple(ends),
     )
 
 
@@ -1142,7 +1149,6 @@ class TrainConfig:
     checkpoints: When checkpoints are saved, and which are preserved.
     init_from: Training checkpoint of another run that the run starts from,
       if it has none of its own, see `InitFromConfig`.
-    checkpoint_every: Deprecated, use `checkpoints.save_every`.
   """
 
   experiment_dir: str
@@ -1165,24 +1171,8 @@ class TrainConfig:
       default_factory=CheckpointConfig
   )
   init_from: InitFromConfig | None = None
-  checkpoint_every: int | None = None
 
   def __post_init__(self):
-    if self.checkpoint_every is not None:
-      if self.checkpoints != CheckpointConfig():
-        raise ValueError(
-            'checkpoint_every is deprecated and cannot be set together with'
-            ' checkpoints; set checkpoints.save_every only.'
-        )
-      warnings.warn(
-          'checkpoint_every is deprecated, use checkpoints.save_every.',
-          FutureWarning,
-          stacklevel=2,
-      )
-      # Unset so that the config written to the experiment directory names
-      # the interval once, and can be read again.
-      self.checkpoints = CheckpointConfig(save_every=self.checkpoint_every)
-      self.checkpoint_every = None
     if not self.stages:
       raise ValueError('Training needs at least one stage.')
     # CRPS estimates the spread of the ensemble from pairs of its members.
@@ -1608,7 +1598,7 @@ class Training:
     inference_checkpoint_dir: Directory of inference checkpoints.
     log_every: Interval in steps between logs of the loss.
     checkpoint_schedule: Steps at which checkpoints are saved, and which are
-      preserved. Its boundaries are the ends of `stages`.
+      preserved. Its boundaries are ends of `stages`, the last among them.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
