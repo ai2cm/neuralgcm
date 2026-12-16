@@ -109,9 +109,12 @@ later fixes a file, remove it from the list.
 
 Upstream checks its code with [pyrefly](https://pyrefly.org/), configured in
 `[tool.pyrefly]` in [`pyproject.toml`](../pyproject.toml) to match its
-internal settings. We use those settings unchanged: there is no `pyrefly.toml`
-here, because pyrefly would use it instead of `pyproject.toml`. What the fork
-needs on top is passed on the command line by
+internal settings. We use those settings with one change, also offered
+upstream: `project-excludes` covers all of `neuralgcm/legacy/`, where upstream
+excludes only its `reference_code`, because the rest has about 160 errors in
+our environment. There is no `pyrefly.toml` here, because pyrefly would use it
+instead of `pyproject.toml`. What the fork needs on top is passed on the
+command line by
 [`ai2/scripts/typecheck.sh`](scripts/typecheck.sh):
 
 - the version, pyrefly 1.4.0, which is the one upstream runs;
