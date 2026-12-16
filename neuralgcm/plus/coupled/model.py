@@ -83,12 +83,13 @@ class CoupledState:
 
   Attributes:
     components: State of each component, by name.
-    couplings: Latest observation of each coupling, in the order of the
+    coupled_forcings: The forcing variables that each coupling supplies to
+      its target, the latest observation of its source, in the order of the
       model's couplings.
   """
 
   components: dict[str, Any]
-  couplings: tuple[dict[str, cx.Field], ...]
+  coupled_forcings: tuple[dict[str, cx.Field], ...]
 
 
 def _snapshot_coordinate(spec: object) -> cx.Coordinate:
@@ -419,7 +420,7 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
       forcings: Forcings covering the timestep that no coupling supplies.
     """
     states = dict(state.components)
-    observations = dict(enumerate(state.couplings))
+    observations = dict(enumerate(state.coupled_forcings))
     for name, component in self.components.items():
       states[name] = component.step(
           states[name], self._forcings(name, forcings, observations)
@@ -455,7 +456,7 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
           f'No component observes {unknown}; components observe'
           f' {sorted(self._owners)}.'
       )
-    observations = dict(enumerate(state.couplings))
+    observations = dict(enumerate(state.coupled_forcings))
     observed = {}
     for name, component in self.components.items():
       component_queries = {
@@ -484,5 +485,5 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
             name: component.shard_state(state.components[name], mesh)
             for name, component in self.components.items()
         },
-        mesh.with_sharding_constraint(state.couplings, 'horizontal'),
+        mesh.with_sharding_constraint(state.coupled_forcings, 'horizontal'),
     )
