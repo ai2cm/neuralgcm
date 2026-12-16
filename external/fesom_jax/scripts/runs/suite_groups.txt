@@ -93,6 +93,7 @@ core2 fesom_jax/tests/test_sw_alpha_beta.py
 core2 fesom_jax/tests/test_tke_replay.py
 core2 fesom_jax/tests/test_tke_step.py
 core2 fesom_jax/tests/test_ushow_output.py
+ice fesom_jax/tests/test_air_heights.py
 ice fesom_jax/tests/test_ice_adjoint_mode.py
 ice fesom_jax/tests/test_ice_adv.py
 ice fesom_jax/tests/test_ice_ave_steps.py
