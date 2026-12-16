@@ -248,12 +248,24 @@ def _save_flat(
     step: int,
     state: training.TrainState,
     statistics: nnx.State,
+    skipped_steps: int | None = None,
 ) -> None:
-  """Saves a checkpoint as runs from before items were named did."""
+  """Saves a checkpoint as runs from before items were named did.
+
+  Args:
+    directory: Directory of the checkpoints.
+    step: Step of the checkpoint.
+    state: The training state.
+    statistics: The normalization statistics.
+    skipped_steps: Count of skipped steps, which runs that count them saved
+      as the last array of the training state. None for a run without it.
+  """
+  counts = (
+      [] if skipped_steps is None else [np.asarray(skipped_steps, np.int32)]
+  )
+  leaves = [*jax.tree.leaves(state), *counts, *jax.tree.leaves(statistics)]
   with ocp.CheckpointManager(directory) as checkpoints:
-    checkpoints.save(
-        step, args=ocp.args.StandardSave(jax.tree.leaves((state, statistics)))
-    )
+    checkpoints.save(step, args=ocp.args.StandardSave(leaves))
     checkpoints.wait_until_finished()
 
 
@@ -350,6 +362,21 @@ class LayoutTest(absltest.TestCase):
       )
       with self.assertRaisesRegex(ValueError, '6 arrays.*the 5'):
         checkpointing.restore(checkpoints, 1, template, template_statistics)
+    jax.tree.map(
+        np.testing.assert_array_equal, restored, (state.ema_params, statistics)
+    )
+
+  def test_restores_the_moving_average_of_a_flat_layout_with_skipped_steps(
+      self,
+  ):
+    directory = self.create_tempdir().full_path
+    state, statistics = _state(1.0)
+    _save_flat(directory, 1, state, statistics, skipped_steps=3)
+    template, template_statistics = _state(0.0)
+    with checkpointing.read_only_manager(directory) as checkpoints:
+      restored = checkpointing.restore_ema_params(
+          checkpoints, 1, template.ema_params, template_statistics
+      )
     jax.tree.map(
         np.testing.assert_array_equal, restored, (state.ema_params, statistics)
     )

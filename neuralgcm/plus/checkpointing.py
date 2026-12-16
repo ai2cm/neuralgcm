@@ -393,7 +393,9 @@ def restore_ema_params(
   of the parameters, the optimizer state, the moving average and the
   statistics, in order, so the optimizer state is told apart by counting the
   others, and need not be of the structure of any current optimizer: the
-  parameters and moving average have the structure of `ema_params`.
+  parameters and moving average have the structure of `ema_params`. Runs that
+  count skipped steps saved the count after the moving average. It is told
+  by being an integer scalar, which no parameter is, and is not returned.
 
   Args:
     checkpoints: Manager of the checkpoints, from `CheckpointSchedule.manager`
@@ -412,7 +414,14 @@ def restore_ema_params(
     saved = _flat_metadata(checkpoints, step)
     params = jax.tree.leaves(ema_params)
     stats = jax.tree.leaves(statistics)
-    opt_count = len(saved) - 2 * len(params) - len(stats)
+    stats_start = len(saved) - len(stats)
+    skipped_steps = [
+        np.empty(m.shape, m.dtype)
+        for m in saved[max(stats_start - 1, 0) : max(stats_start, 0)]
+        if not m.shape and np.issubdtype(m.dtype, np.integer)
+    ]
+    ema_start = stats_start - len(skipped_steps) - len(params)
+    opt_count = ema_start - len(params)
     if opt_count < 0:
       raise ValueError(
           'The training checkpoint'
@@ -420,31 +429,31 @@ def restore_ema_params(
           f' {len(saved)} arrays, fewer than the {2 * len(params) + len(stats)}'
           ' of two copies of the parameters and the statistics.'
       )
-    # The optimizer state is read to host memory and dropped.
+    # The optimizer state and the count of skipped steps are read to host
+    # memory and dropped.
     opt_state = [
-        np.empty(m.shape, m.dtype)
-        for m in saved[len(params) : len(params) + opt_count]
+        np.empty(m.shape, m.dtype) for m in saved[len(params) : ema_start]
     ]
-    leaves = [*params, *opt_state, *params, *stats]
+    leaves = [*params, *opt_state, *params, *skipped_steps, *stats]
     _check_flat_shapes(
         saved,
         leaves,
         checkpoints,
         step,
-        'the parameters, an optimizer state, the parameters and statistics',
+        'the parameters, an optimizer state, the parameters, a count of'
+        ' skipped steps if any, and statistics',
     )
     restored = checkpoints.restore(
         step,
         args=ocp.args.Composite(**{_FLAT: ocp.args.StandardRestore(leaves)}),
     )[_FLAT]
-    ema_start = len(params) + opt_count
     return (
         jax.tree.unflatten(
             jax.tree.structure(ema_params),
             restored[ema_start : ema_start + len(params)],
         ),
         jax.tree.unflatten(
-            jax.tree.structure(statistics), restored[ema_start + len(params) :]
+            jax.tree.structure(statistics), restored[stats_start:]
         ),
     )
   restored = checkpoints.restore(
@@ -570,7 +579,7 @@ def check_latest_model_config(
 
 def has_checkpoints(directory: str) -> bool:
   """Returns whether `directory` holds a training checkpoint."""
-  if not os.path.isdir(directory):
+  if not epath.Path(directory).is_dir():
     return False
   with read_only_manager(directory) as checkpoints:
     return checkpoints.latest_step() is not None
