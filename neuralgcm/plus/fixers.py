@@ -130,7 +130,11 @@ class GlobalDryAirMassConfig(StateFixerConfig):
   def adjusted_prognostics(self) -> frozenset[str]:
     return frozenset({'log_surface_pressure'})
 
-  def build(self, parts, operators):
+  def build(
+      self,
+      parts: features_lib.FeatureParts,
+      operators: Mapping[str, typing.ObservationOperator],
+  ) -> StateFixer:
     del operators  # unused
     args = (parts.grids.model, parts.grids.levels, parts.sim_units)
     return StateFixer(
@@ -161,5 +165,9 @@ class StateFixerSelector:
     """Names of the prognostics the fixer changes."""
     return self._fixer.adjusted_prognostics
 
-  def build(self, parts, operators) -> StateFixer:
+  def build(
+      self,
+      parts: features_lib.FeatureParts,
+      operators: Mapping[str, typing.ObservationOperator],
+  ) -> StateFixer:
     return self._fixer.build(parts, operators)

@@ -894,6 +894,10 @@ class StateFixerTest(absltest.TestCase):
     args = (grids.model, grids.levels, test_utils.SIM_UNITS)
     # The reference reads dry air mass at the start of a step from a step
     # start diagnostic, which plus computes within the fixer.
+    # Both use the same terrax fixer, with the moisture species set by the
+    # same workaround; `test_dry_air_mass_fixer_conserves_global_dry_air_mass`
+    # checks the species independently. Once the workaround is removed, the
+    # reference should pass `moisture_species` to `GlobalDryAirMassFixer`.
     start_diagnostic_keys = {'column_dry_air_mass'}
     reference = _reference_model(
         model,
