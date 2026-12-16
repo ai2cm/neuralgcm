@@ -1,22 +1,34 @@
-"""The salinity floor of the sea ice's salinity divisor.
+"""The salinity floor: the step's (``step(salinity_floor=)``) and the sea ice's salinity divisor.
 
 The sea ice's virtual-salt fresh water divides by the surface salinity ``rsss`` (FESOM2's ``(rsss - Sice) / rsss``
 and the flooding's ``Sice / rsss``), in the standalone and the coupled sea ice. Expected values here come from those
 formulae by hand: at or above ``S_FLOOR`` the fresh water and its derivative are FESOM2's, and below it the divisor is
 ``S_FLOOR``, so the derivative stays bounded down to zero salinity in single and double precision.
+
+The step raises every wet cell's salinity to its floor and touches nothing else: a run with a floor equals a run with
+a floor below every cell with the floor applied afterwards. The default is FESOM2's 0.5 psu, and zero is refused.
 """
 
 from __future__ import annotations
+
+import dataclasses
+import functools
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from fesom_jax import ice_thermo
+from fesom_jax import forcing, ice_thermo, ssh
+from fesom_jax import step as stepmod
 from fesom_jax.config import S_FLOOR
 from fesom_jax.coupled import flux
 from fesom_jax.ice import IceConfig
+from fesom_jax.mesh import DEFAULT_PI_MESH_DIR, load_mesh
+from fesom_jax.params import Params
+from fesom_jax.phc_ic import PACKAGED_PI_IC_DIR, cold_start_state
+from fesom_jax.tests._checks import assert_state_unchanged
 
 DT = 1800.0
 CFG = IceConfig(ice_dt=DT)
@@ -164,3 +176,58 @@ def test_coupled_ice_fresh_water_derivative_is_fesom2s_from_the_floor_up_and_bou
     expected = slope + d_growth                                # less the real-salt path's -growth
     np.testing.assert_allclose(grad, expected, rtol=0.0, atol=ROUNDING * (size + abs(d_growth)))
 
+
+# ---------------------------------------------------------------------------------------------------------------
+# the step's floor (step(salinity_floor=))
+
+
+FRESH = 0.01  # psu, the salinity of the fresh column, below the floors tried
+BELOW_EVERY_CELL = 1e-6  # psu, a floor no cell reaches in one step from FRESH (checked), so it changes nothing
+
+
+@pytest.fixture(scope="module")
+def pi():
+    if not DEFAULT_PI_MESH_DIR.is_dir():
+        pytest.skip(f"pi mesh export missing: {DEFAULT_PI_MESH_DIR}")
+    mesh = load_mesh()
+    s0 = cold_start_state(mesh, PACKAGED_PI_IC_DIR, xp=np, seed_sea_ice=False)
+    wet = np.asarray(mesh.node_layer_mask)
+    fresh = np.argmax(wet.sum(axis=1))                 # the deepest column
+    S = np.asarray(s0.S).copy()
+    S[fresh] = np.where(wet[fresh], FRESH, S[fresh])
+    return SimpleNamespace(mesh=mesh, s0=dataclasses.replace(s0, S=jnp.asarray(S)), wet=wet, fresh=fresh,
+                           op=ssh.build_ssh_operator(mesh, dt=DT), stress=forcing.surface_stress(mesh))
+
+
+@functools.partial(jax.jit, static_argnames=("floor",))
+def _step(state, mesh, op, stress, *, floor):
+    floor_kw = {} if floor is None else dict(salinity_floor=floor)
+    return stepmod.step(state, mesh, op, stress, Params.defaults(), dt=DT, is_first_step=True, **floor_kw)
+
+
+def _run(pi, floor):
+    return _step(pi.s0, pi.mesh, pi.op, pi.stress, floor=floor)
+
+
+@pytest.mark.parametrize("floor", [None, 0.3, 0.05], ids=["default", "0.3", "0.05"])
+def test_the_floor_raises_wet_cells_and_changes_nothing_else(pi, floor):
+    """None leaves the argument out, to check the default is FESOM2's 0.5 psu."""
+    level = 0.5 if floor is None else floor
+    unfloored = _run(pi, BELOW_EVERY_CELL)
+    S0 = np.asarray(unfloored.S)
+    assert np.all(S0[pi.wet] > BELOW_EVERY_CELL), "the reference run was floored"
+    assert np.any(S0[pi.wet] < level), "no cell is fresher than the floor: the test would show nothing"
+    expected = dataclasses.replace(unfloored, S=jnp.asarray(np.where(pi.wet, np.maximum(S0, level), S0)))
+    assert_state_unchanged(expected, _run(pi, floor), f"floor {level}",
+                           probe=lambda: _run(pi, level * (1 + 1e-9)))
+
+
+def test_a_floor_below_s_floor_keeps_fresher_water(pi):
+    S = np.asarray(_run(pi, 0.05).S)[pi.fresh][pi.wet[pi.fresh]]
+    assert np.all(S >= 0.05) and np.any(S < S_FLOOR)
+
+
+@pytest.mark.parametrize("floor", [0.0, -0.1, float("nan"), float("inf")])
+def test_a_floor_that_is_not_finite_and_positive_is_refused(pi, floor):
+    with pytest.raises(ValueError, match="salinity_floor"):
+        _run(pi, floor)

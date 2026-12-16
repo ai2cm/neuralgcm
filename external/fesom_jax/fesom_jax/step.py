@@ -81,7 +81,7 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
          remat_blocks: bool = False, bulk_uvnode_lag: bool = False, ice_update=None,
          recom_cfg=None, legacy_k33_weights: bool = False, legacy_sw_depth: bool = False,
          pgf_batches: int = 1, cavity_cfg=None, legacy_fct_bounds: bool = False,
-         tendencies: HeldTendencies | None = None) -> State:
+         tendencies: HeldTendencies | None = None, salinity_floor: float = S_FLOOR) -> State:
     """Advance ``state`` one ocean timestep. ``op`` is the static linfs SSH operator
     (:func:`ssh.build_ssh_operator`, built once outside the loop); ``stress_surf`` is
     the element wind stress (:func:`forcing.surface_stress`, static analytical, or
@@ -189,6 +189,12 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
       ``ice_dt`` = N·``dt``, so only those steps' sea-ice tendencies are used. Their gradient reaches the ice state
       only with ``IceConfig.adjoint_mode`` "exact" or "rheology".
 
+    **Salinity floor.** After the tracer step, wet cells fresher than ``salinity_floor`` (psu, a positive finite
+    Python float) are raised to it. The default, ``config.S_FLOOR``, is FESOM2's 0.5; another floor sets how fresh
+    water may get, such as a coupled model's brackish seas and river mouths. Zero is refused: REcoM's ``sqrt(S)`` has
+    no derivative there. The sea ice's salinity divisor stays floored at ``S_FLOOR``
+    (:func:`fesom_jax.ice_thermo.salinity_divisor`), in both the standalone and the coupled sea ice.
+
     **REcoM (plan 20261025-recom-port).** ``recom_cfg`` (a :class:`fesom_jax.recom.config.RecomConfig`,
     static/hashable) runs the BGC tracers ``State.bgc`` through FESOM2's tracer loop for the IDs > 2 right after
     T and S, with the same transport fields (:func:`fesom_jax.recom.transport.bgc_transport`). Nothing in the
@@ -196,6 +202,8 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     (``recom_cfg.mode == "full"``) adds stage 1 (FESOM2's ``recom()``) and REcoM's own tracer-loop terms
     (:func:`fesom_jax.recom.wiring.full_bgc_step`); it needs zstar, the forced path with ``press_air`` and REcoM's
     per-step inputs, and ``forcing_static`` from :func:`fesom_jax.recom.wiring.with_recom_static`."""
+    if not 0.0 < salinity_floor < float("inf"):
+        raise ValueError(f"salinity_floor must be finite and positive, got {salinity_floor}")
     st = state
     if params is None:
         params = PR.wp_tree(Params.defaults(gm_cfg))       # WP leaves in single precision (identity in double)
@@ -760,7 +768,7 @@ def step(state: State, mesh: Mesh, op: SSHOperator, stress_surf, params: Params 
     # salinity floor on wet layers only (below-bottom stays 0). Fortran clips after the whole tracer loop, so full
     # REcoM's sinking (stage 3 below) reads S before the floor.
     S_unclipped = S_new
-    S_new = jnp.where(mesh.node_layer_mask, jnp.maximum(S_new, S_FLOOR), S_new)
+    S_new = jnp.where(mesh.node_layer_mask, jnp.maximum(S_new, salinity_floor), S_new)
     T_new = _exch(T_new, "nod")        # refresh halo for next step's EOS/FCT/Redi reads
     S_new = _exch(S_new, "nod")
 
