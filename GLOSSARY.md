@@ -141,7 +141,18 @@ call, so a model step is a function of its state.
 
 **Physics step** (`PhysicsStep`): one evaluation of learned physics, then the
 tendency diagnostics of its tendencies, then the dynamical core integrating
-over one physics timestep with those tendencies held fixed.
+over one physics timestep with those tendencies held fixed, then the state
+fixers.
+
+**State fixer** (`fixers.StateFixer`, `state_fixers` in a model config): a
+correction applied to the prognostics at the end of every physics step, after
+the dynamical core and on the model grid, to restore a global quantity the
+step should conserve, such as global dry air mass. It compares the state with
+a value computed from the prognostics at the start of the step.
+
+**Dry air mass**: the mass of air excluding its moisture species, the tracers
+whose mass is water, such as specific humidity. A column's dry air mass is
+the integral over pressure of one minus their sum, divided by gravity.
 
 **Tendency diagnostic**: a diagnostic computed from the tendencies of a
 physics step rather than from the state.

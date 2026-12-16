@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 import dataclasses
 from typing import final
 
@@ -10,6 +10,7 @@ import coordax as cx
 from flax import nnx
 import jax
 from neuralgcm.plus import dycore as dycore_lib
+from neuralgcm.plus import fixers as fixers_lib
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import shared_values as shared_values_lib
 import numpy as np
@@ -44,8 +45,9 @@ class PhysicsStep(nnx.Module):
 
   A step computes tendencies of every prognostic with `learned_physics`,
   updates the tendency diagnostics, integrates the tendencies with the
-  dynamical core, advances `time`, advances diagnostic clocks and finally
-  advances random processes, which therefore take one value per physics step.
+  dynamical core, applies the state fixers, advances `time`, advances
+  diagnostic clocks and finally advances random processes, which therefore
+  take one value per physics step.
 
   Components read shared values, see `shared_values`: those given to the step,
   and values of the tendency diagnostics updated earlier in the same step, in
@@ -59,6 +61,7 @@ class PhysicsStep(nnx.Module):
       dycore: dycore_lib.DynamicalCore,
       timestep: np.timedelta64,
       tendency_diagnostics: Mapping[str, nnx_adapter.NnxAdapter],
+      state_fixers: Sequence[fixers_lib.StateFixer],
   ):
     """Initializes the physics step.
 
@@ -69,6 +72,8 @@ class PhysicsStep(nnx.Module):
       timestep: Duration of one physics step.
       tendency_diagnostics: Diagnostic modules called with the tendencies and
         `prognostics=` the prognostics at the start of the step, in order.
+      state_fixers: Adjust the state after the dynamical core, on the model
+        grid, given the prognostics at the start of the step, in order.
     """
     for name, diagnostic in tendency_diagnostics.items():
       if diagnostic.has_random_processes:
@@ -77,6 +82,7 @@ class PhysicsStep(nnx.Module):
     self.dycore = dycore
     self.timestep = timestep
     self.tendency_diagnostics = nnx.data(dict(tendency_diagnostics))
+    self.state_fixers = nnx.data(list(state_fixers))
     nnx_adapter.check_no_shared_state(self.adapters())
 
   def adapters(self) -> list[nnx_adapter.NnxAdapter]:
@@ -140,6 +146,8 @@ class PhysicsStep(nnx.Module):
 
     state = {k: v for k, v in prognostics.items() if k != 'time'}
     state = self.dycore.step(state, tendencies)
+    for fixer in self.state_fixers:
+      state = fixer(prognostics, state)
     state['time'] = prognostics['time'] + self.timestep
 
     diagnostics_context = {

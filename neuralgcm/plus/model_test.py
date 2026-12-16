@@ -22,6 +22,7 @@ from neuralgcm.hybrid import atmosphere as hybrid_atmosphere
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import dycore as dycore_lib
+from neuralgcm.plus import fixers
 from neuralgcm.plus import initializers
 from neuralgcm.plus import learned_physics
 from neuralgcm.plus import model as model_lib
@@ -47,6 +48,7 @@ from terrax.core import random_processes
 from terrax.core import time_integrators
 from terrax.core import transforms
 from terrax.core import typing
+import yaml
 
 _FORCING_KEY = 'ocean'
 _CONTEXT_FILTER = typing.SimulationVariable
@@ -277,6 +279,7 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
       learned_physics=_LearnedPhysics(
           grids.model, dt, sim_units, nnx.Rngs(seed)
       ),
+      state_fixers=[],
       tendency_diagnostics={
           'p_plus_e': p_plus_e,
           'precip_and_evap': precip_and_evap,
@@ -324,6 +327,7 @@ def _components(
           sim_units,
           nnx.Rngs(seed),
       ),
+      state_fixers=[],
       tendency_diagnostics={
           'instant': diagnostics.InstantDiagnostic(
               _Extract('log_surface_pressure', 'lsp_tendency'),
@@ -398,7 +402,12 @@ def _build(
 
 
 def _reference_model(
-    model, remat: model_lib.Remat = 'none', source=None, components=None
+    model,
+    remat: model_lib.Remat = 'none',
+    source=None,
+    components=None,
+    step_start_diagnostics=None,
+    state_fixers=(),
 ):
   """The reference model with the same components and settings as `model`.
 
@@ -407,6 +416,9 @@ def _reference_model(
     remat: Remat setting of `model`, mapped to the reference's remat flags.
     source: Assimilation source of `model`, if any.
     components: Components of the reference, by default those of `_build`.
+    step_start_diagnostics: Diagnostics of the reference's prognostics at
+      the start of every physics step, by name.
+    state_fixers: State fixers of the reference.
 
   Returns:
     The reference model.
@@ -457,6 +469,8 @@ def _reference_model(
       time_integrator_cls=time_integrators.ImexRk3Sil,
       step_filter=dycore.step_filter,
       tendency_diagnostics=components.tendency_diagnostics,
+      step_start_diagnostics=step_start_diagnostics or {},
+      state_fixers=state_fixers,
       # dict is invariant, and terrax types this with its operator Protocol.
       operators=components.operators,  # pyrefly: ignore[bad-argument-type]
       remat_substep=(remat == 'physics_step'),
@@ -773,6 +787,182 @@ class ModelTest(parameterized.TestCase):
     after = nnx.as_pure(nnx.state(built.learned_physics, _CONTEXT_FILTER))
     _assert_trees_equal(before, after)
     self.assertFalse(_trees_equal(before, context))
+
+
+_DRY_AIR_MASS = 'global_dry_air_mass'
+_DRY_AIR_MASS_FIXER = fixers.StateFixerSelector(_DRY_AIR_MASS)
+
+
+class _MassSource(nnx.Module):
+  """Learned physics raising surface pressure 1% and humidity 10% per 2h."""
+
+  def __init__(self, ylm_map, sim_units):
+    self.ylm_map = ylm_map
+    self.rate = 1 / sim_units.nondimensionalize_timedelta64(
+        np.timedelta64(2, 'h')
+    )
+
+  def __call__(self, prognostics):
+    tendencies = {k: 0 * v for k, v in prognostics.items() if k != 'time'}
+    lon_lat_grid = self.ylm_map.lon_lat_grid
+    tendencies['log_surface_pressure'] = self.ylm_map.to_modal(
+        cx.field(jnp.full(lon_lat_grid.shape, 0.01 * self.rate), lon_lat_grid)
+    )
+    tendencies['specific_humidity'] = (
+        0.1 * self.rate * prognostics['specific_humidity']
+    )
+    return tendencies
+
+
+class _PrognosticsOnly(nnx.Module):
+  """Calls `extract` with the prognostics only.
+
+  The reference calls step start diagnostics with the prognostics both as
+  `inputs` and as `prognostics=`, which `ExtractColumnDryAirMass` names its
+  first argument.
+  """
+
+  def __init__(self, extract):
+    self.extract = extract
+
+  def __call__(self, inputs, *args, **kwargs):
+    del args, kwargs  # unused
+    return self.extract(inputs)
+
+
+def _build_with_state_fixers(
+    separate_dycore, state_fixers, learned_physics=None
+):
+  """`_build` with `state_fixers` and optionally other learned physics.
+
+  Args:
+    separate_dycore: Whether the dycore has its own grid.
+    state_fixers: Selectors of the state fixers of the model.
+    learned_physics: Builds learned physics from grids and sim units, by
+      default those of `_components`.
+
+  Returns:
+    The model.
+  """
+  config = dataclasses.replace(
+      _config(separate_dycore), state_fixers=state_fixers
+  )
+  parts = config._build_parts(
+      parallelism.Mesh(),
+      test_utils.model_data(
+          test_utils.small_grids(separate_dycore).model.lon_lat_grid
+      ),
+      nnx.Rngs(0),
+  )
+  components = _components(parts.grids, parts.timesteps, parts.sim_units)
+  components.state_fixers = [
+      f.build(parts.feature_parts, components.operators) for f in state_fixers
+  ]
+  if learned_physics is not None:
+    components.learned_physics = learned_physics(parts.grids, parts.sim_units)
+  return config._assemble(parts, components)
+
+
+def _global_dry_air_mass(prognostics, grids):
+  """Global dry air mass of nondimensional `prognostics` on sigma levels."""
+  to_nodal = grids.model.to_nodal
+  surface_pressure = np.exp(to_nodal(prognostics['log_surface_pressure']).data)
+  humidity = to_nodal(prognostics['specific_humidity']).data
+  thickness = np.diff(grids.levels.boundaries)
+  column = (
+      surface_pressure
+      * np.einsum('k,kxy->xy', thickness, 1 - humidity)
+      / test_utils.SIM_UNITS.gravity_acceleration
+  )
+  grid = grids.model.lon_lat_grid
+  return grid.integrate(cx.field(column, grid), radius=1.0).data
+
+
+class StateFixerTest(absltest.TestCase):
+
+  def test_dry_air_mass_fixer_matches_reference_model(self):
+    self._check_dry_air_mass_fixer_matches_reference_model(False)
+
+  @pytest.mark.slow
+  def test_dry_air_mass_fixer_matches_reference_model_separate_dycore(self):
+    # The state is mapped back to the model grid before the fixer runs.
+    self._check_dry_air_mass_fixer_matches_reference_model(True)
+
+  def _check_dry_air_mass_fixer_matches_reference_model(self, separate_dycore):
+    model = _build_with_state_fixers(separate_dycore, [_DRY_AIR_MASS_FIXER])
+    grids = test_utils.small_grids(separate_dycore)
+    args = (grids.model, grids.levels, test_utils.SIM_UNITS)
+    # The reference reads dry air mass at the start of a step from a step
+    # start diagnostic, which plus computes within the fixer.
+    start_diagnostic_keys = {'column_dry_air_mass'}
+    reference = _reference_model(
+        model,
+        step_start_diagnostics={
+            'dry_air_mass': diagnostics.InstantDiagnostic(
+                _PrognosticsOnly(
+                    atm_diagnostics.ExtractColumnDryAirMass(
+                        *args, moisture_species=test_utils.TRACER_NAMES
+                    )
+                ),
+                {'column_dry_air_mass': grids.model.lon_lat_grid},
+            )
+        },
+        state_fixers=[
+            fixers._terrax_dry_air_mass_fixer(*args, test_utils.TRACER_NAMES)
+        ],
+    )
+    inputs = _inputs(grids)
+    forcings = _forcings(grids)
+    rng = cx.field(jax.random.key(42))
+
+    state = model.initial_state(inputs, forcings, rng)
+    reference.assimilate(inputs)
+    demo_test_utils.sample_random_processes(
+        reference.learned_physics, demo_test_utils.model_rngs(rng).physics
+    )
+    reference.update_dynamic_inputs(forcings)
+    for step in range(3):
+      with self.subTest(step=step):
+        state = model.step(state, forcings)
+        reference.advance()
+        _assert_fields_equal(
+            self, state.prognostics, reference.prognostics.get_value()
+        )
+        expected_values = {
+            k: v
+            for k, v in reference.diagnostic_values().items()
+            if k not in start_diagnostic_keys
+        }
+        _assert_fields_equal(
+            self,
+            model.physics_step.diagnostic_values(state.context.physics_step),
+            expected_values,
+        )
+
+  def test_dry_air_mass_fixer_conserves_global_dry_air_mass(self):
+    grids = test_utils.small_grids(False)
+
+    def mass_change(state_fixers):
+      model = _build_with_state_fixers(
+          False,
+          state_fixers,
+          lambda grids, sim_units: _MassSource(grids.model, sim_units),
+      )
+      state = _initial_state(model, grids)
+      start = _global_dry_air_mass(state.prognostics, grids)
+      state = model.step(state, _forcings(grids))
+      return _global_dry_air_mass(state.prognostics, grids) / start - 1
+
+    # Without the fixer, surface pressure rises 1% and humidity, of order
+    # 3e-3, by 10%, changing dry air mass by about 1%.
+    self.assertGreater(abs(mass_change([])), 5e-3)
+    # The fixer restores dry air mass at each of the 4 physics steps. A
+    # float32 rounding (relative 1.2e-7) of log surface pressure, about 11.5
+    # in Pa, changes mass by about 1.4e-6 relative, and the fixer and this
+    # measurement each round it a few times per step. 3e-5 allows about 20
+    # such roundings, and is ten times below the change of the humidity
+    # alone, 3e-4, which a fixer ignoring humidity would leave.
+    self.assertLess(abs(mass_change([_DRY_AIR_MASS_FIXER])), 3e-5)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1204,6 +1394,11 @@ class CoupledTest(parameterized.TestCase):
       )
 
 
+_DYCORE_WITHOUT_CONSERVATION = demo_test_utils.MODEL_CONFIG['dycore'] | {
+    'conserve_global_mean': []
+}
+
+
 class ModelConfigTest(absltest.TestCase):
 
   def test_diagnostic_observed_as_operator_key_raises(self):
@@ -1227,6 +1422,44 @@ class ModelConfigTest(absltest.TestCase):
   def test_operator_at_prognostics_key_raises(self):
     with self.assertRaisesRegex(ValueError, r"\['era5:pressure'\] are used"):
       demo_test_utils.model_config(prognostics_data_key='era5:pressure')
+
+  def test_config_without_state_fixers_has_none(self):
+    self.assertNotIn('state_fixers', demo_test_utils.MODEL_CONFIG)
+    self.assertEqual(demo_test_utils.model_config().state_fixers, [])
+
+  def test_state_fixers_from_yaml(self):
+    fixers_yaml = yaml.safe_load('state_fixers: [{type: global_dry_air_mass}]')
+    config = demo_test_utils.model_config(
+        dycore=_DYCORE_WITHOUT_CONSERVATION, **fixers_yaml
+    )
+    self.assertEqual([f.type for f in config.state_fixers], [_DRY_AIR_MASS])
+
+  def test_unknown_state_fixer_raises(self):
+    with self.assertRaisesRegex(ValueError, "Unknown State fixer type 'bogus'"):
+      demo_test_utils.model_config(state_fixers=[{'type': 'bogus'}])
+
+  def test_repeated_state_fixer_raises(self):
+    with self.assertRaisesRegex(
+        ValueError, r"State fixers \['global_dry_air_mass'\] are given more"
+    ):
+      demo_test_utils.model_config(
+          dycore=_DYCORE_WITHOUT_CONSERVATION,
+          state_fixers=[{'type': _DRY_AIR_MASS}] * 2,
+      )
+
+  def test_dry_air_mass_fixer_with_conserved_surface_pressure_raises(self):
+    # The demo's dynamical core holds the global mean of log surface pressure
+    # fixed.
+    self.assertIn(
+        'log_surface_pressure',
+        demo_test_utils.MODEL_CONFIG['dycore']['conserve_global_mean'],
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        "State fixer 'global_dry_air_mass' adjusts"
+        r" \['log_surface_pressure'\].*use one or the other",
+    ):
+      demo_test_utils.model_config(state_fixers=[{'type': _DRY_AIR_MASS}])
 
   def test_build_leaves_no_shared_values(self):
     config = demo_test_utils.model_config()

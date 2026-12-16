@@ -12,6 +12,7 @@ import jax
 from neuralgcm.base import operator_utils
 from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import fixers as fixers_lib
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import initializers as initializers_lib
 from neuralgcm.plus import learned_physics as learned_physics_lib
@@ -431,6 +432,8 @@ class _ModelComponents:
   Attributes:
     learned_physics: Maps nondimensional prognostics, including `time`, to
       tendencies of every other prognostic.
+    state_fixers: Adjust the state at the end of every physics step, in
+      order.
     tendency_diagnostics: Diagnostic modules called with the tendencies of
       every physics step, in order.
     operators: Observation operators on nondimensional prognostics.
@@ -441,6 +444,7 @@ class _ModelComponents:
   """
 
   learned_physics: nnx.Module
+  state_fixers: list[fixers_lib.StateFixer]
   tendency_diagnostics: dict[str, diagnostics.DiagnosticModule] = (
       dataclasses.field(default_factory=dict)
   )
@@ -472,6 +476,9 @@ class ModelConfig:
     tendency_diagnostics: Diagnostics of the tendencies of every physics
       step, in the order they are computed. A diagnostic's values are shared
       with operators and with the diagnostics after it.
+    state_fixers: Fixers adjusting the state after the dynamical core in
+      every physics step, in the order they are applied, see `fixers`. Each
+      type may be given once.
     operators: Observation operators, by dataset key.
     prognostics_data_key: Key of the prognostics dataset read at
       initialization and of the operator observing prognostics.
@@ -500,6 +507,9 @@ class ModelConfig:
   tendency_diagnostics: dict[
       str, tendency_diagnostics_lib.TendencyDiagnosticSelector
   ] = dataclasses.field(default_factory=dict)
+  state_fixers: list[fixers_lib.StateFixerSelector] = dataclasses.field(
+      default_factory=list
+  )
   operators: dict[str, operators_lib.OperatorSelector] = dataclasses.field(
       default_factory=dict
   )
@@ -521,6 +531,19 @@ class ModelConfig:
           f'Operator keys {duplicates} are used more than once, by operators,'
           ' diagnostics observed as operators or the prognostics operator.'
       )
+    self._check_state_fixers()
+
+  def _check_state_fixers(self):
+    types = [f.type for f in self.state_fixers]
+    if duplicates := sorted({t for t in types if types.count(t) > 1}):
+      raise ValueError(f'State fixers {duplicates} are given more than once.')
+    conserved = set(self.dycore.conserve_global_mean)
+    for fixer in self.state_fixers:
+      if both := sorted(fixer.adjusted_prognostics & conserved):
+        raise ValueError(
+            f'State fixer {fixer.type!r} adjusts {both}, whose global mean'
+            ' dycore.conserve_global_mean holds fixed; use one or the other.'
+        )
 
   def build(
       self,
@@ -623,6 +646,9 @@ class ModelConfig:
       )
     return _ModelComponents(
         learned_physics=self.learned_physics.build(features, feature_parts),
+        state_fixers=[
+            f.build(feature_parts, operators) for f in self.state_fixers
+        ],
         tendency_diagnostics=tendency_diagnostics,
         operators=operators,
         assimilation_corrections={
@@ -669,6 +695,7 @@ class ModelConfig:
             k: nnx_adapter.NnxAdapter(d)
             for k, d in components.tendency_diagnostics.items()
         },
+        state_fixers=components.state_fixers,
     )
     corrections = components.assimilation_corrections
     if unknown := set(corrections) - set(self.assimilation_sources):
