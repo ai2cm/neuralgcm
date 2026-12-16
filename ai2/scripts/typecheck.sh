@@ -9,9 +9,10 @@
 #
 # Our environment still has a few errors under those settings, so this checks
 # out the merge base of BASE_REF and HEAD in a temporary worktree, records its
-# errors as the baseline (using HEAD's pyproject.toml), and checks HEAD against
-# it. Baseline entries ignore line numbers, so moved code doesn't count as new
-# (nor does a copy of an existing error in the same file at the same column).
+# errors as the baseline (using the working tree's pyproject.toml), and checks
+# HEAD against it. Baseline entries ignore line numbers, so moved code doesn't
+# count as new (nor does a copy of an existing error in the same file at the
+# same column).
 #
 # Needs .venv (`make venv`). Set PYREFLY to override the pyrefly command.
 set -euo pipefail

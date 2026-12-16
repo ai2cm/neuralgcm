@@ -98,8 +98,8 @@ Upstream formats its Python files with those settings, apart from
 `neuralgcm/legacy/`, so they pass as they are. The config excludes
 `neuralgcm/legacy/`, `external/`, and an explicit list of the few other
 upstream files that still fail a hook (one that the public pyink formats
-differently from upstream's internal formatter, and files that don't end in
-one newline): reformatting them here would conflict with upstream merges and
+differently from upstream's internal formatter, and one that doesn't end in
+a newline): reformatting them here would conflict with upstream merges and
 add noise to upstream PRs. Excluded files are never reformatted, including
 when you edit them. If an upstream sync PR fails the check, add the new failing
 files to that list in the sync PR rather than reformatting them; if upstream
