@@ -639,6 +639,7 @@ class ModelTest(parameterized.TestCase):
         np.abs(np.asarray(values['temperature_tendency'].data)).max(), 0
     )
 
+  @pytest.mark.slow
   def test_gradient_matches_reference_model(self):
     model = _build(separate_dycore=False)
     reference = _reference_model(model)
