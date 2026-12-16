@@ -37,8 +37,10 @@ _HELD = nnx.Not(_CONTEXT)
 # transform parameters, normalization statistics and random process parameters,
 # and any variable type terrax adds later. A call changing one raises when run
 # eagerly; under jit, such changes are dropped without an error (see
-# `NnxAdapter._context_after_call`).
-_CONSTANT = nnx.All(_HELD, nnx.Not(typing.DynamicInput))
+# `NnxAdapter._context_after_call`). These are the variables terrax saves in a
+# checkpoint (`terrax.core.checkpointing.save_checkpoint`), and an inference
+# checkpoint holds them.
+CONSTANTS = nnx.All(_HELD, nnx.Not(typing.DynamicInput))
 # Normalization statistics, constants except while `StreamNorm` modules with
 # `update_stats` set collect them.
 NORMALIZATION_STATISTICS = (
@@ -178,9 +180,9 @@ class NnxAdapter(nnx.Module):
       The context of `module`.
     """
     expected = jax.tree_util.tree_leaves_with_path(
-        nnx.state(self.module, _CONSTANT)
+        nnx.state(self.module, CONSTANTS)
     )
-    actual = jax.tree.leaves(nnx.state(module, _CONSTANT))
+    actual = jax.tree.leaves(nnx.state(module, CONSTANTS))
     for (path, b), a in zip(expected, actual, strict=True):
       if a is not b and not isinstance(a, jax.core.Tracer):
         raise ValueError(
