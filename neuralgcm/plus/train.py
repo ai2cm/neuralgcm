@@ -24,7 +24,9 @@ checkpoints are preserved, those at the ends of stages, and those every
 experiment directory keep the same stages and settings: a run resumed with
 different ones deletes the checkpoints they do not preserve, and warns of those
 older than the two latest. A resumed stage draws batches from the start of its
-sample order, as terrax's `RolloutTrainer` does.
+sample order, as terrax's `RolloutTrainer` does. Set
+``checkpoints.preserve_stage_ends`` to false for no checkpoints at the ends of
+stages other than the last.
 """
 
 from __future__ import annotations
@@ -926,14 +928,18 @@ class CheckpointConfig:
 
   Parameters:
     save_every: Interval in steps between checkpoints. A checkpoint is also
-      saved at the end of every stage.
+      saved after the last step.
     preserve_every: Interval in steps between checkpoints preserved besides
       the two latest and those at the ends of stages, a multiple of
       `save_every`, if any.
+    preserve_stage_ends: Whether a checkpoint is also saved at the end of
+      every stage, and preserved. If false, stages before the last end
+      without one unless `save_every` falls there.
   """
 
   save_every: int = 1000
   preserve_every: int | None = None
+  preserve_stage_ends: bool = True
 
   def __post_init__(self):
     if self.save_every < 1:
@@ -953,10 +959,12 @@ class CheckpointConfig:
     Args:
       stage_ends: Steps at which the stages of training end.
     """
+    # The last step is saved either way, as the result of the run.
+    ends = stage_ends if self.preserve_stage_ends else stage_ends[-1:]
     return checkpointing.CheckpointSchedule(
         save_every=self.save_every,
         preserve_every=self.preserve_every,
-        boundaries=tuple(stage_ends),
+        boundaries=tuple(ends),
     )
 
 
@@ -1388,7 +1396,7 @@ class Training:
       normalization statistics.
     log_every: Interval in steps between logs of the loss.
     checkpoint_schedule: Steps at which checkpoints are saved, and which are
-      preserved. Its boundaries are the ends of `stages`.
+      preserved. Its boundaries are ends of `stages`, the last among them.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.

@@ -394,6 +394,17 @@ class ConfigTest(absltest.TestCase):
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
 
+  def test_preserve_stage_ends(self):
+    for preserve, boundaries in [(True, (3, 8)), (False, (8,))]:
+      with self.subTest(preserve_stage_ends=preserve):
+        checkpoints = {'save_every': 2, 'preserve_stage_ends': preserve}
+        config = train.TrainConfig.from_dict(
+            self.config | {'checkpoints': checkpoints}
+        )
+        # The last step is a boundary either way, so that it is saved.
+        schedule = config.checkpoints.build([3, 8])
+        self.assertEqual(schedule.boundaries, boundaries)
+
   def test_deprecated_checkpoint_every_sets_save_every(self):
     config = self.config | {'checkpoint_every': 7}
     del config['checkpoints']
