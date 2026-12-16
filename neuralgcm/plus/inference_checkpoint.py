@@ -132,10 +132,11 @@ _Entry = Any
 # Its keys are pytree paths, which for a field-valued variable end in the
 # indices of coordax's flattening of `Field`, and the restore casts to the
 # dtypes of the model built at load, whereas here arrays are named by variable
-# (see the module docstring) and dtypes are checked rather than cast. Nor is `parallelism.shard_module_states(model, mesh=None)`, which
-# terrax uses to unshard arrays onto one device before saving: `np.asarray`
-# copies them to the host, which serves as well, and both need arrays that the
-# process can address in full.
+# (see the module docstring) and dtypes are checked, as jax computes with them,
+# rather than cast. Nor is `parallelism.shard_module_states(model, mesh=None)`,
+# which terrax uses to unshard arrays onto one device before saving:
+# `np.asarray` copies them to the host, which serves as well, and both need
+# arrays that the process can address in full.
 
 
 def _json(value: Any) -> Any:
@@ -294,7 +295,12 @@ def _check_arrays(
           f'The checkpoint holds variable {name!r} of shape {found.shape},'
           f' but the model it describes has shape {array.shape}.'
       )
-    if found.dtype != array.dtype:
+    # A built model may hold numpy constants of types jax converts when it
+    # computes with them, as from float64 to float32, and so does training,
+    # whose calibration sets constants from a jitted computation.
+    if jax.dtypes.canonicalize_dtype(found.dtype) != (
+        jax.dtypes.canonicalize_dtype(array.dtype)
+    ):
       raise ValueError(
           f'The checkpoint holds variable {name!r} of type {found.dtype},'
           f' but the model it describes has type {array.dtype}.'
