@@ -479,6 +479,9 @@ class FesomStepperTest(parameterized.TestCase):
     for name in ('salinity', 'u_velocity', 'v_velocity', 'sea_surface_height'):
       np.testing.assert_array_equal(gradients[name].data, 0.0, err_msg=name)
 
+  # Compiling an interval and its gradient in double precision takes 45 to 90
+  # seconds on CI's runners.
+  @pytest.mark.slow
   def test_differentiates_an_interval_as_its_finite_differences(self):
     # The gradient of the mean surface temperature after the steps, through
     # each method's custom_vjp, with respect to the start's temperature and
