@@ -5,39 +5,36 @@ A terrax loss is an `Evaluator`: a metric such as `MSE`, whose statistic an
 (`scale_by`), sums over the reduced dimensions and divides by the sum of the
 weights. terrax's `GridAreaWeighting` knows only longitude-latitude grids, and
 its `CoordinateMaskWeighting` masks whole coordinate values, such as a level,
-not single cells. On an unstructured mesh, the stepper gives each cell's area
-(`cell_areas`) and whether it holds ocean (`ocean_mask`).
+not single cells. This module adds, in terrax's style, weightings and a
+scaler for an unstructured mesh, from the stepper's `cell_areas` and
+`ocean_mask`:
 
-The functions here read the stepper's mesh, so each is named
-`unstructured_mesh_*` to set it apart from terrax's classes. Each gives one of
-terrax's own pieces, choosing each variable's field by its layout: on the
-node columns, the element columns, or the surface nodes, which take the node
-columns' top level.
+  `UnstructuredMeshAreaWeighting`       each cell by its area, the mesh's
+                                        counterpart of `GridAreaWeighting`;
+  `UnstructuredMeshOceanMaskWeighting`  each cell by one where it holds ocean
+                                        and zero elsewhere, or on one level
+                                        alone;
+  `UnstructuredMeshPerVariableScaler`   each variable by one weight, or one
+                                        per level that holds ocean.
 
-  `unstructured_mesh_area_weighting`
-      terrax's `PerVariableWeighting` of `ConstantWeighting`s of each cell's
-      area: the mesh's counterpart of `GridAreaWeighting`.
-  `unstructured_mesh_ocean_mask_weighting`
-      the same, of one where a cell holds ocean and zero elsewhere, or on
-      one level alone.
-  `unstructured_mesh_variable_scaler`
-      terrax's `PerVariableScaler` of each variable's weight, one number or
-      one per level that holds ocean.
-  `unstructured_mesh_mse`
-      terrax's MSE `Evaluator` with the three.
+As `GridAreaWeighting` does, the weightings take their values from the
+dimensions of the field they weigh: a field on the node or element columns and
+their levels takes the columns' values as they are, and a field on the columns
+alone, such as the sea-surface height, takes their top level's. Together they
+make a mean over the ocean's area; either alone, a mean over every cell's
+area, or over the ocean's cells counted alike. `unstructured_mesh_mse` puts
+the three together as a loss.
 
-The two weightings together make a mean over the ocean's area; either alone, a
-mean over every cell's area, or over the ocean's cells counted alike.
-
-terrax's constant weightings and scalers hold arrays, which cannot be
-compared. An `Aggregator` holding one is jax pytree metadata, so a jitted
-function must close over it, as terrax's and `neuralgcm.plus`'s trainers do,
-rather than take it as an argument.
+The weightings and scaler hold arrays, which cannot be compared, as terrax's
+`ConstantWeighting` does. An `Aggregator` holding one is jax pytree metadata,
+so a jitted function must close over it, as terrax's and `neuralgcm.plus`'s
+trainers do, rather than take it as an argument.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+import dataclasses
 
 import coordax as cx
 from neuralgcm.ocean import coordinates
@@ -60,119 +57,126 @@ DIMS_TO_REDUCE = (
     coordinates.LEVELS,
 )
 
-
-def _coordinate_of(
-    stepper: stepper_lib.OceanStepper, name: str
-) -> cx.Coordinate:
-  """The coordinate of the stepper's input `name`.
-
-  Raises:
-    ValueError: `name` is not one of the stepper's inputs.
-  """
-  inputs = stepper.input_coordinates
-  if name not in inputs:
-    raise ValueError(
-        f'{name!r} is not one of the inputs the loss knows the layout of,'
-        f' {sorted(inputs)}'
-    )
-  return inputs[name]
+_COLUMNS = (coordinates.NODES, coordinates.ELEMENTS)
 
 
-def _levels(stepper: stepper_lib.OceanStepper) -> cx.Coordinate:
-  """The levels of the stepper's columns."""
-  return stepper.ocean_mask[coordinates.NODES].axes[coordinates.LEVELS]
+def _as_float32(by_columns: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
+  """Each layout's values as float32, on the host."""
+  return {
+      columns: cx.field(
+          np.asarray(by_columns[columns].data, np.float32),
+          cx.get_coordinate(by_columns[columns]),
+      )
+      for columns in _COLUMNS
+  }
 
 
 def _on_layout(
-    by_columns: Mapping[str, cx.Field], coordinate: cx.Coordinate, name: str
-) -> np.ndarray:
-  """The values of the cells of `coordinate`'s layout, from `by_columns`.
+    by_columns: Mapping[str, cx.Field],
+    field: cx.Field,
+    skip_missing: bool,
+) -> cx.Field:
+  """The values of `by_columns` for the cells `field` lies on.
 
   Raises:
-    ValueError: `coordinate` is on none of the layouts.
+    ValueError: `field` lies on neither the node nor the element columns and
+      `skip_missing` is False.
   """
-  dims = coordinate.dims
-  for columns in (coordinates.NODES, coordinates.ELEMENTS):
-    if dims == (columns, coordinates.LEVELS):
-      return np.asarray(by_columns[columns].data)
-  if dims == (coordinates.NODES,):
-    return np.asarray(by_columns[coordinates.NODES].data)[:, 0]
+  for columns in _COLUMNS:
+    if columns in field.dims:
+      values = by_columns[columns]
+      if coordinates.LEVELS in field.dims:
+        return values
+      return cx.field(np.asarray(values.data)[:, 0], values.axes[columns])
+  if skip_missing:
+    return cx.field(1.0)
   raise ValueError(
-      f'{name!r} lies on {dims}: neither the node or element columns nor the'
-      ' surface nodes'
+      f'a field on {field.dims} lies on neither the node nor element columns'
   )
 
 
-def unstructured_mesh_area_weighting(
-    stepper: stepper_lib.OceanStepper, names: Collection[str]
-) -> weighting.PerVariableWeighting:
-  """Weighs each cell of the variables `names` by its area (`cell_areas`).
+@dataclasses.dataclass
+class UnstructuredMeshAreaWeighting(weighting.Weighting):
+  """Weighting that returns the area of each cell of an unstructured mesh.
 
-  Args:
-    stepper: the stepper whose inputs the variables are.
-    names: the variables weighed, each one of the stepper's inputs.
+  Attributes:
+    cell_areas: each layout's cell areas, as `OceanStepper.cell_areas`.
+    skip_missing: if True, a field on neither the node nor the element
+      columns is weighed by 1.0; otherwise it is refused. False by default,
+      unlike terrax's weightings, so that a field off the mesh is not
+      averaged as if each of its values were one cell.
+  """
 
-  Returns:
-    The weighting; it refuses a variable not among `names`.
+  cell_areas: Mapping[str, cx.Field]
+  skip_missing: bool = False
+
+  def __post_init__(self):
+    self._areas = _as_float32(self.cell_areas)
+
+  def weights(
+      self,
+      field: cx.Field,
+      field_name: str | None = None,
+      context: dict[str, cx.Field] | None = None,
+  ) -> cx.Field:
+    """Returns the areas of the cells `field` lies on."""
+    del field_name, context  # unused.
+    return _on_layout(self._areas, field, self.skip_missing)
+
+
+@dataclasses.dataclass
+class UnstructuredMeshOceanMaskWeighting(weighting.Weighting):
+  """Weighting that returns one where a cell holds ocean, zero elsewhere.
+
+  Attributes:
+    ocean_mask: each layout's mask, as `OceanStepper.ocean_mask`.
+    level: if given, the level, from 0 at the top, whose cells alone weigh;
+      a field on no levels is then refused.
+    skip_missing: as `UnstructuredMeshAreaWeighting.skip_missing`.
 
   Raises:
-    ValueError: one of `names` is not an input on one of the layouts.
+    ValueError: on construction, if `level` is not one of the mask's levels
+      or a layout holds no ocean on it.
   """
-  areas = stepper.cell_areas
-  constants: dict[str, float | cx.Field] = {}
-  for name in names:
-    coordinate = _coordinate_of(stepper, name)
-    values = _on_layout(areas, coordinate, name).astype(np.float32)
-    constants[name] = cx.field(values, coordinate)
-  return weighting.PerVariableWeighting.from_constants(constants)
 
+  ocean_mask: Mapping[str, cx.Field]
+  level: int | None = None
+  skip_missing: bool = False
 
-def unstructured_mesh_ocean_mask_weighting(
-    stepper: stepper_lib.OceanStepper,
-    names: Collection[str],
-    *,
-    level: int | None = None,
-) -> weighting.PerVariableWeighting:
-  """Weighs the cells of `names` that hold ocean by one, the rest by zero.
-
-  Args:
-    stepper: the stepper whose inputs the variables are (`ocean_mask`).
-    names: the variables weighed, each one of the stepper's inputs.
-    level: if given, the level, from 0 at the top, whose cells alone weigh.
-
-  Returns:
-    The weighting; it refuses a variable not among `names`.
-
-  Raises:
-    ValueError: one of `names` is not an input on one of the layouts, holds
-      no ocean (on `level`), or lies on no levels while `level` is given;
-      or `level` is not one of the stepper's levels.
-  """
-  levels = _levels(stepper).shape[0]
-  if level is not None and (
+  def __post_init__(self):
+    masks = _as_float32(self.ocean_mask)
+    if self.level is not None:
+      levels = masks[coordinates.NODES].axes[coordinates.LEVELS].shape[0]
       # a config's level is a plain int; a bool is an int to Python
-      isinstance(level, bool)
-      or level not in range(levels)
-  ):
-    raise ValueError(
-        f'the level must be one of the {levels} levels, from 0, not {level!r}'
-    )
-  masks = stepper.ocean_mask
-  constants: dict[str, float | cx.Field] = {}
-  for name in names:
-    coordinate = _coordinate_of(stepper, name)
-    mask = _on_layout(masks, coordinate, name).astype(np.float32)
-    if level is not None:
-      if coordinates.LEVELS not in coordinate.dims:
-        raise ValueError(f'{name!r} lies on no levels, so not on level {level}')
-      mask = mask * (np.arange(levels) == level)
-    if not mask.any():
-      raise ValueError(f'{name!r} holds no ocean on level {level}')
-    constants[name] = cx.field(mask, coordinate)
-  return weighting.PerVariableWeighting.from_constants(constants)
+      if isinstance(self.level, bool) or self.level not in range(levels):
+        raise ValueError(
+            f'the level must be one of the {levels} levels, from 0, not'
+            f' {self.level!r}'
+        )
+      on_level = np.arange(levels) == self.level
+      for columns, mask in masks.items():
+        values = np.asarray(mask.data) * on_level
+        if not values.any():
+          raise ValueError(f'the {columns} hold no ocean on level {self.level}')
+        masks[columns] = cx.field(values, cx.get_coordinate(mask))
+    self._masks = masks
+
+  def weights(
+      self,
+      field: cx.Field,
+      field_name: str | None = None,
+      context: dict[str, cx.Field] | None = None,
+  ) -> cx.Field:
+    """Returns the mask of the cells `field` lies on."""
+    del context  # unused.
+    if self.level is not None and coordinates.LEVELS not in field.dims:
+      raise ValueError(
+          f'{field_name!r} lies on no levels, so not on level {self.level}'
+      )
+    return _on_layout(self._masks, field, self.skip_missing)
 
 
-def _wet_levels(stepper: stepper_lib.OceanStepper) -> int:
+def _wet_levels(ocean_mask: Mapping[str, cx.Field]) -> int:
   """The number of levels, from the top, that hold ocean anywhere.
 
   The levels below them hold none, such as the one fesom-jax pads its layers
@@ -182,7 +186,7 @@ def _wet_levels(stepper: stepper_lib.OceanStepper) -> int:
     ValueError: a level holds ocean below one that holds none anywhere, as
       no ocean's columns do.
   """
-  wet = np.asarray(stepper.ocean_mask[coordinates.NODES].data).any(axis=0)
+  wet = np.asarray(ocean_mask[coordinates.NODES].data).any(axis=0)
   count = int(wet.sum())
   if not wet[:count].all():
     raise ValueError(
@@ -200,63 +204,77 @@ def _is_number(value) -> bool:
   )
 
 
-def unstructured_mesh_variable_scaler(
-    stepper: stepper_lib.OceanStepper,
-    variable_weights: Mapping[str, float | Sequence[float]],
-) -> scaling.PerVariableScaler:
-  """terrax's `PerVariableScaler` of each variable's weight.
+@dataclasses.dataclass
+class UnstructuredMeshPerVariableScaler(scaling.ScaleFactor):
+  """ScaleFactor that returns each variable's weight, or its weight by level.
 
-  terrax's `PerVariableScaler.from_constants`, given weights per level as a
-  config gives them, for the levels that hold ocean (`_wet_levels`); the
-  levels below, which hold none, are scaled by zero.
+  terrax's `PerVariableScaler` of `ConstantScaler`s, given weights as a config
+  gives them: one per variable, or for a variable on the levels, one for each
+  level that holds ocean, from the top. The levels below, which hold none,
+  are scaled by zero.
 
-  Args:
-    stepper: the stepper whose inputs the variables are.
+  Attributes:
     variable_weights: each variable's weight on its statistic, such as its
-      squared error: a positive, finite number, or for a variable on the
-      levels, a sequence of them, one for each level that holds ocean, from
-      the top.
-
-  Returns:
-    The scaler.
+      squared error: a positive, finite number, or a sequence of them, one
+      for each level that holds ocean.
+    ocean_mask: the mesh's mask, as `OceanStepper.ocean_mask`, which gives
+      the levels that hold ocean.
 
   Raises:
-    ValueError: naming a variable whose weight is not a positive, finite
-      number, or a sequence of them, one for each level that holds ocean of
-      a variable on the levels.
+    ValueError: on construction, naming a variable whose weight is not a
+      positive, finite number or one for each level that holds ocean; on
+      scaling, a variable with a weight per level whose field lies on no
+      levels.
   """
-  levels = _levels(stepper)
-  wet = _wet_levels(stepper)
-  constants: dict[str, float | cx.Field] = {}
-  for name, weight in variable_weights.items():
-    # a config gives a weight per level as a list or tuple; a string, also a
-    # Sequence, fails `_is_number` below
-    per_level = isinstance(weight, Sequence)
-    values = list(weight) if per_level else [weight]
-    if not values or not all(_is_number(value) for value in values):
-      raise ValueError(
-          f'the weight of {name!r} must be a number or one per level, not'
-          f' {weight!r}'
+
+  variable_weights: Mapping[str, float | Sequence[float]]
+  ocean_mask: Mapping[str, cx.Field]
+
+  def __post_init__(self):
+    levels = self.ocean_mask[coordinates.NODES].axes[coordinates.LEVELS]
+    wet = _wet_levels(self.ocean_mask)
+    scalers: dict[str, scaling.ScaleFactor] = {}
+    for name, weight in self.variable_weights.items():
+      # a config gives a weight per level as a list or tuple; a string, also a
+      # Sequence, fails `_is_number` below
+      per_level = isinstance(weight, Sequence)
+      values = list(weight) if per_level else [weight]
+      if not values or not all(_is_number(value) for value in values):
+        raise ValueError(
+            f'the weight of {name!r} must be a number or one per level, not'
+            f' {weight!r}'
+        )
+      array = np.asarray(values, np.float64)
+      if not (np.isfinite(array).all() and (array > 0).all()):
+        raise ValueError(
+            f'the weight of {name!r} must be positive and finite, not {weight}'
+        )
+      if not per_level:
+        scalers[name] = scaling.ConstantScaler(cx.field(float(values[0])))
+        continue
+      if len(values) != wet:
+        raise ValueError(
+            f'{name!r} has weights for {len(values)} levels, not the {wet}'
+            ' that hold ocean'
+        )
+      padded = np.zeros(levels.shape, np.float32)
+      padded[:wet] = values
+      # refuses a field on no levels, which would otherwise be scaled by one
+      scalers[name] = scaling.ConstantScaler(
+          cx.field(padded, levels), skip_missing=False
       )
-    array = np.asarray(values, np.float64)
-    if not (np.isfinite(array).all() and (array > 0).all()):
-      raise ValueError(
-          f'the weight of {name!r} must be positive and finite, not {weight}'
-      )
-    if not per_level:
-      constants[name] = float(values[0])
-      continue
-    if coordinates.LEVELS not in _coordinate_of(stepper, name).dims:
-      raise ValueError(f'{name!r} has a weight per level, but lies on none')
-    if len(values) != wet:
-      raise ValueError(
-          f'{name!r} has weights for {len(values)} levels, not the {wet}'
-          ' that hold ocean'
-      )
-    padded = np.zeros(levels.shape, np.float32)
-    padded[:wet] = values
-    constants[name] = cx.field(padded, levels)
-  return scaling.PerVariableScaler.from_constants(constants)
+    self._scaler = scaling.PerVariableScaler(scalers_by_name=scalers)
+
+  def scales(  # pyrefly: ignore[bad-override]
+      self,
+      field: cx.Field,
+      field_name: str | None = None,
+      context: dict[str, cx.Field] | None = None,
+  ) -> cx.Field | float:
+    """Returns the weight of `field_name`, on the levels if given per level."""
+    # The return type is that of terrax's `PerVariableScaler.scales`, which
+    # this delegates to and which widens `ScaleFactor.scales` the same way.
+    return self._scaler.scales(field, field_name, context)
 
 
 def unstructured_mesh_mse(
@@ -269,15 +287,15 @@ def unstructured_mesh_mse(
 
   The loss is the sum over `variable_weights` of each variable's squared
   error averaged over the samples and over the ocean's area on its layout
-  (`unstructured_mesh_area_weighting` and
-  `unstructured_mesh_ocean_mask_weighting`), times its weight. A
-  variable with a weight for each level has each level's squared error
-  multiplied by that level's weight before the average. Other variables are
-  not scored. A target that is NaN, even on land, makes the loss NaN.
+  (`UnstructuredMeshAreaWeighting` and `UnstructuredMeshOceanMaskWeighting`),
+  times its weight. A variable with a weight for each level has each level's
+  squared error multiplied by that level's weight before the average. Other
+  variables are not scored. A target that is NaN, even on land, makes the
+  loss NaN.
 
   Args:
     stepper: the stepper whose inputs the variables are, on its mesh.
-    variable_weights: as `unstructured_mesh_variable_scaler` takes them: the
+    variable_weights: as `UnstructuredMeshPerVariableScaler` takes them: the
       weight on each variable's squared error, one over the square of the
       error that counts as one.
     data_key: the key of the forecasts and targets, as the model's
@@ -285,15 +303,29 @@ def unstructured_mesh_mse(
 
   Returns:
     The loss, as terrax's trainer takes it.
+
+  Raises:
+    ValueError: one of `variable_weights` is not one of the stepper's inputs,
+      or has a weight `UnstructuredMeshPerVariableScaler` refuses.
   """
   names = tuple(variable_weights)
+  unknown = sorted(set(names) - set(stepper.input_coordinates))
+  if unknown:
+    raise ValueError(
+        f'{unknown} are not among the stepper inputs,'
+        f' {sorted(stepper.input_coordinates)}'
+    )
   aggregator = aggregation.Aggregator(
       dims_to_reduce=DIMS_TO_REDUCE,
       weight_by=[
-          unstructured_mesh_area_weighting(stepper, names),
-          unstructured_mesh_ocean_mask_weighting(stepper, names),
+          UnstructuredMeshAreaWeighting(stepper.cell_areas),
+          UnstructuredMeshOceanMaskWeighting(stepper.ocean_mask),
       ],
-      scale_by=[unstructured_mesh_variable_scaler(stepper, variable_weights)],
+      scale_by=[
+          UnstructuredMeshPerVariableScaler(
+              variable_weights, stepper.ocean_mask
+          )
+      ],
   )
   return evaluators.NestedEvaluators({
       data_key: evaluators.Evaluator(
