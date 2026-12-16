@@ -9,8 +9,8 @@ after a cold start, so an interval split in two steps as one does. A stepper
 starts a state from the model's inputs (`cold_start`), steps it under a surface
 forcing (`interval`), and shows it as the model's values (`prognostic_values`).
 Everything crossing the interface is in SI units, with temperatures in kelvin.
-It also gives the area of the water in each cell of its mesh (`wet_areas`), by
-which a loss weighs its errors.
+It also gives the area of each cell of its mesh (`cell_areas`) and which cells
+hold ocean (`ocean_mask`), by which a loss weighs its errors.
 The model checks what it hands a stepper; a stepper takes it as given.
 """
 
@@ -18,65 +18,10 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Mapping
-import dataclasses
 
 import coordax as cx
 from flax import nnx
-from neuralgcm.ocean import coordinates
 import numpy as np
-
-
-@dataclasses.dataclass(frozen=True, eq=False)
-class WetAreas:
-  """The horizontal area (m^2) of the water in each cell of a mesh's columns.
-
-  A cell's area is that of its column, the same on every level it holds
-  water; a dry cell's, below the sea floor or on land, is zero. Compared and
-  hashed by value, as coordax compares coordinates, so that two weightings of
-  the same areas are equal and a jitted function holding either compiles
-  once; the arrays are held in NumPy.
-
-  Attributes:
-    nodes: on (nodes, levels), the cells of the node columns, where the
-      tracers and the sea-surface height are.
-    elements: on (elements, levels), the cells of the element columns, where
-      the velocity is.
-  """
-
-  nodes: cx.Field
-  elements: cx.Field
-
-  def __post_init__(self):
-    for name, dims in (
-        ('nodes', (coordinates.NODES, coordinates.LEVELS)),
-        ('elements', (coordinates.ELEMENTS, coordinates.LEVELS)),
-    ):
-      field = getattr(self, name)
-      if field.dims != dims:
-        raise ValueError(f'{name} must lie on {dims}, not {field.dims}')
-      # + 0.0 turns -0.0 into 0.0, which compares equal but hashes apart
-      areas = np.asarray(field.data, np.float64) + 0.0
-      if not (np.isfinite(areas).all() and (areas >= 0).all()):
-        raise ValueError(f'the areas of the {name} must be finite and >= 0')
-      object.__setattr__(
-          self, name, cx.field(areas, *(field.axes[dim] for dim in dims))
-      )
-
-  def _components(self):
-    return tuple(
-        cx.coords.ArrayKey(np.asarray(field.data))
-        for field in (self.nodes, self.elements)
-    ) + (cx.get_coordinate(self.nodes), cx.get_coordinate(self.elements))
-
-  def __eq__(self, other):
-    # Equality must accept any object, as for coordax.LabeledAxis.
-    return (
-        isinstance(other, WetAreas)
-        and self._components() == other._components()
-    )
-
-  def __hash__(self):
-    return hash(self._components())
 
 
 class OceanStepper(nnx.Module, abc.ABC):
@@ -115,11 +60,22 @@ class OceanStepper(nnx.Module, abc.ABC):
 
   @property
   @abc.abstractmethod
-  def wet_areas(self) -> WetAreas:
-    """The area of the water in each cell of the mesh's columns.
+  def cell_areas(self) -> dict[str, cx.Field]:
+    """The horizontal area (m^2) of each cell of the mesh's columns.
 
-    On the levels of `input_coordinates`; read when a loss is built, not
-    traced.
+    Under `coordinates.NODES`, the node columns' cells on (nodes, levels);
+    under `coordinates.ELEMENTS`, the element columns' on (elements, levels).
+    A cell's area may shrink with depth, where the sea floor cuts into it.
+    Read when a loss is built, not traced.
+    """
+
+  @property
+  @abc.abstractmethod
+  def ocean_mask(self) -> dict[str, cx.Field]:
+    """Whether each cell of the mesh's columns holds ocean, as `cell_areas`.
+
+    False below the sea floor and on land. A column's top level is the mask
+    of the surface. Read when a loss is built, not traced.
     """
 
   @abc.abstractmethod

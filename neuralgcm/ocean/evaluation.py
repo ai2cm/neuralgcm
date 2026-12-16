@@ -3,10 +3,11 @@
 terrax's trainer scores each evaluation's forecasts by the training loss and,
 beside it, by a metrics evaluator (`EvalSchema.metrics_evaluator`), logging
 each of its values as `{schema name}.{dataset}.{metric}/{variable}`.
-`forecast_metrics` is that evaluator for an ocean: metrics of the stepper's
-inputs, the fields the model forecasts, each averaged over the wet area of
-its layout (`losses.WetAreaWeighting`), over the forecasts and over their
-lead times, in the field's own units:
+`unstructured_mesh_forecast_metrics` is that evaluator for an ocean on an
+unstructured mesh: metrics of the stepper's inputs, the fields the model
+forecasts, each averaged over the ocean's area on its layout
+(`losses.cell_area_weighting` and `losses.ocean_mask_weighting`), over the
+forecasts and over their lead times, in the field's own units:
 
   rmse           the root mean squared error of every input;
   bias           its mean error, the forecast's drift, which the RMSE hides;
@@ -32,7 +33,7 @@ from terrax.metrics import deterministic_metrics
 from terrax.metrics import evaluators
 
 
-def forecast_metrics(
+def unstructured_mesh_forecast_metrics(
     stepper: stepper_lib.OceanStepper,
     *,
     data_key: str,
@@ -41,7 +42,7 @@ def forecast_metrics(
   """The metrics an ocean's evaluated forecasts are logged by.
 
   Args:
-    stepper: the stepper whose inputs are scored, on its mesh (`wet_areas`).
+    stepper: the stepper whose inputs are scored, on its mesh.
     data_key: the key of the forecasts and targets, as the model's
       `data_key`.
     levels: the levels, from 0 at the top, on which the inputs on the levels
@@ -52,22 +53,21 @@ def forecast_metrics(
     The metrics (module docstring), as terrax's trainer takes them.
 
   Raises:
-    ValueError: one of `levels` is not one of the stepper's levels, or holds
-      no water.
+    ValueError: one of `levels` is not one of the stepper's levels, or an
+      input on the levels holds no ocean on it.
   """
-  areas = stepper.wet_areas
-  inputs = stepper.input_coordinates
-  every_input = transforms.SelectKeys(keys=tuple(inputs))
-  on_levels = transforms.SelectKeys(
-      keys=tuple(
-          name
-          for name, coordinate in inputs.items()
-          if coordinates.LEVELS in coordinate.dims
-      )
+  inputs = tuple(stepper.input_coordinates)
+  layered = tuple(
+      name
+      for name, coordinate in stepper.input_coordinates.items()
+      if coordinates.LEVELS in coordinate.dims
   )
+  every_input = transforms.SelectKeys(keys=inputs)
+  on_levels = transforms.SelectKeys(keys=layered)
+  area = losses.cell_area_weighting(stepper, inputs)
   whole = aggregation.Aggregator(
       dims_to_reduce=losses.DIMS_TO_REDUCE,
-      weight_by=[losses.WetAreaWeighting(areas)],
+      weight_by=[area, losses.ocean_mask_weighting(stepper, inputs)],
   )
   metrics: dict[str, base.Metric] = {
       'rmse': deterministic_metrics.RMSE(),
@@ -84,7 +84,10 @@ def forecast_metrics(
     getters[metric] = on_levels
     aggregators[metric] = aggregation.Aggregator(
         dims_to_reduce=losses.DIMS_TO_REDUCE,
-        weight_by=[losses.WetAreaWeighting(areas, level=level)],
+        weight_by=[
+            area,
+            losses.ocean_mask_weighting(stepper, layered, level=level),
+        ],
     )
   return evaluators.NestedEvaluators({
       data_key: evaluators.Evaluator(

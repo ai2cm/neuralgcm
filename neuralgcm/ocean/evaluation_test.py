@@ -18,10 +18,10 @@ def _area_mean(values, areas) -> float:
 
 class ForecastMetricsTest(absltest.TestCase):
 
-  def test_scores_each_input_over_the_wet_area_and_on_each_level(self):
+  def test_scores_each_input_over_the_ocean_area_and_on_each_level(self):
     stepper = testing.dry_cell_stepper()
     forecast, target, errors = testing.forecast_with_errors(stepper)
-    metrics = evaluation.forecast_metrics(
+    metrics = evaluation.unstructured_mesh_forecast_metrics(
         stepper, data_key=KEY, levels={'surface': 0, 'deep': 2}
     )
     values = metrics.evaluate_metrics({KEY: forecast}, {KEY: target})[KEY]

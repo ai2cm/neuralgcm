@@ -91,7 +91,10 @@ class LightStepper(stepper_lib.OceanStepper):
       levels: int,
       dt: np.timedelta64 = np.timedelta64(600, 's'),
       dtype: jnp.dtype = jnp.float32,
-      wet_areas: stepper_lib.WetAreas | None = None,
+      node_areas: Sequence[float] | np.ndarray | None = None,
+      element_areas: Sequence[float] | np.ndarray | None = None,
+      node_wet_levels: Sequence[int] | np.ndarray | None = None,
+      element_wet_levels: Sequence[int] | np.ndarray | None = None,
   ):
     """Builds the stepper.
 
@@ -101,9 +104,13 @@ class LightStepper(stepper_lib.OceanStepper):
       levels: the number of layers.
       dt: the step, positive.
       dtype: the dtype of the state.
-      wet_areas: the area of the water in each cell, on the stepper's
-        coordinates; None for every cell wet, each column of one square
-        metre. The stepper steps dry cells as wet ones.
+      node_areas: each node column's area (m^2), the same on every level;
+        None for one square metre each.
+      element_areas: each element column's, likewise.
+      node_wet_levels: the number of levels, from the top, each node column
+        holds ocean on; None for every level. The stepper steps dry cells as
+        wet ones.
+      element_wet_levels: each element column's, likewise.
     """
     if not dt > np.timedelta64(0, 's'):
       raise ValueError(f'the step must be a positive time, not {dt}')
@@ -112,7 +119,17 @@ class LightStepper(stepper_lib.OceanStepper):
     self.levels = nnx.static(coordinates.levels(levels))
     self._dt = nnx.static(dt)
     self.dtype = nnx.static(jnp.dtype(dtype))
-    self._wet_areas = nnx.static(wet_areas)
+    self._columns = nnx.static(
+        tuple(
+            None if values is None else tuple(values)
+            for values in (
+                node_areas,
+                element_areas,
+                node_wet_levels,
+                element_wet_levels,
+            )
+        )
+    )
 
   @property
   def dt(self) -> np.timedelta64:
@@ -145,16 +162,44 @@ class LightStepper(stepper_lib.OceanStepper):
     inputs = self.input_coordinates
     return {name: inputs[name] for name in _TRACERS + _VELOCITY}
 
+  def _column(self, layout: str, index: int, default) -> np.ndarray:
+    """One of `_columns`' values, or `default` for each column."""
+    values = self._columns[index]
+    size = self.input_coordinates[layout].shape[0]
+    return np.full(size, default) if values is None else np.asarray(values)
+
   @property
-  def wet_areas(self) -> stepper_lib.WetAreas:
-    if self._wet_areas is not None:
-      return self._wet_areas
-    node_volume = self.input_coordinates['temperature']
-    element_volume = self.input_coordinates['u_velocity']
-    return stepper_lib.WetAreas(
-        cx.field(np.ones(node_volume.shape), node_volume),
-        cx.field(np.ones(element_volume.shape), element_volume),
-    )
+  def cell_areas(self) -> dict[str, cx.Field]:
+    """Each column's area on every level."""
+    return {
+        dim: cx.field(
+            np.broadcast_to(
+                self._column(layout, index, 1.0)[:, None],
+                self.input_coordinates[layout].shape,
+            ),
+            self.input_coordinates[layout],
+        )
+        for dim, layout, index in (
+            (coordinates.NODES, 'temperature', 0),
+            (coordinates.ELEMENTS, 'u_velocity', 1),
+        )
+    }
+
+  @property
+  def ocean_mask(self) -> dict[str, cx.Field]:
+    """Each column's cells down to its wet levels."""
+    levels = self.levels.shape[0]
+    return {
+        dim: cx.field(
+            np.arange(levels)[None, :]
+            < self._column(layout, index, levels)[:, None],
+            self.input_coordinates[layout],
+        )
+        for dim, layout, index in (
+            (coordinates.NODES, 'temperature', 2),
+            (coordinates.ELEMENTS, 'u_velocity', 3),
+        )
+    }
 
   def cold_start(self, inputs: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
     coordinates_of = self.input_coordinates
@@ -293,18 +338,14 @@ def dry_cell_stepper(
   Its elements are as `ELEMENT_AREAS` and `ELEMENT_WET_LEVELS` give them.
   """
   plain = light_stepper()
-  node_volume = plain.input_coordinates['temperature']
-  element_volume = plain.input_coordinates['u_velocity']
   return LightStepper(
       plain.nodes,
-      elements=element_volume.shape[0],
-      levels=node_volume.shape[1],
-      wet_areas=stepper_lib.WetAreas(
-          cx.field(column_areas(node_areas, node_wet_levels), node_volume),
-          cx.field(
-              column_areas(ELEMENT_AREAS, ELEMENT_WET_LEVELS), element_volume
-          ),
-      ),
+      elements=plain.elements.shape[0],
+      levels=plain.levels.shape[0],
+      node_areas=node_areas,
+      element_areas=ELEMENT_AREAS,
+      node_wet_levels=node_wet_levels,
+      element_wet_levels=ELEMENT_WET_LEVELS,
   )
 
 
@@ -320,11 +361,7 @@ def forecast_with_errors(
     The forecast, the target and the forecast less the target, by name.
   """
   rng = np.random.default_rng(0)
-  areas = stepper.wet_areas
-  wet = {
-      coordinates.NODES: np.asarray(areas.nodes.data) > 0,
-      coordinates.ELEMENTS: np.asarray(areas.elements.data) > 0,
-  }
+  wet = {dim: np.asarray(mask.data) for dim, mask in stepper.ocean_mask.items()}
   forecast, target, errors = {}, {}, {}
   for name, coordinate in stepper.input_coordinates.items():
     values = rng.normal(size=coordinate.shape)

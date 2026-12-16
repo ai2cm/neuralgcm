@@ -516,46 +516,46 @@ class FesomStepperTest(parameterized.TestCase):
           getattr(stepped, name), getattr(expected, name), err_msg=name
       )
 
-  def test_its_wet_areas_are_the_water_in_fesom_jaxs_cells(self):
+  def test_its_cell_areas_and_ocean_mask_are_fesom_jaxs(self):
     stepper = _pi_stepper('single')
     mesh = _pi_mesh()
-    areas = stepper.wet_areas
-    nodes = np.asarray(areas.nodes.data)
-    elements = np.asarray(areas.elements.data)
-    for name, values, wet in (
-        ('nodes', nodes, mesh.node_layer_mask),
-        ('elements', elements, mesh.elem_layer_mask),
+    areas = {
+        dim: np.asarray(field.data) for dim, field in stepper.cell_areas.items()
+    }
+    ocean = {
+        dim: np.asarray(field.data) for dim, field in stepper.ocean_mask.items()
+    }
+    for dim, wet in (
+        (coordinates.NODES, mesh.node_layer_mask),
+        (coordinates.ELEMENTS, mesh.elem_layer_mask),
     ):
-      with self.subTest(name):
-        wet = np.asarray(wet, bool)
-        self.assertTrue(np.all(values[wet] > 0))
-        np.testing.assert_array_equal(values[~wet], 0.0)
-        # fesom-jax pads its layers with a level dry everywhere
-        np.testing.assert_array_equal(values[:, -1], 0.0)
+      with self.subTest(dim):
+        np.testing.assert_array_equal(ocean[dim], np.asarray(wet, bool))
+        self.assertTrue(np.all(areas[dim][ocean[dim]] > 0))
+        # fesom-jax pads its layers with a level that holds no ocean
+        self.assertFalse(ocean[dim][:, -1].any())
     # a node's control volume takes a third of each triangle around it, so
     # the surface's areas add up alike; each area is rounded to float32 once
     np.testing.assert_allclose(
-        nodes[:, 0].sum(), elements[:, 0].sum(), rtol=_eps('single')
-    )
-    self.assertEqual(
-        losses.wet_levels(areas),
-        int(np.asarray(mesh.node_layer_mask, bool).any(axis=0).sum()),
+        areas[coordinates.NODES][:, 0].sum(),
+        areas[coordinates.ELEMENTS][:, 0].sum(),
+        rtol=_eps('single'),
     )
 
-  def test_a_loss_on_it_scores_the_wet_cells_alone(self):
+  def test_a_loss_on_it_scores_the_ocean_alone(self):
     stepper = _pi_stepper('single')
     values = stepper.prognostic_values(stepper.cold_start(_ocean(stepper)))
     target = {name: values[name] for name in ('temperature',)}
-    wet = np.asarray(stepper.wet_areas.nodes.data) > 0
+    wet = np.asarray(stepper.ocean_mask[coordinates.NODES].data)
     temperature = np.asarray(target['temperature'].data)
-    # one kelvin too warm in the water, and far off on the dry cells
+    # one kelvin too warm in the ocean, and far off elsewhere
     forecast = {
         'temperature': cx.field(
             np.where(wet, temperature + 1.0, 1e6).astype(np.float32),
             cx.get_coordinate(target['temperature']),
         )
     }
-    loss = losses.mse_loss(
+    loss = losses.unstructured_mesh_mse(
         stepper, {'temperature': 1.0}, data_key=testing.OCEAN_KEY
     )
     total = loss.evaluate_total(
