@@ -3,9 +3,11 @@
 `FesomStepper` steps fesom-jax's `State` with `fesom_jax.step.step`. It holds
 what a step needs besides the state, built once from the mesh it loads: the
 mesh itself, the free-surface operator, the static forcing constants and the
-rotated frame at the nodes and elements. The physics is fesom-jax's ocean
-with TKE vertical mixing and its default viscosity, without sea ice, GM/Redi,
-river runoff or salinity restoring.
+rotated frame at the nodes and elements. The physics is configured by a
+`FesomPhysics`, fesom-jax's own configurations of it, and fesom-jax's tunable
+`Params`; by default TKE vertical mixing and fesom-jax's default viscosity and
+values, without GM/Redi. The stepper does not run sea ice, the zstar vertical
+coordinate, river runoff or salinity restoring.
 
 The state is the arrays of fesom-jax's `State` as labelled fields, on the
 axes `STATE_AXES` gives each, and the flag `FIRST_STEP`, true until the first
@@ -52,9 +54,13 @@ from typing import Any
 import coordax as cx
 from fesom_jax import ale
 from fesom_jax import config as fesom_config
+from fesom_jax import gm as fesom_gm
+from fesom_jax import kpp as fesom_kpp
 from fesom_jax import mesh as fesom_mesh
+from fesom_jax import params as fesom_params
 from fesom_jax import precision as fesom_precision
 from fesom_jax import rotation
+from fesom_jax import run_config as fesom_run_config
 from fesom_jax import ssh as fesom_ssh
 from fesom_jax import state as fesom_state
 from fesom_jax import step as fesom_step
@@ -252,8 +258,68 @@ def _differentiable_in(precision: str, fn: Callable[..., Any], *args) -> Any:
   return scoped(*args)
 
 
+@dataclasses.dataclass(frozen=True)
+class FesomPhysics:
+  """The physics a `FesomStepper` steps with, as fesom-jax configures it.
+
+  Each field is one of fesom-jax's own configurations, which the stepper
+  passes to `fesom_jax.step.step` as it is; None turns that physics off. The
+  default is TKE vertical mixing and fesom-jax's default viscosity and tracer
+  advection, without GM/Redi. fesom-jax checks the combination
+  (`fesom_jax.run_config.RunConfig.validate`): KPP and TKE are exclusive, and
+  KPP has no single precision. KPP in double precision compiles only in a jit
+  with JAX's 64-bit mode on, since JAX lowers its argmax after the stepper's
+  precision scope has closed, with the index type of the mode outside.
+
+  The values these physics take, such as the background diffusivity, are
+  fesom-jax's `Params`, which the stepper takes apart, since they are arrays
+  that may be learned rather than choices. fesom-jax's other physics are not
+  fields because the stepper does not run them yet: sea ice, which needs its
+  own state and forcing; the zstar vertical coordinate, whose layer
+  thicknesses a cold start would have to set; and river runoff, salinity
+  restoring, biogeochemistry and ice-shelf cavities.
+
+  Attributes:
+    tke: TKE vertical mixing; None for KPP when `kpp` is set, or else for
+      fesom-jax's PP mixing.
+    kpp: KPP vertical mixing; None for none.
+    gm: GM/Redi eddy parameterization; None for none.
+    visc: the horizontal viscosity.
+    tracer: the tracer advection scheme.
+  """
+
+  tke: fesom_tke.TkeConfig | None = fesom_tke.TkeConfig()
+  kpp: fesom_kpp.KppConfig | None = None
+  gm: fesom_gm.GMConfig | None = None
+  visc: fesom_config.ViscConfig = fesom_config.ViscConfig()
+  tracer: fesom_config.TracerConfig = fesom_config.TracerConfig()
+
+  def __post_init__(self):
+    # the checks of any precision; the stepper checks its own
+    self.run_config('double').validate()
+
+  def run_config(self, precision: str) -> fesom_run_config.RunConfig:
+    """This physics as fesom-jax's run configuration, in `precision`.
+
+    The stepper runs fesom-jax's forced path on the air it is given, not on
+    forcing that fesom-jax reads from files, hence a forcing with no keys.
+
+    Args:
+      precision: one of `PRECISIONS`.
+    """
+    return fesom_run_config.RunConfig(
+        tke=self.tke,
+        kpp=self.kpp,
+        gm=self.gm,
+        visc=self.visc,
+        tracer=self.tracer,
+        precision=precision,
+        forcing={},
+    )
+
+
 class FesomConstant(nnx.Variable):
-  """fesom-jax's static data in a stepper, such as its mesh and operator.
+  """fesom-jax's data in a stepper, such as its mesh, operator and `Params`.
 
   A variable rather than plain data, so that a jit around the model takes it
   as an argument rather than folding it into the program as constants, which
@@ -282,6 +348,8 @@ class FesomStepper(stepper_lib.OceanStepper):
       dt: np.timedelta64 = DEFAULT_TIMESTEP,
       precision: str = 'single',
       precipitation: str = 'total',
+      physics: FesomPhysics = FesomPhysics(),
+      params: fesom_params.Params | None = None,
   ):
     """Builds the stepper on the mesh in `mesh_dir`.
 
@@ -292,13 +360,19 @@ class FesomStepper(stepper_lib.OceanStepper):
       precision: the precision the stepper works in, one of `PRECISIONS`.
       precipitation: the form its forcing gives the precipitation in, one of
         `PRECIPITATION`.
+      physics: the physics it steps with.
+      params: fesom-jax's values of the physics; None for its defaults
+        (`Params.defaults`, with `physics.gm`'s GM/Redi ceilings).
 
     Raises:
       ValueError: `dt` is not a positive whole number of seconds, `precision`
         is not one of `PRECISIONS`, or `precipitation` not one of
         `PRECIPITATION`.
+      NotImplementedError: fesom-jax has no `physics` in `precision`.
     """
     fesom_precision.check(precision)
+    physics.run_config(precision).validate()
+    self._physics = nnx.static(physics)
     if precipitation not in PRECIPITATION:
       raise ValueError(
           f'precipitation must be one of {sorted(PRECIPITATION)}, not'
@@ -336,10 +410,22 @@ class FesomStepper(stepper_lib.OceanStepper):
       static_forcing = surface_forcing._static_from_mesh(mesh, no_runoff, no_ice)  # pylint: disable=protected-access
       node_frame = jax.tree.map(jnp.asarray, rotation.node_frame(mesh))
       element_frame = jax.tree.map(jnp.asarray, rotation.element_frame(mesh))
-      constants = (mesh, operator, static_forcing, node_frame, element_frame)
+      if params is None:
+        params = fesom_params.Params.defaults(physics.gm)
+      constants = (
+          mesh,
+          operator,
+          static_forcing,
+          node_frame,
+          element_frame,
+          params,
+      )
       if precision == 'single':
         constants = fesom_precision.cast_tree(constants)
-    mesh, operator, static_forcing, node_frame, element_frame = constants
+    mesh, operator, static_forcing, node_frame, element_frame, params = (
+        constants
+    )
+    self._params = FesomConstant(params)
     self._mesh = FesomConstant(mesh)
     self._operator = FesomConstant(operator)
     self._static_forcing = FesomConstant(static_forcing)
@@ -358,6 +444,11 @@ class FesomStepper(stepper_lib.OceanStepper):
   def precision(self) -> str:
     """The precision the stepper works in, one of `PRECISIONS`."""
     return self._precision
+
+  @property
+  def physics(self) -> FesomPhysics:
+    """The physics the stepper steps with."""
+    return self._physics
 
   @property
   def mesh(self) -> fesom_mesh.Mesh:
@@ -482,12 +573,15 @@ class FesomStepper(stepper_lib.OceanStepper):
     Returns:
       The state after `steps` steps.
     """
+    # the values of the physics are an argument, not closed over, so that a
+    # gradient can reach them once they are learned
     return _differentiable_in(
         self._precision,
         functools.partial(self._interval, steps=steps),
         dict(state),
         dict(forcing),
         dict(tendencies or {}),
+        self._params.get_value(),
     )
 
   def _interval(
@@ -495,16 +589,18 @@ class FesomStepper(stepper_lib.OceanStepper):
       state: Mapping[str, cx.Field],
       forcing: Mapping[str, cx.Field],
       tendencies: Mapping[str, cx.Field],
+      params: fesom_params.Params,
       *,
       steps: int,
   ) -> dict[str, cx.Field]:
-    """`interval`, in the stepper's precision."""
+    """`interval`, in the stepper's precision, with `params`."""
     start = self.as_fesom_state(state)
     air = self._air(forcing)
     held = self._held(tendencies)
     # a placeholder: under a forcing, step takes the stress its bulk formulae
     # make, so these zeros are never read
     no_stress = jnp.zeros((self.mesh.elem2D, 2), self._dtype)
+    physics = self._physics.run_config(self._precision).physics_kwargs()
 
     def one_step(carry, _):
       ocean, first = carry
@@ -516,12 +612,13 @@ class FesomStepper(stepper_lib.OceanStepper):
           self.mesh,
           self._operator.get_value(),
           no_stress,
+          params,
           dt=self._seconds,
           is_first_step=first,
           step_forcing=record,
           forcing_static=self._static_forcing.get_value(),
-          tke_cfg=fesom_tke.TkeConfig(),
           tendencies=held,
+          **physics,
       )
       return (stepped, jnp.zeros_like(first)), None
 

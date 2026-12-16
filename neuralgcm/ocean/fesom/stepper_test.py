@@ -4,13 +4,17 @@ The tests run with JAX's 64-bit mode as the package leaves it, off, as a model
 the stepper joins would; the stepper sets its own precision.
 """
 
+import dataclasses
 import functools
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import coordax as cx
 from fesom_jax import config as fesom_config
+from fesom_jax import gm as fesom_gm
+from fesom_jax import kpp as fesom_kpp
 from fesom_jax import mesh as fesom_mesh
+from fesom_jax import params as fesom_params
 from fesom_jax import precision as fesom_precision
 from fesom_jax import rotation
 from fesom_jax import ssh as fesom_ssh
@@ -145,17 +149,20 @@ def _tendencies(stepper: stepper_lib.FesomStepper) -> dict[str, cx.Field]:
   }
 
 
-def _fesom_jax_interval(precision: str):
+def _fesom_jax_interval(precision: str, params=None, **physics):
   """`STEPS` of fesom-jax's steps, called directly, as its runs step.
 
-  The physics is the stepper's: TKE mixing, no runoff, no static sea ice and
-  no salinity restoring, the target being the surface salinity each step
-  starts from. The mesh, operator and constants are built in double precision
-  and, in single, rounded to float32 with fesom-jax's single-precision
-  preconditioner, as its own runs build them.
+  With no runoff, no static sea ice and no salinity restoring, the target
+  being the surface salinity each step starts from. The mesh, operator and
+  constants are built in double precision and, in single, rounded to float32
+  with fesom-jax's single-precision preconditioner, as its own runs build
+  them.
 
   Args:
     precision: the precision fesom-jax runs in.
+    params: the values of the physics; None for fesom-jax's defaults.
+    **physics: the physics, as `fesom_jax.step.step`'s arguments; none for
+      the stepper's default, TKE mixing.
 
   Returns:
     A function of the State, the air (`SURFACE_AIR` and the precipitation in
@@ -178,6 +185,9 @@ def _fesom_jax_interval(precision: str):
     if precision == 'single':
       constants = fesom_precision.cast_tree(constants)
   mesh, operator, static, node_frame, element_frame = constants
+  physics = physics or {'tke_cfg': fesom_tke.TkeConfig()}
+  if params is not None:
+    physics |= {'params': params}
 
   def interval(ocean, air, rates):
     # the air in fesom-jax's units and frame: degrees Celsius, the wind in
@@ -227,8 +237,8 @@ def _fesom_jax_interval(precision: str):
               **forcing, Ssurf_month=ocean.S[:, 0]
           ),
           forcing_static=static,
-          tke_cfg=fesom_tke.TkeConfig(),
           tendencies=held,
+          **physics,
       )
       return ocean, None
 
@@ -455,8 +465,28 @@ class FesomStepperTest(parameterized.TestCase):
     self.assertNotIn('precipitation', stepper.forcing_coordinates)
     self._assert_steps_as_fesom_jax_steps(stepper)
 
-  def _assert_steps_as_fesom_jax_steps(self, stepper):
-    """Asserts that `stepper` steps as `_fesom_jax_interval` does."""
+  def test_steps_with_other_physics_as_fesom_jax_steps(self):
+    # PP mixing in place of TKE, GM/Redi, NG5's stronger viscosity, and a
+    # halved GM diffusivity ceiling and doubled background diffusivity
+    gm = fesom_gm.GMConfig()
+    viscosity = fesom_config.ViscConfig(gamma1=0.2)
+    with jax.enable_x64(True):
+      params = fesom_params.Params.defaults(gm)
+      params = dataclasses.replace(
+          params, k_gm=0.5 * params.k_gm, k_ver=2.0 * params.k_ver
+      )
+      params = fesom_precision.cast_tree(params)
+    stepper = stepper_lib.FesomStepper(
+        PI_MESH,
+        physics=stepper_lib.FesomPhysics(tke=None, gm=gm, visc=viscosity),
+        params=params,
+    )
+    self._assert_steps_as_fesom_jax_steps(
+        stepper, params=params, gm_cfg=gm, visc_cfg=viscosity
+    )
+
+  def _assert_steps_as_fesom_jax_steps(self, stepper, **reference):
+    """Asserts that `stepper` steps as `_fesom_jax_interval(**reference)`."""
     precision = stepper.precision
     start = stepper.cold_start(_ocean(stepper))
     air = _air(stepper)
@@ -471,7 +501,7 @@ class FesomStepperTest(parameterized.TestCase):
     # constants, otherwise
     dtype = _DTYPES[precision]
     with stepper_lib.precision_scope(precision):
-      expected = jax.jit(_fesom_jax_interval(precision))(
+      expected = jax.jit(_fesom_jax_interval(precision, **reference))(
           stepper.as_fesom_state(start),
           {name: jnp.asarray(field.data, dtype) for name, field in air.items()},
           {
@@ -507,9 +537,23 @@ class FesomStepperTest(parameterized.TestCase):
             'a_form_of_precipitation_it_lacks',
             lambda: stepper_lib.FesomStepper(PI_MESH, precipitation='hail'),
         ),
+        (
+            'two_vertical_mixings',
+            lambda: stepper_lib.FesomPhysics(kpp=fesom_kpp.KppConfig()),
+        ),
+        (
+            'kpp_in_single_precision',
+            lambda: stepper_lib.FesomStepper(
+                PI_MESH,
+                physics=stepper_lib.FesomPhysics(
+                    tke=None, kpp=fesom_kpp.KppConfig()
+                ),
+            ),
+        ),
     ):
       with self.subTest(name):
-        with self.assertRaises(ValueError):
+        # fesom-jax refuses what it has not ported as not implemented
+        with self.assertRaises((ValueError, NotImplementedError)):
           build()
 
 
