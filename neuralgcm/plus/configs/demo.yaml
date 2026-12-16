@@ -190,5 +190,6 @@ evals:
         lead_times_in_hours: [12, 24, 48, 72, 168]
 ensemble_size: 2
 ema_num_steps: 100
-checkpoint_every: 500
-keep_checkpoint_every: 1000
+checkpoints:
+  save_every: 500
+  preserve_every: 1000

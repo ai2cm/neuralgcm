@@ -231,7 +231,7 @@ def _write_config(root: str) -> str:
       }],
       'wandb': {'project': 'test'},
       'log_every': 1,
-      'checkpoint_every': 1,
+      'checkpoints': {'save_every': 1},
   }
   path = os.path.join(root, 'config.yaml')
   with open(path, 'w') as f:
@@ -242,7 +242,7 @@ def _write_config(root: str) -> str:
 class TrainTest(absltest.TestCase):
 
   @pytest.mark.slow
-  def test_keeps_checkpoints_every_keep_checkpoint_every(self):
+  def test_preserves_checkpoints_every_preserve_every(self):
     path = _write_config(self.create_tempdir().full_path)
     with open(path) as f:
       config = yaml.safe_load(f)
@@ -250,7 +250,7 @@ class TrainTest(absltest.TestCase):
         'stages': [{'steps': 4, 'rollout': '2h'}],
         'evals': [],
         'wandb': None,
-        'keep_checkpoint_every': 2,
+        'checkpoints': {'save_every': 1, 'preserve_every': 2},
     }
     config = train.TrainConfig.from_dict(config)
     config.build().run()
@@ -381,13 +381,26 @@ class ConfigTest(absltest.TestCase):
     self._assert_raises('at least one stage', stages=[])
     self._assert_raises('ensemble_size', ensemble_size=1)
     self._assert_raises('log_every', log_every=0)
-    self._assert_raises('checkpoint_every', checkpoint_every=0)
+    self._assert_raises('save_every', checkpoints={'save_every': 0})
     self._assert_raises(
-        'keep_checkpoint_every', checkpoint_every=2, keep_checkpoint_every=3
+        'preserve_every', checkpoints={'save_every': 2, 'preserve_every': 3}
     )
-    self._assert_raises('keep_checkpoint_every', keep_checkpoint_every=0)
+    self._assert_raises('preserve_every', checkpoints={'preserve_every': 0})
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
+
+  def test_deprecated_checkpoint_every_sets_save_every(self):
+    config = self.config | {'checkpoint_every': 7}
+    del config['checkpoints']
+    with self.assertWarnsRegex(FutureWarning, 'checkpoints.save_every'):
+      config = train.TrainConfig.from_dict(config)
+    self.assertEqual(config.checkpoints.save_every, 7)
+    # The config written to the experiment directory is read again unchanged.
+    written = dataclasses.asdict(config)
+    self.assertEqual(train.TrainConfig.from_dict(written), config)
+
+  def test_checkpoint_every_with_checkpoints_raises(self):
+    self._assert_raises('checkpoint_every is deprecated', checkpoint_every=7)
 
   def test_invalid_time_slice_raises(self):
     for name in ('start', 'end'):
@@ -471,7 +484,7 @@ class DemoConfigTest(absltest.TestCase):
 
   def test_parses(self):
     config = train.TrainConfig.from_dict(DEMO_TRAINING)
-    self.assertEqual(config.checkpoint_every, 500)
+    self.assertEqual(config.checkpoints.save_every, 500)
 
 
 class DemoParityTest(absltest.TestCase):
@@ -627,10 +640,9 @@ class DemoParityTest(absltest.TestCase):
   def test_checkpoints(self):
     config = train.TrainConfig.from_dict(DEMO_TRAINING)
     demo_config = self.demo['checkpoint_config']
-    self.assertEqual(config.checkpoint_every, demo_config.save_interval_steps)
-    self.assertEqual(
-        config.keep_checkpoint_every, demo_config.keep_every_n_steps
-    )
+    checkpoints = config.checkpoints
+    self.assertEqual(checkpoints.save_every, demo_config.save_interval_steps)
+    self.assertEqual(checkpoints.preserve_every, demo_config.keep_every_n_steps)
 
   def test_parallelism(self):
     # The demo shards ensembles over 2 devices by default, as train.py does on
