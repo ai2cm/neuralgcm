@@ -175,7 +175,7 @@ def ncar_ocean_fluxes_mode(tair_C, shum, u_wind, v_wind, T_oc_C, u_w, v_w,
         psi_h = jnp.where(zeta > 0.0, -5.0 * zeta, psi_h_un)
         return psi_m, psi_h
 
-    for _ in range(BULK_N_ITTS):
+    for it in range(BULK_N_ITTS):
         cd_rt = jnp.sqrt(cd)
         ustar = cd_rt * u                                  # L-Y 7a
         tstar = (ch / cd_rt) * (t10 - ts)                  # L-Y 7b
@@ -208,6 +208,9 @@ def ncar_ocean_fluxes_mode(tair_C, shum, u_wind, v_wind, T_oc_C, u_w, v_w,
         xx = (jnp.log(z_wind / 10.0) - psi_h_u) / BULK_VONKARM
         ch = ch_n10 / (1.0 + ch_n10 * xx / cd_n10_rt) * jnp.sqrt(cd / cd_n10)
         ce = ce_n10 / (1.0 + ce_n10 * xx / cd_n10_rt) * jnp.sqrt(cd / cd_n10)
+        if it < BULK_N_ITTS - 1:             # gpu.bulk_iter_barrier (ops.iteration_barrier)
+            cd, ch, ce, cd_n10_rt, u10, t10, q10, tv = ops.iteration_barrier(
+                "FESOM_BULK_ITER_BARRIER", cd, ch, ce, cd_n10_rt, u10, t10, q10, tv)
 
     return cd, ce, ch
 

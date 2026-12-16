@@ -18,11 +18,11 @@ The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
 to the experiment directory, and resumes
 from the latest checkpoint there if there is one. A checkpoint is saved every
-``checkpoint_every`` steps and at the end of every stage. The two latest
-checkpoints are kept, those at the ends of stages, and those every
-``keep_checkpoint_every`` steps if that is set, for as long as runs in the
+``checkpoints.save_every`` steps and at the end of every stage. The two latest
+checkpoints are preserved, those at the ends of stages, and those every
+``checkpoints.preserve_every`` steps if that is set, for as long as runs in the
 experiment directory keep the same stages and settings: a run resumed with
-different ones deletes the checkpoints they do not keep, and warns of those
+different ones deletes the checkpoints they do not preserve, and warns of those
 older than the two latest. A resumed stage draws batches from the start of its
 sample order, as terrax's `RolloutTrainer` does.
 """
@@ -38,6 +38,7 @@ import os
 import time
 import types
 from typing import Literal
+import warnings
 
 from absl import app
 from absl import flags
@@ -917,6 +918,49 @@ class WandbConfig:
 
 
 @dataclasses.dataclass
+class CheckpointConfig:
+  """Configuration of when checkpoints are saved, and which are preserved.
+
+  A run resumed with different values deletes the checkpoints those values
+  do not preserve.
+
+  Parameters:
+    save_every: Interval in steps between checkpoints. A checkpoint is also
+      saved at the end of every stage.
+    preserve_every: Interval in steps between checkpoints preserved besides
+      the two latest and those at the ends of stages, a multiple of
+      `save_every`, if any.
+  """
+
+  save_every: int = 1000
+  preserve_every: int | None = None
+
+  def __post_init__(self):
+    if self.save_every < 1:
+      raise ValueError(f'save_every must be positive, got {self.save_every}.')
+    preserve = self.preserve_every
+    if preserve is not None and (preserve < 1 or preserve % self.save_every):
+      raise ValueError(
+          'preserve_every must be a positive multiple of save_every'
+          f' {self.save_every}, got {preserve}.'
+      )
+
+  def build(
+      self, stage_ends: Sequence[int]
+  ) -> checkpointing.CheckpointSchedule:
+    """Returns the schedule of checkpoints this config describes.
+
+    Args:
+      stage_ends: Steps at which the stages of training end.
+    """
+    return checkpointing.CheckpointSchedule(
+        save_every=self.save_every,
+        preserve_every=self.preserve_every,
+        boundaries=tuple(stage_ends),
+    )
+
+
+@dataclasses.dataclass
 class TrainConfig:
   """Configuration of training a model.
 
@@ -937,12 +981,8 @@ class TrainConfig:
     ema_num_steps: Number of steps the moving average of parameters spans.
     seed: Seed of the model's initial parameters and ensemble keys.
     log_every: Interval in steps between logs of the loss.
-    checkpoint_every: Interval in steps between checkpoints. A checkpoint is
-      also saved at the end of every stage.
-    keep_checkpoint_every: Interval in steps between checkpoints kept besides
-      the two latest and those at the ends of stages, a multiple of
-      `checkpoint_every`, if any. A run resumed with a different value deletes
-      the checkpoints that value does not keep.
+    checkpoints: When checkpoints are saved, and which are preserved.
+    checkpoint_every: Deprecated, use `checkpoints.save_every`.
   """
 
   experiment_dir: str
@@ -961,10 +1001,27 @@ class TrainConfig:
   ema_num_steps: int = 100
   seed: int = 0
   log_every: int = 10
-  checkpoint_every: int = 1000
-  keep_checkpoint_every: int | None = None
+  checkpoints: CheckpointConfig = dataclasses.field(
+      default_factory=CheckpointConfig
+  )
+  checkpoint_every: int | None = None
 
   def __post_init__(self):
+    if self.checkpoint_every is not None:
+      if self.checkpoints != CheckpointConfig():
+        raise ValueError(
+            'checkpoint_every is deprecated and cannot be set together with'
+            ' checkpoints; set checkpoints.save_every only.'
+        )
+      warnings.warn(
+          'checkpoint_every is deprecated, use checkpoints.save_every.',
+          FutureWarning,
+          stacklevel=2,
+      )
+      # Unset so that the config written to the experiment directory names
+      # the interval once, and can be read again.
+      self.checkpoints = CheckpointConfig(save_every=self.checkpoint_every)
+      self.checkpoint_every = None
     if not self.stages:
       raise ValueError('Training needs at least one stage.')
     # CRPS estimates the spread of the ensemble from pairs of its members.
@@ -972,15 +1029,9 @@ class TrainConfig:
       raise ValueError(
           f'ensemble_size must be at least 2, got {self.ensemble_size}.'
       )
-    for name in ('ema_num_steps', 'log_every', 'checkpoint_every'):
+    for name in ('ema_num_steps', 'log_every'):
       if getattr(self, name) < 1:
         raise ValueError(f'{name} must be positive, got {getattr(self, name)}.')
-    keep = self.keep_checkpoint_every
-    if keep is not None and (keep < 1 or keep % self.checkpoint_every):
-      raise ValueError(
-          'keep_checkpoint_every must be a positive multiple of'
-          f' checkpoint_every {self.checkpoint_every}, got {keep}.'
-      )
     if missing := sorted(set(self.loss.targets) - set(self.data.datasets)):
       raise ValueError(f'Loss targets {missing} have no dataset in data.')
     names = [e.name for e in self.evals]
@@ -1147,8 +1198,9 @@ class TrainConfig:
         calibrate=calibrate,
         checkpoint_dir=os.path.join(self.experiment_dir, 'checkpoints'),
         log_every=self.log_every,
-        checkpoint_every=self.checkpoint_every,
-        keep_checkpoint_every=self.keep_checkpoint_every,
+        checkpoint_schedule=self.checkpoints.build(
+            [int(end) for end in np.cumsum([s.steps for s in stages])]
+        ),
         evaluations=evaluations,
         loss_evaluation=loss_evaluation,
         savers=functools.partial(self._savers, options),
@@ -1335,10 +1387,8 @@ class Training:
     checkpoint_dir: Directory of checkpoints of the training state and the
       normalization statistics.
     log_every: Interval in steps between logs of the loss.
-    checkpoint_every: Interval in steps between checkpoints. A checkpoint is
-      also saved at the end of every stage.
-    keep_checkpoint_every: Interval in steps between checkpoints kept besides
-      the two latest and those at the ends of stages, if any.
+    checkpoint_schedule: Steps at which checkpoints are saved, and which are
+      preserved. Its boundaries are the ends of `stages`.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
@@ -1355,8 +1405,7 @@ class Training:
   calibrate: Callable[[], None] | None
   checkpoint_dir: str
   log_every: int
-  checkpoint_every: int
-  keep_checkpoint_every: int | None
+  checkpoint_schedule: checkpointing.CheckpointSchedule
   evaluations: Callable[[], Sequence[_Evaluation]] = list
   loss_evaluation: Callable[[coordinates.TimeDelta], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
@@ -1404,22 +1453,16 @@ class Training:
     # Checkpoints hold the training state and the normalization statistics.
     treedef = jax.tree.structure((state, self.statistics()))
     total_steps = sum(stage.steps for stage in self.stages)
-    schedule = checkpointing.CheckpointSchedule(
-        save_every=self.checkpoint_every,
-        keep_every=self.keep_checkpoint_every,
-        boundaries=tuple(
-            int(end) for end in np.cumsum([s.steps for s in self.stages])
-        ),
-    )
+    schedule = self.checkpoint_schedule
     with schedule.manager(self.checkpoint_dir) as checkpoints:
       start = checkpoints.latest_step() or 0
       if start:
         logging.info('Resuming from the checkpoint of step %d.', start)
-        if unkept := schedule.unkept(checkpoints.all_steps()):
+        if unpreserved := schedule.unpreserved(checkpoints.all_steps()):
           logging.warning(
-              'The checkpoints of steps %s are not kept by the current'
+              'The checkpoints of steps %s are not preserved by the current'
               ' checkpoint settings and will be deleted at the next save.',
-              unkept,
+              unpreserved,
           )
         leaves = checkpoints.restore(
             start,

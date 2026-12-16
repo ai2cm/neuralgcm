@@ -1,4 +1,4 @@
-"""When checkpoints of training are saved, and which of them are kept."""
+"""When checkpoints of training are saved, and which of them are preserved."""
 
 from __future__ import annotations
 
@@ -9,65 +9,65 @@ import datetime
 import orbax.checkpoint as ocp
 from orbax.checkpoint import checkpoint_manager
 
-# Number of latest checkpoints kept whatever their steps, so that a run can
-# resume from the one before the latest if the latest is unusable.
-_LATEST_KEPT = 2
+# Number of latest checkpoints preserved whatever their steps, so that a run
+# can resume from the one before the latest if the latest is unusable.
+_LATEST_PRESERVED = 2
 
 
 @dataclasses.dataclass(frozen=True)
 class CheckpointSchedule:
-  """Steps at which checkpoints of training are saved, and which are kept.
+  """Steps at which checkpoints are saved, and which of them are preserved.
 
-  Orbax applies which checkpoints are kept to every checkpoint in the
-  directory, including those of earlier runs. So a checkpoint is kept only
-  while the schedule that kept it is unchanged: a run resumed with a different
-  schedule deletes the checkpoints its own schedule does not keep, which
-  `unkept` lists.
+  Orbax applies which checkpoints are preserved to every checkpoint in the
+  directory, including those of earlier runs. So a checkpoint is preserved
+  only while the schedule that preserved it is unchanged: a run resumed with a
+  different schedule deletes the checkpoints its own schedule does not
+  preserve, which `unpreserved` lists.
 
   Attributes:
     save_every: Interval in steps between checkpoints.
-    keep_every: Interval in steps between checkpoints kept besides the two
-      latest and the boundaries, if any.
-    boundaries: Steps at which a checkpoint is also saved, and kept: the ends
-      of the stages of training.
+    preserve_every: Interval in steps between checkpoints preserved besides
+      the two latest and the boundaries, if any.
+    boundaries: Steps at which a checkpoint is also saved, and preserved: the
+      ends of the stages of training.
   """
 
   save_every: int
-  keep_every: int | None
+  preserve_every: int | None
   boundaries: tuple[int, ...]
 
   def preservation_policy(self) -> ocp.checkpoint_managers.PreservationPolicy:
-    """Returns the policy deciding which checkpoints are kept."""
-    kept: list[ocp.checkpoint_managers.PreservationPolicy] = [
-        ocp.checkpoint_managers.LatestN(_LATEST_KEPT),
+    """Returns the policy deciding which checkpoints are preserved."""
+    policies: list[ocp.checkpoint_managers.PreservationPolicy] = [
+        ocp.checkpoint_managers.LatestN(_LATEST_PRESERVED),
         ocp.checkpoint_managers.CustomSteps(list(self.boundaries)),
     ]
-    if self.keep_every is not None:
-      kept.append(ocp.checkpoint_managers.EveryNSteps(self.keep_every))
-    return ocp.checkpoint_managers.AnyPreservationPolicy(kept)
+    if self.preserve_every is not None:
+      policies.append(ocp.checkpoint_managers.EveryNSteps(self.preserve_every))
+    return ocp.checkpoint_managers.AnyPreservationPolicy(policies)
 
-  def unkept(self, steps: Sequence[int]) -> list[int]:
-    """Returns those of `steps` this schedule does not keep.
+  def unpreserved(self, steps: Sequence[int]) -> list[int]:
+    """Returns those of `steps` this schedule does not preserve.
 
     These are deleted at the next save, and are there only if a different
-    schedule saved and kept them. The two latest are always kept at first, so
-    they are never returned, although they are deleted as later checkpoints
-    are saved if this schedule does not keep their steps, whichever schedule
-    saved them.
+    schedule saved and preserved them. The two latest are always preserved at
+    first, so they are never returned, although they are deleted as later
+    checkpoints are saved if this schedule does not preserve their steps,
+    whichever schedule saved them.
 
     Args:
       steps: Steps of the checkpoints in a directory.
     """
     steps = sorted(steps)
-    # Which checkpoints are kept depends on their steps only.
+    # Which checkpoints are preserved depends on their steps only.
     infos = [
         checkpoint_manager.CheckpointInfo(step, datetime.datetime.min, None)
         for step in steps
     ]
-    kept = self.preservation_policy().should_preserve(
+    preserved = self.preservation_policy().should_preserve(
         infos, context=ocp.checkpoint_managers.PreservationContext()
     )
-    return [step for step, keep in zip(steps, kept) if not keep]
+    return [step for step, keep in zip(steps, preserved) if not keep]
 
   def manager(self, directory: str) -> ocp.CheckpointManager:
     """Returns the manager of the checkpoints of this schedule in `directory`.
