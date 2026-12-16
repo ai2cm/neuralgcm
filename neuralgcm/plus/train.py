@@ -590,10 +590,14 @@ class TrainableParametersConfig:
         pattern of `exclude` matches no parameter that `include` does, or no
         parameter is left to train.
     """
-    paths = {
-        training.variable_name(path): path
-        for path, _ in nnx.to_flat_state(nnx.state(model, nnx.Param))
-    }
+    names = training.parameter_names(model)
+    paths = dict(
+        zip(
+            names,
+            (p for p, _ in nnx.to_flat_state(nnx.state(model, nnx.Param))),
+            strict=True,
+        )
+    )
 
     def matches(patterns: list[str], names: Iterable[str], what: str):
       """Returns `names` that `patterns` match, checking each matches one."""
@@ -612,7 +616,10 @@ class TrainableParametersConfig:
     excluded = matches(self.exclude, included, 'parameter that include matches')
     trainable = included - excluded
     if not trainable:
-      raise ValueError('exclude freezes every parameter that include matches.')
+      raise ValueError(
+          f'exclude {self.exclude} freezes every parameter that include'
+          f' {self.include} matches.'
+      )
     return nnx.filterlib.PathIn(*(paths[name] for name in sorted(trainable)))
 
 
@@ -1508,12 +1515,7 @@ class Training:
         check_trainable_parameters(
             checkpoints.metadata(start).custom_metadata,
             trainable_names,
-            parameter_names=[
-                training.variable_name(path)
-                for path, _ in nnx.to_flat_state(
-                    nnx.state(self.model, nnx.Param)
-                )
-            ],
+            parameter_names=training.parameter_names(self.model),
         )
         leaves = checkpoints.restore(
             start,

@@ -157,6 +157,21 @@ def variable_name(path: tuple[Any, ...]) -> str:
   return '/'.join(map(str, path))
 
 
+def parameter_names(model: nnx.Module) -> list[str]:
+  """Returns the names of the parameters of `model`, see `variable_name`.
+
+  Raises:
+    ValueError: If two parameters have the same name.
+  """
+  names = [
+      variable_name(path)
+      for path, _ in nnx.to_flat_state(nnx.state(model, nnx.Param))
+  ]
+  if len(set(names)) != len(names):
+    raise ValueError(f'Parameters of the model share names: {names}.')
+  return names
+
+
 TrainStepFn = Callable[
     [TrainState, int | jax.Array, Datasets, Datasets],
     tuple[TrainState, jax.Array],
@@ -473,6 +488,7 @@ class Trainer:
 
   def _split_trainable(self, params: nnx.State) -> tuple[nnx.State, nnx.State]:
     """Returns the trainable and the frozen parameters of `params`."""
+    # Unpacked, since split_state is typed to return a variable-length tuple.
     trainable, frozen = nnx.split_state(params, self.trainable_parameters, ...)
     return trainable, frozen
 
@@ -490,11 +506,13 @@ class Trainer:
     """Returns the state of training starting from the parameters of `model`.
 
     Raises:
-      ValueError: If `trainable_parameters` selects no parameter of `model`.
+      ValueError: If `model` has parameters, but `trainable_parameters`
+        selects none of them.
     """
     params = self._replicated(nnx.state(model, nnx.Param))
     trainable, _ = self._split_trainable(params)
-    if not jax.tree.leaves(trainable):
+    # A model without parameters trains none, as in terrax's `RolloutTrainer`.
+    if jax.tree.leaves(params) and not jax.tree.leaves(trainable):
       raise ValueError(
           'trainable_parameters matches no parameter of the model.'
       )

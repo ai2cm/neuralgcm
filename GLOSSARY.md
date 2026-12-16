@@ -177,8 +177,9 @@ later stages.
 
 **Trainable** and **frozen parameters** (`TrainableParametersConfig`): the
 parameters a run optimizes, all by default, and the rest, which keep their
-initial values. A parameter is named by its path in the model, attribute names
-and dict keys joined by `/`, and selected by glob patterns of those names.
+initial values. A parameter is named by its path in the model, attribute names,
+dict keys and list positions joined by `/`, and selected by glob patterns of
+those names.
 
 **Rematerialization** (remat, `training.RematConfig`): computing the
 intermediate values of a part of a rollout again in the backward pass, rather

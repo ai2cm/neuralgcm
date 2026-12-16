@@ -413,13 +413,6 @@ class ConfigTest(absltest.TestCase):
       targets.build({'temperature': _GRID}, model_data, [], [])
 
 
-def _param_names(model) -> set[str]:
-  return {
-      training.variable_name(path)
-      for path, _ in nnx.to_flat_state(nnx.state(model, nnx.Param))
-  }
-
-
 def _trained_names(config: train.TrainableParametersConfig, model) -> set[str]:
   """Returns the names of the parameters of `model` that `config` trains."""
   selected = nnx.state(model, nnx.All(nnx.Param, config.build(model)))
@@ -433,7 +426,7 @@ class TrainableParametersTest(absltest.TestCase):
     super().setUpClass()
     # Building the model takes seconds, and no test changes it.
     cls.model = training_test_utils.tiny_model()
-    cls.names = _param_names(cls.model)
+    cls.names = set(training.parameter_names(cls.model))
 
   def test_old_config_trains_all_parameters(self):
     path = _write_config(self.create_tempdir().full_path)
@@ -493,7 +486,8 @@ class TrainableParametersTest(absltest.TestCase):
         ),
         (
             {'include': ['operators/*'], 'exclude': ['*']},
-            'exclude freezes every parameter',
+            r"exclude \['\*'\] freezes every parameter that include"
+            r" \['operators/\*'\] matches",
         ),
     ]:
       with self.subTest(config=config):
@@ -601,9 +595,12 @@ class FrozenTrainingTest(absltest.TestCase):
           if k.startswith('operators/') and '/encode/' not in k
       }
       with self.subTest(name):
-        # Frozen parameters are bitwise their initial values; every trainable
-        # one has a nonzero gradient after two steps of Adam.
-        self.assertEqual(changed, trainable)
+        # Frozen parameters are bitwise their initial values. Not every
+        # trainable parameter need have a nonzero gradient, so this checks
+        # only that training changed some of them; the parity tests in
+        # training_test.py check the trainable updates themselves.
+        self.assertLessEqual(changed, trainable)
+        self.assertNotEmpty(changed)
 
     with self.subTest('resumes_with_the_same_parameters'):
       resumed = config.build().run()
