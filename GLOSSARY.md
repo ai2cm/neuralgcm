@@ -56,11 +56,6 @@ dynamical core (`ModalOrography`).
 shipped inside fesom-jax so that tests can run without downloading data.
 "pi" is the mesh's name, not the number.
 
-**Rotated frame**: the frame FESOM2 computes in, whose poles it moves onto land
-(the north pole onto Greenland), so that no pole sits in the ocean. A vector's
-components in it are along the frame's local x and y, not east and north;
-`fesom_jax.rotation` turns them between the two.
-
 ## Model structure
 
 **Dynamical core** (dycore): the numerical solver of the primitive equations,

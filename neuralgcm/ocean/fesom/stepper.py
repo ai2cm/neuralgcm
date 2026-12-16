@@ -55,7 +55,6 @@ import coordax as cx
 from fesom_jax import ale
 from fesom_jax import config as fesom_config
 from fesom_jax import gm as fesom_gm
-from fesom_jax import kpp as fesom_kpp
 from fesom_jax import mesh as fesom_mesh
 from fesom_jax import params as fesom_params
 from fesom_jax import precision as fesom_precision
@@ -266,30 +265,26 @@ class FesomPhysics:
   passes to `fesom_jax.step.step` as it is; None turns that physics off. The
   default is TKE vertical mixing and fesom-jax's default viscosity and tracer
   advection, without GM/Redi. fesom-jax checks the combination
-  (`fesom_jax.run_config.RunConfig.validate`): KPP and TKE are exclusive, and
-  KPP has no single precision. KPP in double precision compiles only in a jit
-  with JAX's 64-bit mode on, since JAX lowers its argmax after the stepper's
-  precision scope has closed, with the index type of the mode outside.
+  (`fesom_jax.run_config.RunConfig.validate`).
 
   The values these physics take, such as the background diffusivity, are
   fesom-jax's `Params`, which the stepper takes apart, since they are arrays
   that may be learned rather than choices. fesom-jax's other physics are not
-  fields because the stepper does not run them yet: sea ice, which needs its
-  own state and forcing; the zstar vertical coordinate, whose layer
-  thicknesses a cold start would have to set; and river runoff, salinity
-  restoring, biogeochemistry and ice-shelf cavities.
+  fields because the stepper does not run them yet: KPP vertical mixing, which
+  fesom-jax has only in double precision, not the single precision the
+  stepper trains in; sea ice, which needs its own state and forcing; the zstar
+  vertical coordinate, whose layer thicknesses a cold start would have to set;
+  and river runoff, salinity restoring, biogeochemistry and ice-shelf
+  cavities.
 
   Attributes:
-    tke: TKE vertical mixing; None for KPP when `kpp` is set, or else for
-      fesom-jax's PP mixing.
-    kpp: KPP vertical mixing; None for none.
+    tke: TKE vertical mixing; None for fesom-jax's PP mixing.
     gm: GM/Redi eddy parameterization; None for none.
     visc: the horizontal viscosity.
     tracer: the tracer advection scheme.
   """
 
   tke: fesom_tke.TkeConfig | None = fesom_tke.TkeConfig()
-  kpp: fesom_kpp.KppConfig | None = None
   gm: fesom_gm.GMConfig | None = None
   visc: fesom_config.ViscConfig = fesom_config.ViscConfig()
   tracer: fesom_config.TracerConfig = fesom_config.TracerConfig()
@@ -309,7 +304,6 @@ class FesomPhysics:
     """
     return fesom_run_config.RunConfig(
         tke=self.tke,
-        kpp=self.kpp,
         gm=self.gm,
         visc=self.visc,
         tracer=self.tracer,
@@ -612,12 +606,19 @@ class FesomStepper(stepper_lib.OceanStepper):
     Returns:
       The state after `steps` steps.
     """
-    # the values of the physics are an argument, not closed over, so that a
-    # gradient can reach them once they are learned
+    ocean = dict(state)
+    # the flag goes in as an array, not a field: under a jit, a custom_vjp
+    # passes a constant scalar such as a cold start's flag to its forward
+    # pass as a Python bool, which a coordax field cannot hold
+    first = jnp.asarray(ocean.pop(FIRST_STEP).data)
+    # the values of the physics are an argument rather than closed over, since
+    # a custom_vjp gives no gradient with respect to what it closes over;
+    # nothing takes a gradient with respect to them until they are learned
     return _differentiable_in(
         self._precision,
         functools.partial(self._interval, steps=steps),
-        dict(state),
+        ocean,
+        first,
         dict(forcing),
         dict(tendencies or {}),
         self._params.get_value(),
@@ -626,13 +627,23 @@ class FesomStepper(stepper_lib.OceanStepper):
   def _interval(
       self,
       state: Mapping[str, cx.Field],
+      first: jax.typing.ArrayLike,
       forcing: Mapping[str, cx.Field],
       tendencies: Mapping[str, cx.Field],
       params: fesom_params.Params,
       *,
       steps: int,
   ) -> dict[str, cx.Field]:
-    """`interval`, in the stepper's precision, with `params`."""
+    """`interval`, in the stepper's precision, with `params`.
+
+    Args:
+      state: the state but for its first-step flag.
+      first: that flag.
+      forcing: as `interval`'s.
+      tendencies: as `interval`'s.
+      params: the values of the physics.
+      steps: as `interval`'s.
+    """
     start = self.as_fesom_state(state)
     air = self._air(forcing)
     held = self._held(tendencies)
@@ -661,8 +672,9 @@ class FesomStepper(stepper_lib.OceanStepper):
       )
       return (stepped, jnp.zeros_like(first)), None
 
-    first = jnp.asarray(state[FIRST_STEP].data)
-    (ocean, first), _ = jax.lax.scan(one_step, (start, first), length=steps)
+    (ocean, first), _ = jax.lax.scan(
+        one_step, (start, jnp.asarray(first)), length=steps
+    )
     return self._to_fields(ocean, first)
 
   def prognostic_values(
