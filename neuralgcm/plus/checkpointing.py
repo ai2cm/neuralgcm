@@ -131,13 +131,13 @@ def termination_requests() -> Generator[Callable[[], bool]]:
   compilation or a long evaluation, can still be stopped. The previous
   handler is restored on exit.
 
-  This is for single-process training. SIGTERM is left to its current handler,
-  and the function always returns False, in a multi-process run, in the main
-  thread if that handler was installed other than from Python, which Python
-  cannot restore, and in any other thread, where Python cannot handle signals.
-  A multi-process run initialized by `jax.distributed` instead has jax's
-  preemption notifier, which orbax's `PreemptionCheckpointingPolicy` follows,
-  and which a handler here would replace in the process it runs in.
+  This is for single-process training. In three cases SIGTERM is left to its
+  current handler and the function always returns False. The first is a
+  multi-process run initialized by `jax.distributed`. Such a run has jax's
+  preemption notifier, which orbax's `PreemptionCheckpointingPolicy` follows
+  and which a handler here would replace. The second is a current handler
+  installed other than from Python, which Python cannot restore. The third is
+  a thread other than the main one, where Python cannot handle signals.
   """
   requested = False
 

@@ -281,21 +281,15 @@ class TrainTest(absltest.TestCase):
 
   @pytest.mark.slow
   def test_keeps_checkpoints_of_stages_and_every_keep_checkpoint_every(self):
-    path = _write_config(self.create_tempdir().full_path)
-    with open(path) as f:
-      config = yaml.safe_load(f)
-    config |= {
-        'stages': [
-            {'steps': 3, 'rollout': '2h'},
-            {'steps': 5, 'rollout': '2h'},
-        ],
-        'evals': [],
-        'wandb': None,
-        'checkpoint_every': 2,
-        'keep_checkpoint_every': 4,
-        'checkpoint_every_seconds': None,
-    }
-    config = train.TrainConfig.from_dict(config)
+    config = _train_config(
+        self,
+        stages=[{'steps': 3, 'rollout': '2h'}, {'steps': 5, 'rollout': '2h'}],
+        evals=[],
+        wandb=None,
+        checkpoint_every=2,
+        keep_checkpoint_every=4,
+        checkpoint_every_seconds=None,
+    )
     config.build().run()
     checkpoints = os.path.join(config.experiment_dir, 'checkpoints')
     # Checkpoints are saved every 2 steps and at the ends of stages, steps 3
