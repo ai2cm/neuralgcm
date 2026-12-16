@@ -1,11 +1,11 @@
 """fesom-jax's ocean physics as an `OceanStepper`.
 
 `FesomStepper` steps fesom-jax's `State` with `fesom_jax.step.step`. It holds
-what a step needs besides the state, built once from the mesh: the mesh
-itself, the free-surface operator, the static forcing constants and the
+what a step needs besides the state, built once from the mesh it loads: the
+mesh itself, the free-surface operator, the static forcing constants and the
 rotated frame at the nodes and elements. The physics is fesom-jax's ocean
-with TKE vertical mixing and its default viscosity, in double precision,
-without sea ice, GM/Redi, river runoff or salinity restoring.
+with TKE vertical mixing and its default viscosity, without sea ice, GM/Redi,
+river runoff or salinity restoring.
 
 The state is the arrays of fesom-jax's `State` as labelled fields, on the
 axes `STATE_AXES` gives each, and the flag `FIRST_STEP`, true until the first
@@ -19,8 +19,7 @@ the interface:
 
   inputs        temperature (K), salinity (psu) on the nodes' layers;
                 u_velocity, v_velocity (m/s, east and north) on the
-                elements' layers; optionally sea_surface_height (m) on the
-                nodes, flat when absent
+                elements' layers; sea_surface_height (m) on the nodes
   forcing       the near-surface air on the nodes, `SURFACE_AIR`, which
                 fesom-jax's bulk formulae turn into the surface fluxes
   tendencies    of the temperature (K/s), salinity (psu/s) and velocity
@@ -30,21 +29,29 @@ Its prognostic values are the inputs, and the sea-surface temperature and
 salinity. fesom-jax leaves its dry cells at zero, so the values there are
 273.15 K, no salinity and no velocity.
 
-Precision. Importing fesom-jax turns on JAX's 64-bit mode for the process
-(`fesom_jax.config`). The stepper steps in double precision, so it is built,
-traced and run with the mode on.
+Precision. The stepper works in the precision it is built with, whatever
+JAX's 64-bit mode outside it, as FESOM2 builds: "single", float32 but for
+what FESOM2 keeps in float64 (`fesom_jax.precision`), or "double". It loads
+the mesh and builds its constants in double precision, as fesom-jax builds
+its own, and rounds them to its precision. On a GPU, a single-precision
+program keeps FESOM2's roundings only when compiled with fesom-jax's
+`precision.compiler_options('single')`, which the jit that holds the stepper
+must pass; XLA on a CPU keeps them without.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import dataclasses
+import functools
+import pathlib
+from typing import Any
 
 import coordax as cx
 from fesom_jax import ale
 from fesom_jax import config as fesom_config
 from fesom_jax import mesh as fesom_mesh
-from fesom_jax import pp
+from fesom_jax import precision as fesom_precision
 from fesom_jax import rotation
 from fesom_jax import ssh as fesom_ssh
 from fesom_jax import state as fesom_state
@@ -59,6 +66,7 @@ from neuralgcm.ocean import stepper as stepper_lib
 from neuralgcm.ocean.fesom import coordinates as fesom_coordinates
 import numpy as np
 
+PRECISIONS = fesom_precision.PRECISIONS
 CELSIUS_TO_KELVIN = 273.15
 FRESH_WATER_DENSITY = 1000.0  # kg/m^3
 DEFAULT_TIMESTEP = np.timedelta64(30, 'm')
@@ -146,22 +154,114 @@ STATE_AXES: dict[str, tuple[str, ...]] = {
     'sigma11': _ELEMENTS,
     'sigma12': _ELEMENTS,
     'sigma22': _ELEMENTS,
+    # in single precision only, what each step's tracers lose to rounding,
+    # carried into the next
+    'carry_T': _NODE_VOLUME,
+    'carry_S': _NODE_VOLUME,
 }
+
+# The fields of the State a cold start takes as `State.rest` has them: zero
+# right-hand sides, histories, diagnostics and sea ice; the reference layer
+# thicknesses; the TKE, which the closure floors on its first call; and the
+# velocity on the nodes, which a step under a forcing first remakes from `uv`.
+_AT_REST = (
+    'del_ttf',
+    'uv_rhs',
+    'uv_rhsAB',
+    'uvnode',
+    'uvnode_rhs',
+    'w_i',
+    'cfl_z',
+    'd_eta',
+    'ssh_rhs',
+    'ssh_rhs_old',
+    'hnode',
+    'hnode_new',
+    'helem',
+    'density',
+    'hpressure',
+    'pgf_x',
+    'pgf_y',
+    'bvfreq',
+    'Kv',
+    'Av',
+    'tke',
+    'a_ice',
+    'm_ice',
+    'm_snow',
+    'u_ice',
+    'v_ice',
+    't_skin',
+    'sigma11',
+    'sigma12',
+    'sigma22',
+)
+
+
+def precision_scope(precision: str):
+  """A context in which JAX works in `precision`, one of `PRECISIONS`.
+
+  "double" turns JAX's 64-bit mode on; "single" is fesom-jax's
+  `precision.scope`, in which float32 is the default and float64 is made only
+  where asked for, as FESOM2 keeps it.
+  """
+  if fesom_precision.check(precision) == 'single':
+    return fesom_precision.scope('single')
+  return jax.enable_x64(True)
+
+
+def _differentiable_in(precision: str, fn: Callable[..., Any], *args) -> Any:
+  """`fn(*args)`, traced and differentiated in `precision_scope(precision)`.
+
+  JAX traces a function's derivative where the derivative is taken, so a
+  scope entered inside `fn` would leave its backward pass to JAX's mode
+  outside, which truncates float64 to float32. As fesom-jax's own adjoint
+  (`fesom_jax.adjoint`), the backward pass is traced in the scope too.
+
+  Args:
+    precision: one of `PRECISIONS`.
+    fn: a function of pytrees of arrays.
+    *args: its arguments.
+
+  Returns:
+    `fn(*args)`.
+  """
+
+  @jax.custom_vjp
+  def scoped(*args):
+    with precision_scope(precision):
+      return fn(*args)
+
+  def forward(*args):
+    with precision_scope(precision):
+      return jax.vjp(fn, *args)
+
+  def backward(vjp, cotangent):
+    with precision_scope(precision):
+      return vjp(cotangent)
+
+  scoped.defvjp(forward, backward)
+  return scoped(*args)
 
 
 class FesomConstant(nnx.Variable):
   """fesom-jax's static data in a stepper, such as its mesh and operator.
 
   A variable rather than plain data, so that a jit around the model takes it
-  as an argument rather than folding it into the program as constants, and
-  terrax's trainer and checkpoints can replace it whole (`nnx.update`):
-  fesom-jax holds much of it in NamedTuples, whose leaves cannot be set one by
-  one. Not an `nnx.Param`, so never trained.
+  as an argument rather than folding it into the program as constants, which
+  would lengthen the compilation with the mesh's size. Not an `nnx.Param`, so
+  never trained, nor saved in the fork's training checkpoints (the
+  parameters, their optimizer's state and the normalization statistics): the
+  stepper builds it again from the mesh on disk its configuration names.
   """
 
 
 class FesomStepper(stepper_lib.OceanStepper):
   """fesom-jax's ocean physics with no state of its own (module docstring).
+
+  Its methods each work in its precision, whatever JAX's 64-bit mode outside
+  them, and return the state in it: in single precision float32, but for the
+  layer thicknesses (`hnode`, `hnode_new`), float64 as FESOM2 keeps them.
 
   Attributes:
     nodes, elements, levels, interfaces: the mesh's coordinates.
@@ -169,52 +269,60 @@ class FesomStepper(stepper_lib.OceanStepper):
 
   def __init__(
       self,
-      mesh: fesom_mesh.Mesh,
+      mesh_dir: str | pathlib.Path,
       *,
       dt: np.timedelta64 = DEFAULT_TIMESTEP,
+      precision: str = 'single',
   ):
-    """Builds the stepper; call with JAX's 64-bit mode on.
+    """Builds the stepper on the mesh in `mesh_dir`.
 
     Args:
-      mesh: a fesom-jax mesh (`fesom_jax.mesh.load_mesh`).
+      mesh_dir: the directory of a fesom-jax mesh (`fesom_jax.mesh.load_mesh`),
+        such as `fesom_jax.mesh.DEFAULT_PI_MESH_DIR`.
       dt: the step, a positive whole number of seconds.
+      precision: the precision the stepper works in, one of `PRECISIONS`.
 
     Raises:
-      RuntimeError: JAX's 64-bit mode is off.
-      ValueError: `dt` is not a positive whole number of seconds.
+      ValueError: `dt` is not a positive whole number of seconds, or
+        `precision` is not one of `PRECISIONS`.
     """
-    if not jax.config.jax_enable_x64:
-      raise RuntimeError(
-          "FesomStepper steps in double precision: build it with JAX's 64-bit"
-          ' mode on, as importing fesom_jax turns it on'
-      )
+    fesom_precision.check(precision)
     seconds = dt / np.timedelta64(1, 's')
     if not (seconds > 0 and seconds == int(seconds)):
       raise ValueError(
           f'the step must be a positive whole number of seconds, not {dt}'
       )
     self._dt = nnx.static(np.timedelta64(int(seconds), 's'))
-    self.nodes = nnx.static(fesom_coordinates.nodes(mesh))
-    self.elements = nnx.static(fesom_coordinates.elements(mesh))
-    self.levels = nnx.static(fesom_coordinates.levels(mesh))
-    self.interfaces = nnx.static(fesom_coordinates.interfaces(mesh))
+    self._precision = nnx.static(precision)
+    with jax.enable_x64(True):
+      mesh = fesom_mesh.load_mesh(mesh_dir)
+      self.nodes = nnx.static(fesom_coordinates.nodes(mesh))
+      self.elements = nnx.static(fesom_coordinates.elements(mesh))
+      self.levels = nnx.static(fesom_coordinates.levels(mesh))
+      self.interfaces = nnx.static(fesom_coordinates.interfaces(mesh))
+      # FESOM2's single-precision build takes the free surface's other
+      # preconditioner (fesom_jax.run)
+      operator = fesom_ssh.build_ssh_operator(
+          mesh,
+          dt=self._seconds,
+          precond_variant=1 if precision == 'single' else 0,
+      )
+      # the static forcing constants as fesom-jax builds them for its own runs
+      # (`surface_forcing.build_surface_forcing`), with no river runoff and no
+      # static sea-ice cover, its stand-in for sea ice in runs without it
+      no_runoff = no_ice = jnp.zeros(mesh.nod2D)
+      static_forcing = surface_forcing._static_from_mesh(mesh, no_runoff, no_ice)  # pylint: disable=protected-access
+      node_frame = jax.tree.map(jnp.asarray, rotation.node_frame(mesh))
+      element_frame = jax.tree.map(jnp.asarray, rotation.element_frame(mesh))
+      constants = (mesh, operator, static_forcing, node_frame, element_frame)
+      if precision == 'single':
+        constants = fesom_precision.cast_tree(constants)
+    mesh, operator, static_forcing, node_frame, element_frame = constants
     self._mesh = FesomConstant(mesh)
-    self._operator = FesomConstant(
-        fesom_ssh.build_ssh_operator(mesh, dt=self._seconds)
-    )
-    # the static forcing constants as fesom-jax builds them for its own runs
-    # (`surface_forcing.build_surface_forcing`), with no river runoff and no
-    # static sea-ice cover, its stand-in for sea ice in runs without it
-    no_runoff = no_ice = jnp.zeros(mesh.nod2D)
-    self._static_forcing = FesomConstant(
-        surface_forcing._static_from_mesh(mesh, no_runoff, no_ice)  # pylint: disable=protected-access
-    )
-    self._node_frame = FesomConstant(
-        jax.tree.map(jnp.asarray, rotation.node_frame(mesh))
-    )
-    self._element_frame = FesomConstant(
-        jax.tree.map(jnp.asarray, rotation.element_frame(mesh))
-    )
+    self._operator = FesomConstant(operator)
+    self._static_forcing = FesomConstant(static_forcing)
+    self._node_frame = FesomConstant(node_frame)
+    self._element_frame = FesomConstant(element_frame)
 
   @property
   def dt(self) -> np.timedelta64:
@@ -225,9 +333,19 @@ class FesomStepper(stepper_lib.OceanStepper):
     return float(self._dt / np.timedelta64(1, 's'))
 
   @property
+  def precision(self) -> str:
+    """The precision the stepper works in, one of `PRECISIONS`."""
+    return self._precision
+
+  @property
   def mesh(self) -> fesom_mesh.Mesh:
-    """The mesh."""
+    """The mesh, in the stepper's precision."""
     return self._mesh.get_value()
+
+  @property
+  def _dtype(self) -> jnp.dtype:
+    """The dtype of the stepper's precision, FESOM2's working precision."""
+    return jnp.float32 if self._precision == 'single' else jnp.float64
 
   @property
   def input_coordinates(self) -> dict[str, cx.Coordinate]:
@@ -243,7 +361,7 @@ class FesomStepper(stepper_lib.OceanStepper):
 
   @property
   def required_inputs(self) -> frozenset[str]:
-    return frozenset(tuple(_TRACERS) + _VELOCITY)
+    return frozenset(self.input_coordinates)
 
   @property
   def forcing_coordinates(self) -> dict[str, cx.Coordinate]:
@@ -255,24 +373,35 @@ class FesomStepper(stepper_lib.OceanStepper):
     return {name: inputs[name] for name in tuple(_TRACERS) + _VELOCITY}
 
   def cold_start(self, inputs: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
-    """fesom-jax's rest state, holding `inputs` on its wet cells.
+    """fesom-jax's state at rest but for `inputs`, on its wet cells.
 
-    Every field the inputs do not set is `State.rest`'s: zero momentum and
-    free-surface histories, reference layer thicknesses, zero diagnostics and
-    TKE (floored by the closure's first call). With no step before, the
-    tracers' history is the start itself, and the velocity averaged onto the
-    nodes and its vertical velocity are those of the start, as FESOM2 starts.
+    The fields of the State `_AT_REST` names are `State.rest`'s; every other
+    is set here, so that a field left out fails to build. With no step
+    before, the tracers' history is the start itself, the vertical velocity
+    is the one the start's velocity makes, and the free surface's height
+    averaged over the last step is the start's.
 
     Args:
-      inputs: each required input and optionally the sea-surface height.
+      inputs: each of the inputs.
 
     Returns:
       The state.
+
+    Raises:
+      KeyError: an input is missing.
     """
+    return _differentiable_in(
+        self._precision,
+        self._cold_start,
+        {name: inputs[name] for name in self.required_inputs},
+    )
+
+  def _cold_start(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
+    """`cold_start`, in the stepper's precision."""
     mesh = self.mesh
     values = {
-        name: jnp.asarray(field.data, jnp.float64)
-        for name, field in inputs.items()
+        name: jnp.asarray(inputs[name].data, self._dtype)
+        for name in self.required_inputs
     }
     wet = mesh.node_layer_mask
     temperature = jnp.where(wet, values['temperature'] - CELSIUS_TO_KELVIN, 0.0)
@@ -284,22 +413,26 @@ class FesomStepper(stepper_lib.OceanStepper):
         ),
         0.0,
     )
-    start = fesom_state.State.rest(mesh)
-    w = ale.compute_w(mesh, uv, start.helem)
-    start = dataclasses.replace(
-        start,
+    height = values['sea_surface_height']
+    rest = fesom_state.State.rest(mesh)
+    w = ale.compute_w(mesh, uv, rest.helem)
+    start = fesom_state.State(
+        **{name: getattr(rest, name) for name in _AT_REST},
         T=temperature,
         S=salinity,
         T_old=temperature,
         S_old=salinity,
         uv=uv,
-        uvnode=pp.compute_vel_nodes(mesh, uv),
         w=w,
         w_e=w,
+        eta_n=height,
+        hbar=height,
+        hbar_old=height,
     )
-    if 'sea_surface_height' in values:
-      eta = values['sea_surface_height']
-      start = dataclasses.replace(start, eta_n=eta, hbar=eta, hbar_old=eta)
+    if self._precision == 'single':
+      # float32 but for what FESOM2 keeps in float64, with no rounding
+      # carried yet
+      start = fesom_precision.cast_state(start)
     return self._to_fields(start, jnp.asarray(True))
 
   def interval(
@@ -326,12 +459,29 @@ class FesomStepper(stepper_lib.OceanStepper):
     Returns:
       The state after `steps` steps.
     """
+    return _differentiable_in(
+        self._precision,
+        functools.partial(self._interval, steps=steps),
+        dict(state),
+        dict(forcing),
+        dict(tendencies or {}),
+    )
+
+  def _interval(
+      self,
+      state: Mapping[str, cx.Field],
+      forcing: Mapping[str, cx.Field],
+      tendencies: Mapping[str, cx.Field],
+      *,
+      steps: int,
+  ) -> dict[str, cx.Field]:
+    """`interval`, in the stepper's precision."""
     start = self.as_fesom_state(state)
     air = self._air(forcing)
-    held = self._held(tendencies or {})
+    held = self._held(tendencies)
     # a placeholder: under a forcing, step takes the stress its bulk formulae
     # make, so these zeros are never read
-    no_stress = jnp.zeros((self.mesh.elem2D, 2))
+    no_stress = jnp.zeros((self.mesh.elem2D, 2), self._dtype)
 
     def one_step(carry, _):
       ocean, first = carry
@@ -359,6 +509,14 @@ class FesomStepper(stepper_lib.OceanStepper):
   def prognostic_values(
       self, state: Mapping[str, cx.Field]
   ) -> dict[str, cx.Field]:
+    return _differentiable_in(
+        self._precision, self._prognostic_values, dict(state)
+    )
+
+  def _prognostic_values(
+      self, state: Mapping[str, cx.Field]
+  ) -> dict[str, cx.Field]:
+    """`prognostic_values`, in the stepper's precision."""
     ocean = self.as_fesom_state(state)
     node_volume = self.input_coordinates['temperature']
     element_volume = self.input_coordinates['u_velocity']
@@ -384,11 +542,12 @@ class FesomStepper(stepper_lib.OceanStepper):
 
     The fields of the State that `state` does not hold are None.
     """
-    return fesom_state.State(**{
-        name: jnp.asarray(field.data)
-        for name, field in state.items()
-        if name != FIRST_STEP
-    })
+    with precision_scope(self._precision):
+      return fesom_state.State(**{
+          name: jnp.asarray(field.data)
+          for name, field in state.items()
+          if name != FIRST_STEP
+      })
 
   def _to_fields(
       self, ocean: fesom_state.State, first: jax.Array
@@ -437,12 +596,14 @@ class FesomStepper(stepper_lib.OceanStepper):
 
     fesom-jax takes the air temperature in degrees Celsius, the wind in the
     rotated frame and the rain and snow apart, in m/s of water; the
-    precipitation falls as snow where the air is below freezing. The
+    precipitation falls as snow where the air is below freezing. Without sea
+    ice, fesom-jax only adds the two into the fresh-water flux, so the split
+    shows only once the ocean has sea ice to take snow onto. The
     chlorophyll that sets how deep the shortwave reaches is FESOM2's constant
     (`fesom_jax.config.CHL_CONST`).
     """
     air = {
-        name: jnp.asarray(forcing[name].data, jnp.float64)
+        name: jnp.asarray(forcing[name].data, self._dtype)
         for name in SURFACE_AIR
     }
     celsius = air['air_temperature'] - CELSIUS_TO_KELVIN
@@ -468,12 +629,12 @@ class FesomStepper(stepper_lib.OceanStepper):
   ) -> fesom_step.HeldTendencies:
     """`tendencies` as fesom-jax's, the velocity's in the rotated frame."""
     rates = {
-        name: jnp.asarray(field.data, jnp.float64)
+        name: jnp.asarray(field.data, self._dtype)
         for name, field in tendencies.items()
     }
     held = {key: rates[name] for name, key in _TRACERS.items() if name in rates}
     if any(name in rates for name in _VELOCITY):
-      zero = jnp.zeros(self.input_coordinates['u_velocity'].shape)
+      zero = jnp.zeros(self.input_coordinates['u_velocity'].shape, self._dtype)
       held['uv'] = self._velocity_to_model_frame(
           rates.get('u_velocity', zero), rates.get('v_velocity', zero)
       )

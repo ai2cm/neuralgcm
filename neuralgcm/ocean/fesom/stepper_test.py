@@ -1,11 +1,17 @@
-"""fesom-jax's ocean physics as an OceanStepper, on fesom-jax's pi mesh."""
+"""fesom-jax's ocean physics as an OceanStepper, on fesom-jax's pi mesh.
+
+The tests run with JAX's 64-bit mode as the package leaves it, off, as a model
+the stepper joins would; the stepper sets its own precision.
+"""
 
 import functools
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import coordax as cx
 from fesom_jax import config as fesom_config
 from fesom_jax import mesh as fesom_mesh
+from fesom_jax import precision as fesom_precision
 from fesom_jax import rotation
 from fesom_jax import ssh as fesom_ssh
 from fesom_jax import step as fesom_step
@@ -16,14 +22,24 @@ import jax.numpy as jnp
 from neuralgcm.ocean import testing
 from neuralgcm.ocean.fesom import stepper as stepper_lib
 import numpy as np
+import pytest
 
 STEPS = 2
-# one ulp of a float64 near one
-_EPS = float(np.finfo(np.float64).eps)
+PI_MESH = fesom_mesh.DEFAULT_PI_MESH_DIR
+_DTYPES = {'single': np.float32, 'double': np.float64}
+# Each precision, as the name of a test's case and its argument.
+_EACH_PRECISION = parameterized.named_parameters(
+    (precision, precision) for precision in stepper_lib.PRECISIONS
+)
+# FESOM2's single-precision build keeps the layer thicknesses in float64
+# (MOD_MESH.F90's WP_full) and everything else in float32.
+_FLOAT64_IN_SINGLE = ('hnode', 'hnode_new')
 # The rounding (ulps of the value's scale) of a cold start's way in and back
 # out: kelvin to Celsius and back, two rounded sums; for the velocity, a
 # rotation into the rotated frame and back, each a few rounded products and
-# sums of both components, of the size of the speed.
+# sums of both components and of the frame's sines and cosines, of the size
+# of the speed. The inputs are float32, so either precision holds them as
+# they are.
 _ROUND_TRIP = {
     'temperature': 4,
     'salinity': 0,
@@ -33,9 +49,21 @@ _ROUND_TRIP = {
 
 
 @functools.cache
-def _pi_stepper() -> stepper_lib.FesomStepper:
+def _pi_stepper(precision: str) -> stepper_lib.FesomStepper:
   """A stepper on fesom-jax's pi mesh, with its default step of 30 minutes."""
-  return stepper_lib.FesomStepper(fesom_mesh.load_mesh())
+  return stepper_lib.FesomStepper(PI_MESH, precision=precision)
+
+
+@functools.cache
+def _pi_mesh() -> fesom_mesh.Mesh:
+  """fesom-jax's pi mesh, in double precision, as fesom-jax loads it."""
+  with jax.enable_x64(True):
+    return fesom_mesh.load_mesh(PI_MESH)
+
+
+def _eps(precision: str) -> float:
+  """One ulp near one of `precision`'s floats."""
+  return float(np.finfo(_DTYPES[precision]).eps)
 
 
 def _ocean(stepper: stepper_lib.FesomStepper) -> dict[str, cx.Field]:
@@ -107,52 +135,108 @@ def _tendencies(stepper: stepper_lib.FesomStepper) -> dict[str, cx.Field]:
   }
 
 
-def _in_fesom_jaxs_units(
-    air: dict[str, jax.Array], rates: dict[str, jax.Array], mesh
-) -> tuple[dict[str, jax.Array], fesom_step.HeldTendencies]:
-  """`air` and tendency `rates` as fesom-jax takes them, by their units.
+def _fesom_jax_interval(precision: str):
+  """`STEPS` of fesom-jax's steps, called directly, as its runs step.
 
-  The air temperature in degrees Celsius, the wind and the acceleration in
-  the mesh's rotated frame, and the precipitation in m/s of water (1000
-  kg/m^3), as snow where the air is below freezing and as rain elsewhere; a
-  kelvin and a degree Celsius are the same size, so their rates are equal.
-  The air is the fields of fesom-jax's record but its salinity restoring
-  target, with FESOM2's constant chlorophyll.
+  The physics is the stepper's: TKE mixing, no runoff, no static sea ice and
+  no salinity restoring, the target being the surface salinity each step
+  starts from. The mesh, operator and constants are built in double precision
+  and, in single, rounded to float32 with fesom-jax's single-precision
+  preconditioner, as its own runs build them.
+
+  Args:
+    precision: the precision fesom-jax runs in.
+
+  Returns:
+    A function of the State, the air (`SURFACE_AIR`, in its units) and
+    tendency rates (the stepper's, in its units), giving the State after.
   """
-  celsius = air['air_temperature'] - 273.15
-  u_air, v_air = rotation.to_model_frame(
-      air['u_wind'], air['v_wind'], rotation.node_frame(mesh)
-  )
-  water = air['precipitation'] / 1000.0
-  forcing = dict(
-      Tair=celsius,
-      u_air=u_air,
-      v_air=v_air,
-      prec_rain=jnp.where(celsius < 0.0, 0.0, water),
-      prec_snow=jnp.where(celsius < 0.0, water, 0.0),
-      shum=air['specific_humidity'],
-      shortwave=air['downward_shortwave'],
-      longwave=air['downward_longwave'],
-      chl=jnp.full_like(celsius, fesom_config.CHL_CONST),
-  )
-  if not rates:
-    return forcing, fesom_step.HeldTendencies()
-  u, v = rotation.to_model_frame(
-      rates['u_velocity'],
-      rates['v_velocity'],
-      rotation.element_frame(mesh),
-      axis=0,
-  )
-  held = fesom_step.HeldTendencies(
-      T=rates['temperature'], S=rates['salinity'], uv=jnp.stack([u, v], -1)
-  )
-  return forcing, held
+  mesh = _pi_mesh()
+  seconds = 1800.0
+  with jax.enable_x64(True):
+    zero = np.zeros(mesh.nod2D)
+    constants = (
+        mesh,
+        fesom_ssh.build_ssh_operator(
+            mesh, dt=seconds, precond_variant=int(precision == 'single')
+        ),
+        surface_forcing._static_from_mesh(mesh, zero, zero),  # pylint: disable=protected-access
+        rotation.node_frame(mesh),
+        rotation.element_frame(mesh),
+    )
+    if precision == 'single':
+      constants = fesom_precision.cast_tree(constants)
+  mesh, operator, static, node_frame, element_frame = constants
+
+  def interval(ocean, air, rates):
+    # the air in fesom-jax's units and frame: degrees Celsius, the wind in
+    # the rotated frame, the precipitation in m/s of water (1000 kg/m^3), as
+    # snow where the air is below freezing and rain elsewhere, and FESOM2's
+    # constant chlorophyll
+    celsius = air['air_temperature'] - 273.15
+    u_air, v_air = rotation.to_model_frame(
+        air['u_wind'], air['v_wind'], node_frame
+    )
+    water = air['precipitation'] / 1000.0
+    forcing = dict(
+        Tair=celsius,
+        u_air=u_air,
+        v_air=v_air,
+        prec_rain=jnp.where(celsius < 0.0, 0.0, water),
+        prec_snow=jnp.where(celsius < 0.0, water, 0.0),
+        shum=air['specific_humidity'],
+        shortwave=air['downward_shortwave'],
+        longwave=air['downward_longwave'],
+        chl=jnp.full_like(celsius, fesom_config.CHL_CONST),
+    )
+    # a kelvin and a degree Celsius are the same size, so their rates are
+    # equal; the acceleration in the rotated frame
+    u, v = rotation.to_model_frame(
+        rates['u_velocity'], rates['v_velocity'], element_frame, axis=0
+    )
+    held = fesom_step.HeldTendencies(
+        T=rates['temperature'], S=rates['salinity'], uv=jnp.stack([u, v], -1)
+    )
+
+    def one_step(ocean, first):
+      ocean = fesom_step.step(
+          ocean,
+          mesh,
+          operator,
+          jnp.zeros((mesh.elem2D, 2), ocean.T.dtype),
+          dt=seconds,
+          is_first_step=first,
+          step_forcing=surface_forcing.StepForcing(
+              **forcing, Ssurf_month=ocean.S[:, 0]
+          ),
+          forcing_static=static,
+          tke_cfg=fesom_tke.TkeConfig(),
+          tendencies=held,
+      )
+      return ocean, None
+
+    # only the first step is the Adams-Bashforth first step
+    return jax.lax.scan(one_step, ocean, np.arange(STEPS) == 0)[0]
+
+  return interval
 
 
-class FesomStepperTest(absltest.TestCase):
+def _floats(fields) -> dict[str, np.dtype]:
+  """The dtype of each floating field of `fields`."""
+  return {
+      name: np.dtype(field.data.dtype)
+      for name, field in fields.items()
+      if np.issubdtype(field.data.dtype, np.floating)
+  }
 
-  def test_keeps_the_interval_contract(self):
-    stepper = _pi_stepper()
+
+class FesomStepperTest(parameterized.TestCase):
+
+  # Compiling its several intervals takes over a minute on CI's runners.
+  @_EACH_PRECISION
+  @pytest.mark.slow
+  def test_keeps_the_interval_contract(self, precision):
+    stepper = _pi_stepper(precision)
     testing.check_interval_contract(
         self,
         stepper,
@@ -162,9 +246,42 @@ class FesomStepperTest(absltest.TestCase):
         _tendencies(stepper),
     )
 
-  def test_a_cold_start_holds_its_inputs_in_fesom_jaxs_units_and_frame(self):
-    stepper = _pi_stepper()
-    mesh = stepper.mesh
+  @_EACH_PRECISION
+  def test_works_in_its_precision_whatever_jaxs_64_bit_mode(self, precision):
+    if precision == 'single':
+      expected = {name: np.float32 for name in stepper_lib.STATE_AXES}
+      expected |= {name: np.float64 for name in _FLOAT64_IN_SINGLE}
+    else:
+      expected = {name: np.float64 for name in stepper_lib.STATE_AXES}
+    starts = {}
+    for x64 in (False, True):
+      with self.subTest(f'x64_{x64}'), jax.enable_x64(x64):
+        stepper = stepper_lib.FesomStepper(PI_MESH, precision=precision)
+        start = stepper.cold_start(_ocean(stepper))
+        stepped = jax.eval_shape(
+            lambda state, air, s=stepper: s.interval(state, air, steps=1),
+            start,
+            _air(stepper),
+        )
+        for name, state in (('start', start), ('stepped', stepped)):
+          dtypes = _floats(state)
+          self.assertEqual(dtypes, {k: expected[k] for k in dtypes}, name)
+        self.assertEqual(
+            set(_floats(stepper.prognostic_values(start)).values()),
+            {np.dtype(_DTYPES[precision])},
+        )
+        starts[x64] = start
+    for name, field in starts[False].items():
+      np.testing.assert_array_equal(
+          field.data, starts[True][name].data, err_msg=name
+      )
+
+  @_EACH_PRECISION
+  def test_a_cold_start_holds_its_inputs_in_fesom_jaxs_units_and_frame(
+      self, precision
+  ):
+    stepper = _pi_stepper(precision)
+    mesh = _pi_mesh()
     inputs = _ocean(stepper)
     ocean = stepper.as_fesom_state(stepper.cold_start(inputs))
     wet = np.asarray(mesh.node_layer_mask, bool)
@@ -174,8 +291,14 @@ class FesomStepperTest(absltest.TestCase):
         for name, field in inputs.items()
     }
     self.assertTrue(np.any(~wet) and np.any(~wet_elements))
-    np.testing.assert_array_equal(
-        np.asarray(ocean.T)[wet], (given['temperature'] - 273.15)[wet]
+    eps = _eps(precision)
+    # two roundings, the constant's and the difference's, each at most half
+    # an ulp of the kelvin
+    np.testing.assert_allclose(
+        np.asarray(ocean.T)[wet],
+        (given['temperature'] - 273.15)[wet],
+        rtol=0,
+        atol=2 * eps * np.max(given['temperature']),
     )
     np.testing.assert_array_equal(
         np.asarray(ocean.S)[wet], given['salinity'][wet]
@@ -186,12 +309,14 @@ class FesomStepperTest(absltest.TestCase):
         rotation.element_frame(mesh),
         axis=0,
     )
-    np.testing.assert_array_equal(
-        np.asarray(ocean.uv[..., 0])[wet_elements], u[wet_elements]
-    )
-    np.testing.assert_array_equal(
-        np.asarray(ocean.uv[..., 1])[wet_elements], v[wet_elements]
-    )
+    speed = np.max(np.hypot(given['u_velocity'], given['v_velocity']))
+    for component, expected in ((0, u), (1, v)):
+      np.testing.assert_allclose(
+          np.asarray(ocean.uv[..., component])[wet_elements],
+          expected[wet_elements],
+          rtol=0,
+          atol=_ROUND_TRIP['u_velocity'] * eps * speed,
+      )
     np.testing.assert_array_equal(ocean.eta_n, given['sea_surface_height'])
     # dry cells hold nothing, as fesom-jax's own
     for name, values, mask in (
@@ -203,12 +328,14 @@ class FesomStepperTest(absltest.TestCase):
           np.asarray(values)[~mask], 0.0, err_msg=name
       )
 
-  def test_shows_a_cold_start_as_its_inputs(self):
-    stepper = _pi_stepper()
+  @_EACH_PRECISION
+  def test_shows_a_cold_start_as_its_inputs(self, precision):
+    stepper = _pi_stepper(precision)
+    mesh = _pi_mesh()
     inputs = _ocean(stepper)
     values = stepper.prognostic_values(stepper.cold_start(inputs))
-    wet = np.asarray(stepper.mesh.node_layer_mask, bool)
-    wet_elements = np.asarray(stepper.mesh.elem_layer_mask, bool)
+    wet = np.asarray(mesh.node_layer_mask, bool)
+    wet_elements = np.asarray(mesh.elem_layer_mask, bool)
     given = {
         name: np.asarray(field.data, np.float64)
         for name, field in inputs.items()
@@ -226,17 +353,16 @@ class FesomStepperTest(absltest.TestCase):
         ('u_velocity', wet_elements),
         ('v_velocity', wet_elements),
     ):
-      given = np.asarray(inputs[name].data, np.float64)
-      shown = np.asarray(values[name].data)
+      shown = np.asarray(values[name].data, np.float64)
       np.testing.assert_allclose(
           shown[mask],
-          given[mask],
+          given[name][mask],
           rtol=0,
-          atol=_ROUND_TRIP[name] * _EPS * scale[name],
+          atol=_ROUND_TRIP[name] * _eps(precision) * scale[name],
           err_msg=name,
       )
     np.testing.assert_array_equal(
-        values['sea_surface_height'].data, inputs['sea_surface_height'].data
+        values['sea_surface_height'].data, given['sea_surface_height']
     )
     for surface, name in (
         ('sea_surface_temperature', 'temperature'),
@@ -246,91 +372,89 @@ class FesomStepperTest(absltest.TestCase):
           values[surface].data, np.asarray(values[name].data)[:, 0]
       )
 
-  def test_steps_as_fesom_jax_steps(self):
-    stepper = _pi_stepper()
-    mesh = stepper.mesh
+  @_EACH_PRECISION
+  def test_differentiates_a_cold_start_and_its_values(self, precision):
+    stepper = _pi_stepper(precision)
+    inputs = _ocean(stepper)
+
+    def mean_surface_temperature(inputs):
+      values = stepper.prognostic_values(stepper.cold_start(inputs))
+      return jnp.mean(jnp.asarray(values['sea_surface_temperature'].data))
+
+    gradients = jax.grad(mean_surface_temperature)(inputs)
+    # the surface temperature of each wet node is its input's, and the mean
+    # weighs each node by one over their number; the inputs, and so their
+    # gradients, are float32, rounding that weight
+    wet = np.asarray(_pi_mesh().node_layer_mask, bool)
+    expected = np.zeros(wet.shape)
+    expected[:, 0] = wet[:, 0] / wet.shape[0]
+    np.testing.assert_allclose(
+        gradients['temperature'].data,
+        expected,
+        rtol=_eps('single'),
+        atol=0,
+    )
+    for name in ('salinity', 'u_velocity', 'v_velocity', 'sea_surface_height'):
+      np.testing.assert_array_equal(gradients[name].data, 0.0, err_msg=name)
+
+  @_EACH_PRECISION
+  def test_steps_as_fesom_jax_steps(self, precision):
+    stepper = _pi_stepper(precision)
     start = stepper.cold_start(_ocean(stepper))
     air = _air(stepper)
-    seconds = 1800.0
-    operator = fesom_ssh.build_ssh_operator(mesh, dt=seconds)
-    zero = np.zeros(mesh.nod2D)
-    # with no river runoff and no static sea ice
-    static = surface_forcing._static_from_mesh(mesh, zero, zero)  # pylint: disable=protected-access
-
-    def fesom_jax_interval(ocean, air, rates):
-      # fesom-jax's step called directly, under the air in its units and
-      # frame, with no runoff, no static sea ice, and no salinity restoring:
-      # the target is the surface salinity each step starts from
-      forcing, held = _in_fesom_jaxs_units(air, rates, mesh)
-
-      def one_step(ocean, first):
-        ocean = fesom_step.step(
-            ocean,
-            mesh,
-            operator,
-            jnp.zeros((mesh.elem2D, 2)),
-            dt=seconds,
-            is_first_step=first,
-            step_forcing=surface_forcing.StepForcing(
-                **forcing, Ssurf_month=ocean.S[:, 0]
-            ),
-            forcing_static=static,
-            tke_cfg=fesom_tke.TkeConfig(),
-            tendencies=held,
+    tendencies = _tendencies(stepper)
+    stepped = jax.jit(
+        lambda state, air, held: stepper.interval(
+            state, air, steps=STEPS, tendencies=held
         )
-        return ocean, None
+    )(start, air, tendencies)
+    # one program, as the stepper's, given the values the stepper is: XLA
+    # may round a step compiled alone, or one folding its inputs in as
+    # constants, otherwise
+    dtype = _DTYPES[precision]
+    with stepper_lib.precision_scope(precision):
+      expected = jax.jit(_fesom_jax_interval(precision))(
+          stepper.as_fesom_state(start),
+          {name: jnp.asarray(field.data, dtype) for name, field in air.items()},
+          {
+              name: jnp.asarray(field.data, dtype)
+              for name, field in tendencies.items()
+          },
+      )
+    stepped = stepper.as_fesom_state(stepped)
+    for name in ('T', 'S', 'uv', 'eta_n', 'tke', 'Kv'):
+      np.testing.assert_array_equal(
+          getattr(stepped, name), getattr(expected, name), err_msg=name
+      )
 
-      # only the first step is the Adams-Bashforth first step
-      return jax.lax.scan(one_step, ocean, np.arange(STEPS) == 0)[0]
-
-    for name, tendencies in (
-        ('under_the_air', {}),
-        ('holding_tendencies', _tendencies(stepper)),
+  def test_refuses_what_it_cannot_step(self):
+    for name, build in (
+        (
+            'no_step',
+            lambda: stepper_lib.FesomStepper(
+                PI_MESH, dt=np.timedelta64(0, 's')
+            ),
+        ),
+        (
+            'a_part_second',
+            lambda: stepper_lib.FesomStepper(
+                PI_MESH, dt=np.timedelta64(1500, 'ms')
+            ),
+        ),
+        (
+            'a_precision_fesom_jax_lacks',
+            lambda: stepper_lib.FesomStepper(PI_MESH, precision='half'),
+        ),
     ):
       with self.subTest(name):
-        stepped = jax.jit(
-            lambda state, air, held: stepper.interval(
-                state, air, steps=STEPS, tendencies=held
-            )
-        )(start, air, tendencies)
-        # one program, as the stepper's, given the values the stepper is: XLA
-        # may round a step compiled alone, or one folding its inputs in as
-        # constants, otherwise
-        expected = jax.jit(fesom_jax_interval)(
-            stepper.as_fesom_state(start),
-            {
-                key: jnp.asarray(field.data, jnp.float64)
-                for key, field in air.items()
-            },
-            {
-                key: jnp.asarray(field.data, jnp.float64)
-                for key, field in tendencies.items()
-            },
-        )
-        stepped = stepper.as_fesom_state(stepped)
-        for key in ('T', 'S', 'uv', 'eta_n', 'tke', 'Kv'):
-          np.testing.assert_array_equal(
-              getattr(stepped, key), getattr(expected, key), err_msg=key
-          )
-
-  def test_refuses_a_step_that_is_not_whole_seconds(self):
-    mesh = fesom_mesh.load_mesh()
-    for dt in (np.timedelta64(0, 's'), np.timedelta64(1500, 'ms')):
-      with self.subTest(str(dt)):
-        with self.assertRaisesRegex(ValueError, 'whole number of seconds'):
-          stepper_lib.FesomStepper(mesh, dt=dt)
-
-  def test_refuses_to_build_without_64_bit_mode(self):
-    mesh = fesom_mesh.load_mesh()
-    with jax.enable_x64(False):
-      with self.assertRaisesRegex(RuntimeError, '64-bit'):
-        stepper_lib.FesomStepper(mesh)
+        with self.assertRaises(ValueError):
+          build()
 
 
 class OceanModelTest(absltest.TestCase):
 
   def test_an_ocean_under_warmer_air_ends_warmer_at_the_surface(self):
-    stepper = _pi_stepper()
+    stepper = _pi_stepper('single')
 
     def surface_after_an_hour(air_temperature: float) -> np.ndarray:
       ocean = testing.ocean_model(stepper)
