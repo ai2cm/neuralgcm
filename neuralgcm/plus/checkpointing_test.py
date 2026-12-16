@@ -60,7 +60,7 @@ def _saves(
 
 def _schedule(
     save_every: int,
-    keep_every: int | None = None,
+    preserve_every: int | None = None,
     boundaries: tuple[int, ...] = (),
     save_after_seconds: int | None = None,
 ) -> checkpointing.CheckpointSchedule:
@@ -68,7 +68,7 @@ def _schedule(
   return checkpointing.CheckpointSchedule(
       save_every=save_every,
       save_after_seconds=save_after_seconds,
-      keep_every=keep_every,
+      preserve_every=preserve_every,
       boundaries=boundaries,
   )
 
@@ -113,36 +113,36 @@ class CheckpointScheduleTest(absltest.TestCase):
     steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 9)
     self.assertEqual(steps, [6, 8])
 
-  def test_keeps_checkpoints_every_keep_every(self):
-    schedule = _schedule(2, keep_every=4)
+  def test_preserves_checkpoints_every_preserve_every(self):
+    schedule = _schedule(2, preserve_every=4)
     steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 14)
     # Those every 4 steps, and the two latest.
     self.assertEqual(steps, [4, 8, 12, 14])
 
-  def test_saves_and_keeps_checkpoints_at_boundaries(self):
+  def test_saves_and_preserves_checkpoints_at_boundaries(self):
     schedule = _schedule(4, boundaries=(3, 9))
     steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 13)
     # The boundaries, and the two latest of the checkpoints of steps 3, 4, 8,
     # 9 and 12.
     self.assertEqual(steps, [3, 9, 12])
 
-  def test_unkept_lists_the_checkpoints_a_changed_schedule_deletes(self):
+  def test_unpreserved_lists_the_checkpoints_a_changed_schedule_deletes(self):
     directory = self.create_tempdir().full_path
-    kept_every_4 = _schedule(2, keep_every=4)
-    steps = _checkpoint_steps(directory, kept_every_4, 9)
+    preserved_every_4 = _schedule(2, preserve_every=4)
+    steps = _checkpoint_steps(directory, preserved_every_4, 9)
     self.assertEqual(steps, [4, 6, 8])
-    self.assertEmpty(kept_every_4.unkept(steps))
+    self.assertEmpty(preserved_every_4.unpreserved(steps))
     # A run resumed with a schedule keeping the two latest only.
     latest_only = _schedule(2)
-    self.assertEqual(latest_only.unkept(steps), [4])
+    self.assertEqual(latest_only.unpreserved(steps), [4])
     steps = _checkpoint_steps(directory, latest_only, 10, start=9)
     self.assertEqual(steps, [8, 10])
 
-  def test_keeps_for_good_the_boundaries_and_every_keep_every(self):
-    schedule = _schedule(2, keep_every=4, boundaries=(3, 9))
-    kept = [step for step in range(1, 13) if schedule.keeps(step)]
-    self.assertEqual(kept, [3, 4, 8, 9, 12])
-    self.assertFalse(_schedule(2).keeps(4))
+  def test_preserves_for_good_the_boundaries_and_every_preserve_every(self):
+    schedule = _schedule(2, preserve_every=4, boundaries=(3, 9))
+    preserved = [step for step in range(1, 13) if schedule.preserves(step)]
+    self.assertEqual(preserved, [3, 4, 8, 9, 12])
+    self.assertFalse(_schedule(2).preserves(4))
 
   def test_saves_once_save_after_seconds_have_passed(self):
     schedule = _schedule(100, save_after_seconds=1000)

@@ -30,6 +30,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 
+from . import ops
 from .ice import IceConfig
 
 
@@ -89,7 +90,7 @@ def _budget(cfg: IceConfig, hice, hsn, t, ta, qa, fsh, flo, ug, S_oc, ch_i, ce_i
     hice_safe = jnp.where(hice > 0.0, hice, 1.0)      # con/hice finite on the ice-free lane
 
     B = jnp.zeros_like(t)
-    for _ in range(5):                                # fixed 5-iter Newton (no break)
+    for it in range(5):                               # fixed 5-iter Newton (no break)
         tk = t + cfg.tmelt
         B = q1 * inv_rhoair * jnp.exp(q2 / tk)
         A2 = (-d1 * ug * t - d3 * ug * B
@@ -99,6 +100,8 @@ def _budget(cfg: IceConfig, hice, hsn, t, ta, qa, fsh, flo, ug, S_oc, ch_i, ce_i
         A3 = A3 + C + d1 * ug + 4.0 * cfg.emiss_ice * cfg.boltzmann * (tk * tk * tk)
         C = C * (tfrez(cfg, S_oc) - t)
         t = t + (A1 + A2 + C) / jnp.where(A3 != 0.0, A3, 1.0)
+        if it < 4:                                    # gpu.ice_newton_barrier (ops.iteration_barrier)
+            t, B = ops.iteration_barrier("FESOM_ICE_NEWTON_BARRIER", t, B)
     t = jnp.minimum(t, 0.0)
 
     tk = t + cfg.tmelt
@@ -263,10 +266,15 @@ def therm_ice_cell(cfg: IceConfig, h, hsn, A, fsh, flo, Ta, qa, rain, snow, runo
 # --------------------------------------------------------------------------
 # Per-node cutoff — fesom_ice_cut_off (fesom_ice_thermo.c:48-75)
 # --------------------------------------------------------------------------
+def cut_by_cut_off(a_ice, m_ice):
+    """Where :func:`cut_off` removes the ice: concentration or volume below 1e-9."""
+    return (a_ice < 1.0e-9) | (m_ice < 1.0e-9)
+
+
 def cut_off(a_ice, m_ice, m_snow):
     """Clamp a_ice≤1; zero all three tracers where a_ice<1e-9 OR m_ice<1e-9. Branchless."""
     a = jnp.minimum(a_ice, 1.0)
-    zero = (a < 1.0e-9) | (m_ice < 1.0e-9)
+    zero = cut_by_cut_off(a, m_ice)
     a = jnp.where(zero, 0.0, a)
     m = jnp.where(zero, 0.0, m_ice)
     ms = jnp.where(zero, 0.0, m_snow)
@@ -300,6 +308,12 @@ class ThermoState(NamedTuple):
     real_salt_flux: jax.Array   # rsf [PSU·m/s] (0 under use_virt_salt=True)
 
 
+def lead_closing(h0: float, h0_s: float, geo_lat: jax.Array) -> jax.Array:
+    """``lid_clo`` [m], the thickness of ice that freezes in open water, which sets its concentration (volume /
+    ``lid_clo``): ``h0`` in the northern hemisphere, ``h0_s`` in the southern (``IceConfig.h0``, ``.h0_s``)."""
+    return jnp.where(geo_lat > 0.0, h0, h0_s)
+
+
 def thermodynamics(cfg: IceConfig, *, m_ice, m_snow, a_ice, u_ice, v_ice, t_skin,
                    srfoce_temp, srfoce_salt, srfoce_u, srfoce_v,
                    fsh, flo, Tair, qa, u_wind, v_wind, rain, snow, runo,
@@ -312,7 +326,7 @@ def thermodynamics(cfg: IceConfig, *, m_ice, m_snow, a_ice, u_ice, v_ice, t_skin
     ustar = compute_ustar(cfg, u_ice, v_ice, srfoce_u, srfoce_v)
     ug = _safe_sqrt(u_wind * u_wind + v_wind * v_wind)
     rsss = srfoce_salt if cfg.ref_sss_local else jnp.full_like(srfoce_salt, cfg.ref_sss)
-    lid_clo = jnp.where(geo_lat > 0.0, cfg.h0, cfg.h0_s)
+    lid_clo = lead_closing(cfg.h0, cfg.h0_s, geo_lat)
 
     out = jax.vmap(lambda *a: therm_ice_cell(cfg, *a, use_virt_salt=use_virt_salt))(
         m_ice, m_snow, a_ice, fsh, flo, Tair, qa, rain, snow, runo,

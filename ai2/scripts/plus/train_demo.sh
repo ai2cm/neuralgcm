@@ -15,8 +15,8 @@
 # Losses and evaluations are logged to the wandb project ai2cm/ngcm-plus, in a run named like the job.
 #
 # The job trains into its results directory, $RESULTS_DIR, which gantry mounts at /results: training checkpoints in
-# train_checkpoints/<step>, and inference checkpoints of those kept for good, at stage ends and every
-# keep_checkpoint_every steps, in inference_checkpoints/<step>. A job that Beaker resumes after preemption runs this
+# train_checkpoints/<step>, and inference checkpoints of those preserved for good, at stage ends and every
+# checkpoints.preserve_every steps, in inference_checkpoints/<step>. A job that Beaker resumes after preemption runs this
 # command again, and train.py resumes from the latest training checkpoint there: one it saved on
 # SIGTERM, which the job forwards to it, or else the latest scheduled one. That Beaker keeps the results directory
 # when it resumes a job is how ACE relies on it, not tested here, nor is that Beaker sends SIGTERM and leaves time
