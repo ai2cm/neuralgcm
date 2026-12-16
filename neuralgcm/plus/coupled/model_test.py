@@ -26,7 +26,8 @@ class _Adder(model_api.ModelABC[cx.Field]):
 
   It observes its state as variable `x` of dataset `name`, and reads variable
   `x` of each of the forcing datasets `reads`. Its observation also adds `x`
-  of each of the forcing datasets `reads_when_observed`.
+  of each of the forcing datasets `reads_when_observed`, and is of dtype
+  `observed_dtype` if that is given.
   """
 
   def __init__(
@@ -36,6 +37,7 @@ class _Adder(model_api.ModelABC[cx.Field]):
       reads: tuple[str, ...] = (),
       reads_when_initialized: tuple[str, ...] = (),
       reads_when_observed: tuple[str, ...] = (),
+      observed_dtype: type | None = None,
       timestep: np.timedelta64 = _HOUR,
   ):
     self.name = name
@@ -43,6 +45,7 @@ class _Adder(model_api.ModelABC[cx.Field]):
     self.reads = reads
     self.reads_when_initialized = reads_when_initialized
     self.reads_when_observed = reads_when_observed
+    self.observed_dtype = observed_dtype
     self._timestep = timestep
 
   @property
@@ -93,6 +96,8 @@ class _Adder(model_api.ModelABC[cx.Field]):
 
   def observe(self, state, queries, forcings):
     value = state + self._read(forcings, self.reads_when_observed)
+    if self.observed_dtype is not None:
+      value = cx.cmap(lambda x: x.astype(self.observed_dtype))(value)
     return {self.name: {name: value for name in queries[self.name]}}
 
   def shard_state(self, state, mesh):
@@ -419,6 +424,42 @@ class CoupledModelTest(absltest.TestCase):
     model = _mean_coupled(('a', 'b'), mean_interval=_HOUR)
     actual = _rollout(model, 2, {'data': _forcing(1.0)})
     self.assertEqual(actual, {'a': 3.0, 'b': 5.0})
+
+  def test_target_receives_the_total_of_the_source(self):
+    # Over three-hour intervals `b` adds the initial 1 for two steps, then
+    # the mean of each whole interval for three: after eight steps, all that
+    # `a` was over its first six, 2 + 3 + ... + 7.
+    model = _mean_coupled(('a', 'b'), mean_interval=3 * _HOUR)
+    actual = _rollout(model, 8, {'data': _forcing(1.0)})
+    self.assertEqual(actual['b'], 2 * 1.0 + sum(range(2, 8)))
+
+  def test_mean_and_latest_couplings_of_one_source(self):
+    # `b` adds the two-hour mean of `a` and `c` its latest value: after two
+    # steps 1 + 2.5 and 2 + 3.
+    model = coupled.CoupledModel(
+        {
+            'a': _Adder('a', 1.0, reads=('data',)),
+            'b': _Adder('b', 0.0, reads=('a',)),
+            'c': _Adder('c', 0.0, reads=('a',)),
+        },
+        [
+            coupled.Coupling('a', 'b', key='a', mean_interval=2 * _HOUR),
+            coupled.Coupling('a', 'c', key='a'),
+        ],
+    )
+    actual = _rollout(model, 2, {'data': _forcing(1.0)})
+    self.assertEqual(actual, {'a': 3.0, 'b': 3.5, 'c': 5.0})
+
+  def test_mean_of_integers_raises(self):
+    model = coupled.CoupledModel(
+        {
+            'a': _Adder('a', 1.0, observed_dtype=jnp.int32),
+            'b': _Adder('b', 0.0, reads=('a',)),
+        },
+        [coupled.Coupling('a', 'b', key='a', mean_interval=2 * _HOUR)],
+    )
+    with self.assertRaisesRegex(ValueError, "'a'.*int32.*floating"):
+      model.initial_state({}, {}, cx.field(jax.random.key(0)))
 
   def test_invalid_mean_intervals_raise(self):
     with self.assertRaisesRegex(ValueError, 'not a multiple of the timestep'):
