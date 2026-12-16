@@ -29,6 +29,7 @@ import numpy as np
 from terrax.core import data_specs
 from terrax.core import diagnostics
 from terrax.core import dynamic_io
+from terrax.core import feature_transforms
 from terrax.core import module_utils
 from terrax.core import observation_operators
 from terrax.core import parallelism
@@ -410,7 +411,7 @@ class ModelParts:
   feature_parts: features_lib.FeatureParts
   timesteps: timesteps_lib.ModelTimesteps
   units: model_units_lib.ModelUnits
-  dycore: dycore_lib.DynamicalCore
+  dycore: dycore_lib.SpectralDycore
 
   @property
   def grids(self) -> grids_lib.ModelGrids:
@@ -606,10 +607,15 @@ class ModelConfig:
 
   def shared_random_features(
       self,
-  ) -> dict[str, Callable[[features_lib.FeatureParts], features_lib.Feature]]:
+  ) -> dict[
+      str,
+      Callable[
+          [features_lib.FeatureParts], feature_transforms.RandomnessFeatures
+      ],
+  ]:
     """Builders of the features of each shared random process, by name."""
     return {
-        name: functools.partial(config.build_feature, name)
+        name: functools.partial(config.build_transform, name)
         for name, config in self.shared_randomness.items()
     }
 

@@ -36,7 +36,7 @@ import os
 import secrets
 import time
 import types
-from typing import Literal, final
+from typing import Any, Literal, final
 
 from absl import app
 from absl import flags
@@ -123,6 +123,22 @@ flags.register_validator(
 )
 
 Specs = dict[str, dict[str, cx.Coordinate]]
+
+
+@dataclasses.dataclass(frozen=True)
+class ReferenceSpecs:
+  """Specs of the rollouts of a stage or evaluation of `RolloutTrainer`.
+
+  Attributes:
+    inputs_spec: Coordinates of the inputs and targets loaded, by data key.
+    dynamic_inputs_spec: Coordinates of the dynamic inputs loaded, by data key.
+    queries_spec: Queries of the target variables, by data key.
+  """
+
+  inputs_spec: Specs
+  dynamic_inputs_spec: Specs
+  queries_spec: data_specs.QueriesSpec
+
 
 # File of the experiment directory holding the id of its wandb run.
 WANDB_RUN_ID_FILE = 'wandb_run_id'
@@ -262,7 +278,7 @@ class DataConfig:
       mesh: parallelism.Mesh,
       eval_time_slice: tuple[str, str],
       random_process_rng_seed: int,
-      specs: Mapping[str, Specs],
+      specs: ReferenceSpecs,
   ) -> terrax_trainer.TrainStage:
     """Returns a stage of terrax's `RolloutTrainer` on these datasets.
 
@@ -272,8 +288,7 @@ class DataConfig:
       mesh: Mesh the batches are sharded over.
       eval_time_slice: Initial times of samples the loss is evaluated on.
       random_process_rng_seed: Seed of the keys of ensemble members.
-      specs: Inputs, dynamic inputs and queries of rollouts, by the names of
-        the stage's fields.
+      specs: Inputs, dynamic inputs and queries of rollouts.
     """
     return terrax_trainer.TrainStage(
         duration=steps,
@@ -285,7 +300,9 @@ class DataConfig:
         shuffle_buffer_size=self.shuffle_buffer_size,
         dataset_rng_seed=self.seed,
         random_process_rng_seed=random_process_rng_seed,
-        **specs,
+        inputs_spec=specs.inputs_spec,
+        dynamic_inputs_spec=specs.dynamic_inputs_spec,
+        queries_spec=specs.queries_spec,
     )
 
   def batches(
@@ -526,7 +543,7 @@ class LossConfig:
 
   def process_observations(
       self, mesh: parallelism.Mesh | None = None
-  ) -> training.ProcessObservations:
+  ) -> transforms.Identity | transforms.NestedTransform:
     """Returns the transform adding spectral targets, see `spectral`.
 
     Args:
@@ -976,7 +993,7 @@ class EvalConfig:
       mesh: parallelism.Mesh,
       time_sample_offset: np.timedelta64,
       train_time_slice: tuple[str, str] | None,
-      specs: Mapping[str, Specs],
+      specs: ReferenceSpecs,
   ) -> terrax_trainer.EvalSchema:
     """Returns the evaluation of terrax's `RolloutTrainer`.
 
@@ -984,8 +1001,7 @@ class EvalConfig:
       mesh: Mesh the batches are sharded over.
       time_sample_offset: Interval between candidate initial times.
       train_time_slice: Initial times of training samples, if limited.
-      specs: Inputs, dynamic inputs and queries of rollouts, by the names of
-        the schema's fields.
+      specs: Inputs, dynamic inputs and queries of rollouts.
     """
     return terrax_trainer.EvalSchema(
         cadence=self.cadence,
@@ -996,7 +1012,9 @@ class EvalConfig:
         train_time_slice=train_time_slice,
         eval_time_slice=self.sample_time_slice,
         name=self.name,
-        **specs,
+        inputs_spec=specs.inputs_spec,
+        dynamic_inputs_spec=specs.dynamic_inputs_spec,
+        queries_spec=specs.queries_spec,
     )
 
 
@@ -1047,6 +1065,27 @@ class CheckpointConfig:
     """Returns the schedule of checkpoints this config describes."""
     return checkpointing.CheckpointSchedule(
         save_every=self.save_every, preserve_every=self.preserve_every
+    )
+
+  def build_reference(
+      self, *, total_steps: int, metadata: dict[str, Any]
+  ) -> terrax_trainer.CheckpointConfig:
+    """Returns the checkpoint options of terrax's `RolloutTrainer`.
+
+    Besides its most recent checkpoints, the trainer keeps those every
+    `preserve_every` steps, or that of the last step if it is unset, and
+    those it saves at the end of every stage.
+
+    Args:
+      total_steps: Number of optimizer steps of all stages.
+      metadata: Metadata saved with every checkpoint.
+    """
+    return terrax_trainer.CheckpointConfig(
+        save_interval_steps=self.save_every,
+        keep_every_n_steps=self.preserve_every or total_steps,
+        # No fiddle config describes the model, which the YAML config builds.
+        model_config_str='{}',
+        metadata=metadata,
     )
 
 
@@ -1380,10 +1419,10 @@ class TrainConfig:
           targets,
           datasets,
       )
-      return dict(
+      return ReferenceSpecs(
           inputs_spec=inputs_spec,
           dynamic_inputs_spec=dynamic_inputs_spec,
-          queries_spec=target_coords(datasets, targets),
+          queries_spec=_queries_spec(target_coords(datasets, targets)),
       )
 
     loss = self.loss.build(target_coords(datasets, targets), model_data)
@@ -1434,10 +1473,8 @@ class TrainConfig:
             ema_num_steps=self.ema_num_steps,
         ),
         initial_checkpoint=terrax_trainer.InitialCheckpoint(),
-        checkpoint_config=terrax_trainer.CheckpointConfig(
-            save_interval_steps=self.checkpoint_every,
-            keep_every_n_steps=sum(stage.duration for stage in stages),
-            model_config_str='{}',
+        checkpoint_config=self.checkpoints.build_reference(
+            total_steps=sum(stage.duration for stage in stages),
             metadata={REFERENCE_CONFIG_METADATA_KEY: dataclasses.asdict(self)},
         ),
         auto_restart_config=terrax_trainer.AutoRestartConfig(),

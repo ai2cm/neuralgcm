@@ -16,7 +16,7 @@ Differences from `neuralgcm.plus.train`:
 * The loss is not logged every `log_every` steps. It is recorded with the
   metrics of the most frequent evaluation, as the `loss` evaluation.
 * Checkpoints hold the trainer's state, including the model's normalization
-  statistics, at `checkpoint_every` steps and at the end of each stage; the
+  statistics, at `checkpoints.save_every` steps and at the end of each stage; the
   latest and those at stage ends are kept. They are not interchangeable with
   those of `neuralgcm.plus.train`. Their metadata holds this configuration
   under `plus_train_config`, and an empty fiddle model config, so terrax's

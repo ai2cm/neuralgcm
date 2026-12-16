@@ -38,7 +38,6 @@ from terrax.core import observation_operators
 from terrax.core import module_utils
 from terrax.core import parallelism
 from terrax.core import random_processes
-from terrax.core import transforms
 
 _REMAT_FIELDS = {
     'none': None,
@@ -68,7 +67,10 @@ class ModuleReaders(features_lib.ValueReaders):
   def __init__(
       self,
       shared_random_features: Mapping[
-          str, Callable[[features_lib.FeatureParts], features_lib.Feature]
+          str,
+          Callable[
+              [features_lib.FeatureParts], feature_transforms.RandomnessFeatures
+          ],
       ],
       precipitation_plus_evaporation: Mapping[
           str,
@@ -77,8 +79,8 @@ class ModuleReaders(features_lib.ValueReaders):
   ):
     self._shared_random_features = dict(shared_random_features)
     self._p_plus_e = dict(precipitation_plus_evaporation)
-    self._randomness: dict[str, transforms.TransformABC] = {}
-    self._diagnostics: dict[str, nnx.Module] = {}
+    self._randomness: dict[str, feature_transforms.RandomnessFeatures] = {}
+    self._diagnostics: dict[str, diagnostics.DiagnosticModule] = {}
 
   def shared_randomness(self, name, parts):
     if name not in self._shared_random_features:
@@ -87,8 +89,7 @@ class ModuleReaders(features_lib.ValueReaders):
           f' {sorted(self._shared_random_features)}.'
       )
     if name not in self._randomness:
-      feature = self._shared_random_features[name](parts)
-      self._randomness[name] = feature.transform
+      self._randomness[name] = self._shared_random_features[name](parts)
     return self._randomness[name]
 
   def shared_random_processes(
@@ -139,8 +140,8 @@ class ModuleReaders(features_lib.ValueReaders):
     )
 
   def tendency_diagnostic(
-      self, name: str, build: Callable[[], nnx.Module]
-  ) -> nnx.Module:
+      self, name: str, build: Callable[[], diagnostics.DiagnosticModule]
+  ) -> diagnostics.DiagnosticModule:
     if name not in self._diagnostics:
       self._diagnostics[name] = build()
     return self._diagnostics[name]
@@ -193,8 +194,10 @@ def assemble(
   assimilation_sources = {
       name: atmosphere.AssimilationSource(
           levels=source.levels,
+          # Built corrections are transforms, which `AssimilationCorrection`
+          # types as the nnx modules they also are.
           correction=(
-              None if source.correction is None else source.correction.module
+              None if source.correction is None else source.correction.module  # pyrefly: ignore[bad-argument-type]
           ),
           correction_timedelta=(
               None if source.correction is None else source.correction.timedelta
@@ -246,7 +249,8 @@ def _split(rng: cx.Field, n: int) -> tuple[cx.Field, ...]:
 
 
 def _sample(
-    modules: Iterable[nnx.Module | None],
+    # Transforms and operators are Protocols, built as nnx modules.
+    modules: Iterable[Any],
     rng: cx.Field,
     exclude: Sequence[random_processes.RandomProcessModule],
 ) -> None:
@@ -297,6 +301,7 @@ class PlusKeyedSpectralDycore(atmosphere.LearnedParameterizationSpectralDycore):
     super().__init__(**kwargs)
     self.shared_random_processes = nnx.data(list(shared_random_processes))
 
+  @module_utils.ensure_unchanged_state_structure
   def initialize_random_processes(self, rng: cx.Field) -> None:
     shared = self.shared_random_processes
     physics_rng, operators_rng, initializer_rng, shared_rng = _split(rng, 4)

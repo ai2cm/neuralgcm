@@ -10,11 +10,13 @@ from neuralgcm.plus import reference_model
 from neuralgcm.plus import test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 import numpy as np
+import pytest
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
 from terrax.core import feature_transforms
 from terrax.core import module_utils
 from terrax.core import parallelism
+from terrax.core import typing
 
 
 def _assert_fields_equal(test, actual, expected):
@@ -24,7 +26,7 @@ def _assert_fields_equal(test, actual, expected):
     np.testing.assert_array_equal(actual[k].data, expected[k].data, err_msg=k)
 
 
-def _queries():
+def _queries() -> typing.Queries:
   grid = demo_test_utils.grids().model.lon_lat_grid
   pressure = cx.coords.compose(
       coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS), grid
@@ -40,11 +42,12 @@ def _queries():
 
 class ReferenceModelTest(absltest.TestCase):
 
+  @pytest.mark.slow
   def test_matches_demo_model(self):
     demo_model = demo_test_utils.calibrated_reference_model()
     model = demo_test_utils.yaml_reference_model(demo_model)
 
-    time = cx.field(jdt.to_datetime(demo_test_utils.START))
+    time = cx.field(jdt.to_datetime(demo_test_utils.START))  # pyrefly: ignore[bad-argument-type]
     inputs = {
         'era5:pressure': test_utils.pressure_level_dataset(
             demo_test_utils.grids().model.lon_lat_grid,

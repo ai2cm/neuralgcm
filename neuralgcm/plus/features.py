@@ -29,6 +29,7 @@ from neuralgcm.plus import registry
 from neuralgcm.plus import shared_values as shared_values_lib
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
+from terrax.core import diagnostics
 from terrax.core import dynamic_io
 from terrax.core import feature_transforms
 from terrax.core import learned_transforms
@@ -98,14 +99,14 @@ class ValueReaders(abc.ABC):
 
   @abc.abstractmethod
   def diagnostic_operator(
-      self, diagnostic: nnx.Module, parts: FeatureParts
+      self, diagnostic: diagnostics.DiagnosticModule, parts: FeatureParts
   ) -> typing.ObservationOperator:
     """Operator observing the values of the tendency diagnostic."""
 
   @abc.abstractmethod
   def tendency_diagnostic(
-      self, name: str, build: Callable[[], nnx.Module]
-  ) -> nnx.Module:
+      self, name: str, build: Callable[[], diagnostics.DiagnosticModule]
+  ) -> diagnostics.DiagnosticModule:
     """The tendency diagnostic `name`, which `build` builds.
 
     Readers that built the diagnostic earlier, to read its values, return
@@ -583,16 +584,19 @@ class RandomFieldConfig:
         rngs=parts.rngs,
     )
 
+  def build_transform(
+      self, name: str, parts: FeatureParts
+  ) -> feature_transforms.RandomnessFeatures:
+    """Builds the transform returning random fields under `name`."""
+    return feature_transforms.RandomnessFeatures(
+        random_process=self.build(parts),
+        coord=parts.grid,
+        feature_name=name,
+    )
+
   def build_feature(self, name: str, parts: FeatureParts) -> Feature:
     """Builds random fields read as a feature named `name`."""
-    return Feature(
-        feature_transforms.RandomnessFeatures(
-            random_process=self.build(parts),
-            coord=parts.grid,
-            feature_name=name,
-        ),
-        normalized=True,
-    )
+    return Feature(self.build_transform(name, parts), normalized=True)
 
 
 def shared_randomness_feature(name: str, parts: FeatureParts) -> Feature:

@@ -9,6 +9,7 @@ from neuralgcm.plus import train
 from neuralgcm.plus import train_test
 from neuralgcm.plus import training_test_utils
 import numpy as np
+import pytest
 from terrax.training import checkpointing
 import yaml
 
@@ -57,6 +58,7 @@ def _metrics(experiment_dir: str, step: int) -> dict:
 
 class ReferenceTrainTest(absltest.TestCase):
 
+  @pytest.mark.slow
   def test_trains(self):
     config = _config(self.create_tempdir().full_path)
     config.run_reference()
@@ -66,6 +68,7 @@ class ReferenceTrainTest(absltest.TestCase):
     self.assertEqual(manager.latest_step(), 2)
     with self.subTest('saves_config_in_checkpoints'):
       metadata = manager.metadata().custom_metadata
+      assert metadata is not None
       self.assertEqual(
           metadata[train.REFERENCE_CONFIG_METADATA_KEY],
           dataclasses.asdict(config),
@@ -87,6 +90,7 @@ class ReferenceTrainTest(absltest.TestCase):
       with open(os.path.join(config.experiment_dir, 'config.yaml')) as f:
         self.assertEqual(yaml.safe_load(f), dataclasses.asdict(config))
 
+  @pytest.mark.slow
   def test_matches_plus_training(self):
     root = self.create_tempdir().full_path
     config = _config(

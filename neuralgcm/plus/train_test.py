@@ -243,7 +243,7 @@ class TrainTest(absltest.TestCase):
 
   @pytest.mark.slow
   def test_preserves_checkpoints_every_preserve_every(self):
-    path = _write_config(self.create_tempdir().full_path)
+    path = write_config(self.create_tempdir().full_path)
     with open(path) as f:
       config = yaml.safe_load(f)
     config |= {
