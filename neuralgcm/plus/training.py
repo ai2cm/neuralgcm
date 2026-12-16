@@ -3,9 +3,10 @@
 A training step initializes an ensemble of model states for each sample of a
 batch, steps the states forward, observes them at the times of the targets and
 scores the observations against the targets with a loss evaluator. The
-gradient of the loss with respect to the model's parameters updates them with
-an optax optimizer, and an exponential moving average of the parameters is
-kept alongside.
+gradient of the loss with respect to the model's trainable parameters, all of
+them or a subset, updates them with an optax optimizer, and an exponential
+moving average of the parameters is kept alongside. Other parameters are
+frozen at their values.
 
 Batches are laid out as terrax's data loader loads them, see
 `terrax.training.data_loading.DataLoader`, and the loss, keys and moving
@@ -135,14 +136,25 @@ class TrainState:
   """Parameters being trained, and the state of their optimization.
 
   Attributes:
-    params: The model's parameters.
-    opt_state: State of the optimizer.
+    params: All of the model's parameters, trainable and frozen.
+    opt_state: State of the optimizer, of the trainable parameters only.
     ema_params: Exponential moving average of `params` over training steps.
+      That of a frozen parameter is the parameter.
   """
 
   params: nnx.State
   opt_state: optax.OptState
   ema_params: nnx.State
+
+
+def variable_name(path: tuple[Any, ...]) -> str:
+  """Returns the name of the variable at `path` in a model.
+
+  A variable is named by its path: module and variable attribute names, with
+  dict keys and list positions, joined by `/`, e.g.
+  `physics_step/learned_physics/module/nodal_tendency_transform/tower/neural_net/encode/kernel`.
+  """
+  return '/'.join(map(str, path))
 
 
 TrainStepFn = Callable[
@@ -391,6 +403,12 @@ class Trainer:
     ensemble_axis: Axis of the ensemble members of each sample.
     ema_num_steps: Number of training steps the moving average of parameters
       is averaged over, as the span of an exponential moving average.
+    trainable_parameters: nnx filter selecting the trainable parameters among
+      the model's `nnx.Param` variables, as terrax's `RolloutTrainer` takes
+      it: `nnx.Param` trains all of them. The others are frozen: they get no
+      gradient and no optimizer state, so no update, and their moving
+      average is their value. Training state keeps all parameters, so that
+      evaluations and checkpoints hold frozen ones too.
     random_process_rng_seed: Seed of the keys of the ensemble members.
     process_observations: Transform of predictions and targets before the
       loss evaluates them, see `rollout_loss`. Defaults to none.
@@ -406,6 +424,7 @@ class Trainer:
   queries_spec: data_specs.QueriesSpec
   ensemble_axis: cx.SizedAxis
   ema_num_steps: int
+  trainable_parameters: nnx.filterlib.Filter
   random_process_rng_seed: int = 0
   process_observations: ProcessObservations = dataclasses.field(
       default_factory=transforms.Identity
@@ -452,11 +471,35 @@ class Trainer:
 
     return merge, self._replicated((non_params, process_state))
 
+  def _split_trainable(self, params: nnx.State) -> tuple[nnx.State, nnx.State]:
+    """Returns the trainable and the frozen parameters of `params`."""
+    trainable, frozen = nnx.split_state(params, self.trainable_parameters, ...)
+    return trainable, frozen
+
+  def trainable_parameter_names(self, model: model_lib.Model) -> list[str]:
+    """Returns the names of the trainable parameters of `model`, sorted.
+
+    See `variable_name`.
+    """
+    trainable, _ = self._split_trainable(nnx.state(model, nnx.Param))
+    return sorted(
+        variable_name(path) for path, _ in nnx.to_flat_state(trainable)
+    )
+
   def init(self, model: model_lib.Model) -> TrainState:
-    """Returns the state of training starting from the parameters of `model`."""
+    """Returns the state of training starting from the parameters of `model`.
+
+    Raises:
+      ValueError: If `trainable_parameters` selects no parameter of `model`.
+    """
     params = self._replicated(nnx.state(model, nnx.Param))
+    trainable, _ = self._split_trainable(params)
+    if not jax.tree.leaves(trainable):
+      raise ValueError(
+          'trainable_parameters matches no parameter of the model.'
+      )
     return self._replicated(
-        TrainState(params, self.optimizer.init(params), params)
+        TrainState(params, self.optimizer.init(trainable), params)
     )
 
   def _rng(
@@ -492,7 +535,10 @@ class Trainer:
       field = jax.tree.leaves(inputs, is_leaf=cx.is_field)[0]
       rng = self._rng(field.axes['batch'], self.random_process_rng_seed, step)
 
-      def loss_fn(params):
+      trainable, frozen = self._split_trainable(state.params)
+
+      def loss_fn(trainable):
+        params = nnx.merge_state(trainable, frozen)
         model, process_observations = merge(params, states)
         return rollout_loss(
             model,
@@ -506,16 +552,21 @@ class Trainer:
             self.remat,
         )
 
-      loss, grads = jax.value_and_grad(loss_fn)(state.params)
+      # Frozen parameters are left out of the gradient and the optimizer, and
+      # are passed through unchanged.
+      loss, grads = jax.value_and_grad(loss_fn)(trainable)
       updates, opt_state = self.optimizer.update(
-          grads, state.opt_state, state.params
+          grads, state.opt_state, trainable
       )
-      params = optax.apply_updates(state.params, updates)
-      ema_params = jax.tree.map(
-          lambda e, p: decay * e + (1 - decay) * p, state.ema_params, params
+      trainable = optax.apply_updates(trainable, updates)
+      ema_trainable, _ = self._split_trainable(state.ema_params)
+      ema_trainable = jax.tree.map(
+          lambda e, p: decay * e + (1 - decay) * p, ema_trainable, trainable
       )
-      # optax types the updated params as a generic pytree of `params`' type.
-      state = TrainState(params, opt_state, ema_params)  # pyrefly: ignore[bad-argument-type]
+      # optax types the updated params as a generic pytree, not a state.
+      params = nnx.merge_state(trainable, frozen)  # pyrefly: ignore[bad-argument-type]
+      ema_params = nnx.merge_state(ema_trainable, frozen)
+      state = TrainState(params, opt_state, ema_params)
       return self._replicated(state), loss
 
     def train_step(state, step, inputs, forcings):

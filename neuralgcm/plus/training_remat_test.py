@@ -32,6 +32,7 @@ class RematTest(absltest.TestCase):
           queries_spec=stage.queries_spec,
           ensemble_axis=training_test_utils.ENSEMBLE,
           ema_num_steps=training_test_utils.EMA_NUM_STEPS,
+          trainable_parameters=nnx.Param,
           random_process_rng_seed=stage.random_process_rng_seed,
           remat=remat,
       )
