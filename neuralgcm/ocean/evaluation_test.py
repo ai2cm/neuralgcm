@@ -56,11 +56,6 @@ class ForecastMetricsTest(absltest.TestCase):
     # the surface lies on no level, so it is not scored on one
     self.assertNotIn('sea_surface_height', values['rmse_surface'])
 
-  def test_refuses_a_level_without_water(self):
-    stepper = testing.dry_cell_stepper(node_wet_levels=np.full(6, 2))
-    with self.assertRaises(ValueError):
-      evaluation.forecast_metrics(stepper, data_key=KEY, levels={'deep': 2})
-
 
 if __name__ == '__main__':
   absltest.main()

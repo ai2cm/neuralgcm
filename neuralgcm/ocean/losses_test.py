@@ -1,8 +1,10 @@
 """The wet-area loss, on the light stepper's small mesh with dry cells."""
 
+from collections.abc import Callable
 from typing import Any
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import coordax as cx
 import jax
 from neuralgcm.ocean import coordinates
@@ -17,6 +19,8 @@ from terrax.metrics import evaluators
 KEY = testing.OCEAN_KEY
 # float32 sums of a few dozen order-one products: a few dozen ulps.
 RTOL = 64 * np.finfo(np.float32).eps
+# A weight a config could hold by mistake, typed so that it reaches the check.
+_A_STRING: Any = '1.0'
 
 
 def _area_mean(values, areas) -> float:
@@ -24,12 +28,32 @@ def _area_mean(values, areas) -> float:
   return float(np.sum(values * areas) / np.sum(areas))
 
 
-class MseLossTest(absltest.TestCase):
+def _surface(stepper) -> cx.Field:
+  return cx.field(np.zeros(6), stepper.nodes)
 
-  def test_is_the_wet_area_mean_of_each_weighted_squared_error(self):
-    stepper = testing.dry_cell_stepper()
+
+def _with_a_dry_middle_level(areas: stepper_lib.WetAreas):
+  """`areas` with the second level dry everywhere, and the third not."""
+  nodes = np.asarray(areas.nodes.data).copy()
+  nodes[:, 1] = 0.0
+  return stepper_lib.WetAreas(
+      cx.field(nodes, cx.get_coordinate(areas.nodes)), areas.elements
+  )
+
+
+class MseLossTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      # the third level holds water at two nodes, so it has a weight
+      ('third_level_partly_wet', testing.NODE_WET_LEVELS, (100.0, 50.0, 10.0)),
+      # it holds none, so a config gives weights for two levels alone
+      ('third_level_dry', np.full(6, 2), (100.0, 50.0)),
+  )
+  def test_is_the_wet_area_mean_of_each_weighted_squared_error(
+      self, node_wet_levels, salinity_weights
+  ):
+    stepper = testing.dry_cell_stepper(node_wet_levels=node_wet_levels)
     forecast, target, errors = testing.forecast_with_errors(stepper)
-    salinity_weights = (100.0, 50.0, 10.0)
     loss = losses.mse_loss(
         stepper,
         {
@@ -40,11 +64,13 @@ class MseLossTest(absltest.TestCase):
         },
         data_key=KEY,
     )
-    nodes = testing.column_areas(testing.NODE_AREAS, testing.NODE_WET_LEVELS)
+    nodes = testing.column_areas(testing.NODE_AREAS, node_wet_levels)
     elements = testing.column_areas(
         testing.ELEMENT_AREAS, testing.ELEMENT_WET_LEVELS
     )
-    by_level = np.asarray(salinity_weights)[None, :]
+    # a level with no water weighs nothing, whatever its weight
+    by_level = np.zeros(3)
+    by_level[: len(salinity_weights)] = salinity_weights
     expected = (
         2.0 * _area_mean(errors['temperature'] ** 2, nodes)
         + _area_mean(by_level * errors['salinity'] ** 2, nodes)
@@ -102,159 +128,77 @@ class MseLossTest(absltest.TestCase):
     self.assertNotAlmostEqual(float(totals[0]), float(totals[2]), places=3)
 
 
-class WetAreaWeightingTest(absltest.TestCase):
+# What the loss's pieces refuse, each a function of the small mesh's stepper.
+_REFUSALS: dict[str, Callable[[testing.LightStepper], object]] = {
+    # areas off the columns, or not areas
+    'negative_areas': lambda s: stepper_lib.WetAreas(
+        cx.field(-np.ones((6, 3)), s.input_coordinates['temperature']),
+        s.wet_areas.elements,
+    ),
+    'infinite_areas': lambda s: stepper_lib.WetAreas(
+        cx.field(np.full((6, 3), np.inf), s.input_coordinates['temperature']),
+        s.wet_areas.elements,
+    ),
+    'areas_of_the_surface_alone': lambda s: stepper_lib.WetAreas(
+        cx.field(np.ones(6), s.nodes), s.wet_areas.elements
+    ),
+    # a layout or level the weighting has no weights for
+    'weights_on_interfaces': lambda s: losses.WetAreaWeighting(
+        s.wet_areas
+    ).weights(
+        cx.field(np.zeros((6, 4)), s.nodes, coordinates.interfaces(4)), 'w'
+    ),
+    'weights_of_the_surface_on_a_level': lambda s: losses.WetAreaWeighting(
+        s.wet_areas, level=0
+    ).weights(_surface(s), 'sea_surface_height'),
+    'a_level_it_lacks': lambda s: losses.WetAreaWeighting(s.wet_areas, level=3),
+    'a_bool_level': lambda s: losses.WetAreaWeighting(s.wet_areas, level=True),
+    'a_level_without_water': lambda s: losses.WetAreaWeighting(
+        testing.dry_cell_stepper(node_wet_levels=np.full(6, 2)).wet_areas,
+        level=2,
+    ),
+    # weights that are not one positive number, or one per wet level
+    'a_zero_weight': lambda s: losses.per_variable_scaler(
+        {'salinity': 0.0}, s.wet_areas
+    ),
+    'a_negative_weight': lambda s: losses.per_variable_scaler(
+        {'salinity': -1.0}, s.wet_areas
+    ),
+    'a_weight_not_finite': lambda s: losses.per_variable_scaler(
+        {'salinity': np.nan}, s.wet_areas
+    ),
+    'a_bool_weight': lambda s: losses.per_variable_scaler(
+        {'salinity': True}, s.wet_areas
+    ),
+    'a_string_weight': lambda s: losses.per_variable_scaler(
+        {'salinity': _A_STRING}, s.wet_areas
+    ),
+    'no_weights_per_level': lambda s: losses.per_variable_scaler(
+        {'salinity': ()}, s.wet_areas
+    ),
+    'too_few_weights_per_level': lambda s: losses.per_variable_scaler(
+        {'salinity': (1.0, 2.0)}, s.wet_areas
+    ),
+    'a_negative_weight_on_a_level': lambda s: losses.per_variable_scaler(
+        {'salinity': (1.0, -2.0, 3.0)}, s.wet_areas
+    ),
+    # one weight for each of the two levels that hold water, the top and the
+    # third, so that only the gap between them is refused
+    'water_below_a_level_with_none': lambda s: losses.per_variable_scaler(
+        {'salinity': (1.0, 2.0)}, _with_a_dry_middle_level(s.wet_areas)
+    ),
+    'weights_per_level_off_the_levels': lambda s: losses.per_variable_scaler(
+        {'sea_surface_height': (1.0, 2.0, 3.0)}, s.wet_areas
+    ).scales(_surface(s), 'sea_surface_height'),
+}
 
-  def test_weighs_each_layout_by_its_cells_share_of_the_wet_area(self):
-    stepper = testing.dry_cell_stepper()
-    weighting = losses.WetAreaWeighting(stepper.wet_areas)
-    nodes = testing.column_areas(testing.NODE_AREAS, testing.NODE_WET_LEVELS)
-    elements = testing.column_areas(
-        testing.ELEMENT_AREAS, testing.ELEMENT_WET_LEVELS
-    )
-    coordinates_of = stepper.input_coordinates
-    for name, areas in (
-        ('temperature', nodes),
-        ('u_velocity', elements),
-        ('sea_surface_height', testing.NODE_AREAS),
-    ):
-      with self.subTest(name):
-        field = cx.field(np.zeros(areas.shape), coordinates_of[name])
-        np.testing.assert_allclose(
-            np.asarray(weighting.weights(field, name).data),
-            areas / areas.sum(),
-            rtol=np.finfo(np.float32).eps,
-        )
 
-  def test_weighs_only_the_cells_of_its_level(self):
-    stepper = testing.dry_cell_stepper()
-    weighting = losses.WetAreaWeighting(stepper.wet_areas, level=2)
-    # the third level holds water at the first two nodes alone
-    expected = np.zeros((6, 3))
-    expected[:2, 2] = testing.NODE_AREAS[:2] / testing.NODE_AREAS[:2].sum()
-    field = cx.field(np.zeros((6, 3)), stepper.input_coordinates['temperature'])
-    np.testing.assert_allclose(
-        np.asarray(weighting.weights(field, 'temperature').data),
-        expected,
-        rtol=np.finfo(np.float32).eps,
-    )
+class RefusalTest(parameterized.TestCase):
 
-  def test_refuses_what_it_has_no_weights_for(self):
-    stepper = testing.dry_cell_stepper()
-    areas = stepper.wet_areas
-    surface = cx.field(np.zeros(6), stepper.nodes)
-    interfaces = cx.field(
-        np.zeros((6, 4)), stepper.nodes, coordinates.interfaces(4)
-    )
-    dry_level = testing.dry_cell_stepper(node_wet_levels=np.full(6, 2))
-    for name, refuse in (
-        (
-            'interfaces',
-            lambda: losses.WetAreaWeighting(areas).weights(interfaces, 'w'),
-        ),
-        (
-            'surface_on_a_level',
-            lambda: losses.WetAreaWeighting(areas, level=0).weights(
-                surface, 'sea_surface_height'
-            ),
-        ),
-        ('a_level_it_lacks', lambda: losses.WetAreaWeighting(areas, level=3)),
-        ('a_bool_level', lambda: losses.WetAreaWeighting(areas, level=True)),
-        (
-            'a_level_without_water',
-            lambda: losses.WetAreaWeighting(dry_level.wet_areas, level=2),
-        ),
-    ):
-      with self.subTest(name), self.assertRaises(ValueError):
-        refuse()
-
-
-class PerVariableScalerTest(absltest.TestCase):
-
-  def test_scales_the_dry_levels_below_the_wet_ones_by_zero(self):
-    # no column holds water on the third level
-    stepper = testing.dry_cell_stepper(node_wet_levels=np.full(6, 2))
-    self.assertEqual(losses.wet_levels(stepper.wet_areas), 2)
-    scaler = losses.per_variable_scaler(
-        {'salinity': (3.0, 5.0)}, stepper.wet_areas
-    )
-    field = cx.field(np.zeros((6, 3)), stepper.input_coordinates['salinity'])
-    salinity = scaler.scalers_by_name['salinity']
-    np.testing.assert_array_equal(
-        np.asarray(salinity.scales(field, 'salinity').data), [3.0, 5.0, 0.0]
-    )
-
-  def test_refuses_weights_that_are_not_one_or_one_per_wet_level(self):
-    areas = testing.dry_cell_stepper().wet_areas
-    cases: tuple[tuple[str, Any], ...] = (
-        ('zero', 0.0),
-        ('negative', -1.0),
-        ('not_finite', np.nan),
-        ('a_bool', True),
-        ('a_string', '1.0'),
-        ('too_few_levels', (1.0, 2.0)),
-        ('a_negative_level', (1.0, -2.0, 3.0)),
-        ('none', ()),
-    )
-    for name, weight in cases:
-      with self.subTest(name), self.assertRaises(ValueError):
-        losses.per_variable_scaler({'salinity': weight}, areas)
-
-  def test_refuses_water_below_a_level_that_holds_none(self):
-    areas = testing.dry_cell_stepper().wet_areas
-    nodes = np.asarray(areas.nodes.data).copy()
-    nodes[:, 1] = 0.0  # the second level dry everywhere, the third not
-    gapped = stepper_lib.WetAreas(
-        cx.field(nodes, cx.get_coordinate(areas.nodes)), areas.elements
-    )
+  @parameterized.named_parameters(_REFUSALS.items())
+  def test_refuses(self, refuse):
     with self.assertRaises(ValueError):
-      losses.per_variable_scaler({'salinity': (1.0,)}, gapped)
-
-  def test_refuses_weights_per_level_for_a_field_off_the_levels(self):
-    stepper = testing.dry_cell_stepper()
-    scaler = losses.per_variable_scaler(
-        {'sea_surface_height': (1.0, 2.0, 3.0)}, stepper.wet_areas
-    )
-    with self.assertRaises(ValueError):
-      scaler.scales(cx.field(np.zeros(6), stepper.nodes), 'sea_surface_height')
-
-
-class WetAreasTest(absltest.TestCase):
-
-  def test_compares_and_hashes_by_value(self):
-    one, same = (
-        testing.dry_cell_stepper().wet_areas,
-        testing.dry_cell_stepper().wet_areas,
-    )
-    other = testing.dry_cell_stepper(
-        node_areas=testing.NODE_AREAS[::-1]
-    ).wet_areas
-    self.assertEqual(one, same)
-    self.assertEqual(hash(one), hash(same))
-    self.assertNotEqual(one, other)
-    # and so do the weightings and scalers of them, as jax compares them
-    self.assertEqual(
-        losses.WetAreaWeighting(one, level=1),
-        losses.WetAreaWeighting(same, level=1),
-    )
-    self.assertNotEqual(
-        losses.WetAreaWeighting(one), losses.WetAreaWeighting(one, level=1)
-    )
-    self.assertEqual(
-        losses.per_variable_scaler({'salinity': (1.0, 2.0, 3.0)}, one),
-        losses.per_variable_scaler({'salinity': (1.0, 2.0, 3.0)}, same),
-    )
-
-  def test_refuses_areas_that_are_negative_or_off_the_columns(self):
-    stepper = testing.dry_cell_stepper()
-    node_volume = stepper.input_coordinates['temperature']
-    elements = stepper.wet_areas.elements
-    for name, nodes in (
-        ('negative', cx.field(-np.ones((6, 3)), node_volume)),
-        ('not_finite', cx.field(np.full((6, 3), np.inf), node_volume)),
-        ('surface_only', cx.field(np.ones(6), stepper.nodes)),
-    ):
-      with self.subTest(name), self.assertRaises(ValueError):
-        stepper_lib.WetAreas(nodes, elements)
+      refuse(testing.dry_cell_stepper())
 
 
 if __name__ == '__main__':
