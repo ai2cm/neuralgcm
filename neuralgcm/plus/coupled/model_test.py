@@ -119,8 +119,8 @@ def _two_way(order: tuple[str, ...] = ('a', 'b')) -> coupled.CoupledModel:
   return coupled.CoupledModel(
       {name: components[name] for name in order},
       [
-          coupled.Coupling('a', 'b', key='a'),
-          coupled.Coupling('b', 'a', key='b'),
+          coupled.Coupling('a', 'b', data_key='a'),
+          coupled.Coupling('b', 'a', data_key='b'),
       ],
   )
 
@@ -222,7 +222,7 @@ class CoupledModelTest(absltest.TestCase):
     atmosphere = training_test_utils.tiny_model()
     model = coupled.CoupledModel(
         {'ocean': _FreezingOcean(), 'atmosphere': atmosphere},
-        [coupled.Coupling('ocean', 'atmosphere', key=_OCEAN_KEY)],
+        [coupled.Coupling('ocean', 'atmosphere', data_key=_OCEAN_KEY)],
     )
     self.assertEqual(model.forcings_spec, {})
     inputs = {'nondim_atmosphere_prognostics': demo_test_utils.prognostics(0)}
@@ -282,7 +282,7 @@ class CoupledModelTest(absltest.TestCase):
             'b': _Adder('b', 10.0, reads_when_initialized=('a',)),
             'a': _Adder('a', 1.0),
         },
-        [coupled.Coupling('a', 'b', key='a')],
+        [coupled.Coupling('a', 'b', data_key='a')],
     )
     self.assertEqual(_rollout(model, 0), {'b': 11.0, 'a': 1.0})
 
@@ -295,8 +295,8 @@ class CoupledModelTest(absltest.TestCase):
             'b': _Adder('b', 10.0, reads=('a',)),
         },
         [
-            coupled.Coupling('a', 'b', key='a'),
-            coupled.Coupling('b', 'a', key='b'),
+            coupled.Coupling('a', 'b', data_key='a'),
+            coupled.Coupling('b', 'a', data_key='b'),
         ],
     )
     self.assertEqual(_rollout(model, 0), {'a': 11.0, 'b': 10.0})
@@ -312,8 +312,8 @@ class CoupledModelTest(absltest.TestCase):
               'b': _Adder('b', 10.0, reads_when_observed=('a',)),
           },
           [
-              coupled.Coupling('a', 'b', key='a'),
-              coupled.Coupling('b', 'a', key='b'),
+              coupled.Coupling('a', 'b', data_key='a'),
+              coupled.Coupling('b', 'a', data_key='b'),
           ],
       )
 
@@ -325,8 +325,8 @@ class CoupledModelTest(absltest.TestCase):
               'b': _Adder('b', 10.0, reads_when_initialized=('a',)),
           },
           [
-              coupled.Coupling('a', 'b', key='a'),
-              coupled.Coupling('b', 'a', key='b'),
+              coupled.Coupling('a', 'b', data_key='a'),
+              coupled.Coupling('b', 'a', data_key='b'),
           ],
       )
 
@@ -339,8 +339,8 @@ class CoupledModelTest(absltest.TestCase):
             'c': _Adder('c', 100.0, reads=('b',)),
         },
         [
-            coupled.Coupling('a', 'b', key='a'),
-            coupled.Coupling('b', 'c', key='b'),
+            coupled.Coupling('a', 'b', data_key='a'),
+            coupled.Coupling('b', 'c', data_key='b'),
         ],
     )
     self.assertEqual(_rollout(model, 2), {'a': 1.0, 'b': 12.0, 'c': 123.0})
@@ -351,7 +351,7 @@ class CoupledModelTest(absltest.TestCase):
             'a': _Adder('a', 1.0, reads=('data',)),
             'b': _Adder('b', 10.0, reads=('a', 'data')),
         },
-        [coupled.Coupling('a', 'b', key='a')],
+        [coupled.Coupling('a', 'b', data_key='a')],
     )
     spec = {'x': cx.Scalar(), 'time': cx.Scalar()}
     self.assertEqual(model.forcings_spec, {'data': spec})
@@ -367,16 +367,16 @@ class CoupledModelTest(absltest.TestCase):
             'b': _Adder('b', 10.0, reads=('a',)),
             'c': _Adder('c', 100.0, reads=('a',)),
         },
-        [coupled.Coupling('a', 'b', key='a')],
+        [coupled.Coupling('a', 'b', data_key='a')],
     )
     self.assertEqual(list(model.forcings_spec), ['a'])
     actual = _rollout(model, 1, {'a': _forcing(5.0)})
     self.assertEqual(actual, {'a': 1.0, 'b': 11.0, 'c': 105.0})
 
-  def test_source_key_names_the_observations(self):
+  def test_source_data_key_names_the_observations(self):
     model = coupled.CoupledModel(
         {'a': _Adder('a', 1.0), 'b': _Adder('b', 10.0, reads=('from_a',))},
-        [coupled.Coupling('a', 'b', key='from_a', source_key='a')],
+        [coupled.Coupling('a', 'b', data_key='from_a', source_data_key='a')],
     )
     self.assertEqual(_rollout(model, 1), {'a': 1.0, 'b': 11.0})
 
@@ -402,24 +402,24 @@ class CoupledModelTest(absltest.TestCase):
         (
             "names component 'c'",
             {'a': a, 'b': b},
-            [coupled.Coupling('c', 'b', key='a')],
+            [coupled.Coupling('c', 'b', data_key='a')],
         ),
         (
             "'a' reads no forcing dataset 'c'",
             {'a': a, 'b': b},
-            [coupled.Coupling('b', 'a', key='c')],
+            [coupled.Coupling('b', 'a', data_key='c')],
         ),
         (
             "'b' does not observe 'a'",
             {'a': a, 'b': b, 'c': _Adder('c', 0.0, reads=('a',))},
-            [coupled.Coupling('b', 'c', key='a')],
+            [coupled.Coupling('b', 'c', data_key='a')],
         ),
         (
             "Several couplings supply 'b'",
             {'a': a, 'b': b},
             [
-                coupled.Coupling('b', 'a', key='b'),
-                coupled.Coupling('b', 'a', key='b'),
+                coupled.Coupling('b', 'a', data_key='b'),
+                coupled.Coupling('b', 'a', data_key='b'),
             ],
         ),
     ]
@@ -428,7 +428,7 @@ class CoupledModelTest(absltest.TestCase):
         with self.assertRaisesRegex(ValueError, regex):
           coupled.CoupledModel(components, couplings)
     with self.assertRaisesRegex(ValueError, 'both its source and its target'):
-      coupled.Coupling('a', 'a', key='a')
+      coupled.Coupling('a', 'a', data_key='a')
 
   def test_trains_like_a_single_model(self):
     # A rollout of the training harness, over a batch and an ensemble, scores
