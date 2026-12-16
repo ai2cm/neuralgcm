@@ -993,7 +993,10 @@ class InitFromConfig:
   `reset_optimizer_state` true, the run starts at step 0 from the
   checkpoint's moving average of parameters, as both its parameters and
   their moving average, with the new optimizer state of the run's optimizer,
-  which may differ from the other run's. Either way the run saves its own
+  which may differ from the other run's. That moving average is the one the
+  run trains, evaluates and exports; terrax instead resets to the one it
+  evaluates and saves for inference, updated once more with the current
+  parameters. Either way the run saves its own
   checkpoints, from its first step on, in its own experiment directory.
 
   The checkpoint is checked to be of the run's model: the model config it

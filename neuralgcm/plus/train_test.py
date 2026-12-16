@@ -2,6 +2,7 @@
 
 import copy
 import dataclasses
+import functools
 import inspect
 import json
 import os
@@ -787,7 +788,10 @@ def _reference_ema(state: trainer.ExperimentState) -> Any:
 
 
 class ReferenceInitialCheckpointTest(absltest.TestCase):
-  """terrax's warm start takes what `InitFromTest` checks a run takes."""
+  """terrax's warm start takes what `InitFromTest` checks a run takes.
+
+  But for the moving average terrax resets to, see below.
+  """
 
   @pytest.mark.slow
   def test_starts_from_another_experiments_checkpoint(self):
@@ -803,7 +807,15 @@ class ReferenceInitialCheckpointTest(absltest.TestCase):
     step = 10
     source.save_checkpoint(step, auto_restart, state)
     source.checkpoint_manager.wait_until_finished()
-    ema_params = _reference_ema(state)
+    # terrax checkpoints, evaluates and resets to its moving average updated
+    # once more with the current parameters, not the moving average it trains
+    # with, which `training.Trainer`'s equals and plus resets to.
+    decay = 1 - 2 / (training_test_utils.EMA_NUM_STEPS + 1)
+    ema_params = jax.tree.map(
+        lambda ema, params: decay * ema + (1 - decay) * params,
+        _reference_ema(state),
+        state.params,
+    )
 
     def initial(reset_optimizer_state):
       reference = training_test_utils.rollout_trainer(
@@ -825,8 +837,11 @@ class ReferenceInitialCheckpointTest(absltest.TestCase):
     with self.subTest('resets_to_the_moving_average'):
       start, initial_state = initial(reset_optimizer_state=True)
       self.assertEqual(start, 0)
-      _assert_equal(initial_state.params, ema_params)
-      _assert_equal(_reference_ema(initial_state), ema_params)
+      # Computed here eagerly and by terrax jitted, so equal to float32
+      # rounding, a few units in the last place.
+      close = functools.partial(np.testing.assert_allclose, rtol=1e-6, atol=0)
+      jax.tree.map(close, initial_state.params, ema_params)
+      jax.tree.map(close, _reference_ema(initial_state), ema_params)
       _assert_equal(
           initial_state.opt_state,
           training_test_utils.DEMO_OPTIMIZER.init(ema_params),
