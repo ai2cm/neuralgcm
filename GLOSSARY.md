@@ -169,6 +169,13 @@ and its model data. A model is built from one without any other file.
 Training cannot resume from one. A run saves them in
 `inference_checkpoints/<step>` of its experiment directory.
 
+**Warm start** (`init_from` in a training config, terrax's
+`InitialCheckpoint`): starting a new training run from a training checkpoint
+of another run, rather than from initial parameters. Unlike resuming, the new
+run saves its checkpoints in its own experiment directory; it may continue
+the other run's optimization at its step, or start at step 0 from its moving
+average of parameters with a new optimizer state.
+
 **Golden checkpoint**: a small inference checkpoint of each format version,
 committed with digests of its model's constants and the outputs of a step of
 its model when written, which tests load to check that old checkpoints still

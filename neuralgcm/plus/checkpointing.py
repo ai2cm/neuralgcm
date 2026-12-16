@@ -46,6 +46,7 @@ from neuralgcm.plus import inference_checkpoint
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import training
+import numpy as np
 import orbax.checkpoint as ocp
 from orbax.checkpoint import checkpoint_manager
 
@@ -316,11 +317,14 @@ def restore(
   """
   if _FLAT in checkpoints.item_metadata(step).keys():
     tree = (state, statistics)
+    leaves = jax.tree.leaves(tree)
+    saved = _flat_metadata(checkpoints, step)
+    _check_flat_shapes(
+        saved, leaves, checkpoints, step, 'the training state and statistics'
+    )
     restored = checkpoints.restore(
         step,
-        args=ocp.args.Composite(
-            **{_FLAT: ocp.args.StandardRestore(jax.tree.leaves(tree))}
-        ),
+        args=ocp.args.Composite(**{_FLAT: ocp.args.StandardRestore(leaves)}),
     )
     return jax.tree.unflatten(jax.tree.structure(tree), restored[_FLAT])
   restored = checkpoints.restore(
@@ -342,17 +346,52 @@ def restore(
   )
 
 
+def _flat_metadata(checkpoints: ocp.CheckpointManager, step: int) -> list[Any]:
+  """Returns the metadata of the arrays of a checkpoint of the flat layout."""
+  return list(checkpoints.item_metadata(step)[_FLAT].tree)
+
+
+def _check_flat_shapes(
+    saved: Sequence[Any],
+    leaves: Sequence[Any],
+    checkpoints: ocp.CheckpointManager,
+    step: int,
+    what: str,
+) -> None:
+  """Raises unless `leaves` have the shapes of the arrays `saved`.
+
+  Orbax restores an array of another shape than its target's without an
+  error, and checkpoints of the flat layout record no model config, so this
+  is what tells that one is of another model or optimizer.
+  """
+  path = os.path.join(str(checkpoints.directory), str(step))
+  if len(saved) != len(leaves):
+    raise ValueError(
+        f'The training checkpoint {path} has {len(saved)} arrays, which do not'
+        f' match the {len(leaves)} of {what}.'
+    )
+  for i, (metadata, leaf) in enumerate(zip(saved, leaves)):
+    if tuple(metadata.shape) != tuple(leaf.shape):
+      raise ValueError(
+          f'Array {i} of the training checkpoint {path} has shape'
+          f' {tuple(metadata.shape)}, not the {tuple(leaf.shape)} of {what}.'
+      )
+
+
 def restore_ema_params(
     checkpoints: ocp.CheckpointManager,
     step: int,
     ema_params: nnx.State,
     statistics: nnx.State,
-    train_state: Callable[[], training.TrainState],
 ) -> tuple[nnx.State, nnx.State]:
   """Returns the moving average of parameters and statistics of `step`.
 
   Only those items are read, except from checkpoints of the flat layout (see
-  the module docstring), which are read in full.
+  the module docstring), which are read in full. Their arrays are the leaves
+  of the parameters, the optimizer state, the moving average and the
+  statistics, in order, so the optimizer state is told apart by counting the
+  others, and need not be of the structure of any current optimizer: the
+  parameters and moving average have the structure of `ema_params`.
 
   Args:
     checkpoints: Manager of the checkpoints, from `CheckpointSchedule.manager`
@@ -362,12 +401,50 @@ def restore_ema_params(
       restored.
     statistics: Normalization statistics of the structure and shardings
       restored.
-    train_state: Returns the training state of the structure and shardings
-      restored, called for checkpoints of the flat layout only.
+
+  Raises:
+    ValueError: If a checkpoint of the flat layout has too few arrays, or
+      arrays of other shapes than those of `ema_params` and `statistics`.
   """
   if _FLAT in checkpoints.item_metadata(step).keys():
-    state, statistics = restore(checkpoints, step, train_state(), statistics)
-    return state.ema_params, statistics
+    saved = _flat_metadata(checkpoints, step)
+    params = jax.tree.leaves(ema_params)
+    stats = jax.tree.leaves(statistics)
+    opt_count = len(saved) - 2 * len(params) - len(stats)
+    if opt_count < 0:
+      raise ValueError(
+          'The training checkpoint'
+          f' {os.path.join(str(checkpoints.directory), str(step))} has'
+          f' {len(saved)} arrays, fewer than the {2 * len(params) + len(stats)}'
+          ' of two copies of the parameters and the statistics.'
+      )
+    # The optimizer state is read to host memory and dropped.
+    opt_state = [
+        np.empty(m.shape, m.dtype)
+        for m in saved[len(params) : len(params) + opt_count]
+    ]
+    leaves = [*params, *opt_state, *params, *stats]
+    _check_flat_shapes(
+        saved,
+        leaves,
+        checkpoints,
+        step,
+        'the parameters, an optimizer state, the parameters and statistics',
+    )
+    restored = checkpoints.restore(
+        step,
+        args=ocp.args.Composite(**{_FLAT: ocp.args.StandardRestore(leaves)}),
+    )[_FLAT]
+    ema_start = len(params) + opt_count
+    return (
+        jax.tree.unflatten(
+            jax.tree.structure(ema_params),
+            restored[ema_start : ema_start + len(params)],
+        ),
+        jax.tree.unflatten(
+            jax.tree.structure(statistics), restored[ema_start + len(params) :]
+        ),
+    )
   restored = checkpoints.restore(
       step,
       args=ocp.args.Composite(**{
@@ -409,14 +486,17 @@ def _differences(saved: Any, current: Any, path: str) -> list[str]:
 
 
 def check_model_config(
-    record: Mapping[str, Any], config: model_lib.ModelConfig, name: str
+    record: Mapping[str, Any],
+    config: model_lib.ModelConfig,
+    name: str,
+    remedy: str,
 ) -> None:
   """Raises if a recorded model config describes another model than `config`.
 
   Every field of the config but `remat` describes the model, so any other
-  difference fails: resuming would train a model other than the one whose
-  parameters the checkpoint holds. Fields added since the record was written
-  are compared at their defaults, which by the compatibility rules of
+  difference fails: training from the checkpoint would train a model other
+  than the one whose parameters it holds. Fields added since the record was
+  written are compared at their defaults, which by the compatibility rules of
   `inference_checkpoint` reproduce the model of the record. A record of an
   older format version than the code's is not compared, with a warning, as
   migrating it would need the arrays of an inference checkpoint.
@@ -425,6 +505,7 @@ def check_model_config(
     record: The record, see `inference_checkpoint.model_config_record`.
     config: The config of the model being trained.
     name: Name of the checkpoint, for messages.
+    remedy: What to do if the configs differ, ending the message.
 
   Raises:
     ValueError: If the configs differ, or the record is of a newer format
@@ -455,9 +536,8 @@ def check_model_config(
   ):
     raise ValueError(
         'The model config differs from that of the training checkpoint'
-        f' {name}, at {differences}, so the run would resume training another'
-        ' model. Use the model config of the checkpoint, or another'
-        ' experiment_dir to train a new model.'
+        f' {name}, at {differences}, so the run would train its parameters as'
+        f' those of another model. {remedy}'
     )
 
 
@@ -477,7 +557,46 @@ def check_latest_model_config(
       return
     record = model_config_record(checkpoints, step)
   if record is not None:
-    check_model_config(record, config, os.path.join(directory, str(step)))
+    check_model_config(
+        record,
+        config,
+        os.path.join(directory, str(step)),
+        'Use the model config of the checkpoint, or another experiment_dir to'
+        ' train a new model.',
+    )
+
+
+def has_checkpoints(directory: str) -> bool:
+  """Returns whether `directory` holds a training checkpoint."""
+  if not os.path.isdir(directory):
+    return False
+  with read_only_manager(directory) as checkpoints:
+    return checkpoints.latest_step() is not None
+
+
+def checkpoint_step(
+    checkpoints: ocp.CheckpointManager, step: int | None
+) -> int:
+  """Returns `step`, or the latest step if None, checking it is saved.
+
+  Args:
+    checkpoints: Manager of the checkpoints.
+    step: Step of a checkpoint, or None for the latest.
+
+  Raises:
+    ValueError: If there is no checkpoint of `step`, or none at all.
+  """
+  steps = checkpoints.all_steps()
+  if not steps:
+    raise ValueError(f'{checkpoints.directory} has no training checkpoints.')
+  if step is None:
+    return max(steps)
+  if step not in steps:
+    raise ValueError(
+        f'{checkpoints.directory} has no training checkpoint of step {step},'
+        f' only of steps {sorted(steps)}.'
+    )
+  return step
 
 
 class TrainingInterrupted(Exception):

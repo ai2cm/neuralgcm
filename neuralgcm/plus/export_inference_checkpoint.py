@@ -32,7 +32,6 @@ from neuralgcm.plus import checkpointing
 from neuralgcm.plus import inference_checkpoint
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import train
-from neuralgcm.plus import training
 from terrax.core import parallelism
 import yaml
 
@@ -75,16 +74,7 @@ def export(experiment_dir: str, step: int | None, output: str | None) -> str:
     config = train.TrainConfig.from_dict(yaml.safe_load(f))
   directory = checkpointing.train_checkpoint_dir(experiment_dir)
   with checkpointing.read_only_manager(directory) as checkpoints:
-    steps = checkpoints.all_steps()
-    if step is None:
-      if not steps:
-        raise ValueError(f'{directory} has no training checkpoints.')
-      step = max(steps)
-    elif step not in steps:
-      raise ValueError(
-          f'{directory} has no training checkpoint of step {step}, only of'
-          f' steps {sorted(steps)}.'
-      )
+    step = checkpointing.checkpoint_step(checkpoints, step)
     if output is None:
       output = os.path.join(
           checkpointing.inference_checkpoint_dir(experiment_dir), str(step)
@@ -102,15 +92,11 @@ def export(experiment_dir: str, step: int | None, output: str | None) -> str:
     model = model_config.build(
         parallelism.Mesh(), model_data, nnx.Rngs(config.seed)
     )
-    params = nnx.state(model, nnx.Param)
     ema_params, statistics = checkpointing.restore_ema_params(
         checkpoints,
         step,
-        params,
+        nnx.state(model, nnx.Param),
         nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS),
-        lambda: training.TrainState(
-            params, config.optimizer.build().init(params), params
-        ),
     )
   nnx.update(model, statistics)
   inference_checkpoint.save(output, model_config, model_data, model, ema_params)

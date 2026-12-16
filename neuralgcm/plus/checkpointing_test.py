@@ -1,6 +1,7 @@
 """Tests of training checkpoints: their schedules, directories and layout."""
 
 import contextlib
+import dataclasses
 import datetime
 import os
 import signal
@@ -194,12 +195,31 @@ class TrainCheckpointDirTest(absltest.TestCase):
 
 
 def _state(value: float) -> tuple[training.TrainState, nnx.State]:
-  """Returns a small training state and statistics, of arrays of `value`."""
+  """Returns a small training state and statistics, from `value`.
 
-  def tree(size):
-    return nnx.State({'a': np.full(size, value, np.float32)})
+  The parameters and their moving average have arrays of the same shape, as
+  in training, and other values; the other arrays have shapes of their own.
+  """
 
-  return training.TrainState(tree(2), (tree(3), tree(4)), tree(5)), tree(6)
+  def tree(size, offset=0.0):
+    return nnx.State({'a': np.full(size, value + offset, np.float32)})
+
+  state = training.TrainState(tree(2), (tree(3), tree(4)), tree(2, 0.5))
+  return state, tree(6)
+
+
+def _save_flat(
+    directory: str,
+    step: int,
+    state: training.TrainState,
+    statistics: nnx.State,
+) -> None:
+  """Saves a checkpoint as runs from before items were named did."""
+  with ocp.CheckpointManager(directory) as checkpoints:
+    checkpoints.save(
+        step, args=ocp.args.StandardSave(jax.tree.leaves((state, statistics)))
+    )
+    checkpoints.wait_until_finished()
 
 
 def _tiny_model_config(**changes) -> model_lib.ModelConfig:
@@ -240,12 +260,7 @@ class LayoutTest(absltest.TestCase):
   def test_restores_the_flat_layout_of_older_runs(self):
     directory = self.create_tempdir().full_path
     state, statistics = _state(1.0)
-    # How runs from before items were named saved checkpoints.
-    with ocp.CheckpointManager(directory) as checkpoints:
-      checkpoints.save(
-          1, args=ocp.args.StandardSave(jax.tree.leaves((state, statistics)))
-      )
-      checkpoints.wait_until_finished()
+    _save_flat(directory, 1, state, statistics)
     with _schedule(1).manager(directory) as checkpoints:
       restored = checkpointing.restore(checkpoints, 1, *_state(0.0))
       self.assertIsNone(checkpointing.model_config_record(checkpoints, 1))
@@ -260,29 +275,17 @@ class LayoutTest(absltest.TestCase):
   def test_restores_the_moving_average_of_parameters_of_both_layouts(self):
     directory = self.create_tempdir().full_path
     state, statistics = _state(1.0)
-    with ocp.CheckpointManager(directory) as checkpoints:
-      checkpoints.save(
-          1, args=ocp.args.StandardSave(jax.tree.leaves((state, statistics)))
-      )
-      checkpoints.wait_until_finished()
+    _save_flat(directory, 1, state, statistics)
     with _schedule(1).manager(directory) as checkpoints:
       args = checkpointing.save_args(*_state(2.0), _tiny_model_config())
       checkpoints.save(2, args=args)
       checkpoints.wait_until_finished()
       template, template_statistics = _state(0.0)
-
-      def unneeded():
-        raise AssertionError('Named items are read without the train state.')
-
       flat = checkpointing.restore_ema_params(
-          checkpoints,
-          1,
-          template.ema_params,
-          template_statistics,
-          lambda: template,
+          checkpoints, 1, template.ema_params, template_statistics
       )
       named = checkpointing.restore_ema_params(
-          checkpoints, 2, template.ema_params, template_statistics, unneeded
+          checkpoints, 2, template.ema_params, template_statistics
       )
     jax.tree.map(
         np.testing.assert_array_equal, flat, (state.ema_params, statistics)
@@ -294,12 +297,85 @@ class LayoutTest(absltest.TestCase):
         (latest.ema_params, latest_statistics),
     )
 
+  def test_restores_the_moving_average_of_a_flat_layout_of_any_optimizer(self):
+    # The moving average is told apart from an optimizer state of any number
+    # and shapes of arrays, here of three arrays rather than two.
+    directory = self.create_tempdir().full_path
+    state, statistics = _state(1.0)
+    opt_state = [
+        *jax.tree.leaves(state.opt_state),
+        np.arange(7, dtype=np.float32),
+    ]
+    state = dataclasses.replace(state, opt_state=opt_state)
+    _save_flat(directory, 1, state, statistics)
+    template, template_statistics = _state(0.0)
+    with checkpointing.read_only_manager(directory) as checkpoints:
+      restored = checkpointing.restore_ema_params(
+          checkpoints, 1, template.ema_params, template_statistics
+      )
+      with self.assertRaisesRegex(ValueError, '6 arrays.*the 5'):
+        checkpointing.restore(checkpoints, 1, template, template_statistics)
+    jax.tree.map(
+        np.testing.assert_array_equal, restored, (state.ema_params, statistics)
+    )
+
+  def test_flat_layout_of_other_shapes_raises(self):
+    # Orbax restores arrays of other shapes than the template's silently.
+    directory = self.create_tempdir().full_path
+    state, statistics = _state(1.0)
+    other = nnx.State({'a': np.ones(7, np.float32)})
+    _save_flat(
+        directory, 1, dataclasses.replace(state, ema_params=other), statistics
+    )
+    template, template_statistics = _state(0.0)
+    with checkpointing.read_only_manager(directory) as checkpoints:
+      for restore in (
+          lambda: checkpointing.restore(
+              checkpoints, 1, template, template_statistics
+          ),
+          lambda: checkpointing.restore_ema_params(
+              checkpoints, 1, template.ema_params, template_statistics
+          ),
+      ):
+        with self.assertRaisesRegex(ValueError, r'shape \(7,\), not .*\(2,\)'):
+          restore()
+      # Three arrays of parameters, twice, and the statistics are more than
+      # the checkpoint's five arrays.
+      more = nnx.State({k: np.ones(2, np.float32) for k in 'abc'})
+      with self.assertRaisesRegex(ValueError, '5 arrays, fewer than the 7'):
+        checkpointing.restore_ema_params(
+            checkpoints, 1, more, template_statistics
+        )
+
+
+class CheckpointStepTest(absltest.TestCase):
+
+  def test_returns_the_step_or_the_latest(self):
+    directory = self.create_tempdir().full_path
+    self.assertFalse(checkpointing.has_checkpoints(directory))
+    self.assertFalse(
+        checkpointing.has_checkpoints(os.path.join(directory, 'missing'))
+    )
+    with checkpointing.read_only_manager(directory) as checkpoints:
+      with self.assertRaisesRegex(ValueError, 'no training checkpoints'):
+        checkpointing.checkpoint_step(checkpoints, None)
+    for step in (1, 3):
+      _save_flat(directory, step, *_state(1.0))
+    self.assertTrue(checkpointing.has_checkpoints(directory))
+    with checkpointing.read_only_manager(directory) as checkpoints:
+      self.assertEqual(checkpointing.checkpoint_step(checkpoints, None), 3)
+      self.assertEqual(checkpointing.checkpoint_step(checkpoints, 1), 1)
+      with self.assertRaisesRegex(
+          ValueError, r'step 2, only of steps \[1, 3\]'
+      ):
+        checkpointing.checkpoint_step(checkpoints, 2)
+
 
 class CheckModelConfigTest(absltest.TestCase):
 
   def _check(self, record, config=None):
     checkpointing.check_model_config(
-        record, config or _tiny_model_config(), 'name'
+        record, config or _tiny_model_config(), 'name', 'Remedy.'
     )
 
   def test_passes_the_same_config(self):

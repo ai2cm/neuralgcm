@@ -71,8 +71,17 @@ def rollout_trainer(
     model: api.Model,
     experiment_dir: str,
     optimizer: optax.GradientTransformation = DEMO_OPTIMIZER,
+    initial_checkpoint: trainer.InitialCheckpoint | None = None,
 ) -> trainer.RolloutTrainer:
-  """A trainer with one stage of two-step rollouts, scored by CRPS."""
+  """A trainer with one stage of two-step rollouts, scored by CRPS.
+
+  Args:
+    model: The model trained.
+    experiment_dir: Directory of the trainer's checkpoints.
+    optimizer: Optimizer of the model's parameters.
+    initial_checkpoint: Checkpoint of another experiment to start from, if
+      any.
+  """
   grid = demo_test_utils.grids().model.lon_lat_grid
   pressure_volume = cx.coords.compose(
       coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS), grid
@@ -137,7 +146,7 @@ def rollout_trainer(
       optimization_config=trainer.OptimizationConfig(
           optimizer, ema_num_steps=EMA_NUM_STEPS
       ),
-      initial_checkpoint=None,
+      initial_checkpoint=initial_checkpoint,
       checkpoint_config=trainer.CheckpointConfig(
           save_interval_steps=10,
           keep_every_n_steps=10,
