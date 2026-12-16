@@ -40,6 +40,7 @@ from typing import Any
 
 from absl import logging
 import dacite
+from etils import epath
 from flax import nnx
 import jax
 from neuralgcm.plus import inference_checkpoint
@@ -212,9 +213,9 @@ def train_checkpoint_dir(experiment_dir: str) -> str:
   """
   new = os.path.join(experiment_dir, TRAIN_CHECKPOINTS)
   old = os.path.join(experiment_dir, _OLD_TRAIN_CHECKPOINTS)
-  if not os.path.exists(old):
+  if not epath.Path(old).exists():
     return new
-  if os.path.exists(new):
+  if epath.Path(new).exists():
     raise ValueError(
         f'{experiment_dir} has training checkpoints in both {new} and {old}.'
         f' Remove or rename {old}, which is the deprecated name of {new}.'
@@ -261,7 +262,7 @@ def save_inference_checkpoint(
       parameters.
   """
   path = os.path.join(directory, str(step))
-  if os.path.exists(path):
+  if epath.Path(path).exists():
     return
   if jax.process_count() > 1:
     logging.warning(
@@ -270,7 +271,7 @@ def save_inference_checkpoint(
         step,
     )
     return
-  os.makedirs(directory, exist_ok=True)
+  epath.Path(directory).mkdir(parents=True, exist_ok=True)
   inference_checkpoint.save(path, config, model_data, model, ema_params)
   logging.info('Saved the inference checkpoint %s.', path)
 
@@ -550,7 +551,7 @@ def check_latest_model_config(
   This is the checkpoint a run resumes from. See `check_model_config`; a
   checkpoint without a record, or no checkpoint, passes.
   """
-  if not os.path.isdir(directory):
+  if not epath.Path(directory).is_dir():
     return
   with read_only_manager(directory) as checkpoints:
     step = checkpoints.latest_step()

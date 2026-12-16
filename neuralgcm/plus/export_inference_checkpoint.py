@@ -27,6 +27,7 @@ import os
 from absl import app
 from absl import flags
 from absl import logging
+from etils import epath
 from flax import nnx
 from neuralgcm.plus import checkpointing
 from neuralgcm.plus import inference_checkpoint
@@ -79,7 +80,7 @@ def export(experiment_dir: str, step: int | None, output: str | None) -> str:
       output = os.path.join(
           checkpointing.inference_checkpoint_dir(experiment_dir), str(step)
       )
-    if os.path.exists(output):
+    if epath.Path(output).exists():
       raise ValueError(f'{output} exists.')
     record = checkpointing.model_config_record(checkpoints, step)
     model_config = config.model

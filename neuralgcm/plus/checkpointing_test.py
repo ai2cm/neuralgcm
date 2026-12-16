@@ -10,7 +10,10 @@ from unittest import mock
 
 from absl.testing import absltest
 import dacite
+from etils import epath
+from etils.epath import backend as epath_backend
 from flax import nnx
+from fsspec.implementations import memory
 import jax
 from neuralgcm.plus import checkpointing
 from neuralgcm.plus import inference_checkpoint
@@ -170,6 +173,23 @@ class CheckpointScheduleTest(absltest.TestCase):
     self.assertTrue(_saves(schedule, step, previous, preempted=True))
 
 
+@contextlib.contextmanager
+def _in_memory_gcs():
+  """Serves `gs://` paths from an empty filesystem in memory, not from GCS.
+
+  Only for paths read through `etils.epath`: orbax reads and writes the arrays
+  of a checkpoint with tensorstore, which would still go to GCS.
+  """
+  filesystem = memory.MemoryFileSystem(skip_instance_cache=True)
+  # fsspec keeps these on the class, shared by every instance.
+  filesystem.store = {}
+  filesystem.pseudo_dirs = ['']
+  with mock.patch.object(
+      epath_backend.fsspec_backend, 'fs', return_value=filesystem
+  ):
+    yield
+
+
 class TrainCheckpointDirTest(absltest.TestCase):
 
   def test_is_train_checkpoints(self):
@@ -192,6 +212,21 @@ class TrainCheckpointDirTest(absltest.TestCase):
     root.mkdir('train_checkpoints')
     with self.assertRaisesRegex(ValueError, 'both'):
       checkpointing.train_checkpoint_dir(root.full_path)
+
+  def test_is_the_checkpoints_directory_of_an_older_run_in_a_bucket(self):
+    root = 'gs://bucket/run'
+    old = f'{root}/checkpoints'
+    with _in_memory_gcs():
+      epath.Path(old).mkdir(parents=True)
+      self.assertEqual(checkpointing.train_checkpoint_dir(root), old)
+
+  def test_raises_with_both_directories_in_a_bucket(self):
+    root = 'gs://bucket/run'
+    with _in_memory_gcs():
+      epath.Path(f'{root}/checkpoints').mkdir(parents=True)
+      epath.Path(f'{root}/train_checkpoints').mkdir(parents=True)
+      with self.assertRaisesRegex(ValueError, 'both'):
+        checkpointing.train_checkpoint_dir(root)
 
 
 def _state(value: float) -> tuple[training.TrainState, nnx.State]:
