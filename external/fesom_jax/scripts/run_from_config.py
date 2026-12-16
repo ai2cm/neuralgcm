@@ -141,7 +141,7 @@ def main():
                          "solver-tolerance-equivalent, NOT bit-identical). A/B + cert knob.")
     ap.add_argument("--precision", choices=["double", "single"], default=None,
                     help="override cfg.precision: 'single' = FESOM2's single-precision build (#1207 policy; "
-                         "CORE2 production physics only); default: the config's (double)")
+                         "PP or classical TKE, mEVP sea ice or none, the forced path); default: the config's (double)")
     ap.add_argument("--ic-f32", action="store_true",
                     help="cold start only: round the initial T and S to float32 (the single-precision gate's "
                          "envelope: a double-precision run from a float32-sized perturbation)")
