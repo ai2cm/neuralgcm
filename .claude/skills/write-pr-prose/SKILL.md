@@ -16,7 +16,7 @@ A reviewer with limited time should be able to tell from the top of the descript
 
 - **Motivation:** a few plain sentences on the problem: what could not be done, or went wrong, before this change, and who needs it. No symbol names are needed to follow it.
 - **What the PR does:** a short paragraph on the behavior after the change, including what stays the same for existing users (defaults, configs and checkpoints that still work).
-- **Where to look:** the few places that need a reviewer's judgment, such as new physics or numerics, a design choice with alternatives, or a compatibility rule, and which parts are mechanical. If the diff shows changes that belong to another PR, as when a branch merges one that its base does not contain, name those files and the PR that reviews them.
+- **Where to look:** the few places that need a reviewer's judgment, such as new physics or numerics, a design choice with alternatives, or a compatibility rule, and which parts are mechanical.
 - **Changes:** the template's bullets, one per symbol or script, grouping related symbols.
 - **Not verified**, and possible follow-on work, when there is any.
 - The template's checklist.
