@@ -20,6 +20,9 @@ from terrax.core import transforms
 from terrax.core import typing
 
 _PROGNOSTICS = 'prognostics'
+# Name of the value of the `precipitation_plus_evaporation` tendency
+# diagnostic, see `tendency_diagnostics`.
+P_PLUS_E_KEY = 'precipitation_plus_evaporation_rate'
 
 
 class OperatorConfig(abc.ABC):
@@ -58,8 +61,11 @@ def _column_network(
       randomness=randomness,
       shared_randomness=shared_randomness,
       parts=parts,
+      owns_randomness=False,
   )
-  state_shapes = parts.state_shapes
+  state_shapes = features_lib.input_shapes(
+      parts.state_shapes, selected, component
+  )
   return features_lib.normalized_column_network(
       input_shapes=state_shapes,
       raw_features=transforms.Merge(
@@ -191,13 +197,29 @@ class WaterBudgetConfig:
 
   def build(
       self, shared: shared_values_lib.SharedValues
-  ) -> shared_values_lib.ConstrainWaterBudget:
-    return shared_values_lib.ConstrainWaterBudget(
-        shared,
-        var_to_constrain=self.constrain,
-        precipitation_key=self.precipitation,
-        evaporation_key=self.evaporation,
-    )
+  ) -> list[typing.Transform]:
+    """Builds transforms constraining predictions in a `Sequential`.
+
+    Args:
+      shared: The shared values of the model.
+
+    Returns:
+      Transforms to append to a `Sequential` whose outputs so far are the
+      predictions: the first reads precipitation plus evaporation from the
+      inputs of the `Sequential`, or from `shared` behind an `NnxAdapter`,
+      and the second constrains the predictions with it.
+    """
+    return [
+        transforms.MergeFromSource(
+            shared_values_lib.SharedValueFeatures(shared, [P_PLUS_E_KEY])
+        ),
+        shared_values_lib.ConstrainWaterBudget(
+            var_to_constrain=self.constrain,
+            precipitation_key=self.precipitation,
+            evaporation_key=self.evaporation,
+            p_plus_e_key=P_PLUS_E_KEY,
+        ),
+    ]
 
 
 @OPERATORS.register('surface')
@@ -271,13 +293,14 @@ class SurfaceOperatorConfig(OperatorConfig):
             shifts=parts.data.scale_table(self.means),
         ),
     ]
+    # The network stays at the same path with or without a water budget.
+    stages: list[typing.Transform] = [transforms.Sequential(predict)]
     if self.water_budget is not None:
-      predict.append(self.water_budget.build(parts.shared_values))
+      stages += self.water_budget.build(parts.shared_values)
     return observation_operators.TransformObservationOperator(
-        transforms.Sequential([
-            transforms.Sequential(predict),
-            transforms.MergeFromSource(transforms.SelectKeys('time')),
-        ])
+        transforms.Sequential(
+            [*stages, transforms.MergeFromSource(transforms.SelectKeys('time'))]
+        )
     )
 
 

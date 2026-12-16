@@ -150,10 +150,15 @@ physics step rather than from the state.
 each variable entering or leaving the model. Datasets and queries whose keys
 start with `nondim_` are in sim units instead.
 
-**Shared values**: values one component computes and others read, such as
-samples of shared random processes and tendency diagnostics. Components
-wrapped by separate NNX adapters cannot share state, so the model passes
-these values to them with the forcings.
+**Named values**: values the model computes and passes to a component by
+name: forcings at the time of the state, samples of random processes and
+values of tendency diagnostics. The model holds the state behind them, so a
+component reading them has none of its own. Components of the physics step
+read them from their inputs; components wrapped by an NNX adapter are passed
+them with the forcings.
+
+**Shared values**: named values that several components read, such as samples
+of a shared random process and values of tendency diagnostics.
 
 **Model data** (`ModelData`): values read from data files that a model is
 built from: orography, the land/sea mask and scale tables. They are meant to

@@ -74,11 +74,11 @@ class NnxAdapterTest(absltest.TestCase):
 
   def test_shared_parameters_and_dynamic_inputs_are_allowed(self):
     pair = _Pair(_Embedding())
-    nnx_adapter.check_no_shared_state([pair.a, pair.b])
+    nnx_adapter.check_no_shared_state([pair.a.module, pair.b.module])
 
   def test_shared_constants_are_allowed(self):
     pair = _Pair(_Constants())
-    nnx_adapter.check_no_shared_state([pair.a, pair.b])
+    nnx_adapter.check_no_shared_state([pair.a.module, pair.b.module])
 
   def test_changing_constants_raises(self):
     for name in ('weight', 'orography', 'mask', 'correlation', 'unknown'):
@@ -134,7 +134,7 @@ class NnxAdapterTest(absltest.TestCase):
 
   def test_shared_normalization_is_allowed(self):
     pair = _Pair(transforms.StreamNorm({'x': cx.Scalar()}))
-    nnx_adapter.check_no_shared_state([pair.a, pair.b])
+    nnx_adapter.check_no_shared_state([pair.a.module, pair.b.module])
 
   def test_collecting_normalization_statistics_updates_module(self):
     inputs = {'x': cx.field(jnp.array(3.0))}
@@ -185,7 +185,7 @@ class NnxAdapterTest(absltest.TestCase):
     with self.assertRaisesRegex(
         ValueError, "_User shares mutable state at 'shared/count' with _User"
     ):
-      nnx_adapter.check_no_shared_state([pair.a, pair.b])
+      nnx_adapter.check_no_shared_state([pair.a.module, pair.b.module])
 
   def test_shared_parameter_gradient_sums_uses(self):
     pair = _Pair(_Embedding())

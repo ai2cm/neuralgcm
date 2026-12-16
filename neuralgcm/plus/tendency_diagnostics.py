@@ -8,7 +8,6 @@ import dataclasses
 from typing import Any
 
 from neuralgcm.plus import features as features_lib
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import operators as operators_lib
 from neuralgcm.plus import registry
 from neuralgcm.plus import shared_values as shared_values_lib
@@ -18,7 +17,7 @@ from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.core import diagnostics
 from terrax.core import typing
 
-P_PLUS_E_KEY = 'precipitation_plus_evaporation_rate'
+P_PLUS_E_KEY = operators_lib.P_PLUS_E_KEY
 
 
 class TendencyDiagnosticConfig(abc.ABC):
@@ -171,7 +170,8 @@ class TendencyDiagnosticSelector:
       shared: shared_values_lib.SharedValues,
   ) -> dict[str, typing.ObservationOperator]:
     """Operators observing the values of `diagnostic`, by `operator_keys`."""
-    names = nnx_adapter.NnxAdapter(diagnostic).diagnostic_value_names()
+    # A newly built diagnostic holds its initial values.
+    names = diagnostic.diagnostic_values()
     return {
         k: operators_lib.shared_values_operator(shared, names)
         for k in self.operator_keys

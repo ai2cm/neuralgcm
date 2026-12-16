@@ -111,6 +111,7 @@ class AssimilationCorrectionConfig:
         randomness=self.randomness,
         shared_randomness=self.shared_randomness,
         parts=parts,
+        owns_randomness=False,
         reads_state=False,
     )
     timedelta = self.timedelta_coord()
@@ -122,6 +123,7 @@ class AssimilationCorrectionConfig:
         k: cx.shape_struct_field(data_coord)
         for k in source_variables(parts.tracers)
     } | {'time': time_shape}
+    input_shapes = features_lib.input_shapes(input_shapes, selected, _COMPONENT)
     input_state = transforms.Sequential([
         transforms.SelectKeys(
             [_GEOPOTENTIAL, 'time'], invert=True, strict=False

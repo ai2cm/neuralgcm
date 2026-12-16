@@ -28,6 +28,7 @@ from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import orography as orography_lib
+from neuralgcm.plus import shared_values
 from neuralgcm.plus import test_utils
 from neuralgcm.plus.scripts import make_demo_model_data
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
@@ -150,6 +151,7 @@ def feature_parts(seed: int = 0) -> features_lib.FeatureParts:
       sim_units=test_utils.SIM_UNITS,
       tracers=test_utils.TRACER_NAMES,
       physics_timestep=np.timedelta64(1, 'h'),
+      shared_randomness={},
       rngs=nnx.Rngs(seed),
   )
 
@@ -373,6 +375,9 @@ def plus_model(
       components.learned_physics,
       renames | {'randomness': 'advance_grf'},
       aliases=_land_sea_mask_alias(('features_transform',)),
+      # Forcing features hold the model's shared values, to read forcings
+      # from behind an adapter.
+      ignore=('shared',),
   )
   copy_state(
       reference.assimilation_sources['pressure'].correction,
@@ -382,7 +387,7 @@ def plus_model(
   # The demo's operators read their own instance of a random process and the
   # diagnostic they are constrained by, which are shared values here.
   observation_renames = renames | {'sea_ice_embedding': 'surface_embedding'}
-  ignore = ('randomness', 'observe_grf', 'p_plus_e_diagnostic')
+  ignore = ('randomness', 'observe_grf', 'p_plus_e_diagnostic', 'shared')
   operator_features = {
       'era5:pressure': ('observation_correction', 'transforms', 0),
       'era5:surface': ('transform',) + ('transforms', 0) * 2,
@@ -429,6 +434,26 @@ def set_forcings(module, values=None):
       module, dynamic_io.DynamicInputSlice
   ):
     m.update_dynamic_inputs(values)
+
+
+def named_values(
+    module, inputs: dict[str, cx.Field], seed: int = 0
+) -> dict[str, cx.Field]:
+  """Named values a model would pass to `module` with `inputs`.
+
+  These are `forcings()` at the time of `inputs` and samples of the random
+  fields `module` owns, from the keys `sample_random_processes` gives to the
+  processes of a terrax module seeded by `init_random_processes`.
+  """
+  values = shared_values.forcing_values([module], forcings(), inputs['time'])
+  owned = module_utils.retrieve_subclass_modules(
+      module, shared_values.OwnedRandomnessFeatures
+  )
+  rng = cx.field(jax.random.key(seed))
+  keys = cx.cmap(lambda k: tuple(jax.random.split(k, len(owned))))(rng)
+  for features, key in zip(owned, keys):
+    values[features.feature_name] = features.value(features.initial_state(key))
+  return values
 
 
 def prognostics(hours: int = 1) -> dict[str, cx.Field]:

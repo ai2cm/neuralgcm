@@ -49,13 +49,20 @@ class LearnedPhysicsConfigTest(absltest.TestCase):
                 'land_sea_mask',
             ): _PREFIX + ('surface_covariates', 'features', 'land_sea_mask'),
         },
+        # Forcing features hold shared values, set only behind an adapter.
+        ignore=('shared',),
     )
-    demo_test_utils.set_forcings(physics)
 
     inputs = demo_test_utils.prognostics()
     expected = reference(inputs)
-    actual = physics(inputs)
-    self.assertEqual(set(actual), set(expected))
+    named = demo_test_utils.named_values(physics, inputs)
+    self.assertEqual(
+        set(named),
+        {'advance_grf', 'sea_surface_temperature', 'sea_ice_cover'},
+    )
+    actual = physics(inputs | named)
+    # The parameterization also returns a zero tendency for each named value.
+    self.assertEqual(set(actual), set(expected) | set(named))
     for k in expected:
       with self.subTest(k):
         self.assertTrue(np.any(expected[k].data != 0))

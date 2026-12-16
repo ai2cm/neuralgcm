@@ -86,6 +86,7 @@ class FeatureParts:
       sim_units: units.SimUnits,
       tracers: Sequence[str],
       physics_timestep: np.timedelta64,
+      shared_randomness: Mapping[str, RandomFieldConfig],
       rngs: nnx.Rngs,
   ):
     self.grids = grids
@@ -94,6 +95,7 @@ class FeatureParts:
     self.sim_units = sim_units
     self.tracers = tuple(tracers)
     self.physics_timestep = physics_timestep
+    self._shared_randomness = dict(shared_randomness)
     self.rngs = rngs
 
   @property
@@ -112,6 +114,18 @@ class FeatureParts:
   def shared_values(self) -> shared_values_lib.SharedValues:
     """The shared values of the model, see `shared_values`."""
     return shared_values_lib.SharedValues()
+
+  @functools.cached_property
+  def shared_randomness(
+      self,
+  ) -> dict[str, shared_values_lib.SharedRandomProcess]:
+    """The model's shared random processes, by the name of their sample."""
+    return {
+        name: shared_values_lib.SharedRandomProcess(
+            config.build(self), self.grid
+        )
+        for name, config in self._shared_randomness.items()
+    }
 
   @functools.cached_property
   def gradients(self) -> transforms.ToModalWithDerivatives:
@@ -159,11 +173,15 @@ class Feature:
       not normalize them.
     reads_state: Whether the transform reads the model's prognostic state, so
       components whose inputs are not model states cannot use it.
+    named_shapes: Shapes of the named values the transform reads, by name
+      (see GLOSSARY.md). A component includes them in the input shapes its
+      transforms are built for, see `input_shapes`.
   """
 
   transform: typing.Transform
   normalized: bool = False
   reads_state: bool = False
+  named_shapes: Mapping[str, cx.Field] = dataclasses.field(default_factory=dict)
 
 
 class FeatureConfig(abc.ABC):
@@ -345,20 +363,22 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
 
   def build(self, name, parts):
     grid = parts.grid
-    sst = feature_transforms.DynamicInputFeatures(
-        (_SEA_SURFACE_TEMPERATURE,),
+    sst = shared_values_lib.ForcingValueFeatures(
+        parts.shared_values,
         dynamic_io.DynamicInputSlice(
             keys_to_coords={_SEA_SURFACE_TEMPERATURE: grid},
             observation_key=self.forcing_key,
         ),
     )
-    sea_ice = feature_transforms.DynamicInputFeatures(
-        (_SEA_ICE_COVER,),
+    sea_ice = shared_values_lib.ForcingValueFeatures(
+        parts.shared_values,
         dynamic_io.DynamicInputSlice(
             keys_to_coords={_SEA_ICE_COVER: grid},
             observation_key=self.forcing_key,
         ),
     )
+    named_shapes = sst.named_shapes | sea_ice.named_shapes
+    shapes = _with_named_shapes(parts.state_shapes, named_shapes, name)
     lowest_level = transforms.Sequential([
         transforms.SelectKeys(['temperature', 'specific_humidity']),
         atm_transforms.PrognosticsWithVelocityAndGrads(
@@ -384,7 +404,7 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
 
     def column_network(raw_features):
       return normalized_column_network(
-          input_shapes=parts.state_shapes,
+          input_shapes=shapes,
           raw_features=raw_features,
           target_split_axes={name: axis},
           network_factory=self.network.column_network_factory(),
@@ -406,6 +426,7 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
             mesh=parts.mesh,
         ),
         reads_state=True,
+        named_shapes=named_shapes,
     )
 
 
@@ -432,7 +453,7 @@ class FeatureSelector:
 class RandomFieldConfig:
   """Gaussian random fields over a range of length and time scales.
 
-  Not a registered feature: a random process is advanced by the component
+  Not a registered feature: a random process is advanced with the component
   that owns it, so each learned component configures its own randomness.
 
   Parameters:
@@ -489,7 +510,11 @@ class RandomFieldConfig:
     )
 
   def build_feature(self, name: str, parts: FeatureParts) -> Feature:
-    """Builds random fields read as a feature named `name`."""
+    """Builds random fields read as a feature named `name`.
+
+    The feature holds the state of its random process, so it is for
+    components wrapped by an `NnxAdapter`.
+    """
     return Feature(
         feature_transforms.RandomnessFeatures(
             random_process=self.build(parts),
@@ -499,13 +524,72 @@ class RandomFieldConfig:
         normalized=True,
     )
 
+  def build_owned_feature(self, name: str, parts: FeatureParts) -> Feature:
+    """Builds random fields read as a feature named `name` from the inputs.
+
+    The caller of the component holds the state of the random process and
+    passes its sample as a named value, see `OwnedRandomnessFeatures`.
+    """
+    transform = shared_values_lib.OwnedRandomnessFeatures(
+        random_process=self.build(parts), coord=parts.grid, feature_name=name
+    )
+    return Feature(
+        transform, normalized=True, named_shapes=transform.named_shapes
+    )
+
 
 def shared_randomness_feature(name: str, parts: FeatureParts) -> Feature:
   """The sample of the model's shared random process `name`, as a feature."""
+  processes = parts.shared_randomness
+  if name not in processes:
+    raise ValueError(
+        f'Shared random process {name!r} is not defined, available:'
+        f' {sorted(processes)}.'
+    )
   return Feature(
       shared_values_lib.SharedValueFeatures(parts.shared_values, [name]),
       normalized=True,
+      named_shapes={name: processes[name].sample_shape()},
   )
+
+
+def _with_named_shapes(
+    shapes: Mapping[str, cx.Field],
+    named_shapes: Mapping[str, cx.Field],
+    component: str,
+) -> dict[str, cx.Field]:
+  """Returns `shapes` of a component's inputs with `named_shapes` added."""
+  if clash := sorted(set(shapes) & set(named_shapes)):
+    raise ValueError(
+        f'{component} reads named values {clash} with the names of its'
+        f' inputs {sorted(shapes)}.'
+    )
+  return {**shapes, **named_shapes}
+
+
+def input_shapes(
+    shapes: Mapping[str, cx.Field],
+    selected: Mapping[str, Feature],
+    component: str,
+) -> dict[str, cx.Field]:
+  """Shapes of the inputs a component's features are built for.
+
+  A feature reads named values from the inputs of its component where the
+  model passes them there, so shape evaluations when building the component
+  need their shapes too.
+
+  Args:
+    shapes: Shapes of the component's own inputs, such as the prognostics.
+    selected: Features the component reads, by name.
+    component: Name of the component, for error messages.
+
+  Returns:
+    `shapes` with the shapes of the named values the features read.
+  """
+  named_shapes = {}
+  for feature in selected.values():
+    named_shapes |= feature.named_shapes
+  return _with_named_shapes(shapes, named_shapes, component)
 
 
 def check_input_names(
@@ -541,6 +625,7 @@ def component_features(
     randomness: Mapping[str, RandomFieldConfig],
     shared_randomness: Sequence[str],
     parts: FeatureParts,
+    owns_randomness: bool,
     reads_state: bool = True,
 ) -> dict[str, Feature]:
   """The features a component reads besides those of its own inputs.
@@ -552,15 +637,21 @@ def component_features(
     randomness: The component's own random fields, by feature name.
     shared_randomness: Names of the shared random processes it reads.
     parts: Parts that the features of the model are built from.
+    owns_randomness: Whether the component's caller holds the state of its
+      own random fields and passes their samples in the inputs, as the
+      physics step does for learned physics. Otherwise the features hold the
+      state themselves, for an `NnxAdapter` to carry.
     reads_state: Whether the component's inputs are model states.
 
   Returns:
     The features, by name.
   """
   selected = select(features, names, component, reads_state)
-  selected |= {
-      name: c.build_feature(name, parts) for name, c in randomness.items()
-  }
+  for name, config in randomness.items():
+    if owns_randomness:
+      selected[name] = config.build_owned_feature(name, parts)
+    else:
+      selected[name] = config.build_feature(name, parts)
   selected |= {
       name: shared_randomness_feature(name, parts) for name in shared_randomness
   }

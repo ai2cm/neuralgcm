@@ -8,8 +8,6 @@ from typing import Any, TypeVar, final
 import coordax as cx
 from flax import nnx
 import jax
-import jax_datetime as jdt
-import numpy as np
 from terrax.core import diagnostics
 from terrax.core import dynamic_io
 from terrax.core import module_utils
@@ -68,7 +66,7 @@ class NnxAdapter(nnx.Module):
   Modules wrapped by different adapters must not share state carried in
   contexts: each adapter carries its own copy, so updates through one would not
   be seen by another. Shared constants and dynamic inputs are fine. Use
-  `check_no_shared_state` on a group of adapters to enforce this.
+  `check_no_shared_state` on the wrapped modules to enforce this.
   """
 
   def __init__(self, module: nnx.Module):
@@ -200,59 +198,44 @@ class NnxAdapter(nnx.Module):
       process.advance()
     return self._context_after_call(module)
 
-  def advance_clocks(
-      self, context: NnxContext, timedelta: np.timedelta64
-  ) -> NnxContext:
-    """Returns the context with temporal diagnostic clocks advanced."""
-    module = self._copy(context)
-    inputs = {'timedelta': jdt.to_timedelta(timedelta)}
-    for diagnostic in module_utils.retrieve_subclass_modules(
-        module, diagnostics.TemporalDiagnosticModule
-    ):
-      diagnostic.advance_clock(inputs)
-    return self._context_after_call(module)
 
-  def diagnostic_values(self, context: NnxContext) -> dict[str, cx.Field]:
-    """Returns values of the diagnostic modules held in `context`."""
-    module = self._copy(context)
-    values = {}
-    for diagnostic in module_utils.retrieve_subclass_modules(
-        module, diagnostics.DiagnosticModule
-    ):
-      values |= diagnostic.diagnostic_values()
-    return values
-
-  def diagnostic_value_names(self) -> set[str]:
-    """Returns names of the values of the wrapped diagnostic modules."""
-    return set(self.diagnostic_values(self.init_context(None)))
-
-  def _context_variable_paths(self) -> dict[int, str]:
-    """Returns the paths of context variables, keyed by variable identity."""
-    state = nnx.state(self.module, _CONTEXT)
-    leaves = jax.tree_util.tree_leaves_with_path(
-        state, is_leaf=lambda x: isinstance(x, nnx.Variable)
-    )
-    return {id(v): _format_path(path) for path, v in leaves}
-
-
-def check_no_shared_state(adapters: Iterable[NnxAdapter]) -> None:
-  """Raises if modules wrapped by different adapters share context state.
-
-  Constants and dynamic inputs may be shared: constants are never updated by
-  calls, and every adapter sets dynamic inputs from the same forcings.
+def variable_paths(module: nnx.Module, *filters) -> dict[int, str]:
+  """Returns paths of the variables of `module`, keyed by variable identity.
 
   Args:
-    adapters: Adapters to check.
+    module: Module to search.
+    *filters: nnx filters; variables matching any of them are returned.
+  """
+  state = nnx.state(module, nnx.Any(*filters))
+  leaves = jax.tree_util.tree_leaves_with_path(
+      state, is_leaf=lambda x: isinstance(x, nnx.Variable)
+  )
+  return {id(v): _format_path(path) for path, v in leaves}
+
+
+def check_no_shared_state(modules: Iterable[nnx.Module]) -> None:
+  """Raises if `modules` share simulation state with each other.
+
+  The state of each module is held separately: an adapter carries a context
+  for the module it wraps, and the caller of a module called directly holds
+  the state passed to it. An update of state shared by two modules through
+  one would therefore not be seen by the other. Constants and dynamic inputs
+  may be shared: constants are never updated by calls, and dynamic inputs are
+  set from the same forcings.
+
+  Args:
+    modules: Modules whose state is held separately, such as those wrapped by
+      different adapters.
   """
   seen: dict[int, str] = {}
-  for adapter in adapters:
-    name = type(adapter.module).__name__
-    paths = adapter._context_variable_paths()  # pylint: disable=protected-access
+  for module in modules:
+    name = type(module).__name__
+    paths = variable_paths(module, _CONTEXT)
     for variable_id, path in paths.items():
       if variable_id in seen:
         raise ValueError(
             f'{name} shares mutable state at {path!r} with {seen[variable_id]},'
-            ' which each adapter would update separately.'
+            ' which would be updated separately for each.'
         )
     seen |= {k: f'{name} at {path!r}' for k, path in paths.items()}
 

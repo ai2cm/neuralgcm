@@ -71,7 +71,9 @@ class LearnedPhysicsConfig:
       parts: Parts that the features of the model are built from.
 
     Returns:
-      Learned physics mapping prognostics to their tendencies.
+      Learned physics mapping prognostics, and the named values its features
+      read, to tendencies of the prognostics. It also returns a zero tendency
+      for each named value, as for any input it does not predict.
     """
     selected = features_lib.component_features(
         component=_COMPONENT,
@@ -80,8 +82,12 @@ class LearnedPhysicsConfig:
         randomness=self.randomness,
         shared_randomness=self.shared_randomness,
         parts=parts,
+        owns_randomness=True,
     )
-    state_shapes = parts.state_shapes
+    # Named values are read from the inputs, alongside the prognostics.
+    state_shapes = features_lib.input_shapes(
+        parts.state_shapes, selected, _COMPONENT
+    )
     raw_features = transforms.Merge(
         {k: f.transform for k, f in selected.items()}
         | {_PROGNOSTICS: parts.prognostics}

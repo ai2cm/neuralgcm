@@ -55,8 +55,9 @@ class FeaturesTest(absltest.TestCase):
 
   def test_output_keys_follow_names(self):
     shapes = self.parts.state_shapes
+    # A feature reading named values is given their shapes with the state's.
     keys = {
-        name: set(f.transform.output_shapes(shapes))
+        name: set(f.transform.output_shapes({**shapes, **f.named_shapes}))
         for name, f in self.features.items()
     }
     self.assertEqual(
@@ -121,11 +122,15 @@ class FeaturesTest(absltest.TestCase):
       with self.subTest(name):
         expected_module = nnx.clone(reference[demo_names.get(name, name)])
         demo_test_utils.randomize_statistics(expected_module)
-        demo_test_utils.copy_state(expected_module, feature.transform)
+        # Forcing features hold shared values, set only behind an adapter.
+        demo_test_utils.copy_state(
+            expected_module, feature.transform, ignore=('shared',)
+        )
         demo_test_utils.set_forcings(expected_module)
-        demo_test_utils.set_forcings(feature.transform)
+        named = demo_test_utils.named_values(feature.transform, inputs)
+        self.assertEqual(set(named), set(feature.named_shapes))
         expected = expected_module(inputs)
-        actual = feature.transform(inputs)
+        actual = feature.transform(inputs | named)
         self.assertEqual(set(actual), set(expected))
         for k in expected:
           np.testing.assert_array_equal(
