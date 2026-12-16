@@ -39,15 +39,11 @@ import jax.numpy as jnp
 from . import precision as PR
 from . import (adjoint_stab, ale, eos, gm, gm_redi, halo, kpp, momentum, pgf, pp, ssh,
                tke, tracer_adv, tracer_diff)
-from .config import DT_DEFAULT, VCPW
+from .config import DT_DEFAULT, S_FLOOR, VCPW
 from .mesh import Mesh
 from .params import Params
 from .ssh import SSHOperator
 from .state import State
-
-# Salinity floor S = max(S, 0.5) on wet layers (fesom_step.c:382-393) — a stability
-# clamp for confined brackish seas; a no-op while S ≈ 35, needed for CORE2.
-S_FLOOR = 0.5
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

@@ -597,6 +597,7 @@ def thermo_cpl(cfg, fc: FluxConfig, *, A, h, hsn, ice_temp_old, apnd, hpnd, ipnd
     a2ihf = cf.heat_ico
     evap, subli, rain, snow = cf.evap, cf.subl, cf.prec_rain, cf.prec_snow
     rsss = S_oc                                  # ref_sss_local
+    rsss_safe = ice_thermo.salinity_divisor(rsss)
     A_in, h_in, hsn_in = A, h, hsn
 
     # --- surface temperature (ice_surftemp, use_atm_ice_tskin) and albedo, before the growth ---
@@ -693,7 +694,7 @@ def thermo_cpl(cfg, fc: FluxConfig, *, A, h, hsn, ice_temp_old, apnd, hpnd, ipnd
         fw = PmEocn * rhofwt + fwice + fwsnw
         rsf = fwice * Sice / rhowat
     else:
-        fwice = -dhgrowth * rhoice * (rsss - Sice) / rsss
+        fwice = -dhgrowth * rhoice * (rsss - Sice) / rsss_safe
         fwsnw = -dhsngrowth * rhosno
         fw = PmEocn * rhofwt + fwice + fwsnw
         rsf = jnp.zeros_like(fw)
@@ -718,7 +719,7 @@ def thermo_cpl(cfg, fc: FluxConfig, *, A, h, hsn, ice_temp_old, apnd, hpnd, ipnd
     if not use_virt_salt:
         rsf = rsf - dhflice * rhoice * Sice / rhowat
     else:
-        fw = fw + dhflice * rhoice * Sice / rsss
+        fw = fw + dhflice * rhoice * Sice / rsss_safe
     fw = fw / rhowat
 
     keep = non_cavity
