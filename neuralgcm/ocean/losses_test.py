@@ -86,9 +86,11 @@ class UnstructuredMeshMseTest(parameterized.TestCase):
     names = ('temperature', 'sea_surface_height')
     weight_by = []
     if by_area:
-      weight_by.append(losses.cell_area_weighting(stepper, names))
+      weight_by.append(losses.unstructured_mesh_area_weighting(stepper, names))
     if by_mask:
-      weight_by.append(losses.ocean_mask_weighting(stepper, names))
+      weight_by.append(
+          losses.unstructured_mesh_ocean_mask_weighting(stepper, names)
+      )
     evaluator = evaluators.Evaluator(
         metrics={'mse': deterministic_losses.MSE()},
         aggregators=aggregation.Aggregator(
@@ -131,56 +133,72 @@ def _water_below_a_level_with_none(stepper):
   # one weight for each of the two levels that hold ocean, the top and the
   # third, so that only the gap between them is refused
   with _with_a_dry_middle_level(stepper):
-    return losses.variable_scaler(stepper, {'salinity': (1.0, 2.0)})
+    return losses.unstructured_mesh_variable_scaler(
+        stepper, {'salinity': (1.0, 2.0)}
+    )
 
 
 # What the loss's pieces refuse, each a function of the small mesh's stepper.
 _REFUSALS: dict[str, Callable[[testing.LightStepper], object]] = {
     # variables the stepper does not take
     'weights_by_area_of_another_variable': lambda s: (
-        losses.cell_area_weighting(s, ('density',))
+        losses.unstructured_mesh_area_weighting(s, ('density',))
     ),
     'weights_by_mask_of_another_variable': lambda s: (
-        losses.ocean_mask_weighting(s, ('density',))
+        losses.unstructured_mesh_ocean_mask_weighting(s, ('density',))
     ),
     # levels the mask cannot be restricted to
-    'a_level_it_lacks': lambda s: losses.ocean_mask_weighting(
+    'a_level_it_lacks': lambda s: losses.unstructured_mesh_ocean_mask_weighting(
         s, ('temperature',), level=3
     ),
-    'a_bool_level': lambda s: losses.ocean_mask_weighting(
+    'a_bool_level': lambda s: losses.unstructured_mesh_ocean_mask_weighting(
         s, ('temperature',), level=True
     ),
-    'the_surface_on_a_level': lambda s: losses.ocean_mask_weighting(
-        s, ('sea_surface_height',), level=0
+    'the_surface_on_a_level': (
+        lambda s: losses.unstructured_mesh_ocean_mask_weighting(
+            s, ('sea_surface_height',), level=0
+        )
     ),
-    'a_level_without_ocean': lambda s: losses.ocean_mask_weighting(
-        testing.dry_cell_stepper(node_wet_levels=np.full(6, 2)),
-        ('temperature',),
-        level=2,
+    'a_level_without_ocean': (
+        lambda s: losses.unstructured_mesh_ocean_mask_weighting(
+            testing.dry_cell_stepper(node_wet_levels=np.full(6, 2)),
+            ('temperature',),
+            level=2,
+        )
     ),
     # weights that are not one positive number, or one per wet level
-    'a_zero_weight': lambda s: losses.variable_scaler(s, {'salinity': 0.0}),
-    'a_negative_weight': lambda s: losses.variable_scaler(
+    'a_zero_weight': lambda s: losses.unstructured_mesh_variable_scaler(
+        s, {'salinity': 0.0}
+    ),
+    'a_negative_weight': lambda s: losses.unstructured_mesh_variable_scaler(
         s, {'salinity': -1.0}
     ),
-    'a_weight_not_finite': lambda s: losses.variable_scaler(
+    'a_weight_not_finite': lambda s: losses.unstructured_mesh_variable_scaler(
         s, {'salinity': np.nan}
     ),
-    'a_bool_weight': lambda s: losses.variable_scaler(s, {'salinity': True}),
-    'a_string_weight': lambda s: losses.variable_scaler(
+    'a_bool_weight': lambda s: losses.unstructured_mesh_variable_scaler(
+        s, {'salinity': True}
+    ),
+    'a_string_weight': lambda s: losses.unstructured_mesh_variable_scaler(
         s, {'salinity': _A_STRING}
     ),
-    'no_weights_per_level': lambda s: losses.variable_scaler(
+    'no_weights_per_level': lambda s: losses.unstructured_mesh_variable_scaler(
         s, {'salinity': ()}
     ),
-    'too_few_weights_per_level': lambda s: losses.variable_scaler(
-        s, {'salinity': (1.0, 2.0)}
+    'too_few_weights_per_level': (
+        lambda s: losses.unstructured_mesh_variable_scaler(
+            s, {'salinity': (1.0, 2.0)}
+        )
     ),
-    'a_negative_weight_on_a_level': lambda s: losses.variable_scaler(
-        s, {'salinity': (1.0, -2.0, 3.0)}
+    'a_negative_weight_on_a_level': (
+        lambda s: losses.unstructured_mesh_variable_scaler(
+            s, {'salinity': (1.0, -2.0, 3.0)}
+        )
     ),
-    'weights_per_level_off_the_levels': lambda s: losses.variable_scaler(
-        s, {'sea_surface_height': (1.0, 2.0, 3.0)}
+    'weights_per_level_off_the_levels': (
+        lambda s: losses.unstructured_mesh_variable_scaler(
+            s, {'sea_surface_height': (1.0, 2.0, 3.0)}
+        )
     ),
     'water_below_a_level_with_none': _water_below_a_level_with_none,
 }

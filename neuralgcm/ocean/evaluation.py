@@ -6,8 +6,9 @@ each of its values as `{schema name}.{dataset}.{metric}/{variable}`.
 `unstructured_mesh_forecast_metrics` is that evaluator for an ocean on an
 unstructured mesh: metrics of the stepper's inputs, the fields the model
 forecasts, each averaged over the ocean's area on its layout
-(`losses.cell_area_weighting` and `losses.ocean_mask_weighting`), over the
-forecasts and over their lead times, in the field's own units:
+(`losses.unstructured_mesh_area_weighting` and
+`losses.unstructured_mesh_ocean_mask_weighting`), over the forecasts and over
+their lead times, in the field's own units:
 
   rmse           the root mean squared error of every input;
   bias           its mean error, the forecast's drift, which the RMSE hides;
@@ -64,10 +65,13 @@ def unstructured_mesh_forecast_metrics(
   )
   every_input = transforms.SelectKeys(keys=inputs)
   on_levels = transforms.SelectKeys(keys=layered)
-  area = losses.cell_area_weighting(stepper, inputs)
+  area = losses.unstructured_mesh_area_weighting(stepper, inputs)
   whole = aggregation.Aggregator(
       dims_to_reduce=losses.DIMS_TO_REDUCE,
-      weight_by=[area, losses.ocean_mask_weighting(stepper, inputs)],
+      weight_by=[
+          area,
+          losses.unstructured_mesh_ocean_mask_weighting(stepper, inputs),
+      ],
   )
   metrics: dict[str, base.Metric] = {
       'rmse': deterministic_metrics.RMSE(),
@@ -86,7 +90,9 @@ def unstructured_mesh_forecast_metrics(
         dims_to_reduce=losses.DIMS_TO_REDUCE,
         weight_by=[
             area,
-            losses.ocean_mask_weighting(stepper, layered, level=level),
+            losses.unstructured_mesh_ocean_mask_weighting(
+                stepper, layered, level=level
+            ),
         ],
     )
   return evaluators.NestedEvaluators({

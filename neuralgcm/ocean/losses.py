@@ -3,22 +3,31 @@
 A terrax loss is an `Evaluator`: a metric such as `MSE`, whose statistic an
 `Aggregator` multiplies by its weightings (`weight_by`) and scales
 (`scale_by`), sums over the reduced dimensions and divides by the sum of the
-weights. terrax's `GridAreaWeighting` knows only longitude-latitude grids. On
-an unstructured mesh, the stepper gives each cell's area (`cell_areas`) and
-whether it holds ocean (`ocean_mask`), and this module turns each into
-terrax's `PerVariableWeighting` of `ConstantWeighting`s, each variable taking
-the field on its layout:
+weights. terrax's `GridAreaWeighting` knows only longitude-latitude grids, and
+its `CoordinateMaskWeighting` masks whole coordinate values, such as a level,
+not single cells. On an unstructured mesh, the stepper gives each cell's area
+(`cell_areas`) and whether it holds ocean (`ocean_mask`).
 
-  `cell_area_weighting`   each cell by its area;
-  `ocean_mask_weighting`  each cell by one where it holds ocean and zero
-                          elsewhere, or on one level alone.
+The functions here read the stepper's mesh, so each is named
+`unstructured_mesh_*` to set it apart from terrax's classes. Each gives one of
+terrax's own pieces, choosing each variable's field by its layout: on the
+node columns, the element columns, or the surface nodes, which take the node
+columns' top level.
 
-Together they make a mean over the ocean's area; either alone, a mean over
-every cell's area, or over the ocean's cells counted alike. A variable's
-layout is its input's coordinates: on the node columns, the element columns,
-or the surface nodes, which take the node columns' top level.
-`variable_scaler` weighs the variables, each by one number or one per level,
-and `unstructured_mesh_mse` puts the three together as a loss.
+  `unstructured_mesh_area_weighting`
+      terrax's `PerVariableWeighting` of `ConstantWeighting`s of each cell's
+      area: the mesh's counterpart of `GridAreaWeighting`.
+  `unstructured_mesh_ocean_mask_weighting`
+      the same, of one where a cell holds ocean and zero elsewhere, or on
+      one level alone.
+  `unstructured_mesh_variable_scaler`
+      terrax's `PerVariableScaler` of each variable's weight, one number or
+      one per level that holds ocean.
+  `unstructured_mesh_mse`
+      terrax's MSE `Evaluator` with the three.
+
+The two weightings together make a mean over the ocean's area; either alone, a
+mean over every cell's area, or over the ocean's cells counted alike.
 
 terrax's constant weightings and scalers hold arrays, which cannot be
 compared. An `Aggregator` holding one is jax pytree metadata, so a jitted
@@ -94,7 +103,7 @@ def _on_layout(
   )
 
 
-def cell_area_weighting(
+def unstructured_mesh_area_weighting(
     stepper: stepper_lib.OceanStepper, names: Collection[str]
 ) -> weighting.PerVariableWeighting:
   """Weighs each cell of the variables `names` by its area (`cell_areas`).
@@ -118,7 +127,7 @@ def cell_area_weighting(
   return weighting.PerVariableWeighting.from_constants(constants)
 
 
-def ocean_mask_weighting(
+def unstructured_mesh_ocean_mask_weighting(
     stepper: stepper_lib.OceanStepper,
     names: Collection[str],
     *,
@@ -163,7 +172,7 @@ def ocean_mask_weighting(
   return weighting.PerVariableWeighting.from_constants(constants)
 
 
-def wet_levels(stepper: stepper_lib.OceanStepper) -> int:
+def _wet_levels(stepper: stepper_lib.OceanStepper) -> int:
   """The number of levels, from the top, that hold ocean anywhere.
 
   The levels below them hold none, such as the one fesom-jax pads its layers
@@ -191,14 +200,14 @@ def _is_number(value) -> bool:
   )
 
 
-def variable_scaler(
+def unstructured_mesh_variable_scaler(
     stepper: stepper_lib.OceanStepper,
     variable_weights: Mapping[str, float | Sequence[float]],
 ) -> scaling.PerVariableScaler:
   """terrax's `PerVariableScaler` of each variable's weight.
 
   terrax's `PerVariableScaler.from_constants`, given weights per level as a
-  config gives them, for the levels that hold ocean (`wet_levels`); the
+  config gives them, for the levels that hold ocean (`_wet_levels`); the
   levels below, which hold none, are scaled by zero.
 
   Args:
@@ -217,7 +226,7 @@ def variable_scaler(
       a variable on the levels.
   """
   levels = _levels(stepper)
-  wet = wet_levels(stepper)
+  wet = _wet_levels(stepper)
   constants: dict[str, float | cx.Field] = {}
   for name, weight in variable_weights.items():
     # a config gives a weight per level as a list or tuple; a string, also a
@@ -260,16 +269,17 @@ def unstructured_mesh_mse(
 
   The loss is the sum over `variable_weights` of each variable's squared
   error averaged over the samples and over the ocean's area on its layout
-  (`cell_area_weighting` and `ocean_mask_weighting`), times its weight. A
+  (`unstructured_mesh_area_weighting` and
+  `unstructured_mesh_ocean_mask_weighting`), times its weight. A
   variable with a weight for each level has each level's squared error
   multiplied by that level's weight before the average. Other variables are
   not scored. A target that is NaN, even on land, makes the loss NaN.
 
   Args:
     stepper: the stepper whose inputs the variables are, on its mesh.
-    variable_weights: as `variable_scaler` takes them: the weight on each
-      variable's squared error, one over the square of the error that counts
-      as one.
+    variable_weights: as `unstructured_mesh_variable_scaler` takes them: the
+      weight on each variable's squared error, one over the square of the
+      error that counts as one.
     data_key: the key of the forecasts and targets, as the model's
       `data_key`.
 
@@ -280,10 +290,10 @@ def unstructured_mesh_mse(
   aggregator = aggregation.Aggregator(
       dims_to_reduce=DIMS_TO_REDUCE,
       weight_by=[
-          cell_area_weighting(stepper, names),
-          ocean_mask_weighting(stepper, names),
+          unstructured_mesh_area_weighting(stepper, names),
+          unstructured_mesh_ocean_mask_weighting(stepper, names),
       ],
-      scale_by=[variable_scaler(stepper, variable_weights)],
+      scale_by=[unstructured_mesh_variable_scaler(stepper, variable_weights)],
   )
   return evaluators.NestedEvaluators({
       data_key: evaluators.Evaluator(
