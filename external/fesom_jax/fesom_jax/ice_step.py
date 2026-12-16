@@ -257,11 +257,36 @@ def init_ice_avg(state: State, cfg, *, xp=None) -> State:
     return dataclasses.replace(state, **new)
 
 
+def _add_ice_tendency(cfg: IceConfig, tendency: dict[str, jax.Array], a_ice: jax.Array, m_ice: jax.Array,
+                      m_snow: jax.Array, lid_clo: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Add ``step``'s ice tendency to the advected ice.
+
+    Where there is ice, each field with an entry changes by ``ice_dt·tendency``, kept at zero or above. Where the
+    cut-off would remove the ice, nothing changes, so the cut-off clears it as usual. With
+    ``cfg.tendency_creates_ice``, a positive ice-volume tendency there creates ice instead: volume
+    ``ice_dt·tendency``, no snow, and concentration ``volume / lid_clo``, as when the thermodynamics freezes open
+    water (:func:`ice_thermo.lead_closing`). The cut-off then caps the concentration at 1."""
+    holds = ~ice_thermo.cut_by_cut_off(a_ice, m_ice)
+
+    def added(key, x):
+        if key not in tendency:
+            return x
+        return jnp.where(holds, jnp.maximum(x + cfg.ice_dt * tendency[key].astype(x.dtype), 0.0), x)
+
+    a, m, ms = added("a_ice", a_ice), added("m_ice", m_ice), added("m_snow", m_snow)
+    if cfg.tendency_creates_ice:
+        new = cfg.ice_dt * jnp.maximum(tendency["m_ice"].astype(m_ice.dtype), 0.0)
+        m = jnp.where(holds, m, new)
+        a = jnp.where(holds, a, new / lid_clo)
+        ms = jnp.where(holds, ms, 0.0)
+    return a, m, ms
+
+
 def ice_surface_step(cfg: IceConfig, mesh: Mesh, state: State, sf, fs, *,
                      dt: float, boundary_node=None, use_virt_salt: bool = True,
                      owned_mask=None, axis_name=None, exch=None, zbar3=None,
                      params=None, mevp_wide=None, ice_update=None,
-                     legacy_sw_depth: bool = False, cavity_cfg=None) -> IceStepOut:
+                     legacy_sw_depth: bool = False, cavity_cfg=None, ice_tendency=None) -> IceStepOut:
     """One assembled ice step → the surface fluxes + the new ice state. ``sf`` is this step's
     :class:`surface_forcing.StepForcing` (atmosphere + month SSS/chl); ``fs`` the
     :class:`surface_forcing.ForcingStatic` (runoff/areas/open_water). ``boundary_node`` (the
@@ -280,6 +305,10 @@ def ice_surface_step(cfg: IceConfig, mesh: Mesh, state: State, sf, fs, *,
 
     ``mevp_wide`` (a :class:`fesom_jax.ice_wide.MevpWide`, sharded mEVP only; ``None`` ⇒
     unchanged): the mEVP subcycles run on K-ring ice lanes with one exchange every K subcycles.
+
+    ``ice_tendency``: the sea-ice fields set in ``step``'s ``tendencies``, as a dict and already checked there, or
+    ``None``. On steps that update the ice, it is added after the advection and before the cut-off and the
+    thermodynamics (:func:`_add_ice_tendency`).
 
     **Sea ice every N ocean steps** (``cfg.ice_ave_steps = N > 1``, opt-in; plan Task 12),
     FESOM2's scheme (``fesom_module.F90:1100-1166``, e96a2b13; the same in 4ccdd35a, the R2
@@ -398,7 +427,7 @@ def ice_surface_step(cfg: IceConfig, mesh: Mesh, state: State, sf, fs, *,
         sst_bulk = state.T[:, 0]
     bulk = _forcing.bulk_surface_fluxes(
         mesh, sf.u_air, sf.v_air, sf.shum, sf.shortwave, sf.longwave, sf.Tair,
-        sf.prec_rain, sf.prec_snow, sst_bulk, u_w0, v_w0)
+        sf.prec_rain, sf.prec_snow, sst_bulk, u_w0, v_w0, **_forcing.air_heights(sf))
     stress_ax, stress_ay = _forcing.atm_ice_stress(
         sf.u_air, sf.v_air, state.u_ice, state.v_ice,         # prev-step u_ice (bulk runs first)
         cd=cfg.cd_atm_ice)
@@ -463,6 +492,9 @@ def ice_surface_step(cfg: IceConfig, mesh: Mesh, state: State, sf, fs, *,
             freeze_bounds_at=(None if "fct_bound_coast" not in _cuts
                               else ice_adv.coast_ring(mesh, _bn)))
         _th_u, _th_v = _cut(("advect",), u_ice, v_ice)
+        if ice_tendency is not None:            # the cut-off below keeps the result in bounds
+            a_adv, m_adv, ms_adv = _add_ice_tendency(cfg, ice_tendency, a_adv, m_adv, ms_adv,
+                                                     ice_thermo.lead_closing(cfg.h0, cfg.h0_s, geo_lat))
         a_co, m_co, ms_co = ice_thermo.cut_off(a_adv, m_adv, ms_adv)
         _oc_t, _oc_s = _cut(("ocean_ts",), srf.temp, srf.salt)
         _warm = (float(getattr(cfg, "adjoint_warm_ts", 0.0))

@@ -395,6 +395,10 @@ class IceConfig(NamedTuple):
     pnd_aspect: float = 0.80
     pnd_albpnd: float = 0.20
     pnd_albpnd_frz: float = 0.36
+    # For step's sea-ice tendencies only (step.HeldTendencies), not in FESOM2. False: they act only where there is
+    # ice. True: where there is none, a positive ice-volume tendency also creates ice (ice_step._add_ice_tendency).
+    # With True, a step that sets any sea-ice tendency must set the ice-volume one, m_ice.
+    tendency_creates_ice: bool = False
 
     # ---- derived (fesom_ice.c:85-86, 233, 84) ----
     @property
