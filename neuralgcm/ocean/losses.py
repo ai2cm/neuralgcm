@@ -15,8 +15,9 @@ pieces are the mesh's:
 
 Both weights and scales are pytree metadata of terrax's `Aggregator`, which
 jax compares with `==` to decide whether a jitted function holding one can
-reuse its program. Each piece compares by value and is hashable: terrax's
-`ConstantScaler` of an array would raise when compared.
+reuse its program. Each piece compares by value, so that a different
+weighting is never taken for an equal one: terrax's `ConstantScaler` of an
+array would raise when compared.
 """
 
 from __future__ import annotations
@@ -58,9 +59,19 @@ def wet_levels(areas: stepper_lib.WetAreas) -> int:
 
   The levels below them are dry everywhere, such as the one fesom-jax pads
   its layers with.
+
+  Raises:
+    ValueError: a level holds water below one that holds none anywhere, as
+      no ocean's columns do.
   """
   wet = np.asarray(areas.nodes.data).any(axis=0)
-  return int(wet.sum()) if wet.all() else int(np.argmin(wet))
+  count = int(wet.sum())
+  if not wet[:count].all():
+    raise ValueError(
+        f'levels {np.flatnonzero(~wet[:count]).tolist()} hold no water, but'
+        ' levels below them do'
+    )
+  return count
 
 
 @dataclasses.dataclass(unsafe_hash=True)
@@ -111,7 +122,9 @@ class WetAreaWeighting(weighting.Weighting):
           np.asarray(self.areas.nodes.data)[:, 0],
           cx.get_coordinate(self.areas.nodes).axes[0],
       )
-    field = self.areas.nodes if layout == 'node columns' else self.areas.elements
+    field = (
+        self.areas.nodes if layout == 'node columns' else self.areas.elements
+    )
     areas = np.asarray(field.data)
     if self.level is not None:
       areas = np.where(np.arange(areas.shape[1]) == self.level, areas, 0.0)
@@ -192,6 +205,8 @@ class LevelScaler(scaling.ScaleFactor):
 
 
 def _is_number(value) -> bool:
+  # A config's weights arrive as plain Python or NumPy values, not as a type
+  # of ours; a bool is an int to Python, but never a weight.
   return not isinstance(value, bool) and isinstance(
       value, (int, float, np.integer, np.floating)
   )
@@ -226,6 +241,8 @@ def per_variable_scaler(
   wet = wet_levels(areas)
   scalers: dict[str, scaling.ScaleFactor] = {}
   for name, weight in variable_weights.items():
+    # a config gives a weight per level as a list or tuple; a string, also a
+    # Sequence, fails `_is_number` below
     per_level = isinstance(weight, Sequence)
     values = list(weight) if per_level else [weight]
     if not values or not all(_is_number(value) for value in values):
@@ -244,9 +261,7 @@ def per_variable_scaler(
           ' that hold water'
       )
     if per_level:
-      padded = tuple(float(value) for value in values) + (0.0,) * (
-          levels - wet
-      )
+      padded = tuple(float(value) for value in values) + (0.0,) * (levels - wet)
       scalers[name] = LevelScaler(padded)
     else:
       scalers[name] = scaling.ConstantScaler(

@@ -20,9 +20,7 @@ alone trains the model; the metrics are only logged.
 from __future__ import annotations
 
 from collections.abc import Mapping
-import dataclasses
 
-import coordax as cx
 from neuralgcm.ocean import coordinates
 from neuralgcm.ocean import losses
 from neuralgcm.ocean import stepper as stepper_lib
@@ -32,24 +30,6 @@ from terrax.metrics import aggregation
 from terrax.metrics import base
 from terrax.metrics import deterministic_metrics
 from terrax.metrics import evaluators
-
-
-@dataclasses.dataclass
-class MeanError(base.PerVariableMetric):
-  """The mean of the forecast less the target, its bias.
-
-  terrax's `Error` statistic, averaged as the aggregator averages it; this
-  terrax has no metric of it.
-  """
-
-  @property
-  def statistics(self) -> dict[str, base.Statistic]:
-    return {'Error': deterministic_metrics.Error()}
-
-  def _values_from_mean_statistics_per_variable(
-      self, statistic_values: dict[str, cx.Field]
-  ) -> cx.Field:
-    return statistic_values['Error']
 
 
 def forecast_metrics(
@@ -91,7 +71,7 @@ def forecast_metrics(
   )
   metrics: dict[str, base.Metric] = {
       'rmse': deterministic_metrics.RMSE(),
-      'bias': MeanError(),
+      'bias': deterministic_metrics.Bias(),
   }
   getters: dict[str, terrax_typing.Transform] = {
       'rmse': every_input,

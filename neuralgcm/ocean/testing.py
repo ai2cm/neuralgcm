@@ -267,6 +267,78 @@ def light_stepper() -> LightStepper:
   return LightStepper(some_nodes(), elements=8, levels=3)
 
 
+# The dry cells of `dry_cell_stepper`'s mesh: each node column's area (m^2)
+# and the levels it holds water on, from the top, of three, the third holding
+# water at two nodes only; and each element column's, of the eight triangles.
+NODE_AREAS = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+NODE_WET_LEVELS = np.array([3, 3, 2, 1, 2, 1])
+ELEMENT_AREAS = np.array([2.0, 1.0, 4.0, 3.0, 1.0, 2.0, 5.0, 1.0])
+ELEMENT_WET_LEVELS = np.array([2, 3, 1, 2, 2, 1, 3, 1])
+
+
+def column_areas(
+    areas: np.ndarray, wet_levels: np.ndarray, levels: int = 3
+) -> np.ndarray:
+  """Each column's area on the levels it holds water on, zero below."""
+  wet = np.arange(levels)[None, :] < np.asarray(wet_levels)[:, None]
+  return np.where(wet, np.asarray(areas)[:, None], 0.0)
+
+
+def dry_cell_stepper(
+    node_areas: np.ndarray = NODE_AREAS,
+    node_wet_levels: np.ndarray = NODE_WET_LEVELS,
+) -> LightStepper:
+  """`light_stepper`'s mesh with columns of different areas and depths.
+
+  Its elements are as `ELEMENT_AREAS` and `ELEMENT_WET_LEVELS` give them.
+  """
+  plain = light_stepper()
+  node_volume = plain.input_coordinates['temperature']
+  element_volume = plain.input_coordinates['u_velocity']
+  return LightStepper(
+      plain.nodes,
+      elements=element_volume.shape[0],
+      levels=node_volume.shape[1],
+      wet_areas=stepper_lib.WetAreas(
+          cx.field(column_areas(node_areas, node_wet_levels), node_volume),
+          cx.field(
+              column_areas(ELEMENT_AREAS, ELEMENT_WET_LEVELS), element_volume
+          ),
+      ),
+  )
+
+
+def forecast_with_errors(
+    stepper: stepper_lib.OceanStepper,
+) -> tuple[dict[str, cx.Field], dict[str, cx.Field], dict[str, np.ndarray]]:
+  """A target of the stepper's inputs, a forecast of them and its errors.
+
+  The error differs in every cell, and on dry cells it is huge, so that
+  weighing them at all shows.
+
+  Returns:
+    The forecast, the target and the forecast less the target, by name.
+  """
+  rng = np.random.default_rng(0)
+  areas = stepper.wet_areas
+  wet = {
+      coordinates.NODES: np.asarray(areas.nodes.data) > 0,
+      coordinates.ELEMENTS: np.asarray(areas.elements.data) > 0,
+  }
+  forecast, target, errors = {}, {}, {}
+  for name, coordinate in stepper.input_coordinates.items():
+    values = rng.normal(size=coordinate.shape)
+    error = rng.uniform(0.5, 2.0, size=coordinate.shape)
+    if coordinates.LEVELS in coordinate.dims:
+      on_nodes = coordinates.NODES in coordinate.dims
+      columns = coordinates.NODES if on_nodes else coordinates.ELEMENTS
+      error = np.where(wet[columns], error, 1e6)
+    errors[name] = error
+    target[name] = cx.field(values.astype(np.float32), coordinate)
+    forecast[name] = cx.field((values + error).astype(np.float32), coordinate)
+  return forecast, target, errors
+
+
 def _time_field(times: jdt.Datetime, *axes: cx.Coordinate) -> cx.Field:
   """`times` as a field on `axes`."""
   # coordax's annotation of cx.field leaves out the jax_datetime values it

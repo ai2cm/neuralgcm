@@ -54,7 +54,8 @@ class WetAreas:
       field = getattr(self, name)
       if field.dims != dims:
         raise ValueError(f'{name} must lie on {dims}, not {field.dims}')
-      areas = np.asarray(field.data, np.float64)
+      # + 0.0 turns -0.0 into 0.0, which compares equal but hashes apart
+      areas = np.asarray(field.data, np.float64) + 0.0
       if not (np.isfinite(areas).all() and (areas >= 0).all()):
         raise ValueError(f'the areas of the {name} must be finite and >= 0')
       object.__setattr__(
