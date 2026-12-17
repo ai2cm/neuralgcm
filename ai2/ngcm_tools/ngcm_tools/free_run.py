@@ -198,7 +198,12 @@ def cell_areas(longitude: np.ndarray, latitude: np.ndarray) -> np.ndarray:
 def sea_ice_series(
     cover: np.ndarray, longitude: np.ndarray, latitude: np.ndarray
 ) -> dict[str, np.ndarray]:
-  """`SEA_ICE_SERIES` of sea ice cover `cover`, (time, longitude, latitude), NaN over land."""
+  """`SEA_ICE_SERIES` of sea ice cover `cover`, (time, longitude, latitude), NaN over land.
+
+  Each ocean cell counts whole, coastal ones too: on TL63, whose coastal cells are partly land, the totals are well
+  above observed ones (ERA5's Northern Hemisphere extent on 2016-01-01 is about 20e6 km2 here, against about 13.5e6
+  observed). They compare a model with ERA5 on the same cells, not with other estimates.
+  """
   areas = cell_areas(longitude, latitude)
   cover = np.nan_to_num(cover, nan=0.0)
   series = {}
