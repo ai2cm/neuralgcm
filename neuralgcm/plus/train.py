@@ -27,12 +27,13 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import copy
 import dataclasses
 import faulthandler
+import fnmatch
 import functools
 import math
 import os
 import time
 import types
-from typing import Literal
+from typing import Any, Literal
 import uuid
 
 from absl import app
@@ -617,6 +618,82 @@ class OptimizerConfig:
     if self.max_grad_norm is None:
       return optimizer
     return optax.chain(optax.clip_by_global_norm(self.max_grad_norm), optimizer)
+
+
+@dataclasses.dataclass
+class TrainableParametersConfig:
+  """Parameters that are trained, the others being frozen.
+
+  A parameter is named by its path in the model, see `training.variable_name`,
+  e.g. `operators/era5:pressure/module/observation_correction/transforms/0/tower/neural_net/encode/kernel`.
+  Patterns are shell-style globs over the whole name, as `fnmatch` matches
+  them case-sensitively: `*` matches any characters including `/`, `?` any
+  one character and `[...]` one of a set. A parameter is trained if a pattern
+  of `include` matches it and no pattern of `exclude` does.
+
+  A frozen parameter keeps its initial value: it gets no gradient, no
+  optimizer state and so no update, and its moving average is its value. It
+  is saved in checkpoints with the others. Normalization statistics are not
+  parameters, and are collected by calibration whatever is trained.
+
+  Parameters:
+    include: Patterns of the parameters that are trained.
+    exclude: Patterns of parameters that are frozen even though `include`
+      matches them.
+  """
+
+  include: list[str] = dataclasses.field(default_factory=lambda: ['*'])
+  exclude: list[str] = dataclasses.field(default_factory=list)
+
+  def __post_init__(self):
+    if not self.include:
+      raise ValueError('include needs at least one pattern.')
+    for name in ('include', 'exclude'):
+      patterns = getattr(self, name)
+      if any(not p for p in patterns):
+        raise ValueError(f'Patterns of {name} must not be empty.')
+      if len(set(patterns)) != len(patterns):
+        raise ValueError(f'Patterns of {name} must be unique, got {patterns}.')
+
+  def build(self, model: model_lib.Model) -> nnx.filterlib.Filter:
+    """Returns the filter of the trainable parameters of `model`.
+
+    Raises:
+      ValueError: If a pattern of `include` matches no parameter of `model`, a
+        pattern of `exclude` matches no parameter that `include` does, or no
+        parameter is left to train.
+    """
+    names = training.parameter_names(model)
+    paths = dict(
+        zip(
+            names,
+            (p for p, _ in nnx.to_flat_state(nnx.state(model, nnx.Param))),
+            strict=True,
+        )
+    )
+
+    def matches(patterns: list[str], names: Iterable[str], what: str):
+      """Returns `names` that `patterns` match, checking each matches one."""
+      matched = set()
+      for pattern in patterns:
+        found = {n for n in names if fnmatch.fnmatchcase(n, pattern)}
+        if not found:
+          raise ValueError(
+              f'Pattern {pattern!r} matches no {what}. Parameters are named by'
+              f' their paths in the model, such as {min(paths)!r}.'
+          )
+        matched |= found
+      return matched
+
+    included = matches(self.include, paths, 'parameter')
+    excluded = matches(self.exclude, included, 'parameter that include matches')
+    trainable = included - excluded
+    if not trainable:
+      raise ValueError(
+          f'exclude {self.exclude} freezes every parameter that include'
+          f' {self.include} matches.'
+      )
+    return nnx.filterlib.PathIn(*(paths[name] for name in sorted(trainable)))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1312,6 +1389,10 @@ class TrainConfig:
     loss: Loss of rollouts.
     stages: Stages of training, run in order.
     optimizer: Optimizer of the model's parameters.
+    trainable_parameters: Parameters that are trained, the others being
+      frozen, or all parameters if unset. A run cannot resume from checkpoints
+      of a run that trained other parameters, whose optimizer state is of
+      those parameters.
     calibration: Collection of the model's normalization statistics. Needed
       for a model with `StreamNorm` modules, unless resuming.
     evals: Evaluations during training. Their metrics are saved as JSON in
@@ -1339,6 +1420,7 @@ class TrainConfig:
   optimizer: OptimizerConfig = dataclasses.field(
       default_factory=OptimizerConfig
   )
+  trainable_parameters: TrainableParametersConfig | None = None
   calibration: CalibrationConfig | None = None
   evals: list[EvalConfig] = dataclasses.field(default_factory=list)
   free_run_evals: list[FreeRunEvalConfig] = dataclasses.field(
@@ -1443,12 +1525,16 @@ class TrainConfig:
         for key, targets in self.loss.targets.items()
     }
     coords = _target_coords(datasets, targets)
+    trainable_parameters: nnx.filterlib.Filter = nnx.Param
+    if self.trainable_parameters is not None:
+      trainable_parameters = self.trainable_parameters.build(model)
     trainer = training.Trainer(
         optimizer=self.optimizer.build(),
         loss=self.loss.build(coords, model_data),
         queries_spec=_queries_spec(coords),
         ensemble_axis=cx.SizedAxis('ensemble', self.ensemble_size),
         ema_num_steps=self.ema_num_steps,
+        trainable_parameters=trainable_parameters,
         random_process_rng_seed=self.seed,
         process_observations=self.loss.process_observations(mesh),
         mesh=mesh,
@@ -1800,6 +1886,42 @@ _Savers = tuple[
 ]
 
 
+# Key of the names of the trainable parameters in the metadata of checkpoints.
+_TRAINABLE_PARAMETERS_KEY = 'trainable_parameters'
+
+
+def check_trainable_parameters(
+    metadata: Mapping[str, Any] | None,
+    trainable_names: Sequence[str],
+    parameter_names: Sequence[str],
+) -> None:
+  """Checks that a checkpoint trained the parameters a run trains.
+
+  A checkpoint's optimizer state is of the parameters it trained, so it cannot
+  be restored into training of others, even of as many parameters of the same
+  shapes. Checkpoints record the names of their trainable parameters in their
+  metadata; those of runs from before parameters could be frozen record none,
+  and trained all parameters.
+
+  Args:
+    metadata: Custom metadata of the checkpoint, if any.
+    trainable_names: Names of the parameters the run trains.
+    parameter_names: Names of all parameters of the model.
+
+  Raises:
+    ValueError: If the checkpoint trained other parameters.
+  """
+  saved = (metadata or {}).get(_TRAINABLE_PARAMETERS_KEY, parameter_names)
+  if set(saved) != set(trainable_names):
+    raise ValueError(
+        'The checkpoint being resumed trained other parameters than this run,'
+        ' so its optimizer state cannot be restored. Trained only by the'
+        f' checkpoint: {sorted(set(saved) - set(trainable_names))}; only by'
+        f' this run: {sorted(set(trainable_names) - set(saved))}. To train'
+        ' other parameters, start a new experiment directory.'
+    )
+
+
 def _no_savers() -> _Savers:
   return [], None
 
@@ -2013,6 +2135,7 @@ class Training:
       wandb_saver: metrics_lib.WandbMetricsSaver | None,
   ) -> training.TrainState:
     state = self.trainer.init(self.model)
+    trainable_names = self.trainer.trainable_parameter_names(self.model)
     total_steps = sum(stage.steps for stage in self.stages)
     with ocp.CheckpointManager(
         self.checkpoint_dir,
@@ -2023,6 +2146,11 @@ class Training:
       start = checkpoints.latest_step() or 0
       if start:
         logging.info('Resuming from the checkpoint of step %d.', start)
+        check_trainable_parameters(
+            checkpoints.metadata(start).custom_metadata,
+            trainable_names,
+            parameter_names=training.parameter_names(self.model),
+        )
         state, statistics = _restore(
             checkpoints, start, state, self.statistics()
         )
@@ -2047,7 +2175,11 @@ class Training:
 
       def save_checkpoint(step):
         leaves = jax.tree.leaves((state, self.statistics()))
-        checkpoints.save(step, args=ocp.args.StandardSave(leaves))
+        checkpoints.save(
+            step,
+            args=ocp.args.StandardSave(leaves),
+            custom_metadata={_TRAINABLE_PARAMETERS_KEY: trainable_names},
+        )
 
       def evaluate(step, evaluations):
         nonlocal train_seconds, train_steps

@@ -180,6 +180,12 @@ initial time that is given only forcings afterwards, for months to years, to
 test stability and climate drift rather than forecast skill. Training can
 score its checkpoints with one, as the offline one-year test does.
 
+**Trainable** and **frozen parameters** (`TrainableParametersConfig`): the
+parameters a run optimizes, all by default, and the rest, which keep their
+initial values. A parameter is named by its path in the model, attribute names,
+dict keys and list positions joined by `/`, and selected by glob patterns of
+those names.
+
 **Rematerialization** (remat, `training.RematConfig`): computing the
 intermediate values of a part of a rollout again in the backward pass, rather
 than keeping them in memory from the forward pass. It trades computation for
