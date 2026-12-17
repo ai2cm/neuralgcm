@@ -12,9 +12,11 @@ from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
 from neuralgcm.plus import registry
-from neuralgcm.plus import shared_values as shared_values_lib
-from neuralgcm.plus.terrax_pending import observation_operators as pending_observation_operators
+from neuralgcm.plus import random_processes as random_processes_lib
+from terrax.atmosphere import observation_operators as atm_observation_operators
+from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
+from terrax.core import feature_transforms
 from terrax.core import observation_operators
 from terrax.core import transforms
 from terrax.core import typing
@@ -31,7 +33,7 @@ class OperatorConfig(abc.ABC):
   @abc.abstractmethod
   def build_randomness(
       self, parts: features_lib.FeatureParts
-  ) -> dict[str, shared_values_lib.SharedRandomProcess]:
+  ) -> dict[str, random_processes_lib.RandomProcess]:
     """Builds the random processes only this operator reads, by name."""
 
   @abc.abstractmethod
@@ -40,7 +42,7 @@ class OperatorConfig(abc.ABC):
       name: str,
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
-      randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
+      randomness: Mapping[str, random_processes_lib.RandomProcess],
   ) -> observation_operators.ObservationOperatorABC:
     """Builds the operator, keyed by `name` in the model.
 
@@ -49,11 +51,10 @@ class OperatorConfig(abc.ABC):
       features: Features of the model, by name.
       parts: Parts that the features of the model are built from.
       randomness: Random processes of `build_randomness`, whose samples the
-        model passes as named values.
+        model passes in the context of the operator's inputs.
 
     Returns:
-      The operator, which holds no state and reads named values from its
-      inputs.
+      The operator, which holds no state.
     """
 
 
@@ -65,7 +66,7 @@ def _column_network(
     component: str,
     network: networks.NetworkSelector,
     feature_names: Sequence[str],
-    randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
+    randomness: Mapping[str, random_processes_lib.RandomProcess],
     shared_randomness: Sequence[str],
     input_clip: float,
     features: dict[str, features_lib.Feature],
@@ -81,9 +82,7 @@ def _column_network(
       shared_randomness=shared_randomness,
       parts=parts,
   )
-  state_shapes = features_lib.input_shapes(
-      parts.state_shapes, selected, component
-  )
+  state_shapes = features_lib.input_shapes(parts.state_shapes, selected)
   return features_lib.normalized_column_network(
       input_shapes=state_shapes,
       raw_features=transforms.Merge(
@@ -176,7 +175,7 @@ class PressureLevelsOperatorConfig(OperatorConfig):
             levels,
         ),
     ])
-    return pending_observation_operators.StandardVariablesObservationOperator(
+    return atm_observation_operators.StandardVariablesObservationOperator(
         ylm_map=parts.grids.model,
         orography=parts.orography.model,
         levels=levels,
@@ -185,8 +184,6 @@ class PressureLevelsOperatorConfig(OperatorConfig):
         below_ground_extrapolation='lapse_rate',
         pressure_interpolation_space='log',
         mesh=parts.mesh,
-        # Named values in the inputs are read by the correction only.
-        state_keys=parts.state_variables,
     )
 
 
@@ -218,26 +215,19 @@ class WaterBudgetConfig:
           f' {self.evaporation!r}.'
       )
 
-  def build(self) -> list[typing.Transform]:
-    """Builds transforms constraining predictions in a `Sequential`.
+  def build(self) -> typing.Transform:
+    """Builds the transform constraining predictions.
 
     Returns:
-      Transforms to append to a `Sequential` whose outputs so far are the
-      predictions: the first reads precipitation plus evaporation from the
-      inputs of the `Sequential`, and the second constrains the predictions
-      with it.
+      A transform of the predictions, which reads precipitation plus
+      evaporation from the diagnostics in the context of its inputs.
     """
-    return [
-        transforms.MergeFromSource(
-            shared_values_lib.SharedValueFeatures([P_PLUS_E_KEY])
-        ),
-        shared_values_lib.ConstrainWaterBudget(
-            var_to_constrain=self.constrain,
-            precipitation_key=self.precipitation,
-            evaporation_key=self.evaporation,
-            p_plus_e_key=P_PLUS_E_KEY,
-        ),
-    ]
+    return atm_transforms.FunctionalConstrainWaterBudget(
+        var_to_constrain=self.constrain,
+        precipitation_key=self.precipitation,
+        evaporation_key=self.evaporation,
+        p_plus_e_key=P_PLUS_E_KEY,
+    )
 
 
 @OPERATORS.register('surface')
@@ -317,7 +307,7 @@ class SurfaceOperatorConfig(OperatorConfig):
     # The network stays at the same path with or without a water budget.
     stages: list[typing.Transform] = [transforms.Sequential(predict)]
     if self.water_budget is not None:
-      stages += self.water_budget.build()
+      stages.append(self.water_budget.build())
     return observation_operators.TransformObservationOperator(
         transforms.Sequential(
             [*stages, transforms.MergeFromSource(transforms.SelectKeys('time'))]
@@ -347,7 +337,7 @@ class OperatorSelector:
 
   def build_randomness(
       self, parts: features_lib.FeatureParts
-  ) -> dict[str, shared_values_lib.SharedRandomProcess]:
+  ) -> dict[str, random_processes_lib.RandomProcess]:
     return self._operator.build_randomness(parts)
 
   def build(
@@ -355,15 +345,15 @@ class OperatorSelector:
       name: str,
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
-      randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
+      randomness: Mapping[str, random_processes_lib.RandomProcess],
   ) -> observation_operators.ObservationOperatorABC:
     return self._operator.build(name, features, parts, randomness)
 
 
-def shared_values_operator(
+def diagnostic_values_operator(
     keys: Collection[str],
 ) -> observation_operators.TransformObservationOperator:
-  """An operator observing shared values, such as tendency diagnostics."""
+  """An operator observing values of tendency diagnostics."""
   return observation_operators.TransformObservationOperator(
-      shared_values_lib.SharedValueFeatures(sorted(keys))
+      feature_transforms.FunctionalDiagnosticValueFeatures(sorted(keys))
   )

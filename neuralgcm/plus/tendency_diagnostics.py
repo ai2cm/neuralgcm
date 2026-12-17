@@ -11,7 +11,7 @@ from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import operators as operators_lib
 from neuralgcm.plus import registry
 from neuralgcm.plus import timesteps as timesteps_lib
-from neuralgcm.plus.terrax_pending import diagnostics as pending_diagnostics
+from terrax.core import diagnostics
 import numpy as np
 from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.core import observation_operators
@@ -27,7 +27,7 @@ class TendencyDiagnosticConfig(abc.ABC):
       self,
       parts: features_lib.FeatureParts,
       operators: Mapping[str, observation_operators.ObservationOperatorABC],
-  ) -> pending_diagnostics.FunctionalDiagnostic:
+  ) -> diagnostics.FunctionalDiagnostic:
     """Builds the diagnostic.
 
     Args:
@@ -55,13 +55,13 @@ def _extract_p_plus_e(parts: features_lib.FeatureParts):
 class PrecipitationPlusEvaporationConfig(TendencyDiagnosticConfig):
   """Precipitation plus evaporation rate implied by moisture tendencies.
 
-  Its value, `precipitation_plus_evaporation_rate`, is shared, as read by
-  water budget constraints of operators.
+  Its value, `precipitation_plus_evaporation_rate`, is read by water budget
+  constraints of operators.
   """
 
   def build(self, parts, operators):
     del operators  # unused
-    return pending_diagnostics.FunctionalInstantDiagnostic(
+    return diagnostics.FunctionalInstantDiagnostic(
         _extract_p_plus_e(parts), {P_PLUS_E_KEY: parts.grid}
     )
 
@@ -129,7 +129,7 @@ class PrecipitationAndEvaporationConfig(TendencyDiagnosticConfig):
         precipitation_scaling='cumulative',
         sim_units=parts.sim_units,
     )
-    return pending_diagnostics.FunctionalIntervalDiagnostic(
+    return diagnostics.FunctionalIntervalDiagnostic(
         extract,
         {'total_precipitation': grid, 'total_evaporation': grid},
         interval=self._intervals(),
@@ -155,7 +155,7 @@ class TendencyDiagnosticSelector:
   def __post_init__(self):
     self._diagnostic = TENDENCY_DIAGNOSTICS.from_dict(self.type, self.config)
 
-  def build(self, parts, operators) -> pending_diagnostics.FunctionalDiagnostic:
+  def build(self, parts, operators) -> diagnostics.FunctionalDiagnostic:
     return self._diagnostic.build(parts, operators)
 
   @property
@@ -164,11 +164,11 @@ class TendencyDiagnosticSelector:
     return () if self.observed_as is None else (self.observed_as,)
 
   def build_observers(
-      self, diagnostic: pending_diagnostics.FunctionalDiagnostic
+      self, diagnostic: diagnostics.FunctionalDiagnostic
   ) -> dict[str, observation_operators.ObservationOperatorABC]:
     """Operators observing the values of `diagnostic`, by `operator_keys`."""
     names = sorted(diagnostic.values_of_state(diagnostic.initial_state()))
     return {
-        k: operators_lib.shared_values_operator(names)
+        k: operators_lib.diagnostic_values_operator(names)
         for k in self.operator_keys
     }

@@ -8,6 +8,7 @@ from neuralgcm.plus import dycore
 from neuralgcm.plus import features
 from neuralgcm.plus import learned_physics
 from neuralgcm.plus import networks
+from terrax.core import contexts
 
 _PREFIX = ('features_transform', 'transforms', 0, 'feature_modules')
 
@@ -50,21 +51,20 @@ class LearnedPhysicsConfigTest(absltest.TestCase):
                 'land_sea_mask',
             ): _PREFIX + ('surface_covariates', 'features', 'land_sea_mask'),
         },
-        # Learned physics reads forcings and its random field as named values.
+        # Learned physics reads forcings and its random field from its context.
         ignore=('dynamic_input_module', 'advance_grf'),
     )
     demo_test_utils.copy_random_process(reference, randomness['advance_grf'])
 
     inputs = demo_test_utils.prognostics()
     expected = reference(inputs)
-    named = demo_test_utils.named_values(physics, inputs, randomness)
+    context = demo_test_utils.context(physics, inputs, randomness)
     self.assertEqual(
-        set(named),
-        {'advance_grf', 'sea_surface_temperature', 'sea_ice_cover'},
+        set(context.dynamic_inputs[demo_test_utils.OCEAN_KEY]),
+        {'sea_surface_temperature', 'sea_ice_cover'},
     )
-    actual = physics(inputs | named)
-    # The parameterization also returns a zero tendency for each named value.
-    self.assertEqual(set(actual), set(expected) | set(named))
+    actual = physics.call_with_inputs(contexts.Inputs(inputs, context)).fields
+    self.assertEqual(set(actual), set(expected))
     for k in expected:
       with self.subTest(k):
         self.assertTrue(np.any(expected[k].data != 0))

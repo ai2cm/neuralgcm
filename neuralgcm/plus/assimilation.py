@@ -9,7 +9,7 @@ import coordax as cx
 from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
-from neuralgcm.plus import shared_values as shared_values_lib
+from neuralgcm.plus import random_processes as random_processes_lib
 from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
 from terrax.atmosphere import transforms as atm_transforms
@@ -89,7 +89,7 @@ class AssimilationCorrectionConfig:
 
   def build_randomness(
       self, parts: features_lib.FeatureParts
-  ) -> dict[str, shared_values_lib.SharedRandomProcess]:
+  ) -> dict[str, random_processes_lib.RandomProcess]:
     """Builds the random processes only the correction reads, by name."""
     return features_lib.build_randomness(self.randomness, parts)
 
@@ -98,7 +98,7 @@ class AssimilationCorrectionConfig:
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
       levels: coordinates.PressureLevels,
-      randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
+      randomness: Mapping[str, random_processes_lib.RandomProcess],
   ) -> learned_transforms.ForwardTowerTransform:
     """Builds the correction.
 
@@ -107,11 +107,11 @@ class AssimilationCorrectionConfig:
       parts: Parts that the features of the model are built from.
       levels: Pressure levels of the data.
       randomness: Random processes of `build_randomness`, whose samples the
-        initializer passes as named values.
+        initializer passes in the context of the correction's inputs.
 
     Returns:
-      Correction mapping nondimensional data on `levels`, with `time` and the
-      named values its features read, to nodal corrections keyed by model
+      Correction mapping nondimensional data on `levels`, with `time`, to
+      nodal corrections keyed by model
       state variables, with winds as `u_component_of_wind` and
       `v_component_of_wind`. It holds no state.
     """
@@ -133,9 +133,8 @@ class AssimilationCorrectionConfig:
         k: cx.shape_struct_field(data_coord)
         for k in source_variables(parts.tracers)
     } | {'time': time_shape}
-    input_shapes = features_lib.input_shapes(input_shapes, selected, _COMPONENT)
+    input_shapes = features_lib.input_shapes(input_shapes, selected)
     input_state = transforms.Sequential([
-        # Not the named values, which are in the inputs too.
         transforms.SelectKeys(['temperature', *_WINDS, *parts.tracers]),
         atm_transforms.PrognosticsWithVelocityAndGrads(
             ylm_map=parts.grids.model,

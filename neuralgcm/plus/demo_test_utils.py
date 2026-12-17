@@ -28,12 +28,14 @@ from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import orography as orography_lib
-from neuralgcm.plus import shared_values
+from neuralgcm.plus import random_processes as random_processes_lib
 from neuralgcm.plus import test_utils
 from neuralgcm.plus.scripts import make_demo_model_data
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
+from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import dynamic_io
+from terrax.core import functional_api
 from terrax.core import module_utils
 from terrax.core import normalizations
 from terrax.core import orographies as terrax_orographies
@@ -232,7 +234,7 @@ def copy_state(
     variable.set_value(expected[path].get_value())
 
 
-def copy_random_process(source, target: shared_values.SharedRandomProcess):
+def copy_random_process(source, target: random_processes_lib.RandomProcess):
   """Sets the variables of `target` to those of the one process in `source`.
 
   A terrax module holds the random process it reads, state included, while
@@ -395,7 +397,7 @@ def plus_model(
       components.learned_physics,
       renames | {'randomness': 'advance_grf'},
       aliases=_land_sea_mask_alias(('features_transform',)),
-      # Learned physics reads forcings and its random field as named values;
+      # Learned physics reads forcings and its random field from its context;
       # the physics step holds the field's process.
       ignore=('dynamic_input_module', 'advance_grf'),
   )
@@ -472,25 +474,30 @@ def set_forcings(module, values=None):
     m.update_dynamic_inputs(values)
 
 
-def named_values(
+def context(
     module,
     inputs: dict[str, cx.Field],
-    randomness: Mapping[str, shared_values.SharedRandomProcess] | None = None,
+    randomness: Mapping[str, random_processes_lib.RandomProcess] | None = None,
     seed: int = 0,
-) -> dict[str, cx.Field]:
-  """Named values a model would pass to `module` with `inputs`.
+) -> contexts.Context:
+  """Context a model would call `module` with, for `inputs`.
 
-  These are `forcings()` at the time of `inputs` and a sample of each process
+  It has `forcings()` at the time of `inputs` and a sample of each process
   of `randomness`, from the keys `sample_random_processes` gives to the
   processes of a terrax module seeded by `init_random_processes`.
   """
-  values = shared_values.forcing_values([module], forcings(), inputs['time'])
   randomness = randomness or {}
   rng = cx.field(jax.random.key(seed))
   keys = cx.cmap(lambda k: tuple(jax.random.split(k, len(randomness))))(rng)
-  for (name, process), key in zip(randomness.items(), keys):
-    values[name] = process.value(process.initial_state(key))
-  return values
+  return contexts.Context(
+      dynamic_inputs=functional_api.sliced_dynamic_inputs(
+          [module], forcings(), inputs['time']
+      ),
+      randomness={
+          name: process.value(process.initial_state(key))
+          for (name, process), key in zip(randomness.items(), keys)
+      },
+  )
 
 
 def prognostics(hours: int = 1) -> dict[str, cx.Field]:

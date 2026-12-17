@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 import dataclasses
 from typing import final
 
@@ -11,13 +11,17 @@ from flax import nnx
 import jax
 import jax_datetime as jdt
 from neuralgcm.plus import dycore as dycore_lib
-from neuralgcm.plus import shared_values as shared_values_lib
-from neuralgcm.plus.terrax_pending import random_processes as pending_random_processes
-from neuralgcm.plus.terrax_pending import diagnostics as pending_diagnostics
+from neuralgcm.plus import random_processes as random_processes_lib
 import numpy as np
+from terrax.core import contexts
+from terrax.core import diagnostics
+from terrax.core import functional_api
+from terrax.core import random_processes
+from terrax.core import transforms
 from terrax.core import typing
 
 State = dict[str, cx.Field]
+Forcings = functional_api.DynamicInputs
 
 
 @jax.tree_util.register_dataclass
@@ -30,7 +34,7 @@ class PhysicsStepContext:
     tendency_diagnostics: States of the tendency diagnostics, by name.
   """
 
-  randomness: dict[str, pending_random_processes.VectorizedRandomFieldState]
+  randomness: dict[str, random_processes.VectorizedRandomFieldState]
   tendency_diagnostics: dict[str, typing.Pytree]
 
 
@@ -55,44 +59,50 @@ class PhysicsStep(nnx.Module):
   dynamical core, advances `time`, advances diagnostic clocks and finally
   advances random processes, which therefore take one value per physics step.
 
-  The step holds the state of its components in its context and calls them
-  directly, passing the named values they read in their inputs (see
-  GLOSSARY.md): forcings at the time of the prognostics, the shared values
-  given to the step, for learned physics the samples of the step's random
-  processes, and for tendency diagnostics the values of the diagnostics
-  updated earlier in the same step, in order. Learned physics therefore reads
-  no value of a tendency diagnostic.
+  The step holds the state of its components and calls them with
+  `terrax.core.contexts.Inputs`, whose context has the values they read
+  besides the prognostics: forcings at the time of the prognostics and the
+  samples of shared random processes given to the step, for learned physics
+  the samples of the step's own random processes, and for tendency
+  diagnostics the values of the diagnostics updated earlier in the same step,
+  in order. Learned physics therefore reads no value of a tendency diagnostic.
   """
 
   def __init__(
       self,
       *,
-      learned_physics: nnx.Module,
+      learned_physics: transforms.TransformABC,
       dycore: dycore_lib.DynamicalCore,
       timestep: np.timedelta64,
-      tendency_diagnostics: Mapping[
-          str, pending_diagnostics.FunctionalDiagnostic
-      ],
-      randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
+      tendency_diagnostics: Mapping[str, diagnostics.FunctionalDiagnostic],
+      randomness: Mapping[str, random_processes_lib.RandomProcess],
   ):
     """Initializes the physics step.
 
     Args:
-      learned_physics: Maps prognostics, including `time`, and named values to
-        nondimensional tendencies of every prognostic other than `time`.
-        Tendencies it returns for named values are dropped. It holds no state.
+      learned_physics: Maps prognostics, including `time`, to nondimensional
+        tendencies of every prognostic other than `time`. It holds no state.
       dycore: Integrates tendencies over one physics timestep.
       timestep: Duration of one physics step.
       tendency_diagnostics: Diagnostics whose state is updated from the
         tendencies and `prognostics=` the prognostics at the start of the
-        step with named values, in order. They hold no state.
+        step, in order. They hold no state, and no two have a value of the
+        same name.
       randomness: Random processes only learned physics reads, by the name of
         their sample.
     """
-    shared_values_lib.check_holds_no_state(learned_physics, 'Learned physics')
+    functional_api.check_holds_no_state(learned_physics, 'Learned physics')
+    value_names: list[str] = []
     for name, diagnostic in tendency_diagnostics.items():
-      shared_values_lib.check_holds_no_state(
+      functional_api.check_holds_no_state(
           diagnostic, f'Tendency diagnostic {name!r}'
+      )
+      value_names += diagnostic.values_of_state(diagnostic.initial_state())
+    if duplicates := sorted(
+        {k for k in value_names if value_names.count(k) > 1}
+    ):
+      raise ValueError(
+          f'Tendency diagnostics have several values named {duplicates}.'
       )
     self.learned_physics = learned_physics
     self.dycore = dycore
@@ -116,7 +126,7 @@ class PhysicsStep(nnx.Module):
       The initial context.
     """
     return PhysicsStepContext(
-        randomness=shared_values_lib.initial_random_states(
+        randomness=random_processes_lib.initial_random_states(
             self.randomness, rng
         ),
         tendency_diagnostics={
@@ -128,8 +138,8 @@ class PhysicsStep(nnx.Module):
       self,
       prognostics: State,
       context: PhysicsStepContext,
-      forcings: shared_values_lib.Forcings,
-      shared: State,
+      forcings: Forcings,
+      shared_samples: State,
   ) -> tuple[State, PhysicsStepContext]:
     """Returns prognostics and context advanced by one physics step.
 
@@ -137,57 +147,53 @@ class PhysicsStep(nnx.Module):
       prognostics: Prognostics at the start of the step.
       context: Context at the start of the step.
       forcings: Dynamic inputs covering the step.
-      shared: Shared values at the start of the step, such as samples of
-        random processes shared with other components.
+      shared_samples: Samples of the random processes shared with other
+        components, at the start of the step, by name.
 
     Returns:
       Prognostics and context at the end of the step.
     """
-    named = shared_values_lib.merge_shared_values(
-        shared,
-        shared_values_lib.forcing_values(
-            self.components(), forcings, prognostics['time']
-        ),
-        'forcings',
+    dynamic_inputs = functional_api.sliced_dynamic_inputs(
+        self.components(), forcings, prognostics['time']
     )
-    samples = {
+    own_samples = {
         k: process.value(context.randomness[k])
         for k, process in self.randomness.items()
     }
-    physics_named = shared_values_lib.merge_shared_values(
-        named, samples, 'learned physics'
-    )
-    shared_values_lib.check_not_prognostics(prognostics, physics_named)
-    tendencies = self.learned_physics(prognostics | physics_named)
+    tendencies = self.learned_physics.call_with_inputs(
+        contexts.Inputs(
+            prognostics,
+            contexts.Context(
+                dynamic_inputs=dynamic_inputs,
+                randomness=shared_samples | own_samples,
+            ),
+        )
+    ).fields
     expected_keys = set(prognostics) - {'time'}
-    if (
-        not expected_keys
-        <= set(tendencies)
-        <= expected_keys | set(physics_named)
-    ):
+    if set(tendencies) != expected_keys:
       raise ValueError(
           'learned physics must return tendencies of every prognostic'
-          f' {sorted(expected_keys)}, and of no other variable than the named'
-          f' values {sorted(physics_named)}, got {sorted(tendencies)}.'
+          f' {sorted(expected_keys)}, got {sorted(tendencies)}.'
       )
-    # Learned physics may return a tendency for each of its inputs, such as
-    # the zero tendency `ModalParameterization` fills in for a named value.
-    tendencies = {k: tendencies[k] for k in prognostics if k != 'time'}
     check_coordinates(
         tendencies,
         {k: v.coordinate for k, v in prognostics.items()},
         'Tendency of',
     )
     diagnostic_states = {}
+    diagnostic_values: State = {}
     for name, diagnostic in self.tendency_diagnostics.items():
       diagnostic_states[name] = diagnostic.updated_state(
           context.tendency_diagnostics[name],
           tendencies,
-          prognostics=prognostics | named,
+          prognostics=prognostics,
+          context=contexts.Context(
+              dynamic_inputs=dynamic_inputs,
+              randomness=shared_samples,
+              diagnostics=dict(diagnostic_values),
+          ),
       )
-      values = diagnostic.values_of_state(diagnostic_states[name])
-      shared_values_lib.check_not_prognostics(prognostics, values)
-      named = shared_values_lib.merge_shared_values(named, values, name)
+      diagnostic_values |= diagnostic.values_of_state(diagnostic_states[name])
 
     state = {k: v for k, v in prognostics.items() if k != 'time'}
     state = self.dycore.step(state, tendencies)
@@ -206,46 +212,9 @@ class PhysicsStep(nnx.Module):
         randomness=randomness, tendency_diagnostics=diagnostic_states
     )
 
-  def check_shared_keys(self, given: Collection[str]) -> set[str]:
-    """Raises if a component reads named values not available to it.
-
-    Also raises if two named values of the step have the same name.
-
-    Args:
-      given: Names of the shared values given to the step.
-
-    Returns:
-      Names of the shared values given and of the tendency diagnostics' values.
-    """
-    available = set(given)
-    forcings = shared_values_lib.forcing_names(self.components())
-    shared_values_lib.check_disjoint_names(available, forcings, 'forcings')
-    shared_values_lib.check_disjoint_names(
-        available | forcings,
-        self.randomness,
-        'learned physics',
-    )
-    shared_values_lib.check_shared_keys(
-        self.learned_physics,
-        available | forcings | set(self.randomness),
-        'Learned physics',
-    )
-    for name, diagnostic in self.tendency_diagnostics.items():
-      shared_values_lib.check_shared_keys(
-          diagnostic, available | forcings, f'Tendency diagnostic {name!r}'
-      )
-      values = diagnostic.values_of_state(diagnostic.initial_state())
-      shared_values_lib.check_disjoint_names(available | forcings, values, name)
-      available |= set(values)
-    return available
-
   def diagnostic_values(self, context: PhysicsStepContext) -> State:
     """Returns nondimensional values of the tendency diagnostics."""
     values = {}
     for name, diagnostic in self.tendency_diagnostics.items():
-      values = shared_values_lib.merge_shared_values(
-          values,
-          diagnostic.values_of_state(context.tendency_diagnostics[name]),
-          name,
-      )
+      values |= diagnostic.values_of_state(context.tendency_diagnostics[name])
     return values

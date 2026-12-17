@@ -25,15 +25,16 @@ from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
 from neuralgcm.plus import orography as orography_lib
 from neuralgcm.plus import registry
-from neuralgcm.plus import shared_values as shared_values_lib
-from neuralgcm.plus.terrax_pending import random_processes as pending_random_processes
+from neuralgcm.plus import random_processes as random_processes_lib
 from terrax.atmosphere import transforms as atm_transforms
+from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import feature_transforms
 from terrax.core import learned_transforms
 from terrax.core import orographies
 from terrax.core import parallelism
 from terrax.core import pytree_utils
+from terrax.core import random_processes
 from terrax.core import towers
 from terrax.core import transforms
 from terrax.core import typing
@@ -117,7 +118,7 @@ class FeatureParts:
   @functools.cached_property
   def shared_randomness(
       self,
-  ) -> dict[str, shared_values_lib.SharedRandomProcess]:
+  ) -> dict[str, random_processes_lib.RandomProcess]:
     """The model's shared random processes, by the name of their sample."""
     return build_randomness(self._shared_randomness, self)
 
@@ -165,15 +166,17 @@ class Feature:
       not normalize them.
     reads_state: Whether the transform reads the model's prognostic state, so
       components whose inputs are not model states cannot use it.
-    named_shapes: Shapes of the named values the transform reads, by name
-      (see GLOSSARY.md). A component includes them in the input shapes its
-      transforms are built for, see `input_shapes`.
+    context_shapes: Shapes of the values the transform reads from the context
+      of its inputs (see `terrax.core.contexts`). A component includes them
+      in the input shapes its transforms are built for, see `input_shapes`.
   """
 
   transform: typing.Transform
   normalized: bool = False
   reads_state: bool = False
-  named_shapes: Mapping[str, cx.Field] = dataclasses.field(default_factory=dict)
+  context_shapes: contexts.Context = dataclasses.field(
+      default_factory=contexts.Context
+  )
 
 
 class FeatureConfig(abc.ABC):
@@ -304,7 +307,7 @@ class LevelCnnEmbeddingConfig(FeatureConfig):
         transforms.ExpandDims(axis=cx.DummyAxis('feature', 1), loc=levels),
     ])
     network = normalized_column_network(
-        input_shapes=parts.state_shapes,
+        input_shapes=contexts.Inputs(parts.state_shapes, contexts.Context()),
         raw_features=raw_features,
         target_split_axes={
             f'{name}_{i}': cx.Scalar() for i in range(self.size)
@@ -355,16 +358,23 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
 
   def build(self, name, parts):
     grid = parts.grid
-    sst = shared_values_lib.ForcingValueFeatures(
+    sst = feature_transforms.FunctionalDynamicInputFeatures(
         observation_key=self.forcing_key,
         keys_to_coords={_SEA_SURFACE_TEMPERATURE: grid},
     )
-    sea_ice = shared_values_lib.ForcingValueFeatures(
+    sea_ice = feature_transforms.FunctionalDynamicInputFeatures(
         observation_key=self.forcing_key,
         keys_to_coords={_SEA_ICE_COVER: grid},
     )
-    named_shapes = sst.named_shapes | sea_ice.named_shapes
-    shapes = _with_named_shapes(parts.state_shapes, named_shapes, name)
+    context_shapes = contexts.Context(
+        dynamic_inputs={
+            self.forcing_key: {
+                k: cx.shape_struct_field(grid)
+                for k in (_SEA_SURFACE_TEMPERATURE, _SEA_ICE_COVER)
+            }
+        }
+    )
+    shapes = contexts.Inputs(parts.state_shapes, context_shapes)
     lowest_level = transforms.Sequential([
         transforms.SelectKeys(['temperature', 'specific_humidity']),
         atm_transforms.PrognosticsWithVelocityAndGrads(
@@ -412,7 +422,7 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
             mesh=parts.mesh,
         ),
         reads_state=True,
-        named_shapes=named_shapes,
+        context_shapes=context_shapes,
     )
 
 
@@ -477,9 +487,9 @@ class RandomFieldConfig:
 
   def build_process(
       self, parts: FeatureParts
-  ) -> pending_random_processes.FunctionalVectorizedGaussianRandomField:
+  ) -> random_processes.FunctionalVectorizedGaussianRandomField:
     """Builds the random fields, whose state the caller holds."""
-    cls = pending_random_processes.FunctionalVectorizedGaussianRandomField
+    cls = random_processes.FunctionalVectorizedGaussianRandomField
     # terrax annotates the scales as int, but only uses them as floats.
     scales: dict[str, Any] = dict(
         min_time_hrs=self.min_time_hours,
@@ -501,24 +511,26 @@ class RandomFieldConfig:
 
 def build_randomness(
     configs: Mapping[str, RandomFieldConfig], parts: FeatureParts
-) -> dict[str, shared_values_lib.SharedRandomProcess]:
+) -> dict[str, random_processes_lib.RandomProcess]:
   """Builds random processes by the name of their sample on the model grid."""
   return {
-      name: shared_values_lib.SharedRandomProcess(
+      name: random_processes_lib.RandomProcess(
           config.build_process(parts), parts.grid
       )
       for name, config in configs.items()
   }
 
 
-def named_randomness_feature(
-    name: str, process: shared_values_lib.SharedRandomProcess
+def randomness_feature(
+    name: str, process: random_processes_lib.RandomProcess
 ) -> Feature:
-  """The sample of `process`, passed as the named value `name`, as a feature."""
+  """The sample of `process`, read from the context as `name`, as a feature."""
   return Feature(
-      shared_values_lib.SharedValueFeatures([name]),
+      feature_transforms.FunctionalRandomnessFeatures([name]),
       normalized=True,
-      named_shapes={name: process.sample_shape()},
+      context_shapes=contexts.Context(
+          randomness={name: process.sample_shape()}
+      ),
   )
 
 
@@ -530,46 +542,35 @@ def shared_randomness_feature(name: str, parts: FeatureParts) -> Feature:
         f'Shared random process {name!r} is not defined, available:'
         f' {sorted(processes)}.'
     )
-  return named_randomness_feature(name, processes[name])
-
-
-def _with_named_shapes(
-    shapes: Mapping[str, cx.Field],
-    named_shapes: Mapping[str, cx.Field],
-    component: str,
-) -> dict[str, cx.Field]:
-  """Returns `shapes` of a component's inputs with `named_shapes` added."""
-  if clash := sorted(set(shapes) & set(named_shapes)):
-    raise ValueError(
-        f'{component} reads named values {clash} with the names of its'
-        f' inputs {sorted(shapes)}.'
-    )
-  return {**shapes, **named_shapes}
+  return randomness_feature(name, processes[name])
 
 
 def input_shapes(
-    shapes: Mapping[str, cx.Field],
-    selected: Mapping[str, Feature],
-    component: str,
-) -> dict[str, cx.Field]:
+    shapes: Mapping[str, cx.Field], selected: Mapping[str, Feature]
+) -> contexts.Inputs:
   """Shapes of the inputs a component's features are built for.
 
-  A feature reads named values from the inputs of its component where the
-  model passes them there, so shape evaluations when building the component
-  need their shapes too.
+  A feature may read the context of the inputs of its component, so shape
+  evaluations when building the component need the shapes of the context too.
 
   Args:
     shapes: Shapes of the component's own inputs, such as the prognostics.
     selected: Features the component reads, by name.
-    component: Name of the component, for error messages.
 
   Returns:
-    `shapes` with the shapes of the named values the features read.
+    `shapes` with a context of the shapes of the values the features read.
   """
-  named_shapes = {}
+  dynamic_inputs: dict[str, dict[str, cx.Field]] = {}
+  randomness: dict[str, cx.Field] = {}
+  diagnostics: dict[str, cx.Field] = {}
   for feature in selected.values():
-    named_shapes |= feature.named_shapes
-  return _with_named_shapes(shapes, named_shapes, component)
+    for key, dataset in feature.context_shapes.dynamic_inputs.items():
+      dynamic_inputs[key] = dynamic_inputs.get(key, {}) | dataset
+    randomness |= feature.context_shapes.randomness
+    diagnostics |= feature.context_shapes.diagnostics
+  return contexts.Inputs(
+      dict(shapes), contexts.Context(dynamic_inputs, randomness, diagnostics)
+  )
 
 
 def check_input_names(
@@ -602,7 +603,7 @@ def component_features(
     component: str,
     features: Mapping[str, Feature],
     names: Sequence[str],
-    randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
+    randomness: Mapping[str, random_processes_lib.RandomProcess],
     shared_randomness: Sequence[str],
     parts: FeatureParts,
     reads_state: bool = True,
@@ -613,8 +614,8 @@ def component_features(
     component: Name of the component, for error messages.
     features: Features of the model, by name.
     names: Names of the model features the component reads.
-    randomness: The component's own random processes, whose samples it is
-      passed as named values, by name.
+    randomness: The component's own random processes, whose samples it reads
+      from the context of its inputs, by name.
     shared_randomness: Names of the shared random processes it reads.
     parts: Parts that the features of the model are built from.
     reads_state: Whether the component's inputs are model states.
@@ -624,7 +625,7 @@ def component_features(
   """
   selected = select(features, names, component, reads_state)
   selected |= {
-      name: named_randomness_feature(name, process)
+      name: randomness_feature(name, process)
       for name, process in randomness.items()
   }
   selected |= {
@@ -674,14 +675,16 @@ def select(
 
 
 def normalized_keys(
-    features: Mapping[str, Feature], input_shapes: dict[str, cx.Field]
+    features: Mapping[str, Feature], input_shapes: contexts.Inputs
 ) -> set[str]:
   """Output keys of features whose outputs are already of unit scale."""
   return {
       k
       for f in features.values()
       if f.normalized
-      for k in f.transform.output_shapes({**input_shapes, **f.named_shapes})
+      for k in contexts.output_shapes_with_context(
+          f.transform, input_shapes.fields, input_shapes.context
+      )
   }
 
 
@@ -734,7 +737,7 @@ def concat_dims(
 
 def normalized_column_network(
     *,
-    input_shapes: dict[str, cx.Field],
+    input_shapes: contexts.Inputs,
     raw_features: typing.Transform,
     target_split_axes: dict[str, cx.Coordinate],
     network_factory: towers.ForwardTowerFactory,
@@ -750,7 +753,7 @@ def normalized_column_network(
   """A column network reading normalized features of its inputs.
 
   Args:
-    input_shapes: Shapes of the network's inputs.
+    input_shapes: Shapes of the network's inputs and of their context.
     raw_features: Maps inputs to features.
     target_split_axes: Output names and the axes each output spans.
     network_factory: Builds the network from input and output sizes.
@@ -767,10 +770,13 @@ def normalized_column_network(
   Returns:
     The network, as a terrax `ForwardTowerTransform`.
   """
-  feature_shapes = raw_features.output_shapes(input_shapes)
+  feature_shapes = contexts.output_shapes_with_context(
+      raw_features, input_shapes.fields, input_shapes.context
+  )
   norm = stream_norm(feature_shapes, independent_axes, skip_normalization)
   return learned_transforms.ForwardTowerTransform.build_using_factories(
-      input_shapes=input_shapes,
+      input_shapes=input_shapes.fields,
+      context_shapes=input_shapes.context,
       target_split_axes=target_split_axes,
       tower_factory=network_factory,
       concat_dims=concat_dims(feature_shapes, levels),

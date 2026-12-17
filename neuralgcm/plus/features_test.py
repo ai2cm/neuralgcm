@@ -4,13 +4,25 @@ from absl.testing import absltest
 import dacite
 import coordax as cx
 from flax import nnx
+import jax
 import numpy as np
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import features
 from neuralgcm.plus import test_utils
+from terrax.core import contexts
 from terrax.core import module_utils
 from terrax.core import orographies
 from terrax.core import transforms
+
+
+def _output_keys(
+    feature: features.Feature, shapes: contexts.Inputs
+) -> set[str]:
+  return set(
+      contexts.output_shapes_with_context(
+          feature.transform, shapes.fields, shapes.context
+      )
+  )
 
 
 class FeatureSelectorTest(absltest.TestCase):
@@ -54,12 +66,9 @@ class FeaturesTest(absltest.TestCase):
     )
 
   def test_output_keys_follow_names(self):
-    shapes = self.parts.state_shapes
-    # A feature reading named values is given their shapes with the state's.
-    keys = {
-        name: set(f.transform.output_shapes({**shapes, **f.named_shapes}))
-        for name, f in self.features.items()
-    }
+    # A feature reading its context is given the shapes of the context too.
+    shapes = features.input_shapes(self.parts.state_shapes, self.features)
+    keys = {name: _output_keys(f, shapes) for name, f in self.features.items()}
     self.assertEqual(
         keys['learned_surface_features'], {'learned_surface_features'}
     )
@@ -69,22 +78,19 @@ class FeaturesTest(absltest.TestCase):
     )
 
   def test_normalized_keys(self):
-    shapes = self.parts.state_shapes
     randomness = features.build_randomness(
         {'grf': features.RandomFieldConfig()}, self.parts
     )
-    grf = features.named_randomness_feature('grf', randomness['grf'])
+    grf = features.randomness_feature('grf', randomness['grf'])
     selected = {'grf': grf, 'cnn_embedding': self.features['cnn_embedding']}
     selected['lon_lat'] = self.features['lon_lat']
+    shapes = features.input_shapes(self.parts.state_shapes, selected)
     keys = features.normalized_keys(selected, shapes)
     self.assertIn('grf', keys)
     self.assertTrue(
-        set(self.features['cnn_embedding'].transform.output_shapes(shapes))
-        <= keys
+        _output_keys(self.features['cnn_embedding'], shapes) <= keys
     )
-    self.assertFalse(
-        set(self.features['lon_lat'].transform.output_shapes(shapes)) & keys
-    )
+    self.assertFalse(_output_keys(self.features['lon_lat'], shapes) & keys)
 
   def test_land_sea_mask_from_data(self):
     data = demo_test_utils.model_data()
@@ -125,17 +131,20 @@ class FeaturesTest(absltest.TestCase):
       with self.subTest(name):
         expected_module = nnx.clone(reference[demo_names.get(name, name)])
         demo_test_utils.randomize_statistics(expected_module)
-        # Forcing features read named values; the reference's hold a slice.
+        # Forcing features read their context; the reference's hold a slice.
         demo_test_utils.copy_state(
             expected_module,
             feature.transform,
             ignore=('dynamic_input_module',),
         )
         demo_test_utils.set_forcings(expected_module)
-        named = demo_test_utils.named_values(feature.transform, inputs)
-        self.assertEqual(set(named), set(feature.named_shapes))
+        context = demo_test_utils.context(feature.transform, inputs)
+        self.assertEqual(
+            jax.tree.structure(context),
+            jax.tree.structure(feature.context_shapes),
+        )
         expected = expected_module(inputs)
-        actual = feature.transform(inputs | named)
+        actual = contexts.call_with_context(feature.transform, inputs, context)
         self.assertEqual(set(actual), set(expected))
         for k in expected:
           np.testing.assert_array_equal(

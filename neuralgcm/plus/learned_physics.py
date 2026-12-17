@@ -11,7 +11,7 @@ from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
-from neuralgcm.plus import shared_values as shared_values_lib
+from neuralgcm.plus import random_processes as random_processes_lib
 from terrax.core import learned_transforms
 from terrax.core import transforms
 
@@ -63,7 +63,7 @@ class LearnedPhysicsConfig:
 
   def build_randomness(
       self, parts: features_lib.FeatureParts
-  ) -> dict[str, shared_values_lib.SharedRandomProcess]:
+  ) -> dict[str, random_processes_lib.RandomProcess]:
     """Builds the random processes only learned physics reads, by name."""
     return features_lib.build_randomness(self.randomness, parts)
 
@@ -71,7 +71,7 @@ class LearnedPhysicsConfig:
       self,
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
-      randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
+      randomness: Mapping[str, random_processes_lib.RandomProcess],
   ) -> parameterizations.ModalParameterization:
     """Builds the learned physics.
 
@@ -79,12 +79,10 @@ class LearnedPhysicsConfig:
       features: Features of the model, by name.
       parts: Parts that the features of the model are built from.
       randomness: Random processes of `build_randomness`, whose samples the
-        physics step passes as named values.
+        physics step passes in the context of the prognostics.
 
     Returns:
-      Learned physics mapping prognostics, and the named values its features
-      read, to tendencies of the prognostics. It also returns a zero tendency
-      for each named value, as for any input it does not predict.
+      Learned physics mapping prognostics to their tendencies.
     """
     selected = features_lib.component_features(
         component=_COMPONENT,
@@ -94,15 +92,12 @@ class LearnedPhysicsConfig:
         shared_randomness=self.shared_randomness,
         parts=parts,
     )
-    # Named values are read from the inputs, alongside the prognostics.
-    state_shapes = features_lib.input_shapes(
-        parts.state_shapes, selected, _COMPONENT
-    )
+    state_shapes = features_lib.input_shapes(parts.state_shapes, selected)
     raw_features = transforms.Merge(
         {k: f.transform for k, f in selected.items()}
         | {_PROGNOSTICS: parts.prognostics}
     )
-    feature_shapes = raw_features.output_shapes(state_shapes)
+    feature_shapes = raw_features.output_shapes_with_inputs(state_shapes)
     levels = parts.grids.levels
     norm = features_lib.stream_norm(
         feature_shapes,
@@ -123,7 +118,8 @@ class LearnedPhysicsConfig:
           ylm_map, parts.physics_timestep, parts.sim_units
       )
     return parameterizations.ModalParameterization.build_using_factories(
-        input_state_shapes=state_shapes,
+        input_state_shapes=state_shapes.fields,
+        context_shapes=state_shapes.context,
         ylm_map=ylm_map,
         levels=levels,
         volume_field_names=features_lib.volume_variables(parts.tracers),

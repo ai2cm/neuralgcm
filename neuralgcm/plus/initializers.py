@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 from typing import final
 
@@ -16,18 +16,20 @@ from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import model_units
 from neuralgcm.plus import physics_step as physics_step_lib
-from neuralgcm.plus import shared_values as shared_values_lib
+from neuralgcm.plus import random_processes as random_processes_lib
 import numpy as np
 from terrax.atmosphere import state_conversion
 from terrax.atmosphere import transforms as atm_transforms
+from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import data_specs
+from terrax.core import functional_api
 from terrax.core import orographies
 from terrax.core import parallelism
 from terrax.core import transforms
 
 State = dict[str, cx.Field]
-Forcings = shared_values_lib.Forcings
+Forcings = functional_api.DynamicInputs
 InputsSpec = dict[str, dict[str, data_specs.CoordSpec]]
 
 
@@ -51,29 +53,21 @@ class Initializer(nnx.Module, abc.ABC):
     """Specs of the variables read from each dataset in `selected_by`."""
 
   @abc.abstractmethod
-  def check_shared_keys(self, available: Collection[str]) -> None:
-    """Raises if a learned component reads named values not available to it.
-
-    Args:
-      available: Names of the named values of the model and of every forcing
-        read as a named value.
-    """
-
-  @abc.abstractmethod
   def __call__(
       self,
       inputs: dict[str, State],
       forcings: Forcings,
-      named: State,
+      context: contexts.Context,
       rng: cx.Field,
   ) -> State:
     """Returns nondimensional prognostics, including `time`.
 
     Args:
       inputs: Input datasets.
-      forcings: Dynamic inputs, of which learned components read named
-        values at the time of the state.
-      named: Named values of the model, such as random samples.
+      forcings: Dynamic inputs, which learned components read at the time
+        of the state.
+      context: Samples of the shared random processes and values of the
+        diagnostics of the model, which learned components read.
       rng: Key for random processes of learned components.
     """
 
@@ -120,17 +114,14 @@ class PrognosticsInitializer(Initializer):
     }
     return {k: spec | {'time': _time_spec()} for k in self.selected_by}
 
-  def check_shared_keys(self, available: Collection[str]) -> None:
-    del available  # No learned components.
-
   def __call__(
       self,
       inputs: dict[str, State],
       forcings: Forcings,
-      named: State,
+      context: contexts.Context,
       rng: cx.Field,
   ) -> State:
-    del forcings, named, rng  # Unused.
+    del forcings, context, rng  # Unused.
     keys = [k for k in self.selected_by if k in inputs]
     if len(keys) != 1:
       raise ValueError(
@@ -179,10 +170,8 @@ class AssimilationInitializer(Initializer):
       grids: grids_lib.ModelGrids,
       orography: orographies.ModalOrography,
       units: model_units.ModelUnits,
-      correction: nnx.Module | None,
-      correction_randomness: Mapping[
-          str, shared_values_lib.SharedRandomProcess
-      ],
+      correction: transforms.TransformABC | None,
+      correction_randomness: Mapping[str, random_processes_lib.RandomProcess],
       correction_timedelta: coordinates.TimeDelta | None,
   ):
     """Initializes the initializer.
@@ -198,7 +187,7 @@ class AssimilationInitializer(Initializer):
         nodal corrections keyed by model state variables, except that wind
         corrections are given as `u_component_of_wind` and
         `v_component_of_wind` and converted to divergence and vorticity. It
-        holds no state, and reads named values from its inputs.
+        holds no state.
       correction_randomness: Random processes of the correction, by the name
         of the sample it reads; empty without a correction.
       correction_timedelta: Timedeltas of the inputs passed to `correction`,
@@ -212,9 +201,7 @@ class AssimilationInitializer(Initializer):
       if correction_randomness:
         raise ValueError('correction_randomness requires a correction.')
     else:
-      shared_values_lib.check_holds_no_state(
-          correction, 'Assimilation correction'
-      )
+      functional_api.check_holds_no_state(correction, 'Assimilation correction')
     if correction_timedelta is not None:
       if np.timedelta64(0, 's') not in correction_timedelta.deltas:
         raise ValueError(
@@ -267,19 +254,6 @@ class AssimilationInitializer(Initializer):
     specs = {k: spec for k in self._variables}
     return {self.data_key: specs | {'time': _time_spec()}}
 
-  def check_shared_keys(self, available: Collection[str]) -> None:
-    if self.correction is None:
-      return
-    component = f'Assimilation correction of {self.data_key!r}'
-    shared_values_lib.check_disjoint_names(
-        available, self.correction_randomness, component
-    )
-    shared_values_lib.check_shared_keys(
-        self.correction,
-        set(available) | set(self.correction_randomness),
-        component,
-    )
-
   @property
   def _mesh(self) -> parallelism.Mesh:
     return self.grids.model.mesh
@@ -298,7 +272,7 @@ class AssimilationInitializer(Initializer):
       self,
       inputs: dict[str, State],
       forcings: Forcings,
-      named: State,
+      context: contexts.Context,
       rng: cx.Field,
   ) -> State:
     fields = self._read(inputs)
@@ -337,7 +311,7 @@ class AssimilationInitializer(Initializer):
             fields, 'horizontal'
         )
       state = self._correct(
-          state, correction_inputs | {'time': time}, forcings, named, rng
+          state, correction_inputs | {'time': time}, forcings, context, rng
       )
     state = self._mesh.with_sharding_constraint(self.clip(state), 'vertical')
     return state | {'time': time}
@@ -347,33 +321,29 @@ class AssimilationInitializer(Initializer):
       state: State,
       correction_inputs: State,
       forcings: Forcings,
-      named: State,
+      context: contexts.Context,
       rng: cx.Field,
   ) -> State:
     """Returns `state` plus the correction computed from `correction_inputs`."""
     assert self.correction is not None
-    random_states = shared_values_lib.initial_random_states(
+    random_states = random_processes_lib.initial_random_states(
         self.correction_randomness, rng
     )
     samples = {
         name: self.correction_randomness[name].value(random_state)
         for name, random_state in random_states.items()
     }
-    values = (
-        named
-        | samples
-        | shared_values_lib.forcing_values(
+    correction_context = contexts.Context(
+        dynamic_inputs=functional_api.sliced_dynamic_inputs(
             [self.correction], forcings, correction_inputs['time']
-        )
+        ),
+        randomness=context.randomness | samples,
+        diagnostics=context.diagnostics,
     )
-    correction = self.correction(
-        shared_values_lib.with_named_values(
-            self.correction, correction_inputs, values
-        )
-    )
-    correction = self._mesh.with_sharding_constraint(
-        dict(correction), 'vertical'
-    )
+    correction = self.correction.call_with_inputs(
+        contexts.Inputs(correction_inputs, correction_context)
+    ).fields
+    correction = self._mesh.with_sharding_constraint(correction, 'vertical')
     uv_keys = {
         self.to_modal_with_div_curl.u_key,
         self.to_modal_with_div_curl.v_key,
@@ -434,20 +404,16 @@ class FirstSelectedInitializer(Initializer):
         *(init.inputs_spec for init in self.initializers)
     )
 
-  def check_shared_keys(self, available: Collection[str]) -> None:
-    for initializer in self.initializers:
-      initializer.check_shared_keys(available)
-
   def __call__(
       self,
       inputs: dict[str, State],
       forcings: Forcings,
-      named: State,
+      context: contexts.Context,
       rng: cx.Field,
   ) -> State:
     for initializer in self.initializers:
       if any(k in inputs for k in initializer.selected_by):
-        return initializer(inputs, forcings, named, rng)
+        return initializer(inputs, forcings, context, rng)
     raise ValueError(
         f'No initialization dataset found in inputs with keys {list(inputs)},'
         ' expected one of'
@@ -465,8 +431,8 @@ class AssimilationCorrection:
     timedelta: Timedeltas of the inputs passed to `module`, if any.
   """
 
-  module: nnx.Module
-  randomness: Mapping[str, shared_values_lib.SharedRandomProcess]
+  module: transforms.TransformABC
+  randomness: Mapping[str, random_processes_lib.RandomProcess]
   timedelta: coordinates.TimeDelta | None
 
 

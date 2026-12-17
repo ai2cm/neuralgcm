@@ -146,13 +146,11 @@ physics step rather than from the state.
 each variable entering or leaving the model. Datasets and queries whose keys
 start with `nondim_` are in sim units instead.
 
-**Named values**: values the model computes and passes to a component by
-name: forcings at the time of the state, samples of random processes and
-values of tendency diagnostics. The model holds the state behind them, so a
-component reading them has none of its own, and reads them from its inputs.
-
-**Shared values**: named values that several components read, such as samples
-of a shared random process and values of tendency diagnostics.
+**Context of the inputs** (terrax `contexts.Context`): values the model
+computes and passes to a component alongside its input fields, as
+`contexts.Inputs`: dynamic inputs at the time of the state, samples of random
+processes and values of tendency diagnostics. The model holds the state behind
+them, so a component reading them has no state of its own.
 
 **Model data** (`ModelData`): values read from data files that a model is
 built from: orography, the land/sea mask and scale tables. They are meant to
