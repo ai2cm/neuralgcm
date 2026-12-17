@@ -86,7 +86,8 @@ FESOM_JAX_ADDED_TESTS := \
 	fesom_jax/tests/test_ts_tendency.py \
 	fesom_jax/tests/test_ice_tendency.py \
 	fesom_jax/tests/test_prescribed_fluxes.py \
-	fesom_jax/tests/test_air_heights.py
+	fesom_jax/tests/test_air_heights.py \
+	fesom_jax/tests/test_salinity_floor.py
 FESOM_JAX_DESELECT := \
 	fesom_jax/tests/test_tke_cuts.py::test_no_cuts_traces_the_pinned_core_program \
 	fesom_jax/tests/test_tke_cuts_pi.py::test_no_cuts_traces_the_pinned_mixing_tke_program \

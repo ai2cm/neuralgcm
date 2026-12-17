@@ -19,7 +19,7 @@ constants ``ch_i``/``ce_i`` = ``cfg.ch_atm_ice``/``ce_atm_ice``.
 
 AD guards (the masked-NaN rule — a forward ``where`` does not stop a backward ``0·inf``):
 ``tfrez``'s ``√(S³)`` (double-`where` safe-sqrt), ``con/hice`` (`where(hice>0,hice,1)`),
-``/rsss``, the Newton ``/A3``, ``ustar``/``ug`` ``√``. The freezing/albedo/melt
+``/rsss`` (:func:`salinity_divisor`), the Newton ``/A3``, ``ustar``/``ug`` ``√``. The freezing/albedo/melt
 ``min``/``max`` kinks use subgradients (`jnp.minimum`/`maximum`/`where`).
 """
 
@@ -31,6 +31,7 @@ import jax
 import jax.numpy as jnp
 
 from . import ops
+from .config import S_FLOOR
 from .ice import IceConfig
 
 
@@ -41,6 +42,17 @@ def _safe_sqrt(x):
     """``√x`` with a finite (0) gradient at ``x==0`` (double-`where`; matches C ``sqrt(0)``)."""
     safe = jnp.where(x > 0.0, x, 1.0)
     return jnp.where(x > 0.0, jnp.sqrt(safe), 0.0)
+
+
+def salinity_divisor(rsss):
+    """The virtual-salt fresh water's divisor ``rsss``, floored at ``config.S_FLOOR``; FESOM2 has none.
+
+    Near zero the derivative of ``1/rsss`` overflows (float32 below ~1e-19), and times a zero growth it is NaN.
+    Below the floor the derivative of the fresh water is bounded, whatever step()'s ``salinity_floor``; water
+    fresher than S_FLOOR gets ``rsss/S_FLOOR`` of FESOM2's virtual salt. ``where``, not ``maximum``: at exactly
+    S_FLOOR, where step() clamps by default, the derivative stays FESOM2's.
+    """
+    return jnp.where(rsss < S_FLOOR, S_FLOOR, rsss)
 
 
 def tfrez(cfg: IceConfig, salinity):
@@ -226,7 +238,7 @@ def therm_ice_cell(cfg: IceConfig, h, hsn, A, fsh, flo, Ta, qa, rain, snow, runo
     # freshwater + real_salt_flux (:359-372). use_virt_salt=True (linfs): fwice scaled by
     # (rsss−Sice)/rsss, rsf=0. use_virt_salt=False (zstar): fwice unscaled (real volume change),
     # rsf = fwice·Sice — the real-salt producer the linfs port lacked.
-    rsss_safe = jnp.where(rsss != 0.0, rsss, 1.0)
+    rsss_safe = salinity_divisor(rsss)
     if use_virt_salt:
         fwice = -dhgrowth * cfg.rhoice / cfg.rhowat * (rsss - cfg.Sice) / rsss_safe
         rsf = jnp.zeros_like(h)

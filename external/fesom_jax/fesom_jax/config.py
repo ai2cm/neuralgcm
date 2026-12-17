@@ -99,6 +99,10 @@ MAXITER = 500
 # Timestep [s]. Default = pi step_per_day=36 → 86400/36 = 2400; CORE2 ≤ 500-600.
 DT_DEFAULT = 2400.0
 
+# Salinity floor [psu]: step() raises wet cells' salinity to it by default (FESOM2's S = max(S, 0.5),
+# fesom_step.c:382-393, a stability clamp for brackish seas), and the sea ice's salinity divisor never goes below it.
+S_FLOOR = 0.5
+
 # Vertical-velocity CFL splitter — OFF for the CORE2/linfs target (see header).
 USE_WSPLIT = False
 WSPLIT_MAXCFL = 1.0
