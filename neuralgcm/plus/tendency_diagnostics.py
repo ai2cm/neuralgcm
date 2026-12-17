@@ -10,12 +10,11 @@ from typing import Any
 from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import operators as operators_lib
 from neuralgcm.plus import registry
-from neuralgcm.plus import shared_values as shared_values_lib
 from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
 from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.core import diagnostics
-from terrax.core import typing
+from terrax.core import observation_operators
 
 P_PLUS_E_KEY = operators_lib.P_PLUS_E_KEY
 
@@ -27,7 +26,7 @@ class TendencyDiagnosticConfig(abc.ABC):
   def build(
       self,
       parts: features_lib.FeatureParts,
-      operators: Mapping[str, typing.ObservationOperator],
+      operators: Mapping[str, observation_operators.ObservationOperatorABC],
   ) -> diagnostics.FunctionalDiagnostic:
     """Builds the diagnostic.
 
@@ -165,13 +164,11 @@ class TendencyDiagnosticSelector:
     return () if self.observed_as is None else (self.observed_as,)
 
   def build_observers(
-      self,
-      diagnostic: diagnostics.FunctionalDiagnostic,
-      shared: shared_values_lib.SharedValues,
-  ) -> dict[str, typing.ObservationOperator]:
+      self, diagnostic: diagnostics.FunctionalDiagnostic
+  ) -> dict[str, observation_operators.ObservationOperatorABC]:
     """Operators observing the values of `diagnostic`, by `operator_keys`."""
     names = sorted(diagnostic.values_of_state(diagnostic.initial_state()))
     return {
-        k: operators_lib.shared_values_operator(shared, names)
+        k: operators_lib.shared_values_operator(names)
         for k in self.operator_keys
     }

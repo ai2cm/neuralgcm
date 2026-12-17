@@ -17,7 +17,6 @@ from neuralgcm.plus import initializers as initializers_lib
 from neuralgcm.plus import learned_physics as learned_physics_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import model_units as model_units_lib
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import operators as operators_lib
 from neuralgcm.plus import orography as orography_lib
 from neuralgcm.plus import physics_step as physics_step_lib
@@ -27,7 +26,6 @@ from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
 from terrax.core import data_specs
 from terrax.core import diagnostics
-from terrax.core import dynamic_io
 from terrax.core import module_utils
 from terrax.core import observation_operators
 from terrax.core import parallelism
@@ -36,7 +34,7 @@ from terrax.core import typing
 from terrax.core import units
 
 State = dict[str, cx.Field]
-Forcings = nnx_adapter.Forcings
+Forcings = shared_values_lib.Forcings
 NONDIM_PREFIX = model_units_lib.NONDIM_PREFIX
 DIAGNOSTICS_KEY = 'diagnostics'
 
@@ -63,7 +61,7 @@ class ModelContext:
   """Auxiliary state of a `Model`, opaque outside of it."""
 
   physics_step: physics_step_lib.PhysicsStepContext
-  operators: dict[str, nnx_adapter.NnxContext]
+  operators: dict[str, dict[str, random_processes.VectorizedRandomFieldState]]
   shared_randomness: dict[str, random_processes.VectorizedRandomFieldState]
 
 
@@ -122,13 +120,10 @@ class Model(nnx.Module):
   holds the state that changes during a run and passes each component the
   values it reads by name, see `shared_values`: forcings at the time of the
   state, samples of its shared random processes and values of the tendency
-  diagnostics. Components of the physics step are called directly and read
-  the named values described in `PhysicsStep` from their inputs. Operators
-  and the initializer's corrections are wrapped by `NnxAdapter`s: forcings
-  are passed to every dynamic input module of the wrapped component, with the
-  named values of the state it is given added to them. The initializer reads
-  no forcing as a named value, since the time of its inputs is not known
-  before it runs.
+  diagnostics. Every component is called directly, holds no state and reads
+  named values from its inputs. Besides the shared values, learned physics,
+  each operator and each correction of the initializer read samples of their
+  own random processes, which the model holds with their states.
   """
 
   def __init__(
@@ -136,7 +131,10 @@ class Model(nnx.Module):
       *,
       initializer: initializers_lib.Initializer,
       physics_step: physics_step_lib.PhysicsStep,
-      operators: Mapping[str, nnx_adapter.NnxAdapter],
+      operators: Mapping[str, observation_operators.ObservationOperatorABC],
+      operator_randomness: Mapping[
+          str, Mapping[str, shared_values_lib.SharedRandomProcess]
+      ],
       timesteps: timesteps_lib.ModelTimesteps,
       units: model_units_lib.ModelUnits,
       mesh: parallelism.Mesh,
@@ -152,6 +150,9 @@ class Model(nnx.Module):
       physics_step: Advances prognostics by one physics timestep.
       operators: Observation operators evaluated on nondimensional
         prognostics, keyed by dataset name.
+      operator_randomness: Random processes of operators, by operator key and
+        the name of the sample only that operator reads. They advance with
+        every physics step.
       timesteps: Model timesteps.
       units: Units of the model.
       mesh: Mesh constraining the sharding of prognostics passed to
@@ -165,36 +166,35 @@ class Model(nnx.Module):
     _validate_remat(remat)
     _check_operator_keys(operators)
     shared_randomness = shared_randomness or {}
-    operator_modules = [op.module for op in operators.values()]
-    # Components of the physics step hold no state, see `PhysicsStep`.
-    nnx_adapter.check_no_shared_state([
-        *operator_modules,
-        *(
-            adapter.module
-            for adapter in module_utils.retrieve_subclass_modules(
-                initializer, nnx_adapter.NnxAdapter
-            )
-        ),
-    ])
-    if names := shared_values_lib.forcing_names([initializer]):
+    if unknown := set(operator_randomness) - set(operators):
       raise ValueError(
-          f'The initializer reads forcings {sorted(names)} as named values,'
-          ' whose time is not known before it runs.'
+          f'Random processes are given for operators {sorted(unknown)} that'
+          f' the model does not have, available: {sorted(operators)}.'
       )
+    operator_randomness = {
+        k: dict(operator_randomness.get(k, {})) for k in operators
+    }
     available = physics_step.check_shared_keys(shared_randomness)
     # Also raises if two components declare a forcing differently.
     forcings = shared_values_lib.forcing_names(
-        [*physics_step.components(), *operator_modules]
+        [*physics_step.components(), *operators.values(), initializer]
     )
     shared_values_lib.check_disjoint_names(available, forcings, 'forcings')
     for name, operator in operators.items():
-      shared_values_lib.check_shared_keys(
-          operator.module, available, f'Operator {name!r}'
+      component = f'Operator {name!r}'
+      own = operator_randomness[name]
+      shared_values_lib.check_holds_no_state(operator, component)
+      shared_values_lib.check_disjoint_names(
+          available | forcings, own, component
       )
-    shared_values_lib.check_shared_keys(initializer, available, 'Initializer')
+      shared_values_lib.check_shared_keys(
+          operator, available | set(own), component
+      )
+    initializer.check_shared_keys(available | forcings)
     self.initializer = initializer
     self.physics_step = physics_step
     self.operators = nnx.data(dict(operators))
+    self.operator_randomness = nnx.data(operator_randomness)
     self.shared_randomness = nnx.data(dict(shared_randomness))
     self.timesteps = timesteps
     self.units = units
@@ -228,14 +228,9 @@ class Model(nnx.Module):
       self,
   ) -> dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]:
     """Specs of the forcings that the model's components read."""
-    readers = [
-        *module_utils.retrieve_subclass_modules(
-            self, dynamic_io.DynamicInputModule
-        ),
-        *module_utils.retrieve_subclass_modules(
-            self, shared_values_lib.ForcingValueFeatures
-        ),
-    ]
+    readers = module_utils.retrieve_subclass_modules(
+        self, shared_values_lib.ForcingValueFeatures
+    )
     return operator_utils.merge_inputs_specs(*(r.inputs_spec for r in readers))
 
   def initial_state(
@@ -245,12 +240,12 @@ class Model(nnx.Module):
 
     Args:
       inputs: Input datasets read by the initializer.
-      forcings: Dynamic inputs at the initial time, read by learned
+      forcings: Dynamic inputs covering the initial time, read by learned
         components of the initializer.
       rng: Key for random processes. It is split into keys for the physics
-        step, the operators, the initializer and the shared random processes,
-        and the keys of operators and shared random processes are split again
-        across them in order.
+        step, the operators, the initializer and the shared random processes.
+        The key of the operators is split across them in order, and the key
+        of each component is split across its random processes in order.
 
     Returns:
       The initial state.
@@ -261,22 +256,23 @@ class Model(nnx.Module):
     context = ModelContext(
         physics_step=self.physics_step.init_context(physics_rng),
         operators={
-            k: op.init_context(key)
-            for (k, op), key in zip(self.operators.items(), operator_rngs)
+            k: shared_values_lib.initial_random_states(
+                self.operator_randomness[k], key
+            )
+            for k, key in zip(self.operators, operator_rngs)
         },
         shared_randomness={
             # Split as for a group of one process, so samples match those
-            # of the process in a terrax model, see `NnxAdapter.init_context`.
+            # of the process in a terrax model.
             k: process.initial_state(*_split(key, 1))
             for (k, process), key in zip(
                 self.shared_randomness.items(), shared_rngs
             )
         },
     )
-    forcings = shared_values_lib.with_shared_values(
-        forcings, self._shared_values(context)
+    prognostics = self.initializer(
+        inputs, forcings, self._shared_values(context), initializer_rng
     )
-    prognostics = self.initializer(inputs, forcings, initializer_rng)
     return ModelState(prognostics, context)
 
   def _random_samples(self, context: ModelContext) -> State:
@@ -305,8 +301,11 @@ class Model(nnx.Module):
         ModelContext(
             physics_step=physics_context,
             operators={
-                k: op.advance(context.operators[k])
-                for k, op in self.operators.items()
+                k: {
+                    name: process.advanced_state(context.operators[k][name])
+                    for name, process in processes.items()
+                }
+                for k, processes in self.operator_randomness.items()
             },
             shared_randomness={
                 k: p.advanced_state(context.shared_randomness[k])
@@ -359,20 +358,23 @@ class Model(nnx.Module):
     for k, query in queries.items():
       if k in self.operators:
         operator = self.operators[k]
+        random_states = state.context.operators[k]
         # Only the forcings this operator reads, so that observing with one
         # operator does not need the forcings of the others.
-        named = shared_values_lib.merge_shared_values(
-            shared,
-            shared_values_lib.forcing_values(
-                [operator.module], forcings, prognostics['time']
-            ),
-            'forcings',
+        named = (
+            shared
+            | {
+                name: process.value(random_states[name])
+                for name, process in self.operator_randomness[k].items()
+            }
+            | shared_values_lib.forcing_values(
+                [operator], forcings, prognostics['time']
+            )
         )
         shared_values_lib.check_not_prognostics(prognostics, named)
-        outputs[k], _ = operator.apply(
-            state.context.operators[k],
-            shared_values_lib.with_shared_values(forcings, named),
-            lambda m, q=query: m.observe(prognostics, q),
+        outputs[k] = operator.observe(
+            shared_values_lib.with_named_values(operator, prognostics, named),
+            query,
         )
       elif k == DIAGNOSTICS_KEY:
         values = self.physics_step.diagnostic_values(state.context.physics_step)
@@ -469,6 +471,8 @@ class _ModelComponents:
     tendency_diagnostics: Diagnostics updated from the tendencies of every
       physics step, in order.
     operators: Observation operators on nondimensional prognostics.
+    operator_randomness: Random processes of operators, by operator key and
+      the name of the sample.
     assimilation_corrections: Learned corrections of assimilation sources,
       keyed by source name.
     shared_randomness: Random processes whose samples are shared by several
@@ -480,9 +484,12 @@ class _ModelComponents:
   tendency_diagnostics: dict[str, diagnostics.FunctionalDiagnostic] = (
       dataclasses.field(default_factory=dict)
   )
-  operators: dict[str, typing.ObservationOperator] = dataclasses.field(
-      default_factory=dict
+  operators: dict[str, observation_operators.ObservationOperatorABC] = (
+      dataclasses.field(default_factory=dict)
   )
+  operator_randomness: dict[
+      str, dict[str, shared_values_lib.SharedRandomProcess]
+  ] = dataclasses.field(default_factory=dict)
   assimilation_corrections: dict[
       str, initializers_lib.AssimilationCorrection
   ] = dataclasses.field(default_factory=dict)
@@ -632,17 +639,19 @@ class ModelConfig:
     # Built before the features, which read their sample shapes.
     shared_randomness = feature_parts.shared_randomness
     features = features_lib.build_features(self.features, feature_parts)
-    operators: dict[str, typing.ObservationOperator] = {
-        k: op.build(k, features, feature_parts)
+    operator_randomness = {
+        k: op.build_randomness(feature_parts)
+        for k, op in self.operators.items()
+    }
+    operators = {
+        k: op.build(k, features, feature_parts, operator_randomness[k])
         for k, op in self.operators.items()
     }
     tendency_diagnostics = {}
     for name, selector in self.tendency_diagnostics.items():
       diagnostic = selector.build(feature_parts, operators)
       tendency_diagnostics[name] = diagnostic
-      operators |= selector.build_observers(
-          diagnostic, feature_parts.shared_values
-      )
+      operators |= selector.build_observers(diagnostic)
     randomness = self.learned_physics.build_randomness(feature_parts)
     return _ModelComponents(
         learned_physics=self.learned_physics.build(
@@ -651,6 +660,7 @@ class ModelConfig:
         learned_physics_randomness=randomness,
         tendency_diagnostics=tendency_diagnostics,
         operators=operators,
+        operator_randomness=operator_randomness,
         assimilation_corrections={
             name: correction
             for name, source in self.assimilation_sources.items()
@@ -721,11 +731,8 @@ class ModelConfig:
     return Model(
         initializer=initializer,
         physics_step=physics_step,
-        operators={
-            # Built operators are nnx modules; their Protocol type omits it.
-            k: nnx_adapter.NnxAdapter(op)  # pyrefly: ignore[bad-argument-type]
-            for k, op in operators.items()
-        },
+        operators=operators,
+        operator_randomness=components.operator_randomness,
         timesteps=parts.timesteps,
         units=parts.units,
         mesh=grids.model.mesh,

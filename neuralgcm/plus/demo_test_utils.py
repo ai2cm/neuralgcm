@@ -278,7 +278,7 @@ def init_random_processes(module, seed: int = 0):
 
 
 def sample_random_processes(module, rng: cx.Field):
-  """Samples random processes of `module` as `NnxAdapter.init_context` does.
+  """Samples random processes of `module` as a plus model samples its own.
 
   The reference model's `initialize_random_processes` samples all of its
   processes from one key, while the plus model gives learned physics and each
@@ -295,6 +295,7 @@ def sample_random_processes(module, rng: cx.Field):
 @dataclasses.dataclass(frozen=True)
 class ModelRngs:
   physics: cx.Field
+  operators: cx.Field
   shared: cx.Field
   initializer: cx.Field
 
@@ -302,8 +303,8 @@ class ModelRngs:
 def model_rngs(rng: cx.Field) -> ModelRngs:
   """Keys `Model.initial_state` derives from `rng`."""
   split = lambda n: lambda k: tuple(jax.random.split(k, n))
-  physics, _, initializer, shared = cx.cmap(split(4))(rng)
-  return ModelRngs(physics, shared, initializer)
+  physics, operators, initializer, shared = cx.cmap(split(4))(rng)
+  return ModelRngs(physics, operators, shared, initializer)
 
 
 def init_reference_random_processes(reference, rng: cx.Field):
@@ -396,16 +397,23 @@ def plus_model(
       aliases=_land_sea_mask_alias(('features_transform',)),
       # Learned physics reads forcings and its random field as named values;
       # the physics step holds the field's process.
-      ignore=('shared', 'dynamic_input_module', 'advance_grf'),
+      ignore=('dynamic_input_module', 'advance_grf'),
   )
   copy_random_process(
       reference.learned_physics,
       components.learned_physics_randomness['advance_grf'],
   )
+  correction = components.assimilation_corrections['pressure']
+  reference_correction = reference.assimilation_sources['pressure'].correction
   copy_state(
-      reference.assimilation_sources['pressure'].correction,
-      components.assimilation_corrections['pressure'].module,
+      reference_correction,
+      correction.module,
       renames | {'randomness': 'assimilate_grf'},
+      # The initializer holds the process of the correction's random field.
+      ignore=('assimilate_grf',),
+  )
+  copy_random_process(
+      reference_correction, correction.randomness['assimilate_grf']
   )
   # The demo's operators read their own instance of a random process and the
   # diagnostic they are constrained by, which are shared values here.
@@ -414,7 +422,6 @@ def plus_model(
       'randomness',
       'observe_grf',
       'p_plus_e_diagnostic',
-      'shared',
       'dynamic_input_module',
   )
   operator_features = {
@@ -471,7 +478,7 @@ def named_values(
     randomness: Mapping[str, shared_values.SharedRandomProcess] | None = None,
     seed: int = 0,
 ) -> dict[str, cx.Field]:
-  """Named values a physics step would pass to `module` with `inputs`.
+  """Named values a model would pass to `module` with `inputs`.
 
   These are `forcings()` at the time of `inputs` and a sample of each process
   of `randomness`, from the keys `sample_random_processes` gives to the

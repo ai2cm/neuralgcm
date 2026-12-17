@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import dataclasses
 from typing import final
 
@@ -15,8 +15,8 @@ from neuralgcm.plus import assimilation as assimilation_lib
 from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import model_units
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import physics_step as physics_step_lib
+from neuralgcm.plus import shared_values as shared_values_lib
 import numpy as np
 from terrax.atmosphere import state_conversion
 from terrax.atmosphere import transforms as atm_transforms
@@ -27,7 +27,7 @@ from terrax.core import parallelism
 from terrax.core import transforms
 
 State = dict[str, cx.Field]
-Forcings = nnx_adapter.Forcings
+Forcings = shared_values_lib.Forcings
 InputsSpec = dict[str, dict[str, data_specs.CoordSpec]]
 
 
@@ -51,14 +51,29 @@ class Initializer(nnx.Module, abc.ABC):
     """Specs of the variables read from each dataset in `selected_by`."""
 
   @abc.abstractmethod
+  def check_shared_keys(self, available: Collection[str]) -> None:
+    """Raises if a learned component reads named values not available to it.
+
+    Args:
+      available: Names of the named values of the model and of every forcing
+        read as a named value.
+    """
+
+  @abc.abstractmethod
   def __call__(
-      self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
+      self,
+      inputs: dict[str, State],
+      forcings: Forcings,
+      named: State,
+      rng: cx.Field,
   ) -> State:
     """Returns nondimensional prognostics, including `time`.
 
     Args:
       inputs: Input datasets.
-      forcings: Dynamic inputs read by learned components.
+      forcings: Dynamic inputs, of which learned components read named
+        values at the time of the state.
+      named: Named values of the model, such as random samples.
       rng: Key for random processes of learned components.
     """
 
@@ -105,10 +120,17 @@ class PrognosticsInitializer(Initializer):
     }
     return {k: spec | {'time': _time_spec()} for k in self.selected_by}
 
+  def check_shared_keys(self, available: Collection[str]) -> None:
+    del available  # No learned components.
+
   def __call__(
-      self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
+      self,
+      inputs: dict[str, State],
+      forcings: Forcings,
+      named: State,
+      rng: cx.Field,
   ) -> State:
-    del forcings, rng  # Unused.
+    del forcings, named, rng  # Unused.
     keys = [k for k in self.selected_by if k in inputs]
     if len(keys) != 1:
       raise ValueError(
@@ -157,8 +179,11 @@ class AssimilationInitializer(Initializer):
       grids: grids_lib.ModelGrids,
       orography: orographies.ModalOrography,
       units: model_units.ModelUnits,
-      correction: nnx_adapter.NnxAdapter | None = None,
-      correction_timedelta: coordinates.TimeDelta | None = None,
+      correction: nnx.Module | None,
+      correction_randomness: Mapping[
+          str, shared_values_lib.SharedRandomProcess
+      ],
+      correction_timedelta: coordinates.TimeDelta | None,
   ):
     """Initializes the initializer.
 
@@ -172,15 +197,25 @@ class AssimilationInitializer(Initializer):
       correction: Maps nondimensional inputs on `levels`, plus `time`, to
         nodal corrections keyed by model state variables, except that wind
         corrections are given as `u_component_of_wind` and
-        `v_component_of_wind` and converted to divergence and vorticity.
+        `v_component_of_wind` and converted to divergence and vorticity. It
+        holds no state, and reads named values from its inputs.
+      correction_randomness: Random processes of the correction, by the name
+        of the sample it reads; empty without a correction.
       correction_timedelta: Timedeltas of the inputs passed to `correction`,
         which must include 0 and must all be present in the data. If None,
         `correction` receives inputs at zero timedelta without a `timedelta`
         axis.
     """
-    if correction_timedelta is not None:
-      if correction is None:
+    if correction is None:
+      if correction_timedelta is not None:
         raise ValueError('correction_timedelta requires a correction.')
+      if correction_randomness:
+        raise ValueError('correction_randomness requires a correction.')
+    else:
+      shared_values_lib.check_holds_no_state(
+          correction, 'Assimilation correction'
+      )
+    if correction_timedelta is not None:
       if np.timedelta64(0, 's') not in correction_timedelta.deltas:
         raise ValueError(
             'correction_timedelta must include 0, got'
@@ -193,6 +228,7 @@ class AssimilationInitializer(Initializer):
     self.orography = orography
     self.units = units
     self.correction = correction
+    self.correction_randomness = nnx.data(dict(correction_randomness))
     self.correction_timedelta = correction_timedelta
     self.to_modal_with_div_curl = atm_transforms.ToModalWithDivCurl(grids.model)
     self.clip = transforms.ClipWavenumbers.for_grids(
@@ -231,6 +267,19 @@ class AssimilationInitializer(Initializer):
     specs = {k: spec for k in self._variables}
     return {self.data_key: specs | {'time': _time_spec()}}
 
+  def check_shared_keys(self, available: Collection[str]) -> None:
+    if self.correction is None:
+      return
+    component = f'Assimilation correction of {self.data_key!r}'
+    shared_values_lib.check_disjoint_names(
+        available, self.correction_randomness, component
+    )
+    shared_values_lib.check_shared_keys(
+        self.correction,
+        set(available) | set(self.correction_randomness),
+        component,
+    )
+
   @property
   def _mesh(self) -> parallelism.Mesh:
     return self.grids.model.mesh
@@ -246,7 +295,11 @@ class AssimilationInitializer(Initializer):
     return {k: dataset[k] for k in names}
 
   def __call__(
-      self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
+      self,
+      inputs: dict[str, State],
+      forcings: Forcings,
+      named: State,
+      rng: cx.Field,
   ) -> State:
     fields = self._read(inputs)
     time = time_utils.select_zero_timedelta(fields.pop('time'))
@@ -284,7 +337,7 @@ class AssimilationInitializer(Initializer):
             fields, 'horizontal'
         )
       state = self._correct(
-          state, correction_inputs | {'time': time}, forcings, rng
+          state, correction_inputs | {'time': time}, forcings, named, rng
       )
     state = self._mesh.with_sharding_constraint(self.clip(state), 'vertical')
     return state | {'time': time}
@@ -294,13 +347,29 @@ class AssimilationInitializer(Initializer):
       state: State,
       correction_inputs: State,
       forcings: Forcings,
+      named: State,
       rng: cx.Field,
   ) -> State:
     """Returns `state` plus the correction computed from `correction_inputs`."""
     assert self.correction is not None
-    context = self.correction.init_context(rng)
-    correction, _ = self.correction.apply(
-        context, forcings, lambda m: m(correction_inputs)
+    random_states = shared_values_lib.initial_random_states(
+        self.correction_randomness, rng
+    )
+    samples = {
+        name: self.correction_randomness[name].value(random_state)
+        for name, random_state in random_states.items()
+    }
+    values = (
+        named
+        | samples
+        | shared_values_lib.forcing_values(
+            [self.correction], forcings, correction_inputs['time']
+        )
+    )
+    correction = self.correction(
+        shared_values_lib.with_named_values(
+            self.correction, correction_inputs, values
+        )
     )
     correction = self._mesh.with_sharding_constraint(
         dict(correction), 'vertical'
@@ -365,12 +434,20 @@ class FirstSelectedInitializer(Initializer):
         *(init.inputs_spec for init in self.initializers)
     )
 
+  def check_shared_keys(self, available: Collection[str]) -> None:
+    for initializer in self.initializers:
+      initializer.check_shared_keys(available)
+
   def __call__(
-      self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
+      self,
+      inputs: dict[str, State],
+      forcings: Forcings,
+      named: State,
+      rng: cx.Field,
   ) -> State:
     for initializer in self.initializers:
       if any(k in inputs for k in initializer.selected_by):
-        return initializer(inputs, forcings, rng)
+        return initializer(inputs, forcings, named, rng)
     raise ValueError(
         f'No initialization dataset found in inputs with keys {list(inputs)},'
         ' expected one of'
@@ -384,11 +461,13 @@ class AssimilationCorrection:
 
   Attributes:
     module: Correction, see `AssimilationInitializer`.
+    randomness: Random processes of `module`, by the name of the sample.
     timedelta: Timedeltas of the inputs passed to `module`, if any.
   """
 
   module: nnx.Module
-  timedelta: coordinates.TimeDelta | None = None
+  randomness: Mapping[str, shared_values_lib.SharedRandomProcess]
+  timedelta: coordinates.TimeDelta | None
 
 
 @dataclasses.dataclass
@@ -430,8 +509,10 @@ class AssimilationSourceConfig:
     """Builds the configured correction, if any."""
     if self.correction is None:
       return None
+    randomness = self.correction.build_randomness(parts)
     return AssimilationCorrection(
-        self.correction.build(features, parts, self.levels()),
+        self.correction.build(features, parts, self.levels(), randomness),
+        randomness,
         self.correction.timedelta_coord(),
     )
 
@@ -463,10 +544,9 @@ class AssimilationSourceConfig:
         grids=grids,
         orography=orography,
         units=units,
-        correction=(
-            None
-            if correction is None
-            else nnx_adapter.NnxAdapter(correction.module)
+        correction=None if correction is None else correction.module,
+        correction_randomness=(
+            {} if correction is None else correction.randomness
         ),
         correction_timedelta=(
             None if correction is None else correction.timedelta

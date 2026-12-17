@@ -58,7 +58,7 @@ class AssimilationCorrectionConfigTest(absltest.TestCase):
     )
     with self.assertRaisesRegex(ValueError, 'inputs are not model states'):
       _correction(features=['cnn_embedding']).build(
-          built, parts, initializers.AssimilationSourceConfig().levels()
+          built, parts, initializers.AssimilationSourceConfig().levels(), {}
       )
 
 

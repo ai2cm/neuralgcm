@@ -48,7 +48,6 @@ from neuralgcm.plus import checkpointing
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus import training
@@ -60,6 +59,7 @@ from terrax.core import coordinates
 from terrax.core import data_specs
 from terrax.core import field_utils
 from terrax.core import module_utils
+from terrax.core import normalizations
 from terrax.core import parallelism
 from terrax.core import scales
 from terrax.core import spherical_harmonics
@@ -102,6 +102,12 @@ _FIELD_PARTITIONS = flags.DEFINE_string(
     '{horizontal: {}, vertical: {}}',
     'YAML mapping of each schema to the mesh axis each dimension of fields is'
     ' sharded over, e.g. "{horizontal: {longitude: x}, vertical: {}}".',
+)
+# Normalization statistics, constants except while `StreamNorm` modules with
+# `update_stats` set collect them.
+NORMALIZATION_STATISTICS = (
+    normalizations.StreamingCounter,
+    normalizations.StreamingValue,
 )
 _REMAT_PARTS = ('step', 'observe', 'process')
 _REMAT = flags.DEFINE_list(
@@ -1382,7 +1388,7 @@ class Training:
 
   def statistics(self) -> nnx.State:
     """Returns the normalization statistics of the model."""
-    return nnx.state(self.model, nnx_adapter.NORMALIZATION_STATISTICS)
+    return nnx.state(self.model, NORMALIZATION_STATISTICS)
 
   def _start(self) -> None:
     """Prepares the model for a run that does not resume."""

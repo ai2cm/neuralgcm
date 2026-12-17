@@ -135,10 +135,6 @@ prognostics, such as random process samples and diagnostic accumulators.
 Code outside the model passes it from one step to the next without reading
 it.
 
-**NNX adapter** (`NnxAdapter`): a wrapper that moves a stateful nnx module's
-simulation variables into an explicit context, passed in and returned by each
-call, so a model step is a function of its state.
-
 **Physics step** (`PhysicsStep`): one evaluation of learned physics, then the
 tendency diagnostics of its tendencies, then the dynamical core integrating
 over one physics timestep with those tendencies held fixed.
@@ -153,9 +149,7 @@ start with `nondim_` are in sim units instead.
 **Named values**: values the model computes and passes to a component by
 name: forcings at the time of the state, samples of random processes and
 values of tendency diagnostics. The model holds the state behind them, so a
-component reading them has none of its own. Components of the physics step
-read them from their inputs; components wrapped by an NNX adapter are passed
-them with the forcings.
+component reading them has none of its own, and reads them from its inputs.
 
 **Shared values**: named values that several components read, such as samples
 of a shared random process and values of tendency diagnostics.

@@ -51,7 +51,7 @@ class LearnedPhysicsConfigTest(absltest.TestCase):
             ): _PREFIX + ('surface_covariates', 'features', 'land_sea_mask'),
         },
         # Learned physics reads forcings and its random field as named values.
-        ignore=('shared', 'dynamic_input_module', 'advance_grf'),
+        ignore=('dynamic_input_module', 'advance_grf'),
     )
     demo_test_utils.copy_random_process(reference, randomness['advance_grf'])
 

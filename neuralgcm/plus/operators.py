@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import dataclasses
 from typing import Any
 
@@ -29,13 +29,32 @@ class OperatorConfig(abc.ABC):
   """Configuration of an observation operator of nondimensional prognostics."""
 
   @abc.abstractmethod
+  def build_randomness(
+      self, parts: features_lib.FeatureParts
+  ) -> dict[str, shared_values_lib.SharedRandomProcess]:
+    """Builds the random processes only this operator reads, by name."""
+
+  @abc.abstractmethod
   def build(
       self,
       name: str,
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
-  ) -> typing.ObservationOperator:
-    """Builds the operator, keyed by `name` in the model."""
+      randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
+  ) -> observation_operators.ObservationOperatorABC:
+    """Builds the operator, keyed by `name` in the model.
+
+    Args:
+      name: Key of the operator in the model.
+      features: Features of the model, by name.
+      parts: Parts that the features of the model are built from.
+      randomness: Random processes of `build_randomness`, whose samples the
+        model passes as named values.
+
+    Returns:
+      The operator, which holds no state and reads named values from its
+      inputs.
+    """
 
 
 OPERATORS: registry.Registry[OperatorConfig] = registry.Registry('Operator')
@@ -46,7 +65,7 @@ def _column_network(
     component: str,
     network: networks.NetworkSelector,
     feature_names: Sequence[str],
-    randomness: Mapping[str, features_lib.RandomFieldConfig],
+    randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
     shared_randomness: Sequence[str],
     input_clip: float,
     features: dict[str, features_lib.Feature],
@@ -58,9 +77,7 @@ def _column_network(
       component=component,
       features=features,
       names=feature_names,
-      randomness={
-          name: c.build_feature(name, parts) for name, c in randomness.items()
-      },
+      randomness=randomness,
       shared_randomness=shared_randomness,
       parts=parts,
   )
@@ -135,13 +152,16 @@ class PressureLevelsOperatorConfig(OperatorConfig):
       return coordinates.PressureLevels.with_era5_levels()
     return coordinates.PressureLevels(self.pressure_levels)
 
-  def build(self, name, features, parts):
+  def build_randomness(self, parts):
+    return features_lib.build_randomness(self.randomness, parts)
+
+  def build(self, name, features, parts, randomness):
     levels = self._levels()
     network = _column_network(
         component=f'Operator {name!r}',
         network=self.network,
         feature_names=self.features,
-        randomness=self.randomness,
+        randomness=randomness,
         shared_randomness=self.shared_randomness,
         input_clip=self.input_clip,
         features=features,
@@ -165,6 +185,8 @@ class PressureLevelsOperatorConfig(OperatorConfig):
         below_ground_extrapolation='lapse_rate',
         pressure_interpolation_space='log',
         mesh=parts.mesh,
+        # Named values in the inputs are read by the correction only.
+        state_keys=parts.state_variables,
     )
 
 
@@ -196,23 +218,18 @@ class WaterBudgetConfig:
           f' {self.evaporation!r}.'
       )
 
-  def build(
-      self, shared: shared_values_lib.SharedValues
-  ) -> list[typing.Transform]:
+  def build(self) -> list[typing.Transform]:
     """Builds transforms constraining predictions in a `Sequential`.
-
-    Args:
-      shared: The shared values of the model.
 
     Returns:
       Transforms to append to a `Sequential` whose outputs so far are the
       predictions: the first reads precipitation plus evaporation from the
-      inputs of the `Sequential`, or from `shared` behind an `NnxAdapter`,
-      and the second constrains the predictions with it.
+      inputs of the `Sequential`, and the second constrains the predictions
+      with it.
     """
     return [
         transforms.MergeFromSource(
-            shared_values_lib.SharedValueFeatures(shared, [P_PLUS_E_KEY])
+            shared_values_lib.SharedValueFeatures([P_PLUS_E_KEY])
         ),
         shared_values_lib.ConstrainWaterBudget(
             var_to_constrain=self.constrain,
@@ -273,12 +290,15 @@ class SurfaceOperatorConfig(OperatorConfig):
           f' is not a predicted variable of {self.variables}.'
       )
 
-  def build(self, name, features, parts):
+  def build_randomness(self, parts):
+    return features_lib.build_randomness(self.randomness, parts)
+
+  def build(self, name, features, parts, randomness):
     network = _column_network(
         component=f'Operator {name!r}',
         network=self.network,
         feature_names=self.features,
-        randomness=self.randomness,
+        randomness=randomness,
         shared_randomness=self.shared_randomness,
         input_clip=self.input_clip,
         features=features,
@@ -297,7 +317,7 @@ class SurfaceOperatorConfig(OperatorConfig):
     # The network stays at the same path with or without a water budget.
     stages: list[typing.Transform] = [transforms.Sequential(predict)]
     if self.water_budget is not None:
-      stages += self.water_budget.build(parts.shared_values)
+      stages += self.water_budget.build()
     return observation_operators.TransformObservationOperator(
         transforms.Sequential(
             [*stages, transforms.MergeFromSource(transforms.SelectKeys('time'))]
@@ -325,19 +345,25 @@ class OperatorSelector:
     """The configuration of the selected operator type."""
     return self._operator
 
+  def build_randomness(
+      self, parts: features_lib.FeatureParts
+  ) -> dict[str, shared_values_lib.SharedRandomProcess]:
+    return self._operator.build_randomness(parts)
+
   def build(
       self,
       name: str,
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
-  ) -> typing.ObservationOperator:
-    return self._operator.build(name, features, parts)
+      randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
+  ) -> observation_operators.ObservationOperatorABC:
+    return self._operator.build(name, features, parts, randomness)
 
 
 def shared_values_operator(
-    shared: shared_values_lib.SharedValues, keys
+    keys: Collection[str],
 ) -> observation_operators.TransformObservationOperator:
   """An operator observing shared values, such as tendency diagnostics."""
   return observation_operators.TransformObservationOperator(
-      shared_values_lib.SharedValueFeatures(shared, sorted(keys))
+      shared_values_lib.SharedValueFeatures(sorted(keys))
   )

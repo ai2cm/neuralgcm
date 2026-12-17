@@ -7,7 +7,6 @@ from flax import nnx
 import jax
 import jax_datetime as jdt
 import numpy as np
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import shared_values
 from neuralgcm.plus import test_utils
 from terrax.atmosphere import transforms as atm_transforms
@@ -15,7 +14,6 @@ from terrax.core import coordinates
 from terrax.core import diagnostics
 from terrax.core import dynamic_io
 from terrax.core import random_processes
-from terrax.core import typing
 
 _P_PLUS_E = 'precipitation_plus_evaporation_rate'
 
@@ -36,20 +34,12 @@ def _field(seed):
   return cx.field(data.astype(np.float32), grid)
 
 
-def _set(module, values):
-  """Sets shared values as `NnxAdapter.apply` does when called by a model."""
-  for _, m in nnx.iter_modules(module):
-    if isinstance(m, shared_values.SharedValues):
-      m.update_dynamic_inputs(shared_values.with_shared_values({}, values))
-
-
 _SST = 'sea_surface_temperature'
 _START = '2000-01-01'
 
 
-def _forcing_features(shared=None, key='ocean', grid=None):
+def _forcing_features(key='ocean', grid=None):
   return shared_values.ForcingValueFeatures(
-      shared_values.SharedValues() if shared is None else shared,
       observation_key=key,
       keys_to_coords={_SST: _grid() if grid is None else grid},
   )
@@ -177,85 +167,50 @@ class SharedValuesTest(parameterized.TestCase):
           p_plus_e_key=_P_PLUS_E,
       )
 
-  def test_features_read_inputs_before_shared_values(self):
-    features = shared_values.SharedValueFeatures(
-        shared_values.SharedValues(), ['a', 'b']
-    )
-    _set(features, {'a': _field(0), 'b': _field(1)})
+  def test_features_return_requested_values(self):
+    features = shared_values.SharedValueFeatures(['a', 'b'])
     inputs = {'a': _field(2), 'b': _field(3), 'other': _field(4)}
     actual = features(inputs)
     self.assertEqual(list(actual), ['a', 'b'])
     for k in actual:
       _assert_fields_equal(self, actual[k], inputs[k])
 
-  def test_features_read_inputs_without_shared_values(self):
-    # A component called directly has shared values that were never set.
-    features = shared_values.SharedValueFeatures(
-        shared_values.SharedValues(), ['a']
-    )
-    inputs = {'a': _field(2)}
-    _assert_fields_equal(self, features(inputs)['a'], inputs['a'])
-
-  def test_features_missing_from_inputs_and_shared_values_raise(self):
-    features = shared_values.SharedValueFeatures(
-        shared_values.SharedValues(), ['a', 'b']
-    )
-    with self.assertRaisesRegex(ValueError, r"\['a', 'b'\] not found"):
+  def test_features_missing_from_inputs_raise(self):
+    features = shared_values.SharedValueFeatures(['a', 'b'])
+    with self.assertRaisesRegex(ValueError, r"\['b'\] not found"):
       features({'a': _field(0)})
 
-  def test_features_return_requested_values(self):
-    values = {'a': _field(0), 'b': _field(1)}
-    features = shared_values.SharedValueFeatures(
-        shared_values.SharedValues(), ['b']
-    )
-    _set(features, values)
-    actual = features({})
-    self.assertEqual(list(actual), ['b'])
-    self.assertEqual(actual['b'].coordinate, values['b'].coordinate)
-    np.testing.assert_array_equal(actual['b'].data, values['b'].data)
+  def test_with_named_values_adds_only_values_read(self):
+    module = nnx.List([
+        shared_values.SharedValueFeatures(['a']),
+        _forcing_features(),
+    ])
+    inputs = {'x': _field(0)}
+    values = {'a': _field(1), _SST: _field(2), 'unread': _field(3)}
+    actual = shared_values.with_named_values(module, inputs, values)
+    self.assertEqual(set(actual), {'x', 'a', _SST})
+    for k in ['a', _SST]:
+      _assert_fields_equal(self, actual[k], values[k])
 
-  def test_missing_value_raises(self):
-    features = shared_values.SharedValueFeatures(
-        shared_values.SharedValues(), ['c']
-    )
-    _set(features, {'a': _field(0)})
-    with self.assertRaisesRegex(ValueError, r"\['c'\] not found"):
-      features({})
-
-  def test_missing_shared_values_raise(self):
-    with self.assertRaisesRegex(ValueError, 'only set when called by a model'):
-      shared_values.SharedValues().update_dynamic_inputs({'ocean': {}})
-
-  def test_shared_values_are_read_only_by_key(self):
-    shared = shared_values.SharedValues()
-    shared.update_dynamic_inputs(
-        shared_values.with_shared_values({}, {'a': cx.field(1.0)})
-    )
-    self.assertEqual(list(shared.get(['a'])), ['a'])
-    with self.assertRaisesRegex(TypeError, 'SharedValues.get'):
-      shared()
-
-  def test_shared_values_are_not_context(self):
-    features = shared_values.SharedValueFeatures(
-        shared_values.SharedValues(), ['a']
-    )
-    context = nnx_adapter.NnxAdapter(features).init_context(None)
-    self.assertEqual(jax.tree.leaves(context), [])
+  def test_with_named_values_named_like_an_input_raises(self):
+    module = shared_values.SharedValueFeatures(['a'])
+    with self.assertRaisesRegex(ValueError, 'names of prognostics'):
+      shared_values.with_named_values(
+          module, {'a': _field(0)}, {'a': _field(1)}
+      )
 
   def test_check_shared_keys_accepts_available_keys(self):
-    shared = shared_values.SharedValues()
     module = nnx.List([
-        shared_values.SharedValueFeatures(shared, ['a']),
-        shared_values.SharedValueFeatures(shared, [_P_PLUS_E]),
+        shared_values.SharedValueFeatures(['a']),
+        shared_values.SharedValueFeatures([_P_PLUS_E]),
     ])
     shared_values.check_shared_keys(module, {'a', _P_PLUS_E}, 'Component')
 
   @parameterized.parameters('a', _P_PLUS_E)
   def test_check_shared_keys_raises_on_unavailable_key(self, missing):
-    shared = shared_values.SharedValues()
     module = nnx.List([
-        shared_values.SharedValueFeatures(shared, ['a']),
-        shared_values.SharedValueFeatures(shared, [_P_PLUS_E]),
+        shared_values.SharedValueFeatures(['a']),
+        shared_values.SharedValueFeatures([_P_PLUS_E]),
     ])
     available = {'a', _P_PLUS_E} - {missing}
     with self.assertRaisesRegex(
@@ -264,8 +219,7 @@ class SharedValuesTest(parameterized.TestCase):
       shared_values.check_shared_keys(module, available, 'Component')
 
   def test_check_shared_keys_accepts_own_forcings(self):
-    shared = shared_values.SharedValues()
-    module = _forcing_features(shared)
+    module = _forcing_features()
     shared_values.check_shared_keys(module, set(), 'Component')
 
 
@@ -287,10 +241,9 @@ class ForcingValueFeaturesTest(parameterized.TestCase):
     )
 
   def test_one_forcing_declared_twice_is_one_named_value(self):
-    shared = shared_values.SharedValues()
     modules = [
-        _forcing_features(shared),
-        _forcing_features(shared),
+        _forcing_features(),
+        _forcing_features(),
     ]
     self.assertEqual(shared_values.forcing_names(modules), {_SST})
 
@@ -299,10 +252,9 @@ class ForcingValueFeaturesTest(parameterized.TestCase):
       dict(testcase_name='coordinate', key='ocean', grid=cx.SizedAxis('x', 3)),
   )
   def test_differing_declarations_raise(self, key, grid):
-    shared = shared_values.SharedValues()
     modules = [
-        _forcing_features(shared),
-        _forcing_features(shared, key, grid),
+        _forcing_features(),
+        _forcing_features(key, grid),
     ]
     with self.assertRaisesRegex(ValueError, f'Forcing {_SST!r} is read from'):
       shared_values.forcing_names(modules)
@@ -314,19 +266,6 @@ class ForcingValueFeaturesTest(parameterized.TestCase):
     shapes = features.named_shapes
     self.assertEqual(set(shapes), set(named))
     self.assertEqual(shapes[_SST].coordinate, named[_SST].coordinate)
-
-  def test_reads_shared_values_behind_adapter(self):
-    features = _forcing_features()
-    adapter = nnx_adapter.NnxAdapter(features)
-    forcings = _forcings()
-    time = _time(12)
-    named = shared_values.forcing_values([features], forcings, time)
-    actual, _ = adapter.apply(
-        adapter.init_context(None),
-        shared_values.with_shared_values(forcings, named),
-        lambda m: m({'time': time}),
-    )
-    _assert_fields_equal(self, actual[_SST], named[_SST])
 
 
 class RandomnessTest(absltest.TestCase):
@@ -362,6 +301,33 @@ class RandomnessTest(absltest.TestCase):
     self.assertEqual(
         shared.sample_shape().coordinate, shared.value(state).coordinate
     )
+
+  def test_initial_states_split_the_key_in_order(self):
+    processes = {
+        name: shared_values.SharedRandomProcess(_random_field(), _grid())
+        for name in ['a', 'b']
+    }
+    rng = cx.field(jax.random.key(3))
+    states = shared_values.initial_random_states(processes, rng)
+    self.assertEqual(list(states), ['a', 'b'])
+    keys = jax.random.split(jax.random.key(3), 2)
+    for name, key in zip(processes, keys):
+      expected = processes[name].initial_state(cx.field(key))
+      _assert_fields_equal(
+          self,
+          processes[name].value(states[name]),
+          processes[name].value(expected),
+      )
+
+  def test_initial_states_without_processes_need_no_key(self):
+    self.assertEqual(shared_values.initial_random_states({}, None), {})
+
+  def test_initial_states_without_key_raise(self):
+    processes = {
+        'a': shared_values.SharedRandomProcess(_random_field(), _grid())
+    }
+    with self.assertRaisesRegex(ValueError, r"\['a'\] need an rng"):
+      shared_values.initial_random_states(processes, None)
 
 
 class _HoldsState(nnx.Module):

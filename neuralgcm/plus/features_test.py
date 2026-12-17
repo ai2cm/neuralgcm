@@ -70,7 +70,10 @@ class FeaturesTest(absltest.TestCase):
 
   def test_normalized_keys(self):
     shapes = self.parts.state_shapes
-    grf = features.RandomFieldConfig().build_feature('grf', self.parts)
+    randomness = features.build_randomness(
+        {'grf': features.RandomFieldConfig()}, self.parts
+    )
+    grf = features.named_randomness_feature('grf', randomness['grf'])
     selected = {'grf': grf, 'cnn_embedding': self.features['cnn_embedding']}
     selected['lon_lat'] = self.features['lon_lat']
     keys = features.normalized_keys(selected, shapes)
@@ -122,11 +125,11 @@ class FeaturesTest(absltest.TestCase):
       with self.subTest(name):
         expected_module = nnx.clone(reference[demo_names.get(name, name)])
         demo_test_utils.randomize_statistics(expected_module)
-        # Forcing features hold shared values, set only behind an adapter.
+        # Forcing features read named values; the reference's hold a slice.
         demo_test_utils.copy_state(
             expected_module,
             feature.transform,
-            ignore=('shared', 'dynamic_input_module'),
+            ignore=('dynamic_input_module',),
         )
         demo_test_utils.set_forcings(expected_module)
         named = demo_test_utils.named_values(feature.transform, inputs)

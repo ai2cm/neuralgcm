@@ -20,7 +20,6 @@ import jax.numpy as jnp
 import jax_datetime as jdt
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import metrics as metrics_lib
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
 from neuralgcm.plus import train
@@ -798,14 +797,12 @@ class DemoCalibrationTest(absltest.TestCase):
         nnx.to_flat_state(
             nnx.state(
                 demo_test_utils.plus_model(reference),
-                nnx_adapter.NORMALIZATION_STATISTICS,
+                train.NORMALIZATION_STATISTICS,
             )
         )
     )
     actual = dict(
-        nnx.to_flat_state(
-            nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS)
-        )
+        nnx.to_flat_state(nnx.state(model, train.NORMALIZATION_STATISTICS))
     )
     self.assertEqual(set(actual), set(expected))
     for path, variable in actual.items():

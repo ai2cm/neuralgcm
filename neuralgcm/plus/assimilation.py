@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 
 import coordax as cx
 from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
+from neuralgcm.plus import shared_values as shared_values_lib
 from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
 from terrax.atmosphere import transforms as atm_transforms
@@ -86,11 +87,18 @@ class AssimilationCorrectionConfig:
     deltas = [timesteps_lib.parse_timedelta(t) for t in self.timedelta]
     return coordinates.TimeDelta(np.array(deltas))
 
+  def build_randomness(
+      self, parts: features_lib.FeatureParts
+  ) -> dict[str, shared_values_lib.SharedRandomProcess]:
+    """Builds the random processes only the correction reads, by name."""
+    return features_lib.build_randomness(self.randomness, parts)
+
   def build(
       self,
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
       levels: coordinates.PressureLevels,
+      randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
   ) -> learned_transforms.ForwardTowerTransform:
     """Builds the correction.
 
@@ -98,20 +106,20 @@ class AssimilationCorrectionConfig:
       features: Features of the model, by name.
       parts: Parts that the features of the model are built from.
       levels: Pressure levels of the data.
+      randomness: Random processes of `build_randomness`, whose samples the
+        initializer passes as named values.
 
     Returns:
-      Correction mapping nondimensional data on `levels`, with `time`, to
-      nodal corrections keyed by model state variables, with winds as
-      `u_component_of_wind` and `v_component_of_wind`.
+      Correction mapping nondimensional data on `levels`, with `time` and the
+      named values its features read, to nodal corrections keyed by model
+      state variables, with winds as `u_component_of_wind` and
+      `v_component_of_wind`. It holds no state.
     """
     selected = features_lib.component_features(
         component=_COMPONENT,
         features=features,
         names=self.features,
-        randomness={
-            name: c.build_feature(name, parts)
-            for name, c in self.randomness.items()
-        },
+        randomness=randomness,
         shared_randomness=self.shared_randomness,
         parts=parts,
         reads_state=False,
@@ -127,9 +135,8 @@ class AssimilationCorrectionConfig:
     } | {'time': time_shape}
     input_shapes = features_lib.input_shapes(input_shapes, selected, _COMPONENT)
     input_state = transforms.Sequential([
-        transforms.SelectKeys(
-            [_GEOPOTENTIAL, 'time'], invert=True, strict=False
-        ),
+        # Not the named values, which are in the inputs too.
+        transforms.SelectKeys(['temperature', *_WINDS, *parts.tracers]),
         atm_transforms.PrognosticsWithVelocityAndGrads(
             ylm_map=parts.grids.model,
             compute_grads_transform=parts.gradients,

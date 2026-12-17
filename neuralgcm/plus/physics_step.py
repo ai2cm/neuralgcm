@@ -11,7 +11,6 @@ from flax import nnx
 import jax
 import jax_datetime as jdt
 from neuralgcm.plus import dycore as dycore_lib
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import shared_values as shared_values_lib
 import numpy as np
 from terrax.core import diagnostics
@@ -114,21 +113,10 @@ class PhysicsStep(nnx.Module):
     Returns:
       The initial context.
     """
-    randomness = {}
-    if self.randomness:
-      if rng is None:
-        raise ValueError(
-            'The physics step has random processes and needs an rng to'
-            ' initialize them.'
-        )
-      n = len(self.randomness)
-      keys = cx.cmap(lambda k: tuple(jax.random.split(k, n)))(rng)
-      randomness = {
-          name: process.initial_state(key)
-          for (name, process), key in zip(self.randomness.items(), keys)
-      }
     return PhysicsStepContext(
-        randomness=randomness,
+        randomness=shared_values_lib.initial_random_states(
+            self.randomness, rng
+        ),
         tendency_diagnostics={
             k: d.initial_state() for k, d in self.tendency_diagnostics.items()
         },
@@ -138,7 +126,7 @@ class PhysicsStep(nnx.Module):
       self,
       prognostics: State,
       context: PhysicsStepContext,
-      forcings: nnx_adapter.Forcings,
+      forcings: shared_values_lib.Forcings,
       shared: State,
   ) -> tuple[State, PhysicsStepContext]:
     """Returns prognostics and context advanced by one physics step.

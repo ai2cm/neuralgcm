@@ -65,12 +65,7 @@ class LearnedPhysicsConfig:
       self, parts: features_lib.FeatureParts
   ) -> dict[str, shared_values_lib.SharedRandomProcess]:
     """Builds the random processes only learned physics reads, by name."""
-    return {
-        name: shared_values_lib.SharedRandomProcess(
-            config.build_process(parts), parts.grid
-        )
-        for name, config in self.randomness.items()
-    }
+    return features_lib.build_randomness(self.randomness, parts)
 
   def build(
       self,
@@ -95,10 +90,7 @@ class LearnedPhysicsConfig:
         component=_COMPONENT,
         features=features,
         names=self.features,
-        randomness={
-            name: features_lib.named_randomness_feature(name, process, parts)
-            for name, process in randomness.items()
-        },
+        randomness=randomness,
         shared_randomness=self.shared_randomness,
         parts=parts,
     )
