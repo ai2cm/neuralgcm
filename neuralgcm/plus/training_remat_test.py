@@ -17,7 +17,7 @@ class RematTest(absltest.TestCase):
   def test_policies_keep_updates(self):
     model = training_test_utils.tiny_model()
     reference = training_test_utils.rollout_trainer(
-        terrax_model.TerraxModel(nnx.clone(model)),
+        terrax_model.as_terrax_model(nnx.clone(model)),
         self.create_tempdir().full_path,
     )
     train_iter, _, _ = reference.build_train_and_eval_iterators(0)

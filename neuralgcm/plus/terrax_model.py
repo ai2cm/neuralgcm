@@ -1,9 +1,10 @@
-"""A `Model` presented as a stateful terrax model, for terrax's trainer.
+"""A `Model` presented as a terrax model, for terrax's trainer.
 
 terrax trains and evaluates models of the stateful `terrax.core.api.Model`
-interface, which keep their state in nnx variables. `TerraxModel` holds the
-state of a `Model` in such variables: its `ModelState` as a prognostic, the key
-of its random processes as randomness and its forcings as a dynamic input.
+interface, which keep their state in nnx variables. `as_terrax_model` returns
+one for a `Model`: terrax's `StatefulModel` holds the state, and
+`TerraxFunctionalModel` maps its `SimulationState` to the `ModelState` of the
+`Model`.
 """
 
 from __future__ import annotations
@@ -18,15 +19,20 @@ import jax
 import jax.numpy as jnp
 import jax_datetime as jdt
 from neuralgcm.plus import model as model_lib
+from neuralgcm.plus import physics_step as physics_step_lib
 import numpy as np
 from terrax.core import api
 from terrax.core import data_specs
+from terrax.core import functional_api
 from terrax.core import typing
 
 # The spec type of terrax's `api.Model`.
 Spec = cx.Coordinate | data_specs.CoordLikeSpec
 Specs = Mapping[str, Mapping[str, Spec]]
 _ApiSpecs = dict[str, dict[str, Spec]]
+
+# Key of the key of the random processes, in the randomness of a state.
+_RNG = 'rng'
 
 
 def _placeholder(name: str, spec: Spec) -> cx.Field:
@@ -56,58 +62,96 @@ def _zeros(shape: jax.ShapeDtypeStruct) -> jax.Array:
   return jnp.zeros(shape.shape, shape.dtype)
 
 
-def _select(
-    dynamic_inputs: Mapping[str, Mapping[str, cx.Field]], specs: Specs
-) -> dict[str, dict[str, cx.Field]]:
-  """Returns the variables of `dynamic_inputs` described by `specs`."""
-  selected = {}
-  for key, spec in specs.items():
-    dataset = dynamic_inputs.get(key, {})
-    if missing := [k for k in spec if k not in dataset]:
-      raise ValueError(
-          f'Forcings {missing} not found in dataset {key!r} of dynamic inputs'
-          f' with datasets {list(dynamic_inputs)}.'
-      )
-    selected[key] = {k: dataset[k] for k in spec}
-  return selected
+def _simulation_state(
+    state: model_lib.ModelState, rng: cx.Field
+) -> functional_api.State:
+  """Returns `state` and the key it was initialized with, by kind of state."""
+  context = state.context
+  return typing.SimulationState(
+      prognostics=dict(state.prognostics),
+      diagnostics={'tendency': context.physics_step.tendency_diagnostics},
+      randomness={
+          _RNG: rng,
+          'physics_step': context.physics_step.randomness,
+          'operators': context.operator_randomness,
+          'shared': context.shared_randomness,
+      },
+  )
+
+
+def _model_state(state: functional_api.State) -> model_lib.ModelState:
+  """Returns the state of a `Model` that `_simulation_state` took apart."""
+  randomness = state.randomness
+  return model_lib.ModelState(
+      prognostics=state.prognostics,
+      context=model_lib.ModelContext(
+          physics_step=physics_step_lib.PhysicsStepContext(
+              randomness=randomness['physics_step'],
+              tendency_diagnostics=state.diagnostics['tendency'],
+          ),
+          operator_randomness=randomness['operators'],
+          shared_randomness=randomness['shared'],
+      ),
+  )
 
 
 @final
 @nnx.dataclass
-class TerraxModel(api.Model):
-  """A `Model` with the stateful interface of terrax models.
+class TerraxFunctionalModel(functional_api.FunctionalModel):
+  """A `Model` with the interface of terrax models that hold no state.
 
-  `initialize_random_processes` stores the key that `assimilate` passes to
-  `Model.initial_state`, `update_dynamic_inputs` stores the forcings, and
-  `assimilate`, `advance` and `observe` call `initial_state`, `step` and
-  `observe` with the stored state and forcings.
-
-  Before `assimilate`, the state holds zeros of the structure of the model's
-  states, since terrax vectorizes models before assimilating. Call
-  `initialize_random_processes` before `assimilate`: until then the stored
-  key is a fixed placeholder.
+  The randomness of a state includes the key that `initial_state` was called
+  with. `assimilate` passes it to `Model.initial_state`, so it replaces the
+  whole state: prognostics from the inputs, random processes sampled from the
+  key and fresh tendency diagnostics.
 
   Attributes:
     model: The wrapped model.
   """
 
   model: model_lib.Model = nnx.data()
-  _state: typing.Prognostic = nnx.data(init=False)
-  _rng: typing.Randomness = nnx.data(init=False)
-  _forcings: typing.DynamicInput = nnx.data(init=False)
 
-  def __post_init__(self):
+  def initial_state(self, rng: cx.Field) -> functional_api.State:
     forcings = _placeholders(self.model.forcings_spec)
-    rng = cx.field(jax.random.key(0))
     # Inputs of the first dataset that selects an initializer.
     key = self.model.initializer.selected_by[0]
     inputs = _placeholders({key: self.model.inputs_spec[key]})
     shapes = nnx.eval_shape(
-        lambda m: m.initial_state(inputs, forcings, rng), self.model
+        lambda m: m.initial_state(inputs, forcings, rng).prognostics, self.model
     )
-    self._state = typing.Prognostic(jax.tree.map(_zeros, shapes))
-    self._rng = typing.Randomness(rng)
-    self._forcings = typing.DynamicInput(forcings)
+    state = model_lib.ModelState(
+        jax.tree.map(_zeros, shapes), self.model.initial_context(rng)
+    )
+    return _simulation_state(state, rng)
+
+  def assimilate(
+      self,
+      state: functional_api.State,
+      inputs: typing.Observation,
+      dynamic_inputs: functional_api.DynamicInputs,
+  ) -> functional_api.State:
+    rng = state.randomness[_RNG]
+    return _simulation_state(
+        self.model.initial_state(inputs, dynamic_inputs, rng), rng
+    )
+
+  def advance(
+      self,
+      state: functional_api.State,
+      dynamic_inputs: functional_api.DynamicInputs,
+  ) -> functional_api.State:
+    return _simulation_state(
+        self.model.step(_model_state(state), dynamic_inputs),
+        state.randomness[_RNG],
+    )
+
+  def observe(
+      self,
+      state: functional_api.State,
+      queries: typing.Queries,
+      dynamic_inputs: functional_api.DynamicInputs,
+  ) -> typing.Observation:
+    return self.model.observe(_model_state(state), queries, dynamic_inputs)
 
   @property
   def timestep(self) -> np.timedelta64:
@@ -121,43 +165,14 @@ class TerraxModel(api.Model):
     }
 
   @property
-  def dynamic_inputs_spec(self) -> _ApiSpecs:
-    # terrax's default collects specs of `DynamicInputModule`s, but the
-    # model's forcings are read as named values, which declare no dynamic
-    # input.
-    return {
-        k: {n: s for n, s in v.items()}
-        for k, v in self.model.forcings_spec.items()
-    }
+  def dynamic_input_coords(self) -> dict[str, dict[str, cx.Coordinate]]:
+    return self.model.forcing_coords
 
-  @property
-  def state(self) -> model_lib.ModelState:
-    """The current state of the wrapped model."""
-    return self._state.get_value()
 
-  def update_dynamic_inputs(
-      self, dynamic_inputs: dict[str, dict[str, cx.Field]]
-  ) -> None:
-    self._forcings.set_value(_select(dynamic_inputs, self.model.forcings_spec))
+def as_terrax_model(model: model_lib.Model) -> api.Model:
+  """Returns `model` as a stateful terrax model.
 
-  # The parent's signature is hidden by its `ensure_unchanged_state_structure`
-  # decorator, so pyrefly cannot match this override to it.
-  def initialize_random_processes(self, rng: cx.Field) -> None:  # pyrefly: ignore[bad-override-mutable-attribute]
-    self._rng.set_value(rng)
-
-  def assimilate(self, inputs: typing.Observation) -> None:
-    self._state.set_value(
-        self.model.initial_state(
-            inputs, self._forcings.get_value(), self._rng.get_value()
-        )
-    )
-
-  def advance(self) -> None:
-    self._state.set_value(
-        self.model.step(self._state.get_value(), self._forcings.get_value())
-    )
-
-  def observe(self, queries: typing.Queries) -> typing.Observation:
-    return self.model.observe(
-        self._state.get_value(), queries, self._forcings.get_value()
-    )
+  Call `initialize_random_processes` before `assimilate`: until then the
+  stored key is a fixed placeholder.
+  """
+  return functional_api.StatefulModel(TerraxFunctionalModel(model))

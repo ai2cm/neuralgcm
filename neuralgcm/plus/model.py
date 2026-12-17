@@ -238,6 +238,22 @@ class Model(nnx.Module):
     )
     return operator_utils.merge_inputs_specs(*(r.inputs_spec for r in readers))
 
+  @property
+  def forcing_coords(self) -> dict[str, dict[str, cx.Coordinate]]:
+    """Coordinates of the forcings read, by dataset and name, at one time."""
+    coords: dict[str, dict[str, cx.Coordinate]] = {}
+    for reader in module_utils.retrieve_subclass_modules(
+        self, shared_values_lib.ForcingValueFeatures
+    ):
+      dataset = coords.setdefault(reader.observation_key, {})
+      for name, coord in reader.keys_to_coords.items():
+        if dataset.setdefault(name, coord) != coord:
+          raise ValueError(
+              f'Forcing {name!r} of dataset {reader.observation_key!r} is read'
+              f' with coordinates {dataset[name]} and {coord}.'
+          )
+    return coords
+
   def initial_state(
       self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
   ) -> ModelState:
@@ -255,10 +271,27 @@ class Model(nnx.Module):
     Returns:
       The initial state.
     """
-    physics_rng, operators_rng, initializer_rng, shared_rng = _split(rng, 4)
+    _, _, initializer_rng, _ = _split(rng, 4)
+    context = self.initial_context(rng)
+    prognostics = self.initializer(
+        inputs, forcings, self._shared_values(context), initializer_rng
+    )
+    return ModelState(prognostics, context)
+
+  def initial_context(self, rng: cx.Field) -> ModelContext:
+    """Returns the context of an initial state, which reads no inputs.
+
+    Args:
+      rng: The key passed to `initial_state`.
+
+    Returns:
+      Unconditional samples of the random processes and fresh tendency
+      diagnostics.
+    """
+    physics_rng, operators_rng, _, shared_rng = _split(rng, 4)
     operator_rngs = _split(operators_rng, len(self.operators))
     shared_rngs = _split(shared_rng, len(self.shared_randomness))
-    context = ModelContext(
+    return ModelContext(
         physics_step=self.physics_step.init_context(physics_rng),
         operator_randomness={
             k: shared_values_lib.initial_random_states(
@@ -275,10 +308,6 @@ class Model(nnx.Module):
             )
         },
     )
-    prognostics = self.initializer(
-        inputs, forcings, self._shared_values(context), initializer_rng
-    )
-    return ModelState(prognostics, context)
 
   def _random_samples(self, context: ModelContext) -> State:
     return {

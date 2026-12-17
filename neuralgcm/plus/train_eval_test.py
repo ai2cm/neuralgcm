@@ -28,7 +28,7 @@ class EvaluationTest(absltest.TestCase):
   @pytest.mark.slow
   def test_matches_rollout_trainer(self):
     model = training_test_utils.tiny_model()
-    adapter = terrax_model.TerraxModel(nnx.clone(model))
+    adapter = terrax_model.as_terrax_model(nnx.clone(model))
     reference = training_test_utils.rollout_trainer(
         adapter, self.create_tempdir().full_path
     )

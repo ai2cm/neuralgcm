@@ -675,7 +675,7 @@ class CalibrationConfig:
         batch_count=self.batch_count,
     )
     calibrator(
-        terrax_model.TerraxModel(model),
+        terrax_model.as_terrax_model(model),
         loader,
         terrax_trainer.TrainSchedule([stage]),
     )

@@ -1,6 +1,7 @@
 """Tests for `terrax_model`."""
 
 from absl.testing import absltest
+import chex
 import coordax as cx
 from flax import nnx
 import jax
@@ -45,9 +46,35 @@ def _initialize(model: api.Model, inputs, forcings, rng) -> api.Model:
 class TerraxModelTest(absltest.TestCase):
 
   @pytest.mark.slow
+  def test_functional_model_matches_model_without_variables(self):
+    model = training_test_utils.tiny_model()
+    functional = terrax_model.TerraxFunctionalModel(model)
+    self.assertEmpty(nnx.state(functional, typing.SimulationVariable))
+    grid = demo_test_utils.grids().model.lon_lat_grid
+    levels = coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS)
+    inputs = {
+        'era5:pressure': test_utils.pressure_level_dataset(
+            grid,
+            levels,
+            # coordax fields hold jax_datetime values; its signature omits them.
+            cx.field(jdt.to_datetime(demo_test_utils.START)),  # pyrefly: ignore[bad-argument-type]
+        )
+    }
+    forcings = demo_test_utils.forcings()
+    rng = cx.field(jax.random.key(42))
+
+    state = functional.assimilate(
+        functional.initial_state(rng), inputs, forcings
+    )
+    state = functional.advance(state, forcings)
+    expected = model.step(model.initial_state(inputs, forcings, rng), forcings)
+    # The functional model calls the model with the same values.
+    chex.assert_trees_all_equal(state.prognostics, expected.prognostics)
+
+  @pytest.mark.slow
   def test_matches_model_per_ensemble_member(self):
     model = training_test_utils.tiny_model()
-    adapter = terrax_model.TerraxModel(model)
+    adapter = terrax_model.as_terrax_model(model)
     grid = demo_test_utils.grids().model.lon_lat_grid
     levels = coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS)
     inputs = {

@@ -31,7 +31,7 @@ class TrainerTest(absltest.TestCase):
     model = training_test_utils.tiny_model()
     # Plain gradient descent, so that updates are proportional to gradients.
     optimizer = optax.sgd(1.0)
-    adapter = terrax_model.TerraxModel(nnx.clone(model))
+    adapter = terrax_model.as_terrax_model(nnx.clone(model))
     reference = training_test_utils.rollout_trainer(
         adapter, self.create_tempdir().full_path, optimizer
     )
@@ -44,9 +44,11 @@ class TrainerTest(absltest.TestCase):
         experiment_state, step, inputs, forcings
     )
     _, expected_params, expected_ema, _ = experiment_state
-    expected_params = _flat(expected_params, ('model',))
+    # The terrax model holds the functional model, which holds the model.
+    prefix = ('model', 'model')
+    expected_params = _flat(expected_params, prefix)
     # The trainer's moving average is one `nnx.Param` holding a state.
-    expected_ema = _flat(expected_ema['pytree_ema'].get_value(), ('model',))
+    expected_ema = _flat(expected_ema['pytree_ema'].get_value(), prefix)
 
     trainer = training.Trainer(
         optimizer=optimizer,
@@ -93,7 +95,7 @@ class TrainerTest(absltest.TestCase):
   def test_processes_predictions_and_targets(self):
     model = training_test_utils.tiny_model()
     reference = training_test_utils.rollout_trainer(
-        terrax_model.TerraxModel(nnx.clone(model)),
+        terrax_model.as_terrax_model(nnx.clone(model)),
         self.create_tempdir().full_path,
     )
     reference.initialize_experiment()
