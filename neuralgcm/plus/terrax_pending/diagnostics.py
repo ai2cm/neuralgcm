@@ -32,7 +32,9 @@ _update_clock = diagnostics._update_clock
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class IntervalDiagnosticState:
-  """State of an `IntervalDiagnostic`, held outside the module.
+  """State of a `FunctionalIntervalDiagnostic`, held outside the module.
+
+  terrax's `IntervalDiagnostic` holds the same state in its variables.
 
   Attributes:
     dt_mod_freq: Time since the last sub-interval update.

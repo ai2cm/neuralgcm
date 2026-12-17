@@ -2,9 +2,11 @@
 
 That pull request gives terrax's `VectorizedGaussianRandomField` a stateless
 parent. Until terrax has it, the class here takes the stateless parts of a
-terrax field and copies only the three methods that take and return the
-state. Delete this module and use `terrax.core.random_processes` once terrax
-has the parent.
+terrax field and copies the methods that take and return the state, with the
+sampling they use. Unlike the parent in that pull request, it is built from a
+terrax field; only `with_range_of_scales` and the methods of the state are
+shared with it. Delete this module and use `terrax.core.random_processes`
+once terrax has the parent.
 """
 
 import dataclasses
@@ -63,7 +65,8 @@ class FunctionalVectorizedGaussianRandomField(nnx.Module):
     """Returns fields of `VectorizedGaussianRandomField.with_range_of_scales`.
 
     Args:
-      **kwargs: Arguments of the terrax constructor, other than `rngs`.
+      **kwargs: Arguments of the terrax constructor, other than `rngs`. Its
+        `tag` only labels the state variables, which are left behind.
     """
     # The terrax constructor draws from `rngs` only for the initial state,
     # which is left behind.

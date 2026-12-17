@@ -31,6 +31,11 @@ def _dynamic_inputs(axis: cx.Coordinate) -> dict[str, dict[str, cx.Field]]:
 class SlicedDynamicInputsTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
+      dict(
+          testcase_name='before_first_time',
+          time='1999-12-31T18',
+          expected=10.0,
+      ),
       dict(testcase_name='at_first_time', time='2000-01-01T00', expected=10.0),
       dict(testcase_name='between_times', time='2000-01-01T06', expected=10.0),
       dict(testcase_name='at_second_time', time='2000-01-01T12', expected=20.0),

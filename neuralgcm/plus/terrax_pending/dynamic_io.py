@@ -1,4 +1,6 @@
-"""Slicing of dynamic inputs the caller holds, pending in ai2cm/terrax#8.
+"""Slicing of forcings the caller holds, pending in ai2cm/terrax#8.
+
+terrax names forcings "dynamic inputs" in its arguments, which are kept here.
 
 Copies of the functions that pull request adds beside terrax's
 `DynamicInputSlice`. Delete this module and use `terrax.core.dynamic_io` once
