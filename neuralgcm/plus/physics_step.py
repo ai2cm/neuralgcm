@@ -106,7 +106,7 @@ class PhysicsStep(nnx.Module):
 
     clock_inputs = {'timedelta': jdt.to_timedelta(self.timestep)}
     for diagnostic in module_utils.retrieve_subclass_modules(
-        self, diagnostics.TemporalDiagnosticModule
+        self.tendency_diagnostics, diagnostics.TemporalDiagnosticModule
     ):
       diagnostic.advance_clock(clock_inputs)
     return state

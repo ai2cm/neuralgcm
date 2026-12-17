@@ -122,8 +122,7 @@ class TerraxModel(api.Model):
 
   @property
   def dynamic_inputs_spec(self) -> _ApiSpecs:
-    # terrax's default collects specs of `DynamicInputModule`s, but the
-    # model also holds other variables of its components, set on copies.
+    # The model's own spec of the forcings its calls take.
     return {
         k: {n: s for n, s in v.items()}
         for k, v in self.model.forcings_spec.items()

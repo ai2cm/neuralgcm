@@ -56,6 +56,16 @@ class _Reader(nnx.Module):
     return self.counter.count.get_value()
 
 
+class _Holder(nnx.Module):
+  """Reader of the weight of constants it may share with other holders."""
+
+  def __init__(self, constants):
+    self.constants = constants
+
+  def __call__(self):
+    return self.constants.weight.get_value()
+
+
 class _Remat(nnx.Module):
   """Module calling an nnx transform, which writes back its variables."""
 
@@ -168,13 +178,14 @@ class SimulationStateTest(absltest.TestCase):
     np.testing.assert_array_equal(module.orography.get_value(), jnp.ones(()))
 
   def test_shared_parameter_gradient_sums_uses(self):
-    pair = _Pair()
+    shared = _Constants()
+    holders = nnx.List([_Holder(shared), _Holder(shared)])
 
-    def loss(pair):
-      bound = _bind(pair)
-      return 3.0 * bound.weight.get_value() + 5.0 * bound.weight.get_value()
+    def loss(holders):
+      first, second = _bind(holders)
+      return 3.0 * first() + 5.0 * second()
 
-    grads = nnx.grad(loss)(pair)
+    grads = nnx.grad(loss, argnums=nnx.DiffState(0, nnx.Param))(holders)
     [grad] = jax.tree.leaves(grads)
     np.testing.assert_allclose(grad, 3.0 + 5.0)
 

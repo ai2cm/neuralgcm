@@ -444,8 +444,8 @@ class RandomFieldConfig:
   """Gaussian random fields over a range of length and time scales.
 
   Not a registered feature: each learned component configures the random
-  fields only it reads, and a model those several components read, see
-  `shared_randomness_feature`.
+  fields only it reads, and a model configures those that several components
+  read, see `shared_randomness_feature`.
 
   Parameters:
     n_fields: Number of fields, with scales spaced between the extremes.

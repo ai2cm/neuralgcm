@@ -856,6 +856,23 @@ class AssimilationTest(parameterized.TestCase):
             )
         )
 
+  def test_step_keeps_initializer_state(self):
+    # No step reads the random fields of a correction, so none advances them.
+    source = _source()
+    grids = test_utils.small_grids(False)
+    forcings = _forcings(grids)
+    model = _build(False, source=source)
+    state = model.initial_state(
+        _source_inputs(grids, source), forcings, cx.field(jax.random.key(0))
+    )
+    before = jax.tree.leaves(state.context['initializer'])
+    after = jax.tree.leaves(model.step(state, forcings).context['initializer'])
+    self.assertNotEmpty(before)
+    for a, b in zip(after, before, strict=True):
+      if jnp.issubdtype(b.dtype, jax.dtypes.prng_key):
+        a, b = jax.random.key_data(a), jax.random.key_data(b)
+      np.testing.assert_array_equal(a, b)
+
   def test_prognostics_take_precedence(self):
     source = _source()
     model = _build(False, source=source)

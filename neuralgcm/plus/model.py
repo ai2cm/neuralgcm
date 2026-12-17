@@ -251,8 +251,10 @@ class Model(nnx.Module):
     model = simulation_state_lib.bind(self, state.context)
     simulation_state_lib.update_dynamic_inputs(model.physics_step, forcings)
     prognostics = model.physics_step(state.prognostics)
+    # Not those only the initializer holds, which no step reads.
+    stepped = (model.physics_step, model.operators, model.shared_randomness)
     for process in module_utils.retrieve_subclass_modules(
-        model, random_processes.RandomProcessModule
+        stepped, random_processes.RandomProcessModule
     ):
       process.advance()
     return ModelState(
