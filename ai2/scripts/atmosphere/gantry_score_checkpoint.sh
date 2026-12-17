@@ -20,6 +20,8 @@
 #       --plus-checkpoints-dir gs://ngcm-intermediate/plus/runs/plus-muon5e-4-pf0-clipramp/checkpoints --step 25000
 #   ... google-stochastic_precip_2_8_deg gs://ngcm-intermediate/baseline/scoring/google-stochastic_precip_2_8_deg -- \
 #       --released gs://neuralgcm/models/v1_precip/stochastic_precip_2_8_deg.pkl
+#   ... google-v2.0_coupled_atm_ocean_1_4_deg gs://ngcm-intermediate/baseline/scoring/google-v2.0_coupled_atm_ocean_1_4_deg -- \
+#       --released-v2 gs://neuralgcm/models/v2.0_coupled_atm_ocean_1_4_deg
 #
 # Always ai2/cm-droplet (L4) or ai2/cm-nimbus (H100), the former ai2/cm-cloud; workspace ai2/ngcm, one GPU.
 set -euo pipefail

@@ -42,7 +42,7 @@ import xarray
 _SIX_HOURS = np.timedelta64(6, 'h')
 _STEPS = len(fields.LEAD_HOURS) - 1
 # ERA5's ocean surface, which every model takes as dynamic inputs (forcings)
-SEA_SURFACE_VARIABLES = ('sea_surface_temperature', 'sea_ice_cover')
+SEA_SURFACE_VARIABLES = fields.OCEAN_VARIABLES
 
 # The model config of every demo-config run (ai2cm/neuralgcm_ocean_temp's `scripts/atmosphere/run_demo_config.py`): the serialized
 # fiddle config of `neuralgcm.training.ngcm_2_0.demo_hybrid_atmosphere_config.get_config`'s model at the neuralgcm

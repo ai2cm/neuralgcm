@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Submits a checkpoint's year-long free run (free_run.py) to beaker with gantry: the deps-only image in
+# Submits a checkpoint's free run (free_run.py) to beaker with gantry: the deps-only image in
 # ai2/latest_deps_only_image.txt, this repository cloned at the current commit (which must be pushed), and
 # gantry_install_scoring.sh installing it, its submodules and ai2/ngcm_tools onto the image.
 #
@@ -18,10 +18,14 @@
 #       --step 20000
 #   ... google-stochastic_precip_2_8_deg gs://ngcm-intermediate/baseline/free_run/google-stochastic_precip_2_8_deg -- \
 #       --released gs://neuralgcm/models/v1_precip/stochastic_precip_2_8_deg.pkl
+#   ... google-v2-10yr-seed0 gs://ngcm-intermediate/baseline/free_run/google-v2-10yr-seed0 -- \
+#       --released-v2 gs://neuralgcm/models/v2.0_coupled_atm_ocean_1_4_deg --start 2016-01-01T00 --days 3653 --seeds 0
 #
 # Runs on ai2/cm-nimbus (1x H100 nodes) or ai2/cm-droplet (4x L4 nodes, 24 GB each), whichever has a GPU free,
-# workspace ai2/ngcm, one GPU. The job is not resumable: a preempted job starts its seeds again, so MIN_RUNTIME
-# should cover all of them (6 seed-years by default) on the slower L4.
+# workspace ai2/ngcm, one GPU. Beaker resumes a preempted job by running it again, and free_run.py then carries each
+# seed on from its last saved chunk (OUTPUT_DIR/seed{N}/progress.pkl), so a preemption costs at most a chunk
+# (--chunk-days) and the job's start-up. MIN_RUNTIME therefore need only cover a few chunks; a longer one keeps a job
+# from being preempted, and from paying for start-ups, more often than it need be.
 set -euo pipefail
 # Scoring jobs on an L4 ran a demo-config checkpoint's 7-day forecasts at about 0.35 s per 6 h step, data loading
 # included, so a seed-year (1464 steps) takes about 9 min and 6 of them, with a year of ERA5 read once, about 1 h;
@@ -47,7 +51,7 @@ fi
 args=(
   --name "ngcm-freerun-$NAME"
   --task-name main
-  --description "NeuralGCM year-long free run: $NAME (commit $(git rev-parse --short HEAD))"
+  --description "NeuralGCM free run: $NAME (commit $(git rev-parse --short HEAD))"
   --beaker-image "$(cat "$ROOT/ai2/latest_deps_only_image.txt")"
   --workspace ai2/ngcm
   --cluster ai2/cm-droplet

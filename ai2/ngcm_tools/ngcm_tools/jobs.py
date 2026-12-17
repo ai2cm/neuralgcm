@@ -45,6 +45,15 @@ def write_netcdf(dataset: xarray.Dataset, path: str) -> None:
     target.write_bytes(local.read_bytes())
 
 
+def read_netcdf(path: str) -> xarray.Dataset:
+  """The netCDF file at `path`, local or gs://, read into memory through a local file."""
+  with tempfile.TemporaryDirectory() as directory:
+    local = pathlib.Path(directory, 'in.nc')
+    local.write_bytes(epath.Path(path).read_bytes())
+    with xarray.open_dataset(local) as dataset:
+      return dataset.load()
+
+
 def write_text(text: str, path: str) -> None:
   """Writes `text` to `path`, local or gs://."""
   target = epath.Path(path)
@@ -64,11 +73,12 @@ def wandb_group(
     entity: str,
     project: str,
 ) -> str:
-  """The wandb group of a checkpoint's run: `args.group`, else `RELEASED_GROUP` for `args.released`, else the name
-  of the training run whose wandb id is `run_id`."""
+  """The wandb group of a checkpoint's run: `args.group`, else `RELEASED_GROUP` for `args.released` or
+  `args.released_v2`, else the name of the training run whose wandb id is `run_id`.
+  """
   if args.group:
     return args.group
-  if args.released:
+  if args.released or args.released_v2:
     return RELEASED_GROUP
   if run_id is None:
     raise ValueError(
