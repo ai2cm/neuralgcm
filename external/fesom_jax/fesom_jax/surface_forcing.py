@@ -124,10 +124,16 @@ class StepForcing(NamedTuple):
     # band [W m-2], (nod2D, 13); None otherwise (no leaf)
     oasim_ed: jnp.ndarray = None
     oasim_es: jnp.ndarray = None
+    # Measurement heights [m] at which the wind, Tair and shum are given (FESOM2's ncar_bulk_z_*), () per step ([T]
+    # in a stack). They set the bulk exchange coefficients; the fluxes use Tair and shum as given, as in FESOM2. None
+    # (no leaf) means 10 m, as in CORE2 and JRA55-do. Must be finite and positive (forcing.check_air_heights).
+    z_wind: jnp.ndarray = None
+    z_tair: jnp.ndarray = None
+    z_shum: jnp.ndarray = None
 
 
-#: StepForcing fields that are per-step SCALARS (REcoM's calendar): replicated on every device, never partitioned
-STEP_SCALARS = ("daynew", "ndpyr", "co2_atm")
+#: StepForcing fields that are per-step scalars (REcoM's calendar, the air's heights): replicated, never partitioned
+STEP_SCALARS = ("daynew", "ndpyr", "co2_atm") + _forcing.AIR_HEIGHT_FIELDS
 
 
 class PrescribedFluxes(NamedTuple):
@@ -286,7 +292,7 @@ def compute_surface_fluxes(mesh: Mesh, state: State, sf: StepForcing,
     # 1 — L&Y09 bulk (SST + surface-current taps). Open-water atm-ocean fluxes at all nodes.
     bulk = _forcing.bulk_surface_fluxes(
         mesh, sf.u_air, sf.v_air, sf.shum, sf.shortwave, sf.longwave, sf.Tair,
-        sf.prec_rain, sf.prec_snow, state.T[:, 0], u_w, v_w)
+        sf.prec_rain, sf.prec_snow, state.T[:, 0], u_w, v_w, **_forcing.air_heights(sf))
 
     # 2 — SSS restoring + runoff balance (consumes the bulk water_flux + S_top).
     sss = sss_runoff.sss_runoff_fluxes(

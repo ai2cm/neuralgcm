@@ -427,7 +427,7 @@ def ice_surface_step(cfg: IceConfig, mesh: Mesh, state: State, sf, fs, *,
         sst_bulk = state.T[:, 0]
     bulk = _forcing.bulk_surface_fluxes(
         mesh, sf.u_air, sf.v_air, sf.shum, sf.shortwave, sf.longwave, sf.Tair,
-        sf.prec_rain, sf.prec_snow, sst_bulk, u_w0, v_w0)
+        sf.prec_rain, sf.prec_snow, sst_bulk, u_w0, v_w0, **_forcing.air_heights(sf))
     stress_ax, stress_ay = _forcing.atm_ice_stress(
         sf.u_air, sf.v_air, state.u_ice, state.v_ice,         # prev-step u_ice (bulk runs first)
         cd=cfg.cd_atm_ice)
