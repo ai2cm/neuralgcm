@@ -67,6 +67,7 @@ def _trainer(datasets, **kwargs) -> training.Trainer:
       queries_spec=train._queries_spec(train._target_coords(datasets, TARGETS)),  # pylint: disable=protected-access
       ensemble_axis=training_test_utils.ENSEMBLE,
       ema_num_steps=10,
+      trainable_parameters=kwargs.pop('trainable_parameters', nnx.Param),
       **kwargs,
   )
 
