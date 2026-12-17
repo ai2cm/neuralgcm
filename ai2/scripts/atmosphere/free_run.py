@@ -41,8 +41,7 @@ whether each output was finite; and for the v2 model the mean sea surface temper
 hemisphere's sea ice area and extent, on the TL63 points that are ocean in both ERA5 and the model),
 `seed{N}/monthly_maps.nc` (monthly means of T850, Z500, U850 and precipitation, and for the v2 model sea surface
 temperature and sea ice cover, over the finite outputs), the same of ERA5 at the same times in `era5/`, and
-`summary.json` (per seed, the hours run and the first hour not finite, null if
-none), rewritten as each seed ends.
+`summary.json` (per seed, the hours run and the first hour not finite, null if none), rewritten as each seed ends.
 
 The wandb run (job type inference; in a beaker job, noted with the experiment's page) is named and grouped as
 score_checkpoint.py's, keeps each seed's `days_finite/seed{N}` and their `min_days_finite` in its summary, and logs
