@@ -48,7 +48,7 @@ from neuralgcm.plus import checkpointing
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
-from neuralgcm.plus import nnx_adapter
+from neuralgcm.plus import simulation_state
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus import training
@@ -1382,7 +1382,7 @@ class Training:
 
   def statistics(self) -> nnx.State:
     """Returns the normalization statistics of the model."""
-    return nnx.state(self.model, nnx_adapter.NORMALIZATION_STATISTICS)
+    return nnx.state(self.model, simulation_state.NORMALIZATION_STATISTICS)
 
   def _start(self) -> None:
     """Prepares the model for a run that does not resume."""

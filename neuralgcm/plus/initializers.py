@@ -15,7 +15,6 @@ from neuralgcm.plus import assimilation as assimilation_lib
 from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import model_units
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import physics_step as physics_step_lib
 import numpy as np
 from terrax.atmosphere import state_conversion
@@ -27,7 +26,6 @@ from terrax.core import parallelism
 from terrax.core import transforms
 
 State = dict[str, cx.Field]
-Forcings = nnx_adapter.Forcings
 InputsSpec = dict[str, dict[str, data_specs.CoordSpec]]
 
 
@@ -51,15 +49,14 @@ class Initializer(nnx.Module, abc.ABC):
     """Specs of the variables read from each dataset in `selected_by`."""
 
   @abc.abstractmethod
-  def __call__(
-      self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
-  ) -> State:
+  def __call__(self, inputs: dict[str, State]) -> State:
     """Returns nondimensional prognostics, including `time`.
+
+    Learned components are stateful modules: the caller sets their dynamic
+    inputs and samples their random processes beforehand.
 
     Args:
       inputs: Input datasets.
-      forcings: Dynamic inputs read by learned components.
-      rng: Key for random processes of learned components.
     """
 
 
@@ -105,10 +102,7 @@ class PrognosticsInitializer(Initializer):
     }
     return {k: spec | {'time': _time_spec()} for k in self.selected_by}
 
-  def __call__(
-      self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
-  ) -> State:
-    del forcings, rng  # Unused.
+  def __call__(self, inputs: dict[str, State]) -> State:
     keys = [k for k in self.selected_by if k in inputs]
     if len(keys) != 1:
       raise ValueError(
@@ -157,7 +151,7 @@ class AssimilationInitializer(Initializer):
       grids: grids_lib.ModelGrids,
       orography: orographies.ModalOrography,
       units: model_units.ModelUnits,
-      correction: nnx_adapter.NnxAdapter | None = None,
+      correction: nnx.Module | None = None,
       correction_timedelta: coordinates.TimeDelta | None = None,
   ):
     """Initializes the initializer.
@@ -245,9 +239,7 @@ class AssimilationInitializer(Initializer):
       )
     return {k: dataset[k] for k in names}
 
-  def __call__(
-      self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
-  ) -> State:
+  def __call__(self, inputs: dict[str, State]) -> State:
     fields = self._read(inputs)
     time = time_utils.select_zero_timedelta(fields.pop('time'))
     if self.correction_timedelta is None:
@@ -283,25 +275,14 @@ class AssimilationInitializer(Initializer):
         correction_inputs = self._mesh.with_sharding_constraint(
             fields, 'horizontal'
         )
-      state = self._correct(
-          state, correction_inputs | {'time': time}, forcings, rng
-      )
+      state = self._correct(state, correction_inputs | {'time': time})
     state = self._mesh.with_sharding_constraint(self.clip(state), 'vertical')
     return state | {'time': time}
 
-  def _correct(
-      self,
-      state: State,
-      correction_inputs: State,
-      forcings: Forcings,
-      rng: cx.Field,
-  ) -> State:
+  def _correct(self, state: State, correction_inputs: State) -> State:
     """Returns `state` plus the correction computed from `correction_inputs`."""
     assert self.correction is not None
-    context = self.correction.init_context(rng)
-    correction, _ = self.correction.apply(
-        context, forcings, lambda m: m(correction_inputs)
-    )
+    correction = self.correction(correction_inputs)
     correction = self._mesh.with_sharding_constraint(
         dict(correction), 'vertical'
     )
@@ -365,12 +346,10 @@ class FirstSelectedInitializer(Initializer):
         *(init.inputs_spec for init in self.initializers)
     )
 
-  def __call__(
-      self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
-  ) -> State:
+  def __call__(self, inputs: dict[str, State]) -> State:
     for initializer in self.initializers:
       if any(k in inputs for k in initializer.selected_by):
-        return initializer(inputs, forcings, rng)
+        return initializer(inputs)
     raise ValueError(
         f'No initialization dataset found in inputs with keys {list(inputs)},'
         ' expected one of'
@@ -463,11 +442,7 @@ class AssimilationSourceConfig:
         grids=grids,
         orography=orography,
         units=units,
-        correction=(
-            None
-            if correction is None
-            else nnx_adapter.NnxAdapter(correction.module)
-        ),
+        correction=None if correction is None else correction.module,
         correction_timedelta=(
             None if correction is None else correction.timedelta
         ),

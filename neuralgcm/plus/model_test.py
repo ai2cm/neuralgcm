@@ -26,9 +26,8 @@ from neuralgcm.plus import initializers
 from neuralgcm.plus import learned_physics
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import networks
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import orography
-from neuralgcm.plus import shared_values
+from neuralgcm.plus import simulation_state
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
 from neuralgcm.plus.scripts import make_demo_model_data
@@ -40,7 +39,6 @@ from terrax.core import data_specs
 from terrax.core import diagnostics
 from terrax.core import dynamic_io
 from terrax.core import feature_transforms
-from terrax.core import module_utils
 from terrax.core import observation_operators
 from terrax.core import parallelism
 from terrax.core import random_processes
@@ -49,7 +47,6 @@ from terrax.core import transforms
 from terrax.core import typing
 
 _FORCING_KEY = 'ocean'
-_CONTEXT_FILTER = typing.SimulationVariable
 _START = '2020-01-01T00:00'
 _SOURCE = 'pressure'
 _DATA_PRESSURE_LEVELS = (200, 300, 500, 700, 850, 1000)
@@ -195,19 +192,18 @@ class _Surface(transforms.TransformABC):
     )
 
 
-def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
+def _coupled_components(grids, model_timesteps, sim_units, seed=0):
   """Components coupled like the demo's surface and precipitation operators.
 
   A surface operator reads a random process and a precipitation plus
   evaporation diagnostic, and is also called by a tendency diagnostic, whose
-  values a precipitation operator reads.
+  values a precipitation operator reads. Each reader holds the module it
+  reads.
 
   Args:
     grids: Model grids.
     model_timesteps: Model timesteps.
     sim_units: Simulation units.
-    shared: Whether coupled values are passed as shared values, as `Model`
-      requires, or by sharing modules, as the reference model allows.
     seed: Seed of parameters and random processes.
 
   Returns:
@@ -236,17 +232,12 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
       precipitation_key='precipitation',
       evaporation_key='mean_evaporation_rate',
   )
-  values = shared_values.SharedValues()  # Used only if shared.
-  if shared:
-    randomness = shared_values.SharedValueFeatures(values, [_SHARED_GRF])
-    constraint = shared_values.ConstrainWaterBudget(values, **constraint_keys)
-  else:
-    randomness = feature_transforms.RandomnessFeatures(
-        random_process=grf, coord=grid, feature_name=_SHARED_GRF
-    )
-    constraint = atm_transforms.ConstrainWaterBudget(
-        p_plus_e_diagnostic=p_plus_e, **constraint_keys
-    )
+  randomness = feature_transforms.RandomnessFeatures(
+      random_process=grf, coord=grid, feature_name=_SHARED_GRF
+  )
+  constraint = atm_transforms.ConstrainWaterBudget(
+      p_plus_e_diagnostic=p_plus_e, **constraint_keys
+  )
   surface = observation_operators.TransformObservationOperator(
       _Surface(grids.model, randomness, constraint)
   )
@@ -267,12 +258,7 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
       interval=np.timedelta64(1, 'h'),
       resolution=np.timedelta64(30, 'm'),
   )
-  if shared:
-    precip_features = shared_values.SharedValueFeatures(values, _INTERVAL_KEYS)
-  else:
-    precip_features = feature_transforms.DiagnosticValueFeatures(
-        precip_and_evap
-    )
+  precip_features = feature_transforms.DiagnosticValueFeatures(precip_and_evap)
   return model_lib._ModelComponents(
       learned_physics=_LearnedPhysics(
           grids.model, dt, sim_units, nnx.Rngs(seed)
@@ -287,11 +273,7 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
               precip_features
           ),
       },
-      shared_randomness=(
-          {_SHARED_GRF: shared_values.SharedRandomProcess(grf, grid)}
-          if shared
-          else {}
-      ),
+      shared_randomness={_SHARED_GRF: grf},
   )
 
 
@@ -621,7 +603,7 @@ class ModelTest(parameterized.TestCase):
         )
         _assert_fields_equal(
             self,
-            model.physics_step.diagnostic_values(state.context.physics_step),
+            model.diagnostic_values(state),
             reference.diagnostic_values(),
         )
         actual_obs = model.observe(state, queries, forcings)
@@ -634,7 +616,7 @@ class ModelTest(parameterized.TestCase):
     grids = test_utils.small_grids(False)
     state = _initial_state(model, grids)
     state = model.step(state, _forcings(grids))
-    values = model.physics_step.diagnostic_values(state.context.physics_step)
+    values = model.diagnostic_values(state)
     self.assertGreater(
         np.abs(np.asarray(values['temperature_tendency'].data)).max(), 0
     )
@@ -665,7 +647,7 @@ class ModelTest(parameterized.TestCase):
 
     grads = nnx.grad(loss)(model, state)
     reference_grads = nnx.grad(reference_loss)(reference)
-    scale_grad = grads['physics_step']['learned_physics']['module']['scale']
+    scale_grad = grads['physics_step']['learned_physics']['scale']
     self.assertNotEqual(float(scale_grad.get_value()), 0.0)
     np.testing.assert_array_equal(
         scale_grad.get_value(),
@@ -673,8 +655,8 @@ class ModelTest(parameterized.TestCase):
     )
     # Gradients do not mutate the model, whose context is explicit.
     np.testing.assert_array_equal(
-        # NnxAdapter.module is typed nnx.Module; here it is _LearnedPhysics.
-        model.physics_step.learned_physics.module.scale.get_value(),  # pyrefly: ignore[missing-attribute]
+        # Typed nnx.Module; here it is _LearnedPhysics.
+        model.physics_step.learned_physics.scale.get_value(),  # pyrefly: ignore[missing-attribute]
         np.float32(-1e-6),
     )
 
@@ -724,19 +706,16 @@ class ModelTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'exactly one'):
       model.initial_state(inputs, _forcings(grids), cx.field(jax.random.key(0)))
 
-  def test_shared_state_raises(self):
-    grids = test_utils.small_grids(False)
-    shared = diagnostics.InstantDiagnostic(
-        _Extract('log_surface_pressure', 'lsp_tendency'),
-        {'lsp_tendency': grids.model.ylm_grid},
-    )
-
+  def test_diagnostics_with_the_same_value_name_raise(self):
     def components(grids, model_timesteps, sim_units):
       built = _components(grids, model_timesteps, sim_units)
-      built.tendency_diagnostics = {'a': shared, 'b': shared}
+      built.tendency_diagnostics['other'] = diagnostics.InstantDiagnostic(
+          _Extract('temperature', 'lsp_tendency'),
+          {'lsp_tendency': grids.model.ylm_grid},
+      )
       return built
 
-    with self.assertRaisesRegex(ValueError, 'shares mutable state'):
+    with self.assertRaisesRegex(ValueError, "'instant' and 'other' both have"):
       _assemble(_config(separate_dycore=False), components)
 
   def test_invalid_remat_raises_at_config(self):
@@ -762,18 +741,24 @@ class ModelTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, repr(key)):
       _assemble(_config(separate_dycore=False), components)
 
-  def test_adapter_does_not_mutate_module(self):
+  def test_calls_do_not_mutate_model(self):
+    model = _build(separate_dycore=False)
     grids = test_utils.small_grids(False)
-    built = _components(
-        grids, _config(False).timesteps.build(), test_utils.SIM_UNITS
+    forcings = _forcings(grids)
+    before = nnx.as_pure(nnx.state(model))
+    state = _initial_state(model, grids)
+    advanced = model.step(state, forcings)
+    model.observe(
+        advanced,
+        {'nondim_diagnostics': {'lsp_tendency': grids.model.ylm_grid}},
+        forcings,
     )
-    adapter = nnx_adapter.NnxAdapter(built.learned_physics)
-    before = nnx.as_pure(nnx.state(built.learned_physics, _CONTEXT_FILTER))
-    context = adapter.init_context(cx.field(jax.random.key(1)))
-    context = adapter.advance(context)
-    after = nnx.as_pure(nnx.state(built.learned_physics, _CONTEXT_FILTER))
-    _assert_trees_equal(before, after)
-    self.assertFalse(_trees_equal(before, context))
+    _assert_trees_equal(nnx.as_pure(nnx.state(model)), before)
+    # The state the model would have mutated is carried in the context.
+    self.assertFalse(_trees_equal(state.context, advanced.context))
+    self.assertFalse(
+        _trees_equal(state.context, simulation_state.simulation_state(model))
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -895,7 +880,7 @@ class AssimilationTest(parameterized.TestCase):
 
     grads = nnx.grad(loss)(model)
     source_grads = grads['initializer']['initializers'][1]
-    grad = source_grads['correction']['module']['scale']
+    grad = source_grads['correction']['scale']
     self.assertNotEqual(float(grad.get_value()), 0.0)
 
   def test_missing_dataset_raises(self):
@@ -936,20 +921,6 @@ class AssimilationTest(parameterized.TestCase):
   def test_correction_without_source_raises(self):
     with self.assertRaisesRegex(ValueError, 'no assimilation source'):
       _build(False, with_correction=True)
-
-  def test_correction_sharing_state_with_physics_raises(self):
-
-    def components(grids, model_timesteps, sim_units):
-      built = _components(
-          grids, model_timesteps, sim_units, with_correction=True
-      )
-      correction = built.assimilation_corrections[_SOURCE].module
-      # Both are typed nnx.Module; here they are _Correction and _LearnedPhysics.
-      correction.grf = built.learned_physics.grf  # pyrefly: ignore[missing-attribute]
-      return built
-
-    with self.assertRaisesRegex(ValueError, 'shares mutable state'):
-      _assemble(_config(False, source=_source()), components)
 
   @parameterized.named_parameters(
       dict(
@@ -1006,7 +977,7 @@ class AssimilationTest(parameterized.TestCase):
 
 def _build_coupled(remat: model_lib.Remat = 'none', components=None):
   if components is None:
-    components = functools.partial(_coupled_components, shared=True)
+    components = _coupled_components
   return _assemble(_config(separate_dycore=False, remat=remat), components)
 
 
@@ -1019,7 +990,7 @@ def _coupled_queries(grids) -> typing.Queries:
 
 
 class CoupledTest(parameterized.TestCase):
-  """Tests of components coupled through shared values."""
+  """Tests of components coupled by holding the same modules."""
 
   @parameterized.named_parameters(
       dict(testcase_name='no_remat', remat='none'),
@@ -1029,7 +1000,7 @@ class CoupledTest(parameterized.TestCase):
     model = _build_coupled(remat)
     grids = test_utils.small_grids(False)
     components = _coupled_components(
-        grids, model.timesteps, test_utils.SIM_UNITS, shared=False
+        grids, model.timesteps, test_utils.SIM_UNITS
     )
     reference = _reference_model(model, remat, components=components)
     inputs = _inputs(grids)
@@ -1040,8 +1011,7 @@ class CoupledTest(parameterized.TestCase):
     demo_test_utils.sample_random_processes(
         reference.learned_physics, demo_test_utils.model_rngs(rng).physics
     )
-    # Typed as the operator protocol; here it is a TransformObservationOperator.
-    grf = components.operators['surface'].transform.randomness.random_process  # pyrefly: ignore[missing-attribute]
+    grf = components.shared_randomness[_SHARED_GRF]
     [grf_rng] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(
         demo_test_utils.model_rngs(rng).shared
     )
@@ -1059,7 +1029,7 @@ class CoupledTest(parameterized.TestCase):
         )
         _assert_fields_equal(
             self,
-            model.physics_step.diagnostic_values(state.context.physics_step),
+            model.diagnostic_values(state),
             reference.diagnostic_values(),
         )
         actual_obs = model.observe(state, queries, forcings)
@@ -1075,11 +1045,7 @@ class CoupledTest(parameterized.TestCase):
     surface = model.observe(state, _coupled_queries(grids), forcings)[
         'nondim_surface'
     ]
-    p_plus_e = np.asarray(
-        model.physics_step.diagnostic_values(state.context.physics_step)[
-            _P_PLUS_E
-        ].data
-    )
+    p_plus_e = np.asarray(model.diagnostic_values(state)[_P_PLUS_E].data)
     evaporation = np.asarray(surface['mean_evaporation_rate'].data)
     # Precipitation is computed as P+E minus evaporation, so the sum differs
     # from P+E only by float32 rounding, which scales with the larger terms
@@ -1112,97 +1078,40 @@ class CoupledTest(parameterized.TestCase):
     # only through the tendency diagnostic calling the same operator, whose
     # parameter is listed once, under the first path to it.
     diagnostic = model.physics_step.tendency_diagnostics['precip_and_evap']
-    # NnxAdapter.module is typed nnx.Module; these are the test's modules.
-    surface = model.operators['surface'].module.transform  # pyrefly: ignore[missing-attribute]
+    # Typed by their interfaces; these are the test's modules.
+    surface = model.operators['surface'].transform  # pyrefly: ignore[missing-attribute]
     self.assertIs(
-        diagnostic.module.extract.observation_operator.transform,  # pyrefly: ignore[missing-attribute]
+        diagnostic.extract.observation_operator.transform,  # pyrefly: ignore[missing-attribute]
         surface,
     )
     grads = nnx.grad(loss)(model)
-    scale_grad = grads['operators']['surface']['module']['transform']['scale']
+    [scale_grad] = [
+        variable
+        for path, variable in nnx.to_flat_state(grads)
+        if path[-2:] == ('transform', 'scale')
+    ]
     self.assertNotEqual(float(scale_grad.get_value()), 0.0)
 
-  def test_reserved_forcings_key_raises(self):
+  def test_readers_hold_the_shared_process(self):
+    # Readers hold the shared process itself, whose sample is carried in the
+    # context and advances with a step.
     model = _build_coupled()
     grids = test_utils.small_grids(False)
+    forcings = _forcings(grids)
     state = _initial_state(model, grids)
-    forcings = shared_values.with_shared_values(_forcings(grids), {})
-    with self.assertRaisesRegex(ValueError, 'reserved for shared values'):
-      model.step(state, forcings)
-
-  def test_process_shared_twice_raises(self):
-    def components(grids, model_timesteps, sim_units):
-      built = _coupled_components(
-          grids, model_timesteps, sim_units, shared=True
-      )
-      [process] = built.shared_randomness.values()
-      built.shared_randomness[_P_PLUS_E] = shared_values.SharedRandomProcess(
-          # NnxAdapter.module is typed nnx.Module; here it is a random process.
-          process.process.module,  # pyrefly: ignore[bad-argument-type]
-          grids.model.lon_lat_grid,
-      )
-      return built
-
-    with self.assertRaisesRegex(ValueError, 'shares mutable state'):
-      _build_coupled(components=components)
-
-  def test_shared_value_name_collision_raises(self):
-    def components(grids, model_timesteps, sim_units):
-      built = _coupled_components(
-          grids, model_timesteps, sim_units, shared=True
-      )
-      built.shared_randomness = {
-          _P_PLUS_E: built.shared_randomness[_SHARED_GRF]
-      }
-      return built
-
-    with self.assertRaisesRegex(ValueError, 'already shared'):
-      _build_coupled(components=components)
-
-  def test_reading_later_diagnostic_raises(self):
-    def components(grids, model_timesteps, sim_units):
-      built = _coupled_components(
-          grids, model_timesteps, sim_units, shared=True
-      )
-      # The surface operator in `precip_and_evap` reads the value of
-      # `p_plus_e`, which is not yet updated if called first.
-      built.tendency_diagnostics = dict(
-          reversed(built.tendency_diagnostics.items())
-      )
-      return built
-
-    with self.assertRaisesRegex(
-        ValueError, f"Tendency diagnostic 'precip_and_evap' reads.*{_P_PLUS_E}"
-    ):
-      _build_coupled(components=components)
-
-  def test_reading_unknown_shared_value_raises(self):
-    def components(grids, model_timesteps, sim_units):
-      built = _coupled_components(
-          grids, model_timesteps, sim_units, shared=True
-      )
-      [features] = module_utils.retrieve_subclass_modules(
-          built.operators['precip'], shared_values.SharedValueFeatures
-      )
-      features.keys = ('unknown',)
-      return built
-
-    with self.assertRaisesRegex(ValueError, "Operator 'precip' reads"):
-      _build_coupled(components=components)
-
-  def test_shared_operator_requires_model(self):
-    model = _build_coupled()
-    grids = test_utils.small_grids(False)
-    surface = model.operators['surface'].module
-    inputs = _inputs(grids)['nondim_atmosphere_prognostics']
-    query = {'mean_evaporation_rate': grids.model.lon_lat_grid}
-    with self.assertRaisesRegex(ValueError, 'only set when called by a model'):
-      adapter = nnx_adapter.NnxAdapter(surface)
-      adapter.apply(
-          adapter.init_context(None),
-          _forcings(grids),
-          lambda m: m.observe(inputs, query),
-      )
+    bound = simulation_state.bind(model, state.context)
+    first = bound.shared_randomness[_SHARED_GRF]
+    reader = bound.operators['surface'].transform.randomness.random_process  # pyrefly: ignore[missing-attribute]
+    self.assertIs(reader, first)
+    advanced = model.step(state, forcings)
+    rebound = simulation_state.bind(model, advanced.context)
+    grid = grids.model.ylm_grid
+    self.assertFalse(
+        np.array_equal(
+            first.state_values(grid).data,
+            rebound.shared_randomness[_SHARED_GRF].state_values(grid).data,
+        )
+    )
 
 
 class ModelConfigTest(absltest.TestCase):
@@ -1229,13 +1138,39 @@ class ModelConfigTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, r"\['era5:pressure'\] are used"):
       demo_test_utils.model_config(prognostics_data_key='era5:pressure')
 
-  def test_build_leaves_no_shared_values(self):
-    config = demo_test_utils.model_config()
+  def test_diagnostic_reading_unknown_operator_raises(self):
+    diagnostics_config = copy.deepcopy(
+        demo_test_utils.MODEL_CONFIG['tendency_diagnostics']
+    )
+    diagnostics_config['precip_and_evap']['config']['operator'] = 'unknown'
+    with self.assertRaisesRegex(ValueError, r"reads operators \['unknown'\]"):
+      demo_test_utils.model_config(tendency_diagnostics=diagnostics_config)
+
+  def test_diagnostic_read_by_operators_after_their_reader_raises(self):
+    # The surface operator called by `precip_and_evap` reads the value of
+    # `p_plus_e`, which would not yet be updated if called first.
+    diagnostics_config = demo_test_utils.MODEL_CONFIG['tendency_diagnostics']
+    reordered = dict(reversed(diagnostics_config.items()))
+    with self.assertRaisesRegex(ValueError, "'p_plus_e'.*must come before"):
+      demo_test_utils.model_config(tendency_diagnostics=reordered)
+
+  def test_water_budget_without_its_diagnostic_raises(self):
+    config = demo_test_utils.model_config(tendency_diagnostics={})
     parts = config._build_parts(
         parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0)
     )
-    config._build_components(parts)
-    self.assertEqual(parts.feature_parts.shared_values.values.get_value(), {})
+    with self.assertRaisesRegex(ValueError, 'water budget needs exactly one'):
+      config._build_components(parts)
+
+  def test_reading_unknown_shared_randomness_raises(self):
+    config = demo_test_utils.model_config(shared_randomness={})
+    parts = config._build_parts(
+        parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0)
+    )
+    with self.assertRaisesRegex(
+        ValueError, "reads shared random process 'observe_grf'"
+    ):
+      config._build_components(parts)
 
 
 class DemoConfigTest(absltest.TestCase):

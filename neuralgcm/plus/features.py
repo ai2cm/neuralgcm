@@ -25,7 +25,6 @@ from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
 from neuralgcm.plus import orography as orography_lib
 from neuralgcm.plus import registry
-from neuralgcm.plus import shared_values as shared_values_lib
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
 from terrax.core import dynamic_io
@@ -87,7 +86,21 @@ class FeatureParts:
       tracers: Sequence[str],
       physics_timestep: np.timedelta64,
       rngs: nnx.Rngs,
+      shared_randomness: Mapping[str, RandomFieldConfig],
   ):
+    """Initializes the parts.
+
+    Args:
+      grids: Grids of the model.
+      orography: Orographies of the model.
+      data: Values derived from data, on the model's grids.
+      sim_units: Simulation units.
+      tracers: Names of tracers in the prognostic state.
+      physics_timestep: Duration of one physics step.
+      rngs: Random number generators for parameter initialization.
+      shared_randomness: Random processes that several components read, by
+        name. They are built here, and every reader holds the one process.
+    """
     self.grids = grids
     self.orography = orography
     self.data = data
@@ -95,6 +108,9 @@ class FeatureParts:
     self.tracers = tuple(tracers)
     self.physics_timestep = physics_timestep
     self.rngs = rngs
+    self.shared_randomness = {
+        name: config.build(self) for name, config in shared_randomness.items()
+    }
 
   @property
   def grid(self) -> coordinates.LonLatGrid:
@@ -107,11 +123,6 @@ class FeatureParts:
   @property
   def state_shapes(self) -> dict[str, cx.Field]:
     return state_shapes(self.grids, self.tracers)
-
-  @functools.cached_property
-  def shared_values(self) -> shared_values_lib.SharedValues:
-    """The shared values of the model, see `shared_values`."""
-    return shared_values_lib.SharedValues()
 
   @functools.cached_property
   def gradients(self) -> transforms.ToModalWithDerivatives:
@@ -432,8 +443,9 @@ class FeatureSelector:
 class RandomFieldConfig:
   """Gaussian random fields over a range of length and time scales.
 
-  Not a registered feature: a random process is advanced by the component
-  that owns it, so each learned component configures its own randomness.
+  Not a registered feature: each learned component configures the random
+  fields only it reads, and a model those several components read, see
+  `shared_randomness_feature`.
 
   Parameters:
     n_fields: Number of fields, with scales spaced between the extremes.
@@ -490,22 +502,41 @@ class RandomFieldConfig:
 
   def build_feature(self, name: str, parts: FeatureParts) -> Feature:
     """Builds random fields read as a feature named `name`."""
-    return Feature(
-        feature_transforms.RandomnessFeatures(
-            random_process=self.build(parts),
-            coord=parts.grid,
-            feature_name=name,
-        ),
-        normalized=True,
-    )
+    return _randomness_feature(self.build(parts), name, parts)
 
 
-def shared_randomness_feature(name: str, parts: FeatureParts) -> Feature:
-  """The sample of the model's shared random process `name`, as a feature."""
+def _randomness_feature(
+    process: random_processes.RandomProcessModule,
+    name: str,
+    parts: FeatureParts,
+) -> Feature:
   return Feature(
-      shared_values_lib.SharedValueFeatures(parts.shared_values, [name]),
+      feature_transforms.RandomnessFeatures(
+          random_process=process, coord=parts.grid, feature_name=name
+      ),
       normalized=True,
   )
+
+
+def shared_randomness_feature(
+    name: str, parts: FeatureParts, component: str
+) -> Feature:
+  """The sample of the model's shared random process `name`, as a feature.
+
+  Every feature of one name reads the same random process, held by each of
+  the components reading it.
+
+  Args:
+    name: Name of the shared random process.
+    parts: Parts that the features of the model are built from.
+    component: Name of the component reading it, for error messages.
+  """
+  if name not in parts.shared_randomness:
+    raise ValueError(
+        f'{component} reads shared random process {name!r}, available:'
+        f' {sorted(parts.shared_randomness)}.'
+    )
+  return _randomness_feature(parts.shared_randomness[name], name, parts)
 
 
 def check_input_names(
@@ -562,7 +593,8 @@ def component_features(
       name: c.build_feature(name, parts) for name, c in randomness.items()
   }
   selected |= {
-      name: shared_randomness_feature(name, parts) for name in shared_randomness
+      name: shared_randomness_feature(name, parts, component)
+      for name in shared_randomness
   }
   return selected
 

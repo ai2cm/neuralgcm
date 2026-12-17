@@ -28,6 +28,7 @@ from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import orography as orography_lib
+from neuralgcm.plus import simulation_state
 from neuralgcm.plus import test_utils
 from neuralgcm.plus.scripts import make_demo_model_data
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
@@ -37,7 +38,6 @@ from terrax.core import module_utils
 from terrax.core import normalizations
 from terrax.core import orographies as terrax_orographies
 from terrax.core import parallelism
-from terrax.core import random_processes
 from terrax.core import typing as terrax_typing
 import yaml
 
@@ -141,7 +141,12 @@ def orographies(data=None) -> orography_lib.Orographies:
   )
 
 
-def feature_parts(seed: int = 0) -> features_lib.FeatureParts:
+def feature_parts(
+    seed: int = 0,
+    shared_randomness: (
+        Mapping[str, features_lib.RandomFieldConfig] | None
+    ) = None,
+) -> features_lib.FeatureParts:
   data = model_data()
   return features_lib.FeatureParts(
       grids=grids(),
@@ -151,6 +156,7 @@ def feature_parts(seed: int = 0) -> features_lib.FeatureParts:
       tracers=test_utils.TRACER_NAMES,
       physics_timestep=np.timedelta64(1, 'h'),
       rngs=nnx.Rngs(seed),
+      shared_randomness=shared_randomness or {},
   )
 
 
@@ -192,7 +198,7 @@ def copy_state(
       shared by several submodules, which nnx lists only under the path that
       sorts first.
     ignore: Path keys of variables of either module left uncompared, such as
-      those of submodules one module replaces by shared values.
+      those of submodules the two modules hold at different paths.
   """
   aliases = aliases or {}
   kept = lambda path: not set(path) & set(ignore)
@@ -257,18 +263,13 @@ def init_random_processes(module, seed: int = 0):
 
 
 def sample_random_processes(module, rng: cx.Field):
-  """Samples random processes of `module` as `NnxAdapter.init_context` does.
+  """Samples random processes of `module` as `Model.initial_state` does.
 
   The reference model's `initialize_random_processes` samples all of its
-  processes from one key, while the plus model gives learned physics and each
-  initializer its own key, so the reference must be sampled per module.
+  processes from one key, while the plus model gives each component its own
+  key, so the reference must be sampled per component.
   """
-  processes = module_utils.retrieve_subclass_modules(
-      module, random_processes.RandomProcessModule
-  )
-  keys = cx.cmap(lambda k: tuple(jax.random.split(k, len(processes))))(rng)
-  for process, key in zip(processes, keys):
-    process.unconditional_sample(key)
+  simulation_state.sample_random_processes(module, rng, set())
 
 
 @dataclasses.dataclass(frozen=True)
@@ -379,8 +380,8 @@ def plus_model(
       components.assimilation_corrections['pressure'].module,
       renames | {'randomness': 'assimilate_grf'},
   )
-  # The demo's operators read their own instance of a random process and the
-  # diagnostic they are constrained by, which are shared values here.
+  # Operators are compared apart from the random process and the diagnostic
+  # they hold, whose state is not copied.
   observation_renames = renames | {'sea_ice_embedding': 'surface_embedding'}
   ignore = ('randomness', 'observe_grf', 'p_plus_e_diagnostic')
   operator_features = {

@@ -8,21 +8,24 @@ import dataclasses
 from typing import Any
 
 from neuralgcm.plus import features as features_lib
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import operators as operators_lib
 from neuralgcm.plus import registry
-from neuralgcm.plus import shared_values as shared_values_lib
 from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
 from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.core import diagnostics
 from terrax.core import typing
 
-P_PLUS_E_KEY = 'precipitation_plus_evaporation_rate'
+P_PLUS_E_KEY = operators_lib.P_PLUS_E_KEY
 
 
 class TendencyDiagnosticConfig(abc.ABC):
   """Configuration of a diagnostic of physics step tendencies."""
+
+  @property
+  @abc.abstractmethod
+  def reads_operators(self) -> tuple[str, ...]:
+    """Keys of the model's operators that the diagnostic reads."""
 
   @abc.abstractmethod
   def build(
@@ -34,7 +37,8 @@ class TendencyDiagnosticConfig(abc.ABC):
 
     Args:
       parts: Parts that the features of the model are built from.
-      operators: Observation operators of the model, by key.
+      operators: Observation operators of the model, by key, among which
+        are those of `reads_operators`. The diagnostic holds those it reads.
     """
 
 
@@ -57,9 +61,13 @@ def _extract_p_plus_e(parts: features_lib.FeatureParts):
 class PrecipitationPlusEvaporationConfig(TendencyDiagnosticConfig):
   """Precipitation plus evaporation rate implied by moisture tendencies.
 
-  Its value, `precipitation_plus_evaporation_rate`, is shared, as read by
-  water budget constraints of operators.
+  Its value, `precipitation_plus_evaporation_rate`, is read by water budget
+  constraints of operators.
   """
+
+  @property
+  def reads_operators(self) -> tuple[str, ...]:
+    return ()
 
   def build(self, parts, operators):
     del operators  # unused
@@ -111,6 +119,10 @@ class PrecipitationAndEvaporationConfig(TendencyDiagnosticConfig):
   def _resolution(self) -> np.timedelta64:
     return timesteps_lib.parse_timedelta(self.resolution)
 
+  @property
+  def reads_operators(self) -> tuple[str, ...]:
+    return (self.operator,)
+
   def build(self, parts, operators):
     if self.operator not in operators:
       raise ValueError(
@@ -161,18 +173,20 @@ class TendencyDiagnosticSelector:
     return self._diagnostic.build(parts, operators)
 
   @property
+  def reads_operators(self) -> tuple[str, ...]:
+    """Keys of the model's operators that the diagnostic reads."""
+    return self._diagnostic.reads_operators
+
+  @property
   def operator_keys(self) -> tuple[str, ...]:
     """Keys of the operators observing the diagnostic's values."""
     return () if self.observed_as is None else (self.observed_as,)
 
   def build_observers(
-      self,
-      diagnostic: diagnostics.DiagnosticModule,
-      shared: shared_values_lib.SharedValues,
+      self, diagnostic: diagnostics.DiagnosticModule
   ) -> dict[str, typing.ObservationOperator]:
     """Operators observing the values of `diagnostic`, by `operator_keys`."""
-    names = nnx_adapter.NnxAdapter(diagnostic).diagnostic_value_names()
     return {
-        k: operators_lib.shared_values_operator(shared, names)
+        k: operators_lib.diagnostic_values_operator(diagnostic)
         for k in self.operator_keys
     }

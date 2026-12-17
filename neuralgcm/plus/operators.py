@@ -12,14 +12,18 @@ from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
 from neuralgcm.plus import registry
-from neuralgcm.plus import shared_values as shared_values_lib
 from terrax.atmosphere import observation_operators as atm_observations
+from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
+from terrax.core import diagnostics
+from terrax.core import feature_transforms
 from terrax.core import observation_operators
 from terrax.core import transforms
 from terrax.core import typing
 
 _PROGNOSTICS = 'prognostics'
+# Name of the value of the `precipitation_plus_evaporation` tendency diagnostic.
+P_PLUS_E_KEY = 'precipitation_plus_evaporation_rate'
 
 
 class OperatorConfig(abc.ABC):
@@ -31,8 +35,17 @@ class OperatorConfig(abc.ABC):
       name: str,
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
+      tendency_diagnostics: Mapping[str, diagnostics.DiagnosticModule],
   ) -> typing.ObservationOperator:
-    """Builds the operator, keyed by `name` in the model."""
+    """Builds the operator, keyed by `name` in the model.
+
+    Args:
+      name: Key of the operator in the model.
+      features: Features of the model, by name.
+      parts: Parts that the features of the model are built from.
+      tendency_diagnostics: Tendency diagnostics of the model that read no
+        operator, by name. An operator reading the values of one holds it.
+    """
 
 
 OPERATORS: registry.Registry[OperatorConfig] = registry.Registry('Operator')
@@ -128,7 +141,8 @@ class PressureLevelsOperatorConfig(OperatorConfig):
       return coordinates.PressureLevels.with_era5_levels()
     return coordinates.PressureLevels(self.pressure_levels)
 
-  def build(self, name, features, parts):
+  def build(self, name, features, parts, tendency_diagnostics):
+    del tendency_diagnostics  # unused
     levels = self._levels()
     network = _column_network(
         component=f'Operator {name!r}',
@@ -190,13 +204,31 @@ class WaterBudgetConfig:
       )
 
   def build(
-      self, shared: shared_values_lib.SharedValues
-  ) -> shared_values_lib.ConstrainWaterBudget:
-    return shared_values_lib.ConstrainWaterBudget(
-        shared,
+      self, tendency_diagnostics: Mapping[str, diagnostics.DiagnosticModule]
+  ) -> atm_transforms.ConstrainWaterBudget:
+    """Builds the constraint, which holds the diagnostic it reads.
+
+    Args:
+      tendency_diagnostics: Tendency diagnostics of the model that read no
+        operator, by name.
+    """
+    providers = [
+        name
+        for name, diagnostic in tendency_diagnostics.items()
+        if P_PLUS_E_KEY in diagnostic.diagnostic_values()
+    ]
+    if len(providers) != 1:
+      raise ValueError(
+          'A water budget needs exactly one tendency diagnostic with the'
+          f' value {P_PLUS_E_KEY!r}, such as `precipitation_plus_evaporation`,'
+          f' got {providers} among {sorted(tendency_diagnostics)}.'
+      )
+    return atm_transforms.ConstrainWaterBudget(
+        p_plus_e_diagnostic=tendency_diagnostics[providers[0]],
         var_to_constrain=self.constrain,
         precipitation_key=self.precipitation,
         evaporation_key=self.evaporation,
+        p_plus_e_key=P_PLUS_E_KEY,
     )
 
 
@@ -250,7 +282,7 @@ class SurfaceOperatorConfig(OperatorConfig):
           f' is not a predicted variable of {self.variables}.'
       )
 
-  def build(self, name, features, parts):
+  def build(self, name, features, parts, tendency_diagnostics):
     network = _column_network(
         component=f'Operator {name!r}',
         network=self.network,
@@ -272,7 +304,7 @@ class SurfaceOperatorConfig(OperatorConfig):
         ),
     ]
     if self.water_budget is not None:
-      predict.append(self.water_budget.build(parts.shared_values))
+      predict.append(self.water_budget.build(tendency_diagnostics))
     return observation_operators.TransformObservationOperator(
         transforms.Sequential([
             transforms.Sequential(predict),
@@ -306,14 +338,15 @@ class OperatorSelector:
       name: str,
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
+      tendency_diagnostics: Mapping[str, diagnostics.DiagnosticModule],
   ) -> typing.ObservationOperator:
-    return self._operator.build(name, features, parts)
+    return self._operator.build(name, features, parts, tendency_diagnostics)
 
 
-def shared_values_operator(
-    shared: shared_values_lib.SharedValues, keys
+def diagnostic_values_operator(
+    diagnostic: diagnostics.DiagnosticModule,
 ) -> observation_operators.TransformObservationOperator:
-  """An operator observing shared values, such as tendency diagnostics."""
+  """An operator observing the values of `diagnostic`, which it holds."""
   return observation_operators.TransformObservationOperator(
-      shared_values_lib.SharedValueFeatures(shared, sorted(keys))
+      feature_transforms.DiagnosticValueFeatures(diagnostic)
   )

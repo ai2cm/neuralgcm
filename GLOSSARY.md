@@ -130,14 +130,16 @@ Each interval must divide the one containing it exactly.
 **Model state** (`ModelState`): everything a model needs to continue a run:
 the prognostics and the model context.
 
-**Model context** (`ModelContext`): the part of the model state besides the
-prognostics, such as random process samples and diagnostic accumulators.
-Code outside the model passes it from one step to the next without reading
-it.
+**Model context** (`ModelState.context`): the part of the model state besides
+the prognostics: the simulation state of the model's modules, such as random
+process samples and diagnostic accumulators. Code outside the model passes it
+from one step to the next without reading it.
 
-**NNX adapter** (`NnxAdapter`): a wrapper that moves a stateful nnx module's
-simulation variables into an explicit context, passed in and returned by each
-call, so a model step is a function of its state.
+**Simulation state**: the variables of terrax modules that evolve as a model
+runs (`terrax.core.typing.SimulationVariable`). Modules mutate them in place,
+and share them by holding the same module. The model carries them in the
+model context instead, and each call runs its modules on a copy of the model
+holding that context, so a model step is a function of its state.
 
 **Physics step** (`PhysicsStep`): one evaluation of learned physics, then the
 tendency diagnostics of its tendencies, then the dynamical core integrating
@@ -149,11 +151,6 @@ physics step rather than from the state.
 **Model units** (`ModelUnits`): sim units together with the physical units of
 each variable entering or leaving the model. Datasets and queries whose keys
 start with `nondim_` are in sim units instead.
-
-**Shared values**: values one component computes and others read, such as
-samples of shared random processes and tendency diagnostics. Components
-wrapped by separate NNX adapters cannot share state, so the model passes
-these values to them with the forcings.
 
 **Model data** (`ModelData`): values read from data files that a model is
 built from: orography, the land/sea mask and scale tables. They are meant to
