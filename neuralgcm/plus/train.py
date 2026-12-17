@@ -1416,6 +1416,11 @@ class InitConfig:
           f' {self.new_parameters}.'
       )
 
+  @property
+  def is_warm_start(self) -> bool:
+    """Whether the run is a warm start, see `reset_optimizer_state`."""
+    return self.reset_optimizer_state
+
   def source_config(self) -> TrainConfig:
     """Returns the config of the other run, beside its checkpoint directory."""
     path = epath.Path(self.checkpoint_dir.rstrip('/')).parent / 'config.yaml'
@@ -1804,7 +1809,7 @@ class TrainConfig:
         )
 
     init_from, warm_start = self.init_from, None
-    if init_from is not None and init_from.reset_optimizer_state:
+    if init_from is not None and init_from.is_warm_start:
       init = init_from
       init_from = None
 
@@ -1856,6 +1861,49 @@ class TrainConfig:
       wandb_saver = metrics_lib.WandbMetricsSaver(run)
       savers.append(wandb_saver)
     return savers, wandb_saver
+
+  def restore_moving_average(
+      self, checkpoint_dir: str, step: int
+  ) -> tuple[nnx.State, nnx.State]:
+    """Returns the moving average and statistics of a checkpoint of this run.
+
+    The checkpoint is restored as a resumed run restores one (`_restore`),
+    into the training state of this config's model and optimizer and of the
+    parameters it trains, built unsharded.
+
+    Args:
+      checkpoint_dir: Directory of the run's checkpoints.
+      step: Step of the checkpoint.
+
+    Returns:
+      The moving average of parameters and the normalization statistics of
+      the checkpoint, of the structure of those of this config's model.
+    """
+    model = self.model.build(
+        parallelism.Mesh(), self.model_data.load(), nnx.Rngs(self.seed)
+    )
+    params = nnx.state(model, nnx.Param)
+    trainable: nnx.filterlib.Filter = nnx.Param
+    if self.trainable_parameters is not None:
+      trainable = self.trainable_parameters.build(model)
+    trained, _ = nnx.split_state(params, trainable, ...)
+    state = training.TrainState(
+        params,
+        self.optimizer.build().init(trained),
+        params,
+        jnp.zeros((), jnp.int32),
+    )
+    statistics = nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS)
+    with ocp.CheckpointManager(
+        checkpoint_dir, options=ocp.CheckpointManagerOptions(read_only=True)
+    ) as checkpoints:
+      if step not in checkpoints.all_steps():
+        raise ValueError(
+            f'{checkpoint_dir} has no checkpoint of step {step}; it has'
+            f' {sorted(checkpoints.all_steps())}.'
+        )
+      state, statistics = _restore(checkpoints, step, state, statistics)
+    return state.ema_params, statistics
 
   def _wandb_run_id(self) -> str:
     """Returns the id of the run's wandb run, saved in the experiment dir.
@@ -2411,52 +2459,6 @@ def _restore(
   )
 
 
-def restore_moving_average(
-    config: TrainConfig, checkpoint_dir: str, step: int
-) -> tuple[model_lib.Model, nnx.State, nnx.State]:
-  """Returns a run's model, and the moving average and statistics of a checkpoint.
-
-  The checkpoint is restored as a resumed run restores one (`_restore`), into
-  the training state of the model and optimizer of `config` and of the
-  parameters it trains, built unsharded.
-
-  Args:
-    config: Config of the run that saved the checkpoint.
-    checkpoint_dir: Directory of the run's checkpoints.
-    step: Step of the checkpoint.
-
-  Returns:
-    The model of `config`, with its initial parameters and statistics, and the
-    moving average of parameters and the normalization statistics of the
-    checkpoint, of the structure of the model's.
-  """
-  model = config.model.build(
-      parallelism.Mesh(), config.model_data.load(), nnx.Rngs(config.seed)
-  )
-  params = nnx.state(model, nnx.Param)
-  trainable: nnx.filterlib.Filter = nnx.Param
-  if config.trainable_parameters is not None:
-    trainable = config.trainable_parameters.build(model)
-  trained, _ = nnx.split_state(params, trainable, ...)
-  state = training.TrainState(
-      params,
-      config.optimizer.build().init(trained),
-      params,
-      jnp.zeros((), jnp.int32),
-  )
-  statistics = nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS)
-  with ocp.CheckpointManager(
-      checkpoint_dir, options=ocp.CheckpointManagerOptions(read_only=True)
-  ) as checkpoints:
-    if step not in checkpoints.all_steps():
-      raise ValueError(
-          f'{checkpoint_dir} has no checkpoint of step {step}; it has'
-          f' {sorted(checkpoints.all_steps())}.'
-      )
-    state, statistics = _restore(checkpoints, step, state, statistics)
-  return model, state.ema_params, statistics
-
-
 def _flat_values(state: nnx.State) -> dict[str, object]:
   """Returns the values of the variables of `state`, by name."""
   return {
@@ -2499,8 +2501,8 @@ def warm_start_model(
       init.step,
       init.checkpoint_dir,
   )
-  _, params, statistics = restore_moving_average(
-      init.source_config(), init.checkpoint_dir, init.step
+  params, statistics = init.source_config().restore_moving_average(
+      init.checkpoint_dir, init.step
   )
   patterns = init.new_parameters
   params, copied_params = partial_init.copy_matching(
