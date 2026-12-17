@@ -25,6 +25,7 @@ import jax
 import jax_datetime as jdt
 import numpy as np
 from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import learned_physics as learned_physics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import orography as orography_lib
@@ -373,6 +374,35 @@ def _land_sea_mask_alias(prefix):
   }
 
 
+def copy_learned_physics_state(
+    reference,
+    physics: learned_physics_lib.LearnedPhysics,
+    random_field: random_processes_lib.RandomProcess,
+):
+  """Sets the variables of `physics` and `random_field` to the demo's.
+
+  Args:
+    reference: Learned physics of the demo, which holds its features and the
+      process of its random field.
+    physics: Learned physics built from the demo's configuration.
+    random_field: Process of the random field `physics` reads from its
+      context, as the feature `advance_grf`.
+  """
+  renames = FEATURE_RENAMES | {'randomness': 'advance_grf'}
+  copy_state(
+      reference.features_transform,
+      physics.features_transform,
+      renames,
+      aliases=_land_sea_mask_alias(()),
+      # Learned physics reads forcings and its random field from its context.
+      ignore=('dynamic_input_module', 'advance_grf'),
+  )
+  copy_state(
+      reference, physics.tendencies, renames, ignore=('features_transform',)
+  )
+  copy_random_process(reference, random_field)
+
+
 def plus_model(
     reference,
     config: model_lib.ModelConfig | None = None,
@@ -392,17 +422,14 @@ def plus_model(
   parts = config._build_parts(parallelism.Mesh(), data, nnx.Rngs(0))
   components = config._build_components(parts)
   renames = FEATURE_RENAMES
-  copy_state(
+  physics = components.learned_physics
+  # The components hold any transform as learned physics, so that tests can
+  # substitute one; the configuration always builds a `LearnedPhysics`, whose
+  # parts hold the variables the demo's are copied to.
+  assert isinstance(physics, learned_physics_lib.LearnedPhysics)
+  copy_learned_physics_state(
       reference.learned_physics,
-      components.learned_physics,
-      renames | {'randomness': 'advance_grf'},
-      aliases=_land_sea_mask_alias(('features_transform',)),
-      # Learned physics reads forcings and its random field from its context;
-      # the physics step holds the field's process.
-      ignore=('dynamic_input_module', 'advance_grf'),
-  )
-  copy_random_process(
-      reference.learned_physics,
+      physics,
       components.learned_physics_randomness['advance_grf'],
   )
   correction = components.assimilation_corrections['pressure']

@@ -23,7 +23,6 @@ from flax import nnx
 import jax.numpy as jnp
 import jax_datetime as jdt
 from terrax.atmosphere import transforms as atm_transforms
-from terrax.core import contexts
 from terrax.core import coordinates
 from terrax.core import parallelism
 from terrax.core import pytree_utils
@@ -205,7 +204,7 @@ def _validate_tendency_keys(
 
 
 @nnx.dataclass
-class ModalParameterization(transforms.ContextTransformABC):
+class ModalParameterization(transforms.TransformABC):
   """Computes modal and nodal prognostic tendencies from nodal predictions.
 
   `ModalParameterization` is a `Transform` designed for
@@ -278,20 +277,38 @@ class ModalParameterization(transforms.ContextTransformABC):
     else:
       self.to_div_curl = None
 
-  def call_with_inputs(self, inputs: contexts.Inputs) -> contexts.Inputs:
+  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     mesh = self.mesh
     assert mesh is not None  # set in `__post_init__`.
-    context = inputs.context
-    fields = mesh.with_sharding_constraint(inputs.fields, 'vertical')
+    inputs = mesh.with_sharding_constraint(inputs, 'vertical')
     if self.features_transform is not None:
-      features = contexts.call_with_context(
-          self.features_transform, fields, context
-      )
+      features = self.features_transform(inputs)
       features = mesh.with_sharding_constraint(
           features, ('horizontal', 'vertical')
       )
     else:
-      features = fields
+      features = inputs
+    return self.tendencies_from_features(features, inputs)
+
+  def tendencies_from_features(
+      self,
+      features: dict[str, cx.Field],
+      inputs: dict[str, cx.Field],
+  ) -> dict[str, cx.Field]:
+    """Returns tendencies of `inputs` predicted from precomputed `features`.
+
+    This is `__call__` without the feature extraction, for callers that
+    compute the features themselves.
+
+    Args:
+      features: Inputs of `nodal_tendency_transform`.
+      inputs: Prognostics whose tendencies are computed, and `'time'`.
+
+    Returns:
+      Tendencies of every prognostic in `inputs`.
+    """
+    mesh = self.mesh
+    assert mesh is not None  # set in `__post_init__`.
     tendencies = self.nodal_tendency_transform(features)
     tendencies = mesh.with_sharding_constraint(
         tendencies, ('vertical', 'horizontal')
@@ -300,7 +317,7 @@ class ModalParameterization(transforms.ContextTransformABC):
       tendencies = self.tendency_transform(tendencies)
     tendencies = dict(tendencies)
 
-    prognostic_targets = {k: v for k, v in fields.items() if k != 'time'}
+    prognostic_targets = {k: v for k, v in inputs.items() if k != 'time'}
     _validate_tendency_keys(
         tendencies,
         prognostic_targets,
@@ -355,8 +372,7 @@ class ModalParameterization(transforms.ContextTransformABC):
         )
         for k, target_field in prognostic_targets.items()
     }
-    outputs = mesh.with_sharding_constraint(outputs, 'vertical')
-    return contexts.Inputs(outputs, context)
+    return mesh.with_sharding_constraint(outputs, 'vertical')
 
   @classmethod
   def build_using_factories(
@@ -377,7 +393,6 @@ class ModalParameterization(transforms.ContextTransformABC):
       surface_field_names: Sequence[str] = ('log_surface_pressure',),
       nodal_tracers: Sequence[str] = (),
       input_state_shapes: dict[str, cx.Field] | None = None,
-      context_shapes: contexts.Context | None = None,
       div_curl_from_uv: bool = True,
       u_key: str = 'u_component_of_wind',
       v_key: str = 'v_component_of_wind',
@@ -415,9 +430,6 @@ class ModalParameterization(transforms.ContextTransformABC):
       input_state_shapes: Optional abstract shape fields of the input
         prognostics. If `None`, derived automatically via
         `primitive_equation_state_shapes`.
-      context_shapes: Shapes of the context `features_transform` reads, when
-        the parameterization is called by a model whose state is held by the
-        caller.
       div_curl_from_uv: Whether divergence and vorticity tendencies are
         predicted via `(u_key, v_key)` or directly as `('divergence',
         'vorticity')`.
@@ -461,11 +473,7 @@ class ModalParameterization(transforms.ContextTransformABC):
               f'{ylm_map.lon_lat_grid}.'
           )
     if features_transform is not None:
-      input_shapes = contexts.output_shapes_with_context(
-          features_transform,
-          input_state_shapes,
-          context_shapes or contexts.Context(),
-      )
+      input_shapes = features_transform.output_shapes(input_state_shapes)
     else:
       input_shapes = input_state_shapes
     nodal_tendency_transform = transform_factory(

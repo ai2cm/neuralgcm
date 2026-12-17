@@ -10,8 +10,6 @@ from neuralgcm.plus import learned_physics
 from neuralgcm.plus import networks
 from terrax.core import contexts
 
-_PREFIX = ('features_transform', 'transforms', 0, 'feature_modules')
-
 
 def _demo_config() -> learned_physics.LearnedPhysicsConfig:
   return learned_physics.LearnedPhysicsConfig(
@@ -36,25 +34,9 @@ class LearnedPhysicsConfigTest(absltest.TestCase):
     demo_test_utils.randomize_statistics(reference)
     demo_test_utils.init_random_processes(reference)
     demo_test_utils.set_forcings(reference)
-    # The demo's land/sea mask instance is shared by the surface covariates
-    # and the surface embedding, so nnx lists it under the path sorting first.
-    demo_test_utils.copy_state(
-        reference,
-        physics,
-        demo_test_utils.FEATURE_RENAMES | {'randomness': 'advance_grf'},
-        aliases={
-            _PREFIX
-            + (
-                'surface_embedding',
-                'land_sea_mask_transform',
-                'features',
-                'land_sea_mask',
-            ): _PREFIX + ('surface_covariates', 'features', 'land_sea_mask'),
-        },
-        # Learned physics reads forcings and its random field from its context.
-        ignore=('dynamic_input_module', 'advance_grf'),
+    demo_test_utils.copy_learned_physics_state(
+        reference, physics, randomness['advance_grf']
     )
-    demo_test_utils.copy_random_process(reference, randomness['advance_grf'])
 
     inputs = demo_test_utils.prognostics()
     expected = reference(inputs)

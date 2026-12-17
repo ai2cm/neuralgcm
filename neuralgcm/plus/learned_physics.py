@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import dataclasses
-import functools
 
 from neuralgcm.base import parameterizations
 from neuralgcm.plus import dycore as dycore_lib
@@ -12,12 +11,55 @@ from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
 from neuralgcm.plus import random_processes as random_processes_lib
+from terrax.core import contexts
 from terrax.core import learned_transforms
+from terrax.core import parallelism
 from terrax.core import transforms
+from terrax.core import typing
 
 _COMPONENT = 'Learned physics'
 _PROGNOSTICS = 'prognostics'
 _SURFACE_PRESSURE = 'log_surface_pressure'
+
+
+class LearnedPhysics(transforms.ContextTransformABC):
+  """Tendencies of the prognostics, predicted from features of their context.
+
+  `parameterizations.ModalParameterization` calls its features with the
+  prognostics alone, so this computes the features, which read the context,
+  and has the parameterization predict tendencies from them.
+  """
+
+  def __init__(
+      self,
+      features_transform: typing.Transform,
+      tendencies: parameterizations.ModalParameterization,
+      mesh: parallelism.Mesh,
+  ):
+    """Initializes the learned physics.
+
+    Args:
+      features_transform: Maps prognostics, including `time`, and their
+        context to the features `tendencies` predicts from.
+      tendencies: Predicts tendencies of the prognostics from features.
+      mesh: Mesh of the model.
+    """
+    self.features_transform = features_transform
+    self.tendencies = tendencies
+    self.mesh = mesh
+
+  def call_with_inputs(self, inputs: contexts.Inputs) -> contexts.Inputs:
+    # The sharding constraints are those `ModalParameterization` applies when
+    # it computes the features itself.
+    fields = self.mesh.with_sharding_constraint(inputs.fields, 'vertical')
+    features = contexts.call_with_context(
+        self.features_transform, fields, inputs.context
+    )
+    features = self.mesh.with_sharding_constraint(
+        features, ('horizontal', 'vertical')
+    )
+    tendencies = self.tendencies.tendencies_from_features(features, fields)
+    return contexts.Inputs(tendencies, inputs.context)
 
 
 @dataclasses.dataclass
@@ -72,7 +114,7 @@ class LearnedPhysicsConfig:
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
       randomness: Mapping[str, random_processes_lib.RandomProcess],
-  ) -> parameterizations.ModalParameterization:
+  ) -> LearnedPhysics:
     """Builds the learned physics.
 
     Args:
@@ -117,32 +159,36 @@ class LearnedPhysicsConfig:
       modal_filter = self.filter.build(
           ylm_map, parts.physics_timestep, parts.sim_units
       )
-    return parameterizations.ModalParameterization.build_using_factories(
-        input_state_shapes=state_shapes.fields,
-        context_shapes=state_shapes.context,
-        ylm_map=ylm_map,
-        levels=levels,
-        volume_field_names=features_lib.volume_variables(parts.tracers),
-        surface_field_names=(_SURFACE_PRESSURE,),
-        features_transform=transforms.Sequential([
-            raw_features,
-            norm,
-            transforms.TanhClip(self.input_clip),
-        ]),
-        transform_factory=functools.partial(
-            learned_transforms.ForwardTowerTransform.build_using_factories,
-            tower_factory=self.network.column_network_factory(),
-            concat_dims=features_lib.concat_dims(feature_shapes),
-            feature_sharding_schema='horizontal',
-            result_sharding_schema='vertical',
-            mesh=parts.mesh,
+    features_transform = transforms.Sequential([
+        raw_features,
+        norm,
+        transforms.TanhClip(self.input_clip),
+    ])
+    network = learned_transforms.ForwardTowerTransform.build_using_factories(
+        input_shapes=contexts.output_shapes_with_context(
+            features_transform, state_shapes.fields, state_shapes.context
         ),
+        target_split_axes=parameterizations.div_curl_target_split_axes(
+            levels=levels,
+            volume_field_names=features_lib.volume_variables(parts.tracers),
+            surface_field_names=(_SURFACE_PRESSURE,),
+        ),
+        tower_factory=self.network.column_network_factory(),
+        concat_dims=features_lib.concat_dims(feature_shapes),
+        feature_sharding_schema='horizontal',
+        result_sharding_schema='vertical',
+        mesh=parts.mesh,
+        rngs=parts.rngs,
+    )
+    tendencies = parameterizations.ModalParameterization(
+        ylm_map=ylm_map,
+        nodal_tendency_transform=network,
+        modal_filter=modal_filter,
         tendency_transform=model_data_lib.standardize_from_normalized(
             parts.data.scale_table(self.tendency_scales),
             tendency_variables,
             levels,
         ),
-        modal_filter=modal_filter,
-        rngs=parts.rngs,
         mesh=parts.mesh,
     )
+    return LearnedPhysics(features_transform, tendencies, parts.mesh)
