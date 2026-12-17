@@ -9,6 +9,8 @@ after a cold start, so an interval split in two steps as one does. A stepper
 starts a state from the model's inputs (`cold_start`), steps it under a surface
 forcing (`interval`), and shows it as the model's values (`prognostic_values`).
 Everything crossing the interface is in SI units, with temperatures in kelvin.
+It also gives the area of each cell of its mesh (`cell_areas`) and which cells
+hold ocean (`ocean_mask`), by which a loss weighs its errors.
 The model checks what it hands a stepper; a stepper takes it as given.
 """
 
@@ -54,6 +56,26 @@ class OceanStepper(nnx.Module, abc.ABC):
     """What `interval` can hold a tendency of, by name, on its coordinate.
 
     Each is an input, whose tendency is its rate of change per second.
+    """
+
+  @property
+  @abc.abstractmethod
+  def cell_areas(self) -> dict[str, cx.Field]:
+    """The horizontal area (m^2) of each cell of the mesh's columns.
+
+    Under `coordinates.NODES`, the node columns' cells on (nodes, levels);
+    under `coordinates.ELEMENTS`, the element columns' on (elements, levels).
+    A cell's area may shrink with depth, where the sea floor cuts into it.
+    Read when a loss is built, not traced.
+    """
+
+  @property
+  @abc.abstractmethod
+  def ocean_mask(self) -> dict[str, cx.Field]:
+    """Whether each cell of the mesh's columns holds ocean, as `cell_areas`.
+
+    False below the sea floor and on land. A column's top level is the mask
+    of the surface. Read when a loss is built, not traced.
     """
 
   @abc.abstractmethod

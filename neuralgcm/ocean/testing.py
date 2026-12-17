@@ -91,6 +91,10 @@ class LightStepper(stepper_lib.OceanStepper):
       levels: int,
       dt: np.timedelta64 = np.timedelta64(600, 's'),
       dtype: jnp.dtype = jnp.float32,
+      node_areas: Sequence[float] | np.ndarray | None = None,
+      element_areas: Sequence[float] | np.ndarray | None = None,
+      node_wet_levels: Sequence[int] | np.ndarray | None = None,
+      element_wet_levels: Sequence[int] | np.ndarray | None = None,
   ):
     """Builds the stepper.
 
@@ -100,6 +104,13 @@ class LightStepper(stepper_lib.OceanStepper):
       levels: the number of layers.
       dt: the step, positive.
       dtype: the dtype of the state.
+      node_areas: each node column's area (m^2), the same on every level;
+        None for one square metre each.
+      element_areas: each element column's, likewise.
+      node_wet_levels: the number of levels, from the top, each node column
+        holds ocean on; None for every level. The stepper steps dry cells as
+        wet ones.
+      element_wet_levels: each element column's, likewise.
     """
     if not dt > np.timedelta64(0, 's'):
       raise ValueError(f'the step must be a positive time, not {dt}')
@@ -108,6 +119,17 @@ class LightStepper(stepper_lib.OceanStepper):
     self.levels = nnx.static(coordinates.levels(levels))
     self._dt = nnx.static(dt)
     self.dtype = nnx.static(jnp.dtype(dtype))
+    self._columns = nnx.static(
+        tuple(
+            None if values is None else tuple(values)
+            for values in (
+                node_areas,
+                element_areas,
+                node_wet_levels,
+                element_wet_levels,
+            )
+        )
+    )
 
   @property
   def dt(self) -> np.timedelta64:
@@ -139,6 +161,45 @@ class LightStepper(stepper_lib.OceanStepper):
   def tendency_coordinates(self) -> dict[str, cx.Coordinate]:
     inputs = self.input_coordinates
     return {name: inputs[name] for name in _TRACERS + _VELOCITY}
+
+  def _column(self, layout: str, index: int, default) -> np.ndarray:
+    """One of `_columns`' values, or `default` for each column."""
+    values = self._columns[index]
+    size = self.input_coordinates[layout].shape[0]
+    return np.full(size, default) if values is None else np.asarray(values)
+
+  @property
+  def cell_areas(self) -> dict[str, cx.Field]:
+    """Each column's area on every level."""
+    return {
+        dim: cx.field(
+            np.broadcast_to(
+                self._column(layout, index, 1.0)[:, None],
+                self.input_coordinates[layout].shape,
+            ),
+            self.input_coordinates[layout],
+        )
+        for dim, layout, index in (
+            (coordinates.NODES, 'temperature', 0),
+            (coordinates.ELEMENTS, 'u_velocity', 1),
+        )
+    }
+
+  @property
+  def ocean_mask(self) -> dict[str, cx.Field]:
+    """Each column's cells down to its wet levels."""
+    levels = self.levels.shape[0]
+    return {
+        dim: cx.field(
+            np.arange(levels)[None, :]
+            < self._column(layout, index, levels)[:, None],
+            self.input_coordinates[layout],
+        )
+        for dim, layout, index in (
+            (coordinates.NODES, 'temperature', 2),
+            (coordinates.ELEMENTS, 'u_velocity', 3),
+        )
+    }
 
   def cold_start(self, inputs: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
     coordinates_of = self.input_coordinates
@@ -249,6 +310,70 @@ def some_nodes(size: int = 6) -> coordinates.MeshNodes:
 def light_stepper() -> LightStepper:
   """A light stepper on a small mesh of six nodes, eight triangles, 3 layers."""
   return LightStepper(some_nodes(), elements=8, levels=3)
+
+
+# The dry cells of `dry_cell_stepper`'s mesh: each node column's area (m^2)
+# and the levels it holds water on, from the top, of three, the third holding
+# water at two nodes only; and each element column's, of the eight triangles.
+NODE_AREAS = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+NODE_WET_LEVELS = np.array([3, 3, 2, 1, 2, 1])
+ELEMENT_AREAS = np.array([2.0, 1.0, 4.0, 3.0, 1.0, 2.0, 5.0, 1.0])
+ELEMENT_WET_LEVELS = np.array([2, 3, 1, 2, 2, 1, 3, 1])
+
+
+def column_areas(
+    areas: np.ndarray, wet_levels: np.ndarray, levels: int = 3
+) -> np.ndarray:
+  """Each column's area on the levels it holds water on, zero below."""
+  wet = np.arange(levels)[None, :] < np.asarray(wet_levels)[:, None]
+  return np.where(wet, np.asarray(areas)[:, None], 0.0)
+
+
+def dry_cell_stepper(
+    node_areas: np.ndarray = NODE_AREAS,
+    node_wet_levels: np.ndarray = NODE_WET_LEVELS,
+) -> LightStepper:
+  """`light_stepper`'s mesh with columns of different areas and depths.
+
+  Its elements are as `ELEMENT_AREAS` and `ELEMENT_WET_LEVELS` give them.
+  """
+  plain = light_stepper()
+  return LightStepper(
+      plain.nodes,
+      elements=plain.elements.shape[0],
+      levels=plain.levels.shape[0],
+      node_areas=node_areas,
+      element_areas=ELEMENT_AREAS,
+      node_wet_levels=node_wet_levels,
+      element_wet_levels=ELEMENT_WET_LEVELS,
+  )
+
+
+def forecast_with_errors(
+    stepper: stepper_lib.OceanStepper,
+) -> tuple[dict[str, cx.Field], dict[str, cx.Field], dict[str, np.ndarray]]:
+  """A target of the stepper's inputs, a forecast of them and its errors.
+
+  The error differs in every cell, and on dry cells it is huge, so that
+  weighing them at all shows.
+
+  Returns:
+    The forecast, the target and the forecast less the target, by name.
+  """
+  rng = np.random.default_rng(0)
+  wet = {dim: np.asarray(mask.data) for dim, mask in stepper.ocean_mask.items()}
+  forecast, target, errors = {}, {}, {}
+  for name, coordinate in stepper.input_coordinates.items():
+    values = rng.normal(size=coordinate.shape)
+    error = rng.uniform(0.5, 2.0, size=coordinate.shape)
+    if coordinates.LEVELS in coordinate.dims:
+      on_nodes = coordinates.NODES in coordinate.dims
+      columns = coordinates.NODES if on_nodes else coordinates.ELEMENTS
+      error = np.where(wet[columns], error, 1e6)
+    errors[name] = error
+    target[name] = cx.field(values.astype(np.float32), coordinate)
+    forecast[name] = cx.field((values + error).astype(np.float32), coordinate)
+  return forecast, target, errors
 
 
 def _time_field(times: jdt.Datetime, *axes: cx.Coordinate) -> cx.Field:

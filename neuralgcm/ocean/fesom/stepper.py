@@ -488,6 +488,45 @@ class FesomStepper(stepper_lib.OceanStepper):
     inputs = self.input_coordinates
     return {name: inputs[name] for name in tuple(_TRACERS) + _VELOCITY}
 
+  @property
+  def cell_areas(self) -> dict[str, cx.Field]:
+    """fesom-jax's areas of the cells of each column.
+
+    A node column's cells take the area of its control volume on each level
+    (`areasvol`), which shrinks where the sea floor cuts into it and is zero
+    below it; an element column's take its triangle's (`elem_area`) on every
+    level.
+    """
+    mesh = self.mesh
+    coordinates_of = self.input_coordinates
+    elements = np.broadcast_to(
+        np.asarray(mesh.elem_area)[:, None], coordinates_of['u_velocity'].shape
+    )
+    return {
+        coordinates.NODES: cx.field(
+            np.asarray(mesh.areasvol), coordinates_of['temperature']
+        ),
+        coordinates.ELEMENTS: cx.field(elements, coordinates_of['u_velocity']),
+    }
+
+  @property
+  def ocean_mask(self) -> dict[str, cx.Field]:
+    """fesom-jax's masks of the cells that hold ocean.
+
+    Its padded last level holds none.
+    """
+    mesh = self.mesh
+    coordinates_of = self.input_coordinates
+    return {
+        coordinates.NODES: cx.field(
+            np.asarray(mesh.node_layer_mask, bool),
+            coordinates_of['temperature'],
+        ),
+        coordinates.ELEMENTS: cx.field(
+            np.asarray(mesh.elem_layer_mask, bool), coordinates_of['u_velocity']
+        ),
+    }
+
   def cold_start(self, inputs: Mapping[str, cx.Field]) -> dict[str, cx.Field]:
     """fesom-jax's state at rest but for `inputs`, on its wet cells.
 

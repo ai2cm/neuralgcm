@@ -24,6 +24,7 @@ from fesom_jax import tke as fesom_tke
 import jax
 import jax.numpy as jnp
 from neuralgcm.ocean import coordinates
+from neuralgcm.ocean import losses
 from neuralgcm.ocean import testing
 from neuralgcm.ocean.fesom import stepper as stepper_lib
 import numpy as np
@@ -652,6 +653,58 @@ class FesomStepperTest(parameterized.TestCase):
       testing.assert_close(
           left_out[name].data, field.data, steps=STEPS, err_msg=name
       )
+
+  def test_its_cell_areas_and_ocean_mask_are_fesom_jaxs(self):
+    stepper = _pi_stepper('single')
+    mesh = _pi_mesh()
+    areas = {
+        dim: np.asarray(field.data) for dim, field in stepper.cell_areas.items()
+    }
+    ocean = {
+        dim: np.asarray(field.data) for dim, field in stepper.ocean_mask.items()
+    }
+    for dim, wet in (
+        (coordinates.NODES, mesh.node_layer_mask),
+        (coordinates.ELEMENTS, mesh.elem_layer_mask),
+    ):
+      with self.subTest(dim):
+        np.testing.assert_array_equal(ocean[dim], np.asarray(wet, bool))
+        self.assertTrue(np.all(areas[dim][ocean[dim]] > 0))
+        # fesom-jax pads its layers with a level that holds no ocean
+        self.assertFalse(ocean[dim][:, -1].any())
+    # a node's control volume takes a third of each triangle around it, so
+    # the surface's areas add up alike; each area is rounded to float32 once
+    np.testing.assert_allclose(
+        areas[coordinates.NODES][:, 0].sum(),
+        areas[coordinates.ELEMENTS][:, 0].sum(),
+        rtol=_eps('single'),
+    )
+
+  def test_a_loss_on_it_scores_the_ocean_alone(self):
+    stepper = _pi_stepper('single')
+    values = stepper.prognostic_values(stepper.cold_start(_ocean(stepper)))
+    target = {name: values[name] for name in ('temperature',)}
+    wet = np.asarray(stepper.ocean_mask[coordinates.NODES].data)
+    temperature = np.asarray(target['temperature'].data)
+    # one kelvin too warm in the ocean, and far off elsewhere
+    forecast = {
+        'temperature': cx.field(
+            np.where(wet, temperature + 1.0, 1e6).astype(np.float32),
+            cx.get_coordinate(target['temperature']),
+        )
+    }
+    loss = losses.unstructured_mesh_mse(
+        stepper, {'temperature': 1.0}, data_key=testing.OCEAN_KEY
+    )
+    total = loss.evaluate_total(
+        {testing.OCEAN_KEY: forecast}, {testing.OCEAN_KEY: target}
+    )
+    # the squared error is one wherever it counts: 300 K plus one is rounded
+    # to float32 within 2^-16 K, so its square within 2^-15 of one, 256 of
+    # float32's eps; as much again for the sums
+    np.testing.assert_allclose(
+        np.asarray(total.data), 1.0, rtol=512 * _eps('single')
+    )
 
   def test_refuses_what_it_cannot_step(self):
     for name, build, message in (
