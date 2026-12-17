@@ -17,9 +17,11 @@ from ngcm_tools.scoring import released_v2
 
 _START = pd.Timestamp('2016-01-01T00')
 _SST = 280.0
-# the fake model's ocean (on TL127) and ERA5's (on TL63): east of 90 E and of 100 E
+# the fake model's ocean (on TL127) and ERA5's (on TL63): east of 90 E and of 60 E. The model's initial conditions have
+# ocean east of 45 E: as the real model's, its own land-sea mask leaves it fewer ocean points than its inputs have.
 _MODEL_OCEAN_EAST_OF = 90.0
-_ERA5_OCEAN_EAST_OF = 100.0
+_ERA5_OCEAN_EAST_OF = 60.0
+_INPUT_OCEAN_EAST_OF = 45.0
 
 
 def _longitudes(grid: coordinates.LonLatGrid) -> np.ndarray:
@@ -75,11 +77,12 @@ class _FakeModel:
 
 
 def _initial_conditions(time: pd.Timestamp) -> xarray.Dataset:
-  """The v2 model's initial conditions as `released_v2.InitialConditions` gives them, its ocean `_MODEL_OCEAN_EAST_OF`."""
+  """The v2 model's initial conditions as `released_v2.InitialConditions` gives them, ocean east of
+  `_INPUT_OCEAN_EAST_OF`."""
   grid = released_v2.model_grid()
   longitudes = _longitudes(grid)
   latitudes = np.asarray(grid.fields['latitude'].data)
-  ocean = np.where(longitudes[:, None] > _MODEL_OCEAN_EAST_OF, _SST, np.nan)
+  ocean = np.where(longitudes[:, None] > _INPUT_OCEAN_EAST_OF, _SST, np.nan)
   ocean = ocean * np.ones((len(longitudes), len(latitudes)))
   surface_dims = ('timedelta', 'longitude', 'latitude')
   pressure_dims = ('timedelta', 'pressure', 'longitude', 'latitude')
@@ -120,18 +123,32 @@ class CoupledV2RunnerTest(absltest.TestCase):
     sst = chunk.maps['sst']
     self.assertEqual(sst.shape, (2, 128, 64))
     longitudes = _longitudes(coordinates.LonLatGrid.TL63())
-    # ERA5's ocean, wholly within the model's: the model's value, conserved by the regridding
+    ocean = runner.ocean(_START)
+    # kept on the points of ERA5's ocean that hold some of the model's, with the model's value there, conserved by
+    # the regridding
+    np.testing.assert_array_equal(
+        np.isfinite(sst), np.broadcast_to(ocean, sst.shape)
+    )
     np.testing.assert_allclose(
-        sst[:, longitudes > _ERA5_OCEAN_EAST_OF],
-        (_SST + np.array([6.0, 12.0]))[:, None, None]
-        * np.ones_like(sst[:, longitudes > _ERA5_OCEAN_EAST_OF]),
+        sst[:, ocean],
+        (_SST + np.array([[6.0], [12.0]])) * np.ones_like(sst[:, ocean]),
         rtol=1e-6,
     )
-    # off ERA5's ocean, NaN, as ERA5's TL63 ocean is
-    self.assertTrue(np.isnan(sst[:, longitudes <= _ERA5_OCEAN_EAST_OF]).all())
     # the next chunk carries on from the state
     _, chunk = runner.advance(state, _START + pd.Timedelta(hours=12), 1)
     np.testing.assert_array_equal(chunk.maps['t850'][:, 0, 0], [18])
+
+  def test_its_ocean_is_kept_where_era5_and_the_model_both_have_ocean(self):
+    runner = _runner(_FakeModel())
+    tl127 = _longitudes(released_v2.model_grid())
+    np.testing.assert_array_equal(
+        runner.model_ocean(_START)[:, 0], tl127 > _MODEL_OCEAN_EAST_OF
+    )
+    tl63 = _longitudes(coordinates.LonLatGrid.TL63())
+    ocean = runner.ocean(_START)[:, 0]
+    # TL63 cells (1.4 degrees wide) wholly east of the model's coast, and none wholly west of it
+    self.assertTrue(ocean[tl63 > _MODEL_OCEAN_EAST_OF + 2].all())
+    self.assertFalse(ocean[tl63 < _MODEL_OCEAN_EAST_OF - 2].any())
 
   def test_an_output_is_not_finite_if_its_ocean_is_not_on_the_models_ocean(
       self,

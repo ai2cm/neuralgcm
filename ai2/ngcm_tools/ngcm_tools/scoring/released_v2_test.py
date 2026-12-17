@@ -98,18 +98,6 @@ class RegridTest(absltest.TestCase):
         np.nanmax(np.abs(sst.values - _SST)), 0.0, atol=1e-3
     )
 
-  def test_ocean_mask_is_where_sst_is_finite(self):
-    regridded = released_v2.regrid_era5(_era5([_TIME]))
-    mask = released_v2.ocean_mask(regridded)
-    self.assertEqual(mask.shape, (256, 128))
-    sst = (
-        regridded[fields.SEA_SURFACE_TEMPERATURE]
-        .isel(timedelta=0)
-        .transpose('longitude', 'latitude')
-    )
-    np.testing.assert_array_equal(mask, np.isfinite(sst.values))
-    self.assertTrue(0 < mask.mean() < 1)
-
 
 class InitialConditionsTest(absltest.TestCase):
 

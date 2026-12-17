@@ -37,10 +37,11 @@ progress. --no-resume neither saves nor reads it.
 
 Written to OUTPUT_DIR (local or gs://): `seed{N}/timeseries.nc` (6-hourly area-weighted global means of T850, Z500,
 6 h precipitation and, where the model has it, 2 m temperature; the mean 850 hPa zonal wind over 5S-5N, 160-250E;
-whether each output was finite; and for the v2 model the mean sea surface temperature over ERA5's ocean and each
-hemisphere's sea ice area and extent), `seed{N}/monthly_maps.nc` (monthly means of T850, Z500, U850 and
-precipitation, and for the v2 model sea surface temperature and sea ice cover, over the finite outputs), the same of
-ERA5 at the same times in `era5/`, and `summary.json` (per seed, the hours run and the first hour not finite, null if
+whether each output was finite; and for the v2 model the mean sea surface temperature over the ocean and each
+hemisphere's sea ice area and extent, on the TL63 points that are ocean in both ERA5 and the model),
+`seed{N}/monthly_maps.nc` (monthly means of T850, Z500, U850 and precipitation, and for the v2 model sea surface
+temperature and sea ice cover, over the finite outputs), the same of ERA5 at the same times in `era5/`, and
+`summary.json` (per seed, the hours run and the first hour not finite, null if
 none), rewritten as each seed ends.
 
 The wandb run (job type inference; in a beaker job, noted with the experiment's page) is named and grouped as
@@ -266,6 +267,7 @@ def main() -> None:
   chunk_steps = args.chunk_days * 24 // free_run.OUTPUT_HOURS
 
   data = forecasts.Era5()
+  ocean = None
   if args.released_v2:
     runner = free_run.v2_runner(
         released_v2.load_model(args.released_v2, args.v2_spectral_precision),
@@ -277,6 +279,8 @@ def main() -> None:
         ),
         start,
     )
+    # ERA5's ocean is compared with the model's on the points both have
+    ocean = runner.ocean(start)
     name = (
         args.name
         or 'google-' + pathlib.PurePath(args.released_v2.rstrip('/')).name
@@ -415,7 +419,7 @@ def main() -> None:
     series['era5'] = written
   else:
     era5 = free_run.era5_diagnostics(
-        data, start, steps, chunk_steps, era5_names
+        data, start, steps, chunk_steps, era5_names, ocean
     )
     series['era5'] = era5.series()
     # the maps first: the series' presence marks both written

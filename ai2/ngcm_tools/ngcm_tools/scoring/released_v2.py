@@ -220,17 +220,6 @@ def model_inputs(model: api.InferenceModel, initial: xarray.Dataset):
   )
 
 
-def ocean_mask(initial: xarray.Dataset) -> np.ndarray:
-  """The model's ocean points, (longitude, latitude) on `model_grid`: where the initial sea surface temperature is
-  finite. The model keeps its ocean prognostics NaN elsewhere."""
-  return np.isfinite(
-      initial[fields.SEA_SURFACE_TEMPERATURE]
-      .isel(timedelta=0)
-      .transpose('longitude', 'latitude')
-      .values
-  )
-
-
 def observation_queries(
     ocean: bool = False,
 ) -> dict[str, dict[str, coordax.Coordinate]]:

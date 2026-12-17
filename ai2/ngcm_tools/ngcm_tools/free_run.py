@@ -1003,10 +1003,11 @@ class CoupledV2Runner(FreeRunner):
   """Google's released v2 NeuralGCM (`released_v2.load_model`), a coupled ocean-atmosphere model, run through terrax's
   inference API without forcings: it assimilates ERA5 at the start (`released_v2.InitialConditions`), then its ocean
   runs freely. It is observed every 6 h by `released_v2.observation_queries`: its atmosphere on TL63 by its own
-  operators, as `TrainingCheckpointRunner` observes our checkpoints, and its ocean on its own grid, regridded
-  conservatively to TL63 over its ocean points (where its initial sea surface temperature is finite; it keeps NaN
-  elsewhere) and set NaN off ERA5's ocean points, as ERA5's TL63 ocean is. An output is finite if every field observed
-  is, the ocean's on its ocean points. Each chunk is one jitted scan of `advance` and `observe`.
+  operators, as `TrainingCheckpointRunner` observes our checkpoints, and its ocean on its own grid. Its ocean is NaN off
+  its own ocean points (`model_ocean`), which are fewer than ERA5's; it is regridded conservatively to TL63 over them,
+  and kept only on `ocean`, the TL63 points that are ERA5's ocean and have some of the model's. An output is finite if
+  every field observed is, the ocean's on the model's ocean points. Each chunk is one jitted scan of `advance` and
+  `observe`.
   """
 
   def __init__(
@@ -1022,51 +1023,92 @@ class CoupledV2Runner(FreeRunner):
     self._era5_ocean = np.asarray(era5_ocean, bool)
     self._queries = released_v2.observation_queries(ocean=True)
     self._levels = coordinates.PressureLevels.with_era5_levels().centers
-    # the unroll, built for the model's ocean points at the start
+    self._regrid = interpolators.ConservativeRegridder(
+        coordinates.LonLatGrid.TL63(), skipna=True
+    )
+    # the model's ocean points, by start; and the unroll, built for those at the last start
+    self._model_ocean: dict[pd.Timestamp, np.ndarray] = {}
     self._unroll = None
-    self._model_ocean = None
+    self._unroll_start = None
 
   @property
   def names(self) -> tuple[str, ...]:
     return tuple(FIELDS)
 
-  def _reduce(self, model_ocean: np.ndarray):
-    tl63 = coordinates.LonLatGrid.TL63()
-    regrid = interpolators.ConservativeRegridder(tl63, skipna=True)
-    grid = released_v2.model_grid()
+  def _to_tl63(self, values: jax.Array, model_ocean: np.ndarray) -> jax.Array:
+    """`values`, (longitude, latitude) on the model's grid, regridded to TL63 over `model_ocean`."""
+    on_ocean = coordax.field(
+        jnp.where(model_ocean, values, jnp.nan), released_v2.model_grid()
+    )
+    return self._regrid(on_ocean).order_as('longitude', 'latitude').data
 
+  def model_ocean(self, start: pd.Timestamp) -> np.ndarray:
+    """The model's ocean points, (longitude, latitude) on its grid: where its sea surface temperature is finite once
+    it has assimilated ERA5 at `start` (it keeps them NaN elsewhere, by its own land-sea mask).
+    """
+    if start not in self._model_ocean:
+      initial = self._initial_conditions(start)
+      state = self._model.assimilate(
+          released_v2.model_inputs(self._model, initial),
+          None,
+          jax.random.key(0),
+      )
+      query = {
+          released_v2.OCEAN_OPERATOR: {
+              fields.SEA_SURFACE_TEMPERATURE: released_v2.model_grid()
+          }
+      }
+      sst = self._model.observe(state, query, None)[released_v2.OCEAN_OPERATOR][
+          fields.SEA_SURFACE_TEMPERATURE
+      ]
+      self._model_ocean[start] = np.isfinite(
+          np.asarray(sst.order_as('longitude', 'latitude').data)
+      )
+    return self._model_ocean[start]
+
+  def ocean(self, start: pd.Timestamp) -> np.ndarray:
+    """The TL63 points its ocean is kept on, (longitude, latitude): ERA5's ocean points that hold some of the
+    model's (`model_ocean` at `start`). Compare ERA5's ocean with it on these points.
+    """
+    model_ocean = self.model_ocean(start)
+    covered = np.isfinite(
+        np.asarray(self._to_tl63(jnp.ones(model_ocean.shape), model_ocean))
+    )
+    return self._era5_ocean & covered
+
+  def _reduce(self, model_ocean: np.ndarray, ocean: np.ndarray):
     def reduce(observation) -> dict[str, jax.Array]:
       observation = dict(observation)
-      ocean = observation.pop(released_v2.OCEAN_OPERATOR)
+      model_fields = observation.pop(released_v2.OCEAN_OPERATOR)
       outputs = _reduce_observation(
           observation, ATMOSPHERE_FIELDS, self._levels
       )
       finite = outputs[FINITE]
       for name in OCEAN_FIELDS:
         values = (
-            ocean[FIELDS[name].variable].order_as('longitude', 'latitude').data
+            model_fields[FIELDS[name].variable]
+            .order_as('longitude', 'latitude')
+            .data
         )
         finite &= jnp.all(jnp.isfinite(values) | ~model_ocean)
-        on_ocean = coordax.field(jnp.where(model_ocean, values, jnp.nan), grid)
-        regridded = regrid(on_ocean).order_as('longitude', 'latitude').data
-        outputs[name] = jnp.where(self._era5_ocean, regridded, jnp.nan)
+        outputs[name] = jnp.where(
+            ocean, self._to_tl63(values, model_ocean), jnp.nan
+        )
       outputs[FINITE] = finite
       return outputs
 
     return reduce
 
   def initialize(self, start: pd.Timestamp, seed: int) -> Any:
-    initial = self._initial_conditions(start)
-    model_ocean = released_v2.ocean_mask(initial)
-    if self._model_ocean is None or not np.array_equal(
-        model_ocean, self._model_ocean
-    ):
-      self._model_ocean = model_ocean
+    if self._unroll_start != start:
       self._unroll = _inference_unroll(
-          self._model, self._queries, self._reduce(model_ocean)
+          self._model,
+          self._queries,
+          self._reduce(self.model_ocean(start), self.ocean(start)),
       )
+      self._unroll_start = start
     return self._model.assimilate(
-        released_v2.model_inputs(self._model, initial),
+        released_v2.model_inputs(self._model, self._initial_conditions(start)),
         None,
         jax.random.key(seed),
     )
@@ -1086,9 +1128,10 @@ def era5_chunk(
     data: forecasts.Era5,
     times: pd.DatetimeIndex,
     names: Sequence[str] = tuple(FIELDS),
+    ocean: np.ndarray | None = None,
 ) -> Chunk:
   """ERA5's maps of the fields of `FIELDS` named `names` at `times`, consecutive 6-hourly times, as a chunk of a
-  run."""
+  run; its ocean's NaN off `ocean`, (longitude, latitude), if given."""
   maps = {}
   window = slice(times[0], times[-1])
   for name in names:
@@ -1109,6 +1152,8 @@ def era5_chunk(
           f' to {times[-1]}, not {len(times)}'
       )
     maps[name] = values.transpose('time', 'longitude', 'latitude').values
+    if ocean is not None and name in OCEAN_FIELDS:
+      maps[name] = np.where(ocean[None], maps[name], np.nan)
   return Chunk(np.ones(len(times), bool), maps)
 
 
@@ -1118,8 +1163,10 @@ def era5_diagnostics(
     steps: int,
     chunk_steps: int,
     names: Sequence[str] = tuple(FIELDS),
+    ocean: np.ndarray | None = None,
 ) -> Diagnostics:
-  """`Diagnostics` of ERA5's fields named `names` at the outputs of a run from `start` of `steps` outputs."""
+  """`Diagnostics` of ERA5's fields named `names` at the outputs of a run from `start` of `steps` outputs, its ocean's
+  on `ocean` (`era5_chunk`)."""
   diagnostics = Diagnostics(
       data.pressure.longitude.values,
       data.pressure.latitude.values,
@@ -1128,7 +1175,7 @@ def era5_diagnostics(
   for done in range(0, steps, chunk_steps):
     count = min(chunk_steps, steps - done)
     times = output_times(start + pd.Timedelta(hours=OUTPUT_HOURS * done), count)
-    diagnostics.add(times, era5_chunk(data, times, names))
+    diagnostics.add(times, era5_chunk(data, times, names, ocean))
   return diagnostics
 
 
