@@ -663,9 +663,14 @@ def _inputs(grids):
   return {'nondim_atmosphere_prognostics': state}
 
 
+def _assimilate(model, inputs, forcings, rng):
+  """Returns the state of a run of `model` that starts from `inputs`."""
+  return model.assimilate(model.initial_state(rng), inputs, forcings)
+
+
 def _initial_state(model, grids):
-  return model.initial_state(
-      _inputs(grids), _forcings(grids), cx.field(jax.random.key(0))
+  return _assimilate(
+      model, _inputs(grids), _forcings(grids), cx.field(jax.random.key(0))
   )
 
 
@@ -734,7 +739,7 @@ class ModelTest(parameterized.TestCase):
     forcings = _forcings(grids)
     rng = cx.field(jax.random.key(42))
 
-    state = model.initial_state(inputs, forcings, rng)
+    state = _assimilate(model, inputs, forcings, rng)
     reference.assimilate(inputs)
     demo_test_utils.sample_random_processes(
         reference.learned_physics, demo_test_utils.model_rngs(rng).physics
@@ -760,7 +765,7 @@ class ModelTest(parameterized.TestCase):
     }
     for step in range(3):
       with self.subTest(step=step):
-        state = model.step(state, forcings)
+        state = model.advance(state, forcings)
         reference.advance()
         expected = reference.prognostics.get_value()
         _assert_fields_equal(self, state.prognostics, expected)
@@ -771,7 +776,7 @@ class ModelTest(parameterized.TestCase):
         )
         _assert_fields_equal(
             self,
-            model.physics_step.diagnostic_values(state.context.physics_step),
+            model.diagnostic_values(state),
             reference.diagnostic_values(),
         )
         actual_obs = model.observe(state, queries, forcings)
@@ -783,8 +788,8 @@ class ModelTest(parameterized.TestCase):
     model = _build(separate_dycore=False)
     grids = test_utils.small_grids(False)
     state = _initial_state(model, grids)
-    state = model.step(state, _forcings(grids))
-    values = model.physics_step.diagnostic_values(state.context.physics_step)
+    state = model.advance(state, _forcings(grids))
+    values = model.diagnostic_values(state)
     self.assertGreater(
         np.abs(np.asarray(values['temperature_tendency'].data)).max(), 0
     )
@@ -797,7 +802,7 @@ class ModelTest(parameterized.TestCase):
     inputs = _inputs(grids)
     forcings = _forcings(grids)
     rng = cx.field(jax.random.key(0))
-    state = model.initial_state(inputs, forcings, rng)
+    state = _assimilate(model, inputs, forcings, rng)
     reference.assimilate(inputs)
     demo_test_utils.sample_random_processes(
         reference.learned_physics, demo_test_utils.model_rngs(rng).physics
@@ -805,7 +810,7 @@ class ModelTest(parameterized.TestCase):
     reference.update_dynamic_inputs(forcings)
 
     def loss(model, state):
-      state = model.step(state, forcings)
+      state = model.advance(state, forcings)
       return jnp.mean(state.prognostics['temperature'].data ** 2)
 
     def reference_loss(reference):
@@ -833,8 +838,8 @@ class ModelTest(parameterized.TestCase):
     grids = test_utils.small_grids(False)
     forcings = _forcings(grids)
     state = _initial_state(model, grids)
-    eager = model.step(state, forcings)
-    jitted = nnx.jit(lambda m, s: m.step(s, forcings))(model, state)
+    eager = model.advance(state, forcings)
+    jitted = nnx.jit(lambda m, s: m.advance(s, forcings))(model, state)
     # Compilation reorders floating point operations, so results agree only to
     # round-off. The largest measured difference relative to a field's maximum
     # magnitude is 1.8e-7 (divergence), so tolerances are 1e-6 of it.
@@ -855,8 +860,8 @@ class ModelTest(parameterized.TestCase):
     grids = test_utils.small_grids(False)
     forcings = _forcings(grids)
     state = _initial_state(model, grids)
-    first = model.step(state, forcings)
-    second = model.step(state, forcings)
+    first = model.advance(state, forcings)
+    second = model.advance(state, forcings)
     _assert_trees_equal(first, second)
 
   def test_missing_forcings_raises(self):
@@ -864,7 +869,7 @@ class ModelTest(parameterized.TestCase):
     grids = test_utils.small_grids(False)
     state = _initial_state(model, grids)
     with self.assertRaisesRegex(ValueError, _FORCING_KEY):
-      model.step(state, {})
+      model.advance(state, {})
 
   def test_ambiguous_initial_inputs_raise(self):
     model = _build(separate_dycore=False)
@@ -872,7 +877,7 @@ class ModelTest(parameterized.TestCase):
     inputs = _inputs(grids)
     inputs['atmosphere_prognostics'] = inputs['nondim_atmosphere_prognostics']
     with self.assertRaisesRegex(ValueError, 'exactly one'):
-      model.initial_state(inputs, _forcings(grids), cx.field(jax.random.key(0)))
+      _assimilate(model, inputs, _forcings(grids), cx.field(jax.random.key(0)))
 
   def test_learned_physics_holding_state_raises(self):
     # Learned physics that reads its own forcing and random process variables,
@@ -962,7 +967,7 @@ class ModelTest(parameterized.TestCase):
     rng = cx.field(jax.random.key(42))
     rngs = demo_test_utils.model_rngs(rng)
 
-    state = model.initial_state(inputs, forcings, rng)
+    state = _assimilate(model, inputs, forcings, rng)
     reference.assimilate(inputs)
     demo_test_utils.sample_random_processes(
         reference.learned_physics, rngs.physics
@@ -990,7 +995,7 @@ class ModelTest(parameterized.TestCase):
         expected = reference.observe(queries)['nondim_noise']
         _assert_fields_equal(self, actual, expected)
         samples.append(np.asarray(actual[_OPERATOR_NOISE].data))
-        state = model.step(state, forcings)
+        state = model.advance(state, forcings)
         reference.advance()
     # The operator's random process advances with the model.
     self.assertFalse(np.array_equal(samples[0], samples[1]))
@@ -1086,7 +1091,7 @@ class AssimilationTest(parameterized.TestCase):
     forcings = _forcings(grids)
     rng = cx.field(jax.random.key(42))
 
-    state = model.initial_state(inputs, forcings, rng)
+    state = _assimilate(model, inputs, forcings, rng)
     demo_test_utils.sample_random_processes(
         reference.learned_physics, demo_test_utils.model_rngs(rng).physics
     )
@@ -1100,7 +1105,7 @@ class AssimilationTest(parameterized.TestCase):
         self, state.prognostics, reference.prognostics.get_value()
     )
 
-    state = model.step(state, forcings)
+    state = model.advance(state, forcings)
     reference.advance()
     _assert_fields_equal(
         self, state.prognostics, reference.prognostics.get_value()
@@ -1112,12 +1117,13 @@ class AssimilationTest(parameterized.TestCase):
     inputs = _source_inputs(grids, source)
     forcings = _forcings(grids)
     rng = cx.field(jax.random.key(0))
-    corrected = _build(False, source=source).initial_state(
-        inputs, forcings, rng
+    corrected = _assimilate(_build(False, source=source), inputs, forcings, rng)
+    uncorrected = _assimilate(
+        _build(False, source=source, with_correction=False),
+        inputs,
+        forcings,
+        rng,
     )
-    uncorrected = _build(
-        False, source=source, with_correction=False
-    ).initial_state(inputs, forcings, rng)
     for k in ('temperature', 'divergence', 'vorticity'):
       with self.subTest(k):
         corrected_data = np.asarray(corrected.prognostics[k].data)
@@ -1135,8 +1141,8 @@ class AssimilationTest(parameterized.TestCase):
     forcings = _forcings(grids)
     rng = cx.field(jax.random.key(0))
     both = _inputs(grids) | _source_inputs(grids, source)
-    expected = model.initial_state(_inputs(grids), forcings, rng)
-    actual = model.initial_state(both, forcings, rng)
+    expected = _assimilate(model, _inputs(grids), forcings, rng)
+    actual = _assimilate(model, both, forcings, rng)
     _assert_fields_equal(self, actual.prognostics, expected.prognostics)
 
   def test_gradient_reaches_correction(self):
@@ -1147,7 +1153,7 @@ class AssimilationTest(parameterized.TestCase):
     forcings = _forcings(grids)
 
     def loss(model):
-      state = model.initial_state(inputs, forcings, cx.field(jax.random.key(0)))
+      state = _assimilate(model, inputs, forcings, cx.field(jax.random.key(0)))
       return (state.prognostics['temperature'].data ** 2).mean()
 
     grads = nnx.grad(loss)(model)
@@ -1159,8 +1165,8 @@ class AssimilationTest(parameterized.TestCase):
     model = _build(False, source=_source())
     grids = test_utils.small_grids(False)
     with self.assertRaisesRegex(ValueError, 'No initialization dataset'):
-      model.initial_state(
-          {'other': {}}, _forcings(grids), cx.field(jax.random.key(0))
+      _assimilate(
+          model, {'other': {}}, _forcings(grids), cx.field(jax.random.key(0))
       )
 
   def test_missing_variable_raises(self):
@@ -1170,7 +1176,7 @@ class AssimilationTest(parameterized.TestCase):
     inputs = _source_inputs(grids, source)
     del inputs[source.data_key]['geopotential']
     with self.assertRaisesRegex(ValueError, 'geopotential'):
-      model.initial_state(inputs, _forcings(grids), cx.field(jax.random.key(0)))
+      _assimilate(model, inputs, _forcings(grids), cx.field(jax.random.key(0)))
 
   def test_inputs_spec_accepts_inputs(self):
     grids = test_utils.small_grids(False)
@@ -1235,7 +1241,7 @@ class AssimilationTest(parameterized.TestCase):
     with self.assertRaisesRegex(
         ValueError, f'{_CORRECTION_NOISE}.*are not in the context'
     ):
-      model.initial_state(inputs, _forcings(grids), cx.field(jax.random.key(0)))
+      _assimilate(model, inputs, _forcings(grids), cx.field(jax.random.key(0)))
 
   def test_model_holds_no_simulation_state(self):
     model = _build(False, source=_source())
@@ -1274,7 +1280,8 @@ class AssimilationTest(parameterized.TestCase):
     model = _build(False, source=source, correction_cls=Correction)
     grids = test_utils.small_grids(False)
     with self.assertRaisesRegex(ValueError, regex):
-      model.initial_state(
+      _assimilate(
+          model,
           _source_inputs(grids, source),
           _forcings(grids),
           cx.field(jax.random.key(0)),
@@ -1329,7 +1336,7 @@ class CoupledTest(parameterized.TestCase):
     forcings = _forcings(grids)
     rng = cx.field(jax.random.key(42))
 
-    state = model.initial_state(inputs, forcings, rng)
+    state = _assimilate(model, inputs, forcings, rng)
     demo_test_utils.sample_random_processes(
         reference.learned_physics, demo_test_utils.model_rngs(rng).physics
     )
@@ -1346,14 +1353,14 @@ class CoupledTest(parameterized.TestCase):
     queries = _coupled_queries(grids)
     for step in range(3):
       with self.subTest(step=step):
-        state = model.step(state, forcings)
+        state = model.advance(state, forcings)
         reference.advance()
         _assert_fields_equal(
             self, state.prognostics, reference.prognostics.get_value()
         )
         _assert_fields_equal(
             self,
-            model.physics_step.diagnostic_values(state.context.physics_step),
+            model.diagnostic_values(state),
             reference.diagnostic_values(),
         )
         actual_obs = model.observe(state, queries, forcings)
@@ -1365,15 +1372,11 @@ class CoupledTest(parameterized.TestCase):
     model = _build_coupled()
     grids = test_utils.small_grids(False)
     forcings = _forcings(grids)
-    state = model.step(_initial_state(model, grids), forcings)
+    state = model.advance(_initial_state(model, grids), forcings)
     surface = model.observe(state, _coupled_queries(grids), forcings)[
         'nondim_surface'
     ]
-    p_plus_e = np.asarray(
-        model.physics_step.diagnostic_values(state.context.physics_step)[
-            _P_PLUS_E
-        ].data
-    )
+    p_plus_e = np.asarray(model.diagnostic_values(state)[_P_PLUS_E].data)
     evaporation = np.asarray(surface['mean_evaporation_rate'].data)
     # Precipitation is computed as P+E minus evaporation, so the sum differs
     # from P+E only by float32 rounding, which scales with the larger terms
@@ -1399,7 +1402,9 @@ class CoupledTest(parameterized.TestCase):
     queries = {'nondim_precip': {'total_evaporation': grids.model.lon_lat_grid}}
 
     def loss(model):
-      observed = model.observe(model.step(state, forcings), queries, forcings)
+      observed = model.observe(
+          model.advance(state, forcings), queries, forcings
+      )
       return (observed['nondim_precip']['total_evaporation'].data ** 2).sum()
 
     # The precipitation operator depends on the surface operator's parameter
@@ -1437,7 +1442,7 @@ class CoupledTest(parameterized.TestCase):
     grids = test_utils.small_grids(False)
     state = _initial_state(model, grids)
     with self.assertRaisesRegex(ValueError, f'{_P_PLUS_E} not in'):
-      model.step(state, _forcings(grids))
+      model.advance(state, _forcings(grids))
 
   def test_reading_unknown_diagnostic_value_raises(self):
     def components(grids, model_timesteps, sim_units):
@@ -1517,7 +1522,7 @@ class DemoConfigTest(absltest.TestCase):
     forcings = demo_test_utils.forcings()
     rng = cx.field(jax.random.key(42))
 
-    state = model.initial_state(inputs, forcings, rng)
+    state = _assimilate(model, inputs, forcings, rng)
     demo_test_utils.init_reference_random_processes(reference, rng)
     reference.update_dynamic_inputs(forcings)
     reference.assimilate(inputs)
@@ -1539,7 +1544,7 @@ class DemoConfigTest(absltest.TestCase):
     }
     for step in range(2):
       with self.subTest(step=step):
-        state = model.step(state, forcings)
+        state = model.advance(state, forcings)
         reference.advance()
         _assert_fields_equal(
             self, state.prognostics, reference.prognostics.get_value()

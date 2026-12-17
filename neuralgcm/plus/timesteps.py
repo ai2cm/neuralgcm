@@ -51,7 +51,7 @@ class ModelTimesteps:
   enclosing one exactly.
 
   Attributes:
-    timestep: Interval advanced by one model step (`Model.step`).
+    timestep: Interval advanced by one model step (`Model.advance`).
     aggregate_every: Interval of the model's aggregation loop, at which
       aggregation diagnostics will be collected once they are supported.
     physics_timestep: Interval between learned physics evaluations, over which
@@ -133,7 +133,7 @@ class TimestepsConfig:
   the physics timestep instead can change the filter in its last bit.
 
   Parameters:
-    timestep: Interval advanced by one model step (`Model.step`).
+    timestep: Interval advanced by one model step (`Model.advance`).
     aggregate_every: Interval of the model's aggregation loop, at which
       aggregation diagnostics will be collected once they are supported.
       Defaults to `timestep`.

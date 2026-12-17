@@ -303,7 +303,7 @@ class ModelRngs:
 
 
 def model_rngs(rng: cx.Field) -> ModelRngs:
-  """Keys `Model.initial_state` derives from `rng`."""
+  """Keys `Model.initial_state` and `Model.assimilate` derive from `rng`."""
   split = lambda n: lambda k: tuple(jax.random.split(k, n))
   physics, operators, initializer, shared = cx.cmap(split(4))(rng)
   return ModelRngs(physics, operators, shared, initializer)

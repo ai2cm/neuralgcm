@@ -5,10 +5,10 @@ from flax import nnx
 import jax
 import numpy as np
 import optax
-from neuralgcm.plus import terrax_model
 from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 import pytest
+from terrax.core import functional_api
 
 
 class RematTest(absltest.TestCase):
@@ -17,7 +17,7 @@ class RematTest(absltest.TestCase):
   def test_policies_keep_updates(self):
     model = training_test_utils.tiny_model()
     reference = training_test_utils.rollout_trainer(
-        terrax_model.as_terrax_model(nnx.clone(model)),
+        functional_api.StatefulModel(nnx.clone(model)),
         self.create_tempdir().full_path,
     )
     train_iter, _, _ = reference.build_train_and_eval_iterators(0)

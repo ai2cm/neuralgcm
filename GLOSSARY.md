@@ -121,19 +121,19 @@ dynamical core may integrate on a separate, finer dycore grid, with state
 mapped between the two. Both grids share the model levels.
 
 **Model timestep**, **physics timestep** and **dycore timestep**
-(`ModelTimesteps`): nested time intervals. One call of `Model.step` advances
-one model timestep, made of aggregation intervals (`aggregate_every`) that are
+(`ModelTimesteps`): nested time intervals. One call of `Model.advance`
+advances one model timestep, made of aggregation intervals (`aggregate_every`) that are
 in turn made of physics timesteps. Learned physics runs once per physics
 timestep, and its tendencies are held fixed over the dycore steps within it.
 Each interval must divide the one containing it exactly.
 
-**Model state** (`ModelState`): everything a model needs to continue a run:
-the prognostics and the model context.
-
-**Model context** (`ModelContext`): the part of the model state besides the
-prognostics, such as random process samples and diagnostic accumulators.
-Code outside the model passes it from one step to the next without reading
-it.
+**Model state** (`terrax.core.typing.SimulationState`): everything a model
+needs to continue a run: the prognostics, the states of the tendency
+diagnostics and the states of the random processes. The model holds none of
+it: `Model.initial_state` and `Model.assimilate` return a model state, and
+`Model.advance` and `Model.observe` take one. Code outside the model passes
+the diagnostics and randomness from one step to the next without reading
+them.
 
 **Physics step** (`PhysicsStep`): one evaluation of learned physics, then the
 tendency diagnostics of its tendencies, then the dynamical core integrating

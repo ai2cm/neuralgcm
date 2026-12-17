@@ -48,7 +48,6 @@ from neuralgcm.plus import checkpointing
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
-from neuralgcm.plus import terrax_model
 from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus import training
 import numpy as np
@@ -58,6 +57,7 @@ import pandas as pd
 from terrax.core import coordinates
 from terrax.core import data_specs
 from terrax.core import field_utils
+from terrax.core import functional_api
 from terrax.core import module_utils
 from terrax.core import normalizations
 from terrax.core import parallelism
@@ -653,7 +653,11 @@ class CalibrationConfig:
       time_sample_offset: Interval between the initial times of samples.
     """
     inputs_spec, forcings_spec = rollout_specs(
-        timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
+        timedelta,
+        model.inputs_spec,
+        model.dynamic_inputs_spec,
+        targets,
+        datasets,
     )
     stage = terrax_trainer.TrainStage(
         duration=0,
@@ -675,7 +679,7 @@ class CalibrationConfig:
         batch_count=self.batch_count,
     )
     calibrator(
-        terrax_model.as_terrax_model(model),
+        functional_api.StatefulModel(model),
         loader,
         terrax_trainer.TrainSchedule([stage]),
     )
@@ -1070,7 +1074,11 @@ class TrainConfig:
 
     def batches(timedelta):
       inputs_spec, forcings_spec = rollout_specs(
-          timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
+          timedelta,
+          model.inputs_spec,
+          model.dynamic_inputs_spec,
+          targets,
+          datasets,
       )
       return self.data.batches(loader, inputs_spec, forcings_spec)
 
@@ -1095,7 +1103,11 @@ class TrainConfig:
         loss: Evaluator of a loss, if any.
       """
       inputs_spec, forcings_spec = rollout_specs(
-          timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
+          timedelta,
+          model.inputs_spec,
+          model.dynamic_inputs_spec,
+          targets,
+          datasets,
       )
       evaluated = [e for e in (metrics, loss) if e is not None]
 
@@ -1241,7 +1253,7 @@ def rollout_specs(
   Args:
     timedelta: Initial time and target times of rollouts.
     model_inputs_spec: The model's `inputs_spec`.
-    model_forcings_spec: The model's `forcings_spec`.
+    model_forcings_spec: The model's `dynamic_inputs_spec`.
     targets: Names of target variables, by data key.
     datasets: Datasets by data key.
   """

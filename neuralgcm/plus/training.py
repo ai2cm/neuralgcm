@@ -237,7 +237,7 @@ def rollout_aggregations(
 
   Prognostics, predictions and targets are sharded by the 'horizontal'
   schema of `mesh`. Terrax's `RolloutTrainer` also constrains the sharding of
-  the model context, which here is left to XLA.
+  the diagnostics and randomness of the state, which here is left to XLA.
 
   Args:
     model: The model to roll out.
@@ -268,9 +268,13 @@ def rollout_aggregations(
   context = {'times': timedelta.fields['timedelta']}
 
   initial_state = _vectorized(
-      lambda m, *args: m.initial_state(*args), axes, mesh
+      lambda m, inputs, forcings, rng: m.assimilate(
+          m.initial_state(rng), inputs, forcings
+      ),
+      axes,
+      mesh,
   )
-  model_step = _vectorized(lambda m, *args: m.step(*args), axes, mesh)
+  model_step = _vectorized(lambda m, *args: m.advance(*args), axes, mesh)
   model_observe = _vectorized(lambda m, *args: m.observe(*args), axes, mesh)
 
   def step(model, state, forcings):

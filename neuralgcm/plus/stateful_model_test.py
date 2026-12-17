@@ -1,20 +1,19 @@
-"""Tests for `terrax_model`."""
+"""Tests of a `Model` held by terrax's `StatefulModel`."""
 
 from absl.testing import absltest
-import chex
 import coordax as cx
 from flax import nnx
 import jax
 import jax_datetime as jdt
 import numpy as np
 from neuralgcm.plus import demo_test_utils
-from neuralgcm.plus import terrax_model
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 import pytest
 from terrax.core import api
 from terrax.core import coordinates
+from terrax.core import functional_api
 from terrax.core import typing
 
 _BATCH = cx.SizedAxis('batch', 1)
@@ -43,38 +42,12 @@ def _initialize(model: api.Model, inputs, forcings, rng) -> api.Model:
   return ensemble
 
 
-class TerraxModelTest(absltest.TestCase):
-
-  @pytest.mark.slow
-  def test_functional_model_matches_model_without_variables(self):
-    model = training_test_utils.tiny_model()
-    functional = terrax_model.TerraxFunctionalModel(model)
-    self.assertEmpty(nnx.state(functional, typing.SimulationVariable))
-    grid = demo_test_utils.grids().model.lon_lat_grid
-    levels = coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS)
-    inputs = {
-        'era5:pressure': test_utils.pressure_level_dataset(
-            grid,
-            levels,
-            # coordax fields hold jax_datetime values; its signature omits them.
-            cx.field(jdt.to_datetime(demo_test_utils.START)),  # pyrefly: ignore[bad-argument-type]
-        )
-    }
-    forcings = demo_test_utils.forcings()
-    rng = cx.field(jax.random.key(42))
-
-    state = functional.assimilate(
-        functional.initial_state(rng), inputs, forcings
-    )
-    state = functional.advance(state, forcings)
-    expected = model.step(model.initial_state(inputs, forcings, rng), forcings)
-    # The functional model calls the model with the same values.
-    chex.assert_trees_all_equal(state.prognostics, expected.prognostics)
+class StatefulModelTest(absltest.TestCase):
 
   @pytest.mark.slow
   def test_matches_model_per_ensemble_member(self):
     model = training_test_utils.tiny_model()
-    adapter = terrax_model.as_terrax_model(model)
+    adapter = functional_api.StatefulModel(model)
     grid = demo_test_utils.grids().model.lon_lat_grid
     levels = coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS)
     inputs = {
@@ -104,10 +77,10 @@ class TerraxModelTest(absltest.TestCase):
 
     @nnx.jit
     def model_rollout(model, key):
-      state = model.initial_state(inputs, forcings, key)
+      state = model.assimilate(model.initial_state(key), inputs, forcings)
       observations = []
       for _ in range(steps):
-        state = model.step(state, forcings)
+        state = model.advance(state, forcings)
         observations.append(
             model.observe(state, queries, forcings)['era5:pressure']
         )

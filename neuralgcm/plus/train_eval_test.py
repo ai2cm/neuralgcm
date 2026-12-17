@@ -5,11 +5,11 @@ import dataclasses
 from absl.testing import absltest
 from flax import nnx
 import numpy as np
-from neuralgcm.plus import terrax_model
 from neuralgcm.plus import train
 from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 import pytest
+from terrax.core import functional_api
 
 
 def _metrics_evaluator():
@@ -28,7 +28,7 @@ class EvaluationTest(absltest.TestCase):
   @pytest.mark.slow
   def test_matches_rollout_trainer(self):
     model = training_test_utils.tiny_model()
-    adapter = terrax_model.as_terrax_model(nnx.clone(model))
+    adapter = functional_api.StatefulModel(nnx.clone(model))
     reference = training_test_utils.rollout_trainer(
         adapter, self.create_tempdir().full_path
     )

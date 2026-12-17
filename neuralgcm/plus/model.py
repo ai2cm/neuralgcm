@@ -1,4 +1,4 @@
-"""Hybrid atmosphere model with explicit state."""
+"""Hybrid atmosphere model, whose state the caller holds."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from typing import Literal, final, get_args
 import coordax as cx
 from flax import nnx
 import jax
+import jax.numpy as jnp
+import jax_datetime as jdt
 from neuralgcm.base import operator_utils
 from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import features as features_lib
@@ -27,11 +29,9 @@ import numpy as np
 from terrax.core import contexts
 from terrax.core import data_specs
 from terrax.core import diagnostics
-from terrax.core import dynamic_io
 from terrax.core import functional_api
 from terrax.core import observation_operators
 from terrax.core import parallelism
-from terrax.core import random_processes
 from terrax.core import transforms
 from terrax.core import typing
 from terrax.core import units
@@ -53,39 +53,14 @@ def _check_operator_keys(keys: Iterable[str]) -> None:
     )
 
 
-# Granularity of rematerialization in `Model.step`: nothing, every physics
+# Granularity of rematerialization in `Model.advance`: nothing, every physics
 # step, every aggregation interval, or the whole model timestep.
 Remat = Literal['none', 'physics_step', 'aggregation', 'timestep']
 
+# Key of the key of the random processes, in the randomness of a state.
+_RNG = 'rng'
 
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class ModelContext:
-  """Auxiliary state of a `Model`, opaque outside of it."""
-
-  physics_step: physics_step_lib.PhysicsStepContext
-  operator_randomness: dict[
-      str, dict[str, random_processes.VectorizedRandomFieldState]
-  ]
-  shared_randomness: dict[str, random_processes.VectorizedRandomFieldState]
-
-
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
-class ModelState:
-  """Complete state of a `Model`.
-
-  Attributes:
-    prognostics: Nondimensional prognostic fields, including `time`.
-    context: Auxiliary state, such as random process samples and diagnostic
-      accumulators, to be passed back to the model unchanged.
-  """
-
-  prognostics: State
-  context: ModelContext
-
-
-StepFn = Callable[['Model', ModelState], ModelState]
+StepFn = Callable[['Model', functional_api.State], functional_api.State]
 
 
 def _repeat(fn: StepFn, n: int) -> StepFn:
@@ -111,33 +86,52 @@ def _maybe_remat(fn: StepFn, remat: bool) -> StepFn:
   return nnx.remat(fn) if remat else fn
 
 
+def _placeholder_prognostics(coords: Mapping[str, cx.Coordinate]) -> State:
+  """Returns zero prognostics on `coords`, with a fixed `time`."""
+  prognostics = {
+      k: cx.field(jnp.zeros(c.shape, jnp.float32), c) for k, c in coords.items()
+  }
+  # coordax fields hold jax_datetime values, but its signature omits them.
+  prognostics['time'] = cx.field(jdt.to_datetime('1970-01-01T00'))  # pyrefly: ignore[bad-argument-type]
+  return prognostics
+
+
 @final
-class Model(nnx.Module):
-  """Hybrid atmosphere model advancing an explicit `ModelState`.
+class Model(functional_api.FunctionalModel):
+  """Hybrid atmosphere model, which holds no state of a run.
 
   Usage::
 
-    state = model.initial_state(inputs, rng)
-    state = model.step(state, forcings)
+    state = model.assimilate(model.initial_state(rng), inputs, forcings)
+    state = model.advance(state, forcings)
     observations = model.observe(state, queries, forcings)
 
-  Forcings are datasets of dynamic inputs, keyed like model inputs. The model
-  holds the state that changes during a run. Every component holds no state
-  and is called with `terrax.core.contexts.Inputs`, whose context has the
-  values it reads besides its fields: forcings at the time of the state,
-  samples of random processes and values of the tendency diagnostics. Besides
-  the samples of the shared random processes, each operator reads samples of
-  its own random processes, which the model holds with their states. The
-  physics step does the same for learned physics, and the initializer samples
-  those of its correction anew for each initial state. Where a component's
-  own random process has the name of a shared one, the component reads its
-  own.
+  The model implements terrax's `FunctionalModel`, so
+  `terrax.core.functional_api.StatefulModel(model)` is a terrax model that
+  terrax's trainer can run.
+
+  A state is a `terrax.core.typing.SimulationState`. Its prognostics are the
+  nondimensional prognostic fields, including `time`. Its diagnostics are the
+  states of the tendency diagnostics by name. Its randomness has the key that
+  `initial_state` was called with and the states of the random processes: of
+  the physics step, of each operator and those shared by every component.
+
+  Forcings are datasets of dynamic inputs, keyed like model inputs. Every
+  component holds no state and is called with `terrax.core.contexts.Inputs`,
+  whose context has the values it reads besides its fields: forcings at the
+  time of the state, samples of random processes and values of the tendency
+  diagnostics. Besides the samples of the shared random processes, each
+  operator reads samples of its own random processes. The physics step does
+  the same for learned physics, and the initializer samples those of its
+  correction anew for each assimilation. Where a component's own random
+  process has the name of a shared one, the component reads its own.
   """
 
   def __init__(
       self,
       *,
       initializer: initializers_lib.Initializer,
+      prognostic_coords: Mapping[str, cx.Coordinate],
       physics_step: physics_step_lib.PhysicsStep,
       operators: Mapping[str, observation_operators.ObservationOperatorABC],
       operator_randomness: Mapping[
@@ -155,6 +149,9 @@ class Model(nnx.Module):
 
     Args:
       initializer: Computes initial prognostics from inputs.
+      prognostic_coords: Coordinates of the prognostics that `initializer`
+        returns, other than `time`. `initial_state` returns placeholders on
+        them.
       physics_step: Advances prognostics by one physics timestep.
       operators: Observation operators evaluated on nondimensional
         prognostics, keyed by dataset name.
@@ -169,7 +166,7 @@ class Model(nnx.Module):
       shared_randomness: Random processes whose samples every component can
         read, keyed by the name of their sample. They advance with every
         physics step.
-      remat: Granularity of rematerialization in `step`.
+      remat: Granularity of rematerialization in `advance`.
     """
     _validate_remat(remat)
     _check_operator_keys(operators)
@@ -185,6 +182,7 @@ class Model(nnx.Module):
     for name, operator in operators.items():
       functional_api.check_holds_no_state(operator, f'Operator {name!r}')
     self.initializer = initializer
+    self.prognostic_coords = dict(prognostic_coords)
     self.physics_step = physics_step
     self.operators = nnx.data(dict(operators))
     self.operator_randomness = nnx.data(operator_randomness)
@@ -201,11 +199,8 @@ class Model(nnx.Module):
   @property
   def inputs_spec(
       self,
-  ) -> dict[
-      str,
-      dict[str, data_specs.OptionalSpec[cx.Coordinate | data_specs.CoordSpec]],
-  ]:
-    """Specs of the inputs that `initial_state` reads.
+  ) -> dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]:
+    """Specs of the inputs that `assimilate` reads.
 
     Every variable is optional, since only the datasets that select the
     initializer are read, see `initializers.FirstSelectedInitializer`.
@@ -217,118 +212,140 @@ class Model(nnx.Module):
     )
 
   @property
-  def forcings_spec(
-      self,
-  ) -> dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]:
-    """Specs of the forcings that the model's components read."""
-    specs = {}
-    for key, keys_to_coords in self.forcing_coords.items():
-      specs |= dynamic_io.dynamic_inputs_spec(key, keys_to_coords)
-    return specs
-
-  @property
-  def forcing_coords(self) -> dict[str, dict[str, cx.Coordinate]]:
+  def dynamic_input_coords(self) -> dict[str, dict[str, cx.Coordinate]]:
     """Coordinates of the forcings read, by dataset and name, at one time."""
     return functional_api.read_dynamic_input_coords([self])
 
-  def initial_state(
-      self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
-  ) -> ModelState:
-    """Returns the initial state.
+  def initial_state(self, rng: cx.Field) -> functional_api.State:
+    """Returns a state to assimilate into.
 
     Args:
-      inputs: Input datasets read by the initializer.
-      forcings: Dynamic inputs covering the initial time, read by learned
-        components of the initializer.
       rng: Key for random processes. It is split into keys for the physics
         step, the operators, the initializer and the shared random processes.
         The key of the operators is split across them in order, and the key
         of each component is split across its random processes in order.
 
     Returns:
-      The initial state.
-    """
-    _, _, initializer_rng, _ = _split(rng, 4)
-    context = self.initial_context(rng)
-    prognostics = self.initializer(
-        inputs,
-        forcings,
-        contexts.Context(
-            randomness=self._shared_samples(context),
-            diagnostics=self.physics_step.diagnostic_values(
-                context.physics_step
-            ),
-        ),
-        initializer_rng,
-    )
-    return ModelState(prognostics, context)
-
-  def initial_context(self, rng: cx.Field) -> ModelContext:
-    """Returns the context of an initial state, which reads no inputs.
-
-    Args:
-      rng: The key passed to `initial_state`.
-
-    Returns:
-      Unconditional samples of the random processes and fresh tendency
-      diagnostics.
+      A state with placeholder prognostics, unconditional samples of the
+      random processes and fresh tendency diagnostics.
     """
     physics_rng, operators_rng, _, shared_rng = _split(rng, 4)
     operator_rngs = _split(operators_rng, len(self.operators))
     shared_rngs = _split(shared_rng, len(self.shared_randomness))
-    return ModelContext(
-        physics_step=self.physics_step.init_context(physics_rng),
-        operator_randomness={
-            k: random_processes_lib.initial_random_states(
-                self.operator_randomness[k], key
-            )
-            for k, key in zip(self.operators, operator_rngs)
-        },
-        shared_randomness={
-            # Split as for a group of one process, so samples match those
-            # of the process in a terrax model.
-            k: random_processes_lib.initial_random_states({k: process}, key)[k]
-            for (k, process), key in zip(
-                self.shared_randomness.items(), shared_rngs
-            )
+    physics = self.physics_step.init_context(physics_rng)
+    return typing.SimulationState(
+        prognostics=_placeholder_prognostics(self.prognostic_coords),
+        diagnostics=physics.tendency_diagnostics,
+        randomness={
+            _RNG: rng,
+            'physics_step': physics.randomness,
+            'operators': {
+                k: random_processes_lib.initial_random_states(
+                    self.operator_randomness[k], key
+                )
+                for k, key in zip(self.operators, operator_rngs)
+            },
+            'shared': {
+                # Split as for a group of one process, so samples match those
+                # of the process in a terrax model.
+                k: random_processes_lib.initial_random_states(
+                    {k: process}, key
+                )[k]
+                for (k, process), key in zip(
+                    self.shared_randomness.items(), shared_rngs
+                )
+            },
         },
     )
 
-  def _shared_samples(self, context: ModelContext) -> State:
+  def assimilate(
+      self,
+      state: functional_api.State,
+      inputs: typing.Observation,
+      dynamic_inputs: Forcings,
+  ) -> functional_api.State:
+    """Returns the state of a run that starts from `inputs`.
+
+    Only the key of the random processes is read from `state`. The returned
+    state is `initial_state` of that key, with prognostics computed from
+    `inputs`.
+
+    Args:
+      state: State whose random processes were sampled with the key to use.
+      inputs: Input datasets read by the initializer.
+      dynamic_inputs: Forcings covering the initial time, read by learned
+        components of the initializer.
+
+    Returns:
+      The initial state of the run.
+    """
+    rng = state.randomness[_RNG]
+    _, _, initializer_rng, _ = _split(rng, 4)
+    fresh = self.initial_state(rng)
+    prognostics = self.initializer(
+        inputs,
+        dynamic_inputs,
+        contexts.Context(
+            randomness=self._shared_samples(fresh),
+            diagnostics=self.diagnostic_values(fresh),
+        ),
+        initializer_rng,
+    )
+    return dataclasses.replace(fresh, prognostics=prognostics)
+
+  def diagnostic_values(self, state: functional_api.State) -> State:
+    """Returns nondimensional values of the tendency diagnostics."""
+    return self.physics_step.diagnostic_values(self._physics_context(state))
+
+  def _physics_context(
+      self, state: functional_api.State
+  ) -> physics_step_lib.PhysicsStepContext:
+    return physics_step_lib.PhysicsStepContext(
+        randomness=state.randomness['physics_step'],
+        tendency_diagnostics=state.diagnostics,
+    )
+
+  def _shared_samples(self, state: functional_api.State) -> State:
     return {
-        k: p.value(context.shared_randomness[k])
+        k: p.value(state.randomness['shared'][k])
         for k, p in self.shared_randomness.items()
     }
 
-  def _physics_step(self, state: ModelState, forcings: Forcings) -> ModelState:
-    context = state.context
-    prognostics, physics_context = self.physics_step(
+  def _physics_step(
+      self, state: functional_api.State, forcings: Forcings
+  ) -> functional_api.State:
+    randomness = state.randomness
+    prognostics, physics = self.physics_step(
         state.prognostics,
-        context.physics_step,
+        self._physics_context(state),
         forcings,
-        self._shared_samples(context),
+        self._shared_samples(state),
     )
-    return ModelState(
-        prognostics,
-        ModelContext(
-            physics_step=physics_context,
-            operator_randomness={
+    return typing.SimulationState(
+        prognostics=prognostics,
+        diagnostics=physics.tendency_diagnostics,
+        randomness={
+            _RNG: randomness[_RNG],
+            'physics_step': physics.randomness,
+            'operators': {
                 k: {
                     name: process.advanced_state(
-                        context.operator_randomness[k][name]
+                        randomness['operators'][k][name]
                     )
                     for name, process in processes.items()
                 }
                 for k, processes in self.operator_randomness.items()
             },
-            shared_randomness={
-                k: p.advanced_state(context.shared_randomness[k])
+            'shared': {
+                k: p.advanced_state(randomness['shared'][k])
                 for k, p in self.shared_randomness.items()
             },
-        ),
+        },
     )
 
-  def step(self, state: ModelState, forcings: Forcings) -> ModelState:
+  def advance(
+      self, state: functional_api.State, dynamic_inputs: Forcings
+  ) -> functional_api.State:
     """Returns `state` advanced by one model timestep.
 
     Random processes of operators and shared random processes advance with
@@ -336,7 +353,7 @@ class Model(nnx.Module):
 
     Args:
       state: State to advance.
-      forcings: Dynamic inputs covering the timestep.
+      dynamic_inputs: Forcings covering the timestep.
 
     Returns:
       The advanced state.
@@ -344,8 +361,10 @@ class Model(nnx.Module):
 
     # The model is passed through nnx transforms rather than closed over,
     # because nnx transforms inside it refuse modules from outer traces.
-    def physics_step(model: Model, state: ModelState) -> ModelState:
-      return model._physics_step(state, forcings)  # pylint: disable=protected-access
+    def physics_step(
+        model: Model, state: functional_api.State
+    ) -> functional_api.State:
+      return model._physics_step(state, dynamic_inputs)  # pylint: disable=protected-access
 
     physics_step = _maybe_remat(physics_step, self.remat == 'physics_step')
     aggregate = _maybe_remat(
@@ -360,20 +379,20 @@ class Model(nnx.Module):
 
   def _observe_nondim(
       self,
-      state: ModelState,
+      state: functional_api.State,
       queries: typing.Queries,
       forcings: Forcings,
   ) -> typing.Observation:
     prognostics = self.mesh.with_sharding_constraint(
         state.prognostics, 'vertical'
     )
-    shared_samples = self._shared_samples(state.context)
-    values = self.physics_step.diagnostic_values(state.context.physics_step)
+    shared_samples = self._shared_samples(state)
+    values = self.diagnostic_values(state)
     outputs = {}
     for k, query in queries.items():
       if k in self.operators:
         operator = self.operators[k]
-        random_states = state.context.operator_randomness[k]
+        random_states = state.randomness['operators'][k]
         own_samples = {
             name: process.value(random_states[name])
             for name, process in self.operator_randomness[k].items()
@@ -402,9 +421,9 @@ class Model(nnx.Module):
 
   def observe(
       self,
-      state: ModelState,
+      state: functional_api.State,
       queries: typing.Queries,
-      forcings: Forcings,
+      dynamic_inputs: Forcings,
   ) -> typing.Observation:
     """Returns observations of `state`.
 
@@ -418,7 +437,7 @@ class Model(nnx.Module):
     Args:
       state: State to observe.
       queries: Queries keyed by operator name or `'diagnostics'`.
-      forcings: Dynamic inputs read by operators.
+      dynamic_inputs: Forcings read by operators.
 
     Returns:
       Observations keyed like `queries`.
@@ -432,11 +451,11 @@ class Model(nnx.Module):
         dim_queries[k] = self.units.nondim_query(query)
     outputs = {}
     if dim_queries:
-      observed = self._observe_nondim(state, dim_queries, forcings)
+      observed = self._observe_nondim(state, dim_queries, dynamic_inputs)
       for k, obs in observed.items():
         outputs[k] = self.units.redimensionalize(obs)
     if nondim_queries:
-      observed = self._observe_nondim(state, nondim_queries, forcings)
+      observed = self._observe_nondim(state, nondim_queries, dynamic_inputs)
       for k, obs in observed.items():
         outputs[NONDIM_PREFIX + k] = obs
     return {k: outputs[k] for k in queries}
@@ -743,6 +762,7 @@ class ModelConfig:
     ])
     return Model(
         initializer=initializer,
+        prognostic_coords=_prognostics_template(grids, tracers),
         physics_step=physics_step,
         operators=operators,
         operator_randomness=components.operator_randomness,

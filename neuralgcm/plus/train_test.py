@@ -598,7 +598,7 @@ class DemoParityTest(absltest.TestCase):
         inputs_spec, forcings_spec = train.rollout_specs(
             stage.build().timedelta,
             model.inputs_spec,
-            model.forcings_spec,
+            model.dynamic_inputs_spec,
             variables,
             datasets,
         )
@@ -661,7 +661,7 @@ class DemoParityTest(absltest.TestCase):
     inputs_spec, forcings_spec = train.rollout_specs(
         eval_config.timedelta(),
         model.inputs_spec,
-        model.forcings_spec,
+        model.dynamic_inputs_spec,
         variables,
         datasets,
     )
