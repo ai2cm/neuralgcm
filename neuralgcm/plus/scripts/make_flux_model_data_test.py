@@ -56,6 +56,21 @@ class StatisticsTest(absltest.TestCase):
       self.assertAlmostEqual(means[name], i + 2.0, places=5)
       self.assertAlmostEqual(stds[name], 1.0, places=5)
 
+  def test_weights_cells_by_cosine_of_latitude(self):
+    dataset = _store(os.path.join(self.create_tempdir().full_path, 'f.zarr'))
+    # 1 at the equator and 3 at 60S and 60N, whose cells weigh cos(60) = 0.5
+    # each: the weighted mean is (1 + 0.5 * 3 * 2) / 2 = 2 and the weighted
+    # variance (1 * 1 + 0.5 * 1 * 2) / 2 = 1, where unweighted they are 7/3
+    # and 8/9.
+    by_latitude = xarray.DataArray([3.0, 1.0, 3.0], dims='latitude')
+    dataset = dataset.copy(
+        data={k: (dataset[k] * 0 + by_latitude).values for k in _VARIABLES}
+    )
+    means, stds = make_flux_model_data.statistics(dataset)
+    for name in _VARIABLES:
+      self.assertAlmostEqual(means[name], 2.0, places=5)
+      self.assertAlmostEqual(stds[name], 1.0, places=5)
+
   def test_scale_tables_and_write(self):
     means = {k: float(i) for i, k in enumerate(_VARIABLES)}
     stds = {k: 2.0 for k in _VARIABLES}
