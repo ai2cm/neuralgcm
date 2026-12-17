@@ -199,12 +199,14 @@ def forcing_values(
   Returns:
     The most recent values at `time`, by variable name.
   """
-  return {
-      name: dynamic_io.sliced_dynamic_inputs(
-          forcings, reader.observation_key, reader.keys_to_coords, time
-      )[name]
-      for name, reader in _forcing_declarations(modules).items()
-  }
+  # A reader is sliced once, however many of its variables are read.
+  readers = {id(r): r for r in _forcing_declarations(modules).values()}
+  values = {}
+  for reader in readers.values():
+    values |= dynamic_io.sliced_dynamic_inputs(
+        forcings, reader.observation_key, reader.keys_to_coords, time
+    )
+  return values
 
 
 @final

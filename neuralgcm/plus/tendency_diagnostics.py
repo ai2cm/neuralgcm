@@ -170,7 +170,7 @@ class TendencyDiagnosticSelector:
       shared: shared_values_lib.SharedValues,
   ) -> dict[str, typing.ObservationOperator]:
     """Operators observing the values of `diagnostic`, by `operator_keys`."""
-    names = diagnostic.values_of_state(diagnostic.initial_state())
+    names = sorted(diagnostic.values_of_state(diagnostic.initial_state()))
     return {
         k: operators_lib.shared_values_operator(shared, names)
         for k in self.operator_keys

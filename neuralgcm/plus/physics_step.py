@@ -177,7 +177,8 @@ class PhysicsStep(nnx.Module):
     ):
       raise ValueError(
           'learned physics must return tendencies of every prognostic'
-          f' {sorted(expected_keys)}, got {sorted(tendencies)}.'
+          f' {sorted(expected_keys)}, and of no other variable than the named'
+          f' values {sorted(physics_named)}, got {sorted(tendencies)}.'
       )
     # Learned physics may return a tendency for each of its inputs, such as
     # the zero tendency `ModalParameterization` fills in for a named value.

@@ -166,8 +166,8 @@ class Model(nnx.Module):
     _check_operator_keys(operators)
     shared_randomness = shared_randomness or {}
     operator_modules = [op.module for op in operators.values()]
+    # Components of the physics step hold no state, see `PhysicsStep`.
     nnx_adapter.check_no_shared_state([
-        *physics_step.components(),
         *operator_modules,
         *(
             adapter.module
@@ -476,9 +476,7 @@ class _ModelComponents:
   """
 
   learned_physics: nnx.Module
-  learned_physics_randomness: dict[
-      str, shared_values_lib.SharedRandomProcess
-  ] = dataclasses.field(default_factory=dict)
+  learned_physics_randomness: dict[str, shared_values_lib.SharedRandomProcess]
   tendency_diagnostics: dict[str, diagnostics.FunctionalDiagnostic] = (
       dataclasses.field(default_factory=dict)
   )
