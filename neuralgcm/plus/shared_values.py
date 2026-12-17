@@ -65,7 +65,7 @@ def merge_shared_values(
     shared: dict[str, cx.Field], values: dict[str, cx.Field], source: str
 ) -> dict[str, cx.Field]:
   """Returns `shared` with `values` of `source` added, raising on overlap."""
-  _check_disjoint(shared, values, source)
+  check_disjoint_names(shared, values, source)
   return shared | values
 
 
@@ -73,17 +73,59 @@ def add_shared_names(
     names: Collection[str], new: Collection[str], source: str
 ) -> set[str]:
   """Returns `names` with `new` of `source` added, raising on overlap."""
-  _check_disjoint(names, new, source)
+  check_disjoint_names(names, new, source)
   return set(names) | set(new)
 
 
-def _check_disjoint(
+def check_disjoint_names(
     names: Collection[str], new: Collection[str], source: str
 ) -> None:
+  """Raises if a named value in `new` of `source` has a name in `names`."""
   if duplicate := set(names) & set(new):
     raise ValueError(
         f'Named values {sorted(duplicate)} of {source!r} are already shared'
         ' under those names, by a forcing, random process or diagnostic.'
+    )
+
+
+def check_not_prognostics(
+    prognostics: Collection[str], named: Collection[str]
+) -> None:
+  """Raises if a named value has the name of a prognostic.
+
+  A component reads named values and prognostics from the same inputs, so
+  one would silently stand in for the other. Called with the prognostics a
+  component is given, since their names are not known when a model is built.
+
+  Args:
+    prognostics: Names of the prognostics.
+    named: Names of the named values passed with them.
+  """
+  if clash := sorted(set(prognostics) & set(named)):
+    raise ValueError(f'Named values {clash} have the names of prognostics.')
+
+
+def check_stateless_sampler(
+    process: random_processes.VectorizedGaussianRandomField, component: str
+) -> None:
+  """Raises if the sampler of `process` holds state.
+
+  The methods of `process` that take its state draw from its sampler, so a
+  sampler with state of its own, such as a tape, would be changed by a caller
+  that holds the state of the process.
+
+  Args:
+    process: Random process whose state the caller holds.
+    component: Description of `process` used in errors.
+  """
+  held = nnx_adapter.variable_paths(
+      process.sampler, typing.SimulationVariable, typing.DynamicInput
+  )
+  if held:
+    raise ValueError(
+        f'{component} has a {type(process.sampler).__name__} sampler holding'
+        f' state at {sorted(held.values())}, which a caller holding the state'
+        ' of the process would not hold.'
     )
 
 
@@ -356,6 +398,7 @@ class OwnedRandomnessFeatures(transforms.TransformABC):
       coord: cx.Coordinate,
       feature_name: str,
   ):
+    check_stateless_sampler(random_process, f'Random field {feature_name!r}')
     self.random_process = random_process
     self.coord = coord
     self.feature_name = feature_name
@@ -460,6 +503,7 @@ class SharedRandomProcess(nnx.Module):
       process: random_processes.VectorizedGaussianRandomField,
       coord: cx.Coordinate,
   ):
+    check_stateless_sampler(process, 'Shared random process')
     self.process = process
     self.coord = coord
 

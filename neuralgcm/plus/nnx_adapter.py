@@ -111,14 +111,6 @@ class NnxAdapter(nnx.Module):
         process.unconditional_sample(key)
     return self._context_after_call(module)
 
-  @property
-  def has_random_processes(self) -> bool:
-    return bool(
-        module_utils.retrieve_subclass_modules(
-            self.module, random_processes.RandomProcessModule
-        )
-    )
-
   def apply(
       self,
       context: NnxContext,

@@ -235,8 +235,7 @@ class PhysicsStep(nnx.Module):
     physics_named = shared_values_lib.merge_shared_values(
         named, samples, 'learned physics'
     )
-    if clash := sorted(set(prognostics) & set(physics_named)):
-      raise ValueError(f'Named values {clash} have the names of prognostics.')
+    shared_values_lib.check_not_prognostics(prognostics, physics_named)
     tendencies = self.learned_physics(prognostics | physics_named)
     expected_keys = set(prognostics) - {'time'}
     if (
@@ -265,6 +264,7 @@ class PhysicsStep(nnx.Module):
           prognostics=prognostics | named,
       )
       values = diagnostic.values_of_state(diagnostic_states[name])
+      shared_values_lib.check_not_prognostics(prognostics, values)
       named = shared_values_lib.merge_shared_values(named, values, name)
 
     state = {k: v for k, v in prognostics.items() if k != 'time'}
@@ -297,8 +297,8 @@ class PhysicsStep(nnx.Module):
     """
     available = set(given)
     forcings = shared_values_lib.forcing_names(self.components())
-    shared_values_lib.add_shared_names(available, forcings, 'forcings')
-    shared_values_lib.add_shared_names(
+    shared_values_lib.check_disjoint_names(available, forcings, 'forcings')
+    shared_values_lib.check_disjoint_names(
         available | forcings,
         [o.feature_name for o in self.owned_randomness()],
         'learned physics',
@@ -314,7 +314,7 @@ class PhysicsStep(nnx.Module):
       values = functional[name].values_of_state(
           functional[name].initial_state()
       )
-      shared_values_lib.add_shared_names(forcings, values, name)
+      shared_values_lib.check_disjoint_names(forcings, values, name)
       available = shared_values_lib.add_shared_names(available, values, name)
     return available
 

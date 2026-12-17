@@ -357,6 +357,21 @@ class RandomnessTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "'grf' not found in inputs"):
       features({})
 
+  def test_process_with_stateful_sampler_raises(self):
+    # A sampler recording its draws to a tape holds state of its own.
+    def field():
+      field = _random_field()
+      recording = random_processes.RecordingSampler.with_fixed_tape_length(
+          field.sampler, max_steps=3
+      )
+      field.samplers['modal_normal'] = recording
+      return field
+
+    with self.assertRaisesRegex(ValueError, 'RecordingSampler sampler holding'):
+      shared_values.OwnedRandomnessFeatures(field(), _grid(), 'grf')
+    with self.assertRaisesRegex(ValueError, 'RecordingSampler sampler holding'):
+      shared_values.SharedRandomProcess(field(), _grid())
+
   def test_shared_process_matches_stateful_process(self):
     grid = _grid()
     shared = shared_values.SharedRandomProcess(_random_field(), grid)

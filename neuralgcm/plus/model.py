@@ -187,7 +187,7 @@ class Model(nnx.Module):
     forcings = shared_values_lib.forcing_names(
         [*physics_step.components(), *operator_modules]
     )
-    shared_values_lib.add_shared_names(available, forcings, 'forcings')
+    shared_values_lib.check_disjoint_names(available, forcings, 'forcings')
     for name, operator in operators.items():
       shared_values_lib.check_shared_keys(
           operator.module, available, f'Operator {name!r}'
@@ -364,6 +364,7 @@ class Model(nnx.Module):
             ),
             'forcings',
         )
+        shared_values_lib.check_not_prognostics(prognostics, named)
         outputs[k], _ = operator.apply(
             state.context.operators[k],
             shared_values_lib.with_shared_values(forcings, named),

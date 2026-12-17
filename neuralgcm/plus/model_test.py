@@ -848,6 +848,30 @@ class ModelTest(parameterized.TestCase):
         ValueError, r"\['temperature'\] have the names of prognostics"
     ):
       model.step(state, _forcings(grids))
+    # Operators read named values and prognostics from the same inputs too.
+    with self.assertRaisesRegex(
+        ValueError, r"\['temperature'\] have the names of prognostics"
+    ):
+      model.observe(state, _coupled_queries(grids), _forcings(grids))
+
+  def test_diagnostic_value_with_prognostic_name_raises(self):
+    def components(grids, model_timesteps, sim_units):
+      built = _components(grids, model_timesteps, sim_units)
+      built.tendency_diagnostics = {
+          'instant': diagnostics.InstantDiagnostic(
+              _Extract('log_surface_pressure', 'temperature'),
+              {'temperature': grids.model.ylm_grid},
+          )
+      }
+      return built
+
+    model = _assemble(_config(separate_dycore=False), components)
+    grids = test_utils.small_grids(False)
+    state = _initial_state(model, grids)
+    with self.assertRaisesRegex(
+        ValueError, r"\['temperature'\] have the names of prognostics"
+    ):
+      model.step(state, _forcings(grids))
 
   def test_invalid_remat_raises_at_config(self):
     with self.assertRaisesRegex(ValueError, 'remat'):
