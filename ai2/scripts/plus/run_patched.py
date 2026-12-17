@@ -6,7 +6,7 @@ e.g. `neuralgcm.plus.train` or `neuralgcm.plus.reference_train`. Before running
 MODULE as `python -m MODULE ARGS...` would, applies the patches that
 ai2/scripts/atmosphere/train_demo_config.py (PR #27) applies:
 
-- `fourier_matmul.use_matmul_fourier_transforms()`: dinosaur's Fourier
+- `ngcm_tools.fourier_matmul.use_matmul_fourier_transforms()`: dinosaur's Fourier
   transforms as matmuls, since XLA gathers the whole batch onto every GPU around
   each FFT when the batch is split across GPUs.
 - `terrax_patches.use_batch_outer_vmap()`: terrax's `RolloutTrainer` (used by
@@ -16,7 +16,7 @@ ai2/scripts/atmosphere/train_demo_config.py (PR #27) applies:
 import runpy
 import sys
 
-import fourier_matmul
+from ngcm_tools import fourier_matmul
 import terrax_patches
 
 
