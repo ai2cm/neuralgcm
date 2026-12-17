@@ -124,7 +124,9 @@ class FeaturesTest(absltest.TestCase):
         demo_test_utils.randomize_statistics(expected_module)
         # Forcing features hold shared values, set only behind an adapter.
         demo_test_utils.copy_state(
-            expected_module, feature.transform, ignore=('shared',)
+            expected_module,
+            feature.transform,
+            ignore=('shared', 'dynamic_input_module'),
         )
         demo_test_utils.set_forcings(expected_module)
         named = demo_test_utils.named_values(feature.transform, inputs)

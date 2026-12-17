@@ -168,7 +168,6 @@ class Model(nnx.Module):
     operator_modules = [op.module for op in operators.values()]
     nnx_adapter.check_no_shared_state([
         *physics_step.components(),
-        *(p.process for p in shared_randomness.values()),
         *operator_modules,
         *(
             adapter.module
@@ -229,12 +228,15 @@ class Model(nnx.Module):
       self,
   ) -> dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]:
     """Specs of the forcings that the model's components read."""
-    return operator_utils.merge_inputs_specs(*(
-        module.inputs_spec
-        for module in module_utils.retrieve_subclass_modules(
+    readers = [
+        *module_utils.retrieve_subclass_modules(
             self, dynamic_io.DynamicInputModule
-        )
-    ))
+        ),
+        *module_utils.retrieve_subclass_modules(
+            self, shared_values_lib.ForcingValueFeatures
+        ),
+    ]
+    return operator_utils.merge_inputs_specs(*(r.inputs_spec for r in readers))
 
   def initial_state(
       self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
@@ -263,7 +265,9 @@ class Model(nnx.Module):
             for (k, op), key in zip(self.operators.items(), operator_rngs)
         },
         shared_randomness={
-            k: process.init_context(key)
+            # Split as for a group of one process, so samples match those
+            # of the process in a terrax model, see `NnxAdapter.init_context`.
+            k: process.initial_state(*_split(key, 1))
             for (k, process), key in zip(
                 self.shared_randomness.items(), shared_rngs
             )
@@ -305,7 +309,7 @@ class Model(nnx.Module):
                 for k, op in self.operators.items()
             },
             shared_randomness={
-                k: p.advance(context.shared_randomness[k])
+                k: p.advanced_state(context.shared_randomness[k])
                 for k, p in self.shared_randomness.items()
             },
         ),
@@ -460,8 +464,10 @@ class _ModelComponents:
   Attributes:
     learned_physics: Maps nondimensional prognostics, including `time`, and
       named values to tendencies of every other prognostic.
-    tendency_diagnostics: Diagnostic modules updated from the tendencies of
-      every physics step, in order.
+    learned_physics_randomness: Random processes only learned physics reads,
+      keyed by the name of their sample.
+    tendency_diagnostics: Diagnostics updated from the tendencies of every
+      physics step, in order.
     operators: Observation operators on nondimensional prognostics.
     assimilation_corrections: Learned corrections of assimilation sources,
       keyed by source name.
@@ -470,7 +476,10 @@ class _ModelComponents:
   """
 
   learned_physics: nnx.Module
-  tendency_diagnostics: dict[str, diagnostics.DiagnosticModule] = (
+  learned_physics_randomness: dict[
+      str, shared_values_lib.SharedRandomProcess
+  ] = dataclasses.field(default_factory=dict)
+  tendency_diagnostics: dict[str, diagnostics.FunctionalDiagnostic] = (
       dataclasses.field(default_factory=dict)
   )
   operators: dict[str, typing.ObservationOperator] = dataclasses.field(
@@ -636,8 +645,12 @@ class ModelConfig:
       operators |= selector.build_observers(
           diagnostic, feature_parts.shared_values
       )
+    randomness = self.learned_physics.build_randomness(feature_parts)
     return _ModelComponents(
-        learned_physics=self.learned_physics.build(features, feature_parts),
+        learned_physics=self.learned_physics.build(
+            features, feature_parts, randomness
+        ),
+        learned_physics_randomness=randomness,
         tendency_diagnostics=tendency_diagnostics,
         operators=operators,
         assimilation_corrections={
@@ -681,6 +694,7 @@ class ModelConfig:
         dycore=parts.dycore,
         timestep=parts.timesteps.physics_timestep,
         tendency_diagnostics=components.tendency_diagnostics,
+        randomness=components.learned_physics_randomness,
     )
     corrections = components.assimilation_corrections
     if unknown := set(corrections) - set(self.assimilation_sources):

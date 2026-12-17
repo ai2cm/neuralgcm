@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import functools
 
@@ -10,6 +11,7 @@ from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
+from neuralgcm.plus import shared_values as shared_values_lib
 from terrax.core import learned_transforms
 from terrax.core import transforms
 
@@ -59,16 +61,30 @@ class LearnedPhysicsConfig:
         reserved=(_PROGNOSTICS,),
     )
 
+  def build_randomness(
+      self, parts: features_lib.FeatureParts
+  ) -> dict[str, shared_values_lib.SharedRandomProcess]:
+    """Builds the random processes only learned physics reads, by name."""
+    return {
+        name: shared_values_lib.SharedRandomProcess(
+            config.build_process(parts), parts.grid
+        )
+        for name, config in self.randomness.items()
+    }
+
   def build(
       self,
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
+      randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
   ) -> parameterizations.ModalParameterization:
     """Builds the learned physics.
 
     Args:
       features: Features of the model, by name.
       parts: Parts that the features of the model are built from.
+      randomness: Random processes of `build_randomness`, whose samples the
+        physics step passes as named values.
 
     Returns:
       Learned physics mapping prognostics, and the named values its features
@@ -79,10 +95,12 @@ class LearnedPhysicsConfig:
         component=_COMPONENT,
         features=features,
         names=self.features,
-        randomness=self.randomness,
+        randomness={
+            name: features_lib.named_randomness_feature(name, process, parts)
+            for name, process in randomness.items()
+        },
         shared_randomness=self.shared_randomness,
         parts=parts,
-        owns_randomness=True,
     )
     # Named values are read from the inputs, alongside the prognostics.
     state_shapes = features_lib.input_shapes(

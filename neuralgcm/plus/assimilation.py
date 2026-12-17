@@ -108,10 +108,12 @@ class AssimilationCorrectionConfig:
         component=_COMPONENT,
         features=features,
         names=self.features,
-        randomness=self.randomness,
+        randomness={
+            name: c.build_feature(name, parts)
+            for name, c in self.randomness.items()
+        },
         shared_randomness=self.shared_randomness,
         parts=parts,
-        owns_randomness=False,
         reads_state=False,
     )
     timedelta = self.timedelta_coord()

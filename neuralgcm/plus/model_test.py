@@ -67,43 +67,52 @@ _SST = 'sea_surface_temperature'
 _PHYSICS_NOISE = 'physics_noise'
 
 
+def _physics_noise_scales(ylm_map, dt, sim_units):
+  """Arguments of the random field `_LearnedPhysics` reads."""
+  return dict(
+      ylm_map=ylm_map,
+      dt=dt,
+      sim_units=sim_units,
+      n_fields=2,
+      correlation_time_type=nnx.Param,
+      correlation_length_type=nnx.Param,
+  )
+
+
 class _LearnedPhysics(nnx.Module):
   """State-dependent learned physics with a random process and a forcing.
 
   With `shared`, the noise and the forcing are named values read from the
   inputs, as `Model` requires. Without, they are read from the state of the
-  module, as in the reference model. Paths of variables are the same.
+  module, as in the reference model.
   """
 
   def __init__(self, ylm_map, dt, sim_units, rngs, shared=None):
     self.ylm_map = ylm_map
     self.scale = nnx.Param(jnp.array(-1e-6))
-    grf_cls = random_processes.VectorizedGaussianRandomField
-    grf = grf_cls.with_range_of_scales(
-        ylm_map=ylm_map,
-        dt=dt,
-        sim_units=sim_units,
-        n_fields=2,
-        correlation_time_type=nnx.Param,
-        correlation_length_type=nnx.Param,
-        rngs=rngs,
-    )
-    forcing = dynamic_io.DynamicInputSlice(
-        keys_to_coords={_SST: ylm_map.lon_lat_grid},
-        observation_key=_FORCING_KEY,
-    )
+    keys_to_coords = {_SST: ylm_map.lon_lat_grid}
     if shared is None:
+      grf_cls = random_processes.VectorizedGaussianRandomField
       self.randomness = feature_transforms.RandomnessFeatures(
-          random_process=grf,
+          random_process=grf_cls.with_range_of_scales(
+              **_physics_noise_scales(ylm_map, dt, sim_units), rngs=rngs
+          ),
           coord=ylm_map.ylm_grid,
           feature_name=_PHYSICS_NOISE,
       )
-      self.forcing = feature_transforms.DynamicInputFeatures([_SST], forcing)
-    else:
-      self.randomness = shared_values.OwnedRandomnessFeatures(
-          grf, ylm_map.ylm_grid, _PHYSICS_NOISE
+      self.forcing = feature_transforms.DynamicInputFeatures(
+          [_SST],
+          dynamic_io.DynamicInputSlice(
+              keys_to_coords=keys_to_coords, observation_key=_FORCING_KEY
+          ),
       )
-      self.forcing = shared_values.ForcingValueFeatures(shared, forcing)
+    else:
+      self.randomness = shared_values.SharedValueFeatures(
+          shared, [_PHYSICS_NOISE]
+      )
+      self.forcing = shared_values.ForcingValueFeatures(
+          shared, observation_key=_FORCING_KEY, keys_to_coords=keys_to_coords
+      )
 
   def __call__(self, inputs):
     noise = self.randomness(inputs)[_PHYSICS_NOISE]
@@ -213,6 +222,19 @@ class _Surface(transforms.TransformABC):
     return {'mean_evaporation_rate': cx.field(evaporation, grid)}
 
 
+def _physics_randomness(grids, dt, sim_units):
+  """The random process `_LearnedPhysics` reads as a named value."""
+  grf_cls = random_processes.FunctionalVectorizedGaussianRandomField
+  grf = grf_cls.with_range_of_scales(
+      **_physics_noise_scales(grids.model, dt, sim_units)
+  )
+  return {
+      _PHYSICS_NOISE: shared_values.SharedRandomProcess(
+          grf, grids.model.ylm_grid
+      )
+  }
+
+
 def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
   """Components coupled like the demo's surface and precipitation operators.
 
@@ -233,92 +255,118 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
   """
   grid = grids.model.lon_lat_grid
   dt = model_timesteps.physics_timestep
-  grf = random_processes.VectorizedGaussianRandomField.with_range_of_scales(
-      ylm_map=grids.model,
-      dt=dt,
-      sim_units=sim_units,
-      n_fields=2,
-      correlation_time_type=nnx.Param,
-      correlation_length_type=nnx.Param,
-      rngs=nnx.Rngs(seed + 2),
-  )
+  scales = _physics_noise_scales(grids.model, dt, sim_units)
   extract_p_plus_e = atm_diagnostics.ExtractPrecipitationPlusEvaporation(
       ylm_map=grids.model,
       levels=grids.levels,
       moisture_species=test_utils.TRACER_NAMES,
       sim_units=sim_units,
   )
-  p_plus_e = diagnostics.InstantDiagnostic(extract_p_plus_e, {_P_PLUS_E: grid})
   constraint_keys = dict(
       var_to_constrain='mean_evaporation_rate',
       precipitation_key='precipitation',
       evaporation_key='mean_evaporation_rate',
   )
-  values = shared_values.SharedValues()  # Used only if shared.
-  if shared:
-    randomness = shared_values.SharedValueFeatures(values, [_SHARED_GRF])
-    constraint = [
-        transforms.MergeFromSource(
-            shared_values.SharedValueFeatures(values, [_P_PLUS_E])
-        ),
-        shared_values.ConstrainWaterBudget(
-            p_plus_e_key=_P_PLUS_E, **constraint_keys
-        ),
-    ]
-  else:
-    randomness = feature_transforms.RandomnessFeatures(
-        random_process=grf, coord=grid, feature_name=_SHARED_GRF
+
+  def surface_operator(randomness, constraint):
+    return observation_operators.TransformObservationOperator(
+        transforms.Sequential([_Surface(grids.model, randomness), *constraint])
     )
-    constraint = [
-        atm_transforms.ConstrainWaterBudget(
-            p_plus_e_diagnostic=p_plus_e, **constraint_keys
-        )
-    ]
-  surface = observation_operators.TransformObservationOperator(
-      transforms.Sequential([_Surface(grids.model, randomness), *constraint])
-  )
-  precip_and_evap = diagnostics.IntervalDiagnostic(
-      atm_diagnostics.ExtractPrecipitationAndEvaporation(
-          observation_operator=surface,
-          operator_query={'mean_evaporation_rate': grid},
-          extract_p_plus_e=extract_p_plus_e,
-          dt=dt,
-          evaporation_key='mean_evaporation_rate',
-          output_precipitation_key='total_precipitation',
-          output_evaporation_key='total_evaporation',
-          evaporation_scaling='cumulative',
-          precipitation_scaling='cumulative',
-          sim_units=sim_units,
-      ),
-      {k: grid for k in _INTERVAL_KEYS},
-      interval=np.timedelta64(1, 'h'),
-      resolution=np.timedelta64(30, 'm'),
-  )
+
+  def precip_and_evap_arguments(surface):
+    extract = atm_diagnostics.ExtractPrecipitationAndEvaporation(
+        observation_operator=surface,
+        operator_query={'mean_evaporation_rate': grid},
+        extract_p_plus_e=extract_p_plus_e,
+        dt=dt,
+        evaporation_key='mean_evaporation_rate',
+        output_precipitation_key='total_precipitation',
+        output_evaporation_key='total_evaporation',
+        evaporation_scaling='cumulative',
+        precipitation_scaling='cumulative',
+        sim_units=sim_units,
+    )
+    return dict(
+        extract=extract,
+        extract_coords={k: grid for k in _INTERVAL_KEYS},
+        interval=np.timedelta64(1, 'h'),
+        resolution=np.timedelta64(30, 'm'),
+    )
+
+  tendency_diagnostics: dict[str, diagnostics.FunctionalDiagnostic]
   if shared:
+    values = shared_values.SharedValues()
+    grf_cls = random_processes.FunctionalVectorizedGaussianRandomField
+    surface = surface_operator(
+        shared_values.SharedValueFeatures(values, [_SHARED_GRF]),
+        [
+            transforms.MergeFromSource(
+                shared_values.SharedValueFeatures(values, [_P_PLUS_E])
+            ),
+            shared_values.ConstrainWaterBudget(
+                p_plus_e_key=_P_PLUS_E, **constraint_keys
+            ),
+        ],
+    )
+    tendency_diagnostics = {
+        'p_plus_e': diagnostics.FunctionalInstantDiagnostic(
+            extract_p_plus_e, {_P_PLUS_E: grid}
+        ),
+        'precip_and_evap': diagnostics.FunctionalIntervalDiagnostic(
+            **precip_and_evap_arguments(surface)
+        ),
+    }
     precip_features = shared_values.SharedValueFeatures(values, _INTERVAL_KEYS)
+    physics = _LearnedPhysics(
+        grids.model, dt, sim_units, nnx.Rngs(seed), values
+    )
+    physics_randomness = _physics_randomness(grids, dt, sim_units)
+    shared_randomness = {
+        _SHARED_GRF: shared_values.SharedRandomProcess(
+            grf_cls.with_range_of_scales(**scales), grid
+        )
+    }
   else:
+    grf = random_processes.VectorizedGaussianRandomField.with_range_of_scales(
+        **scales, rngs=nnx.Rngs(seed + 2)
+    )
+    p_plus_e = diagnostics.InstantDiagnostic(
+        extract_p_plus_e, {_P_PLUS_E: grid}
+    )
+    surface = surface_operator(
+        feature_transforms.RandomnessFeatures(
+            random_process=grf, coord=grid, feature_name=_SHARED_GRF
+        ),
+        [
+            atm_transforms.ConstrainWaterBudget(
+                p_plus_e_diagnostic=p_plus_e, **constraint_keys
+            )
+        ],
+    )
+    precip_and_evap = diagnostics.IntervalDiagnostic(
+        **precip_and_evap_arguments(surface)
+    )
+    tendency_diagnostics = {
+        'p_plus_e': p_plus_e,
+        'precip_and_evap': precip_and_evap,
+    }
     precip_features = feature_transforms.DiagnosticValueFeatures(
         precip_and_evap
     )
+    physics = _LearnedPhysics(grids.model, dt, sim_units, nnx.Rngs(seed), None)
+    physics_randomness = {}
+    shared_randomness = {}
   return model_lib._ModelComponents(
-      learned_physics=_LearnedPhysics(
-          grids.model, dt, sim_units, nnx.Rngs(seed), values if shared else None
-      ),
-      tendency_diagnostics={
-          'p_plus_e': p_plus_e,
-          'precip_and_evap': precip_and_evap,
-      },
+      learned_physics=physics,
+      learned_physics_randomness=physics_randomness,
+      tendency_diagnostics=tendency_diagnostics,
       operators={
           'surface': surface,
           'precip': observation_operators.TransformObservationOperator(
               precip_features
           ),
       },
-      shared_randomness=(
-          {_SHARED_GRF: shared_values.SharedRandomProcess(grf, grid)}
-          if shared
-          else {}
-      ),
+      shared_randomness=shared_randomness,
   )
 
 
@@ -349,6 +397,13 @@ def _components(
     The components.
   """
   ylm_grid = grids.model.ylm_grid
+  dt = model_timesteps.physics_timestep
+  if named:
+    instant_cls = diagnostics.FunctionalInstantDiagnostic
+    interval_cls = diagnostics.FunctionalIntervalDiagnostic
+  else:
+    instant_cls = diagnostics.InstantDiagnostic
+    interval_cls = diagnostics.IntervalDiagnostic
   corrections: dict[str, initializers.AssimilationCorrection] = {}
   if with_correction:
     corrections[_SOURCE] = initializers.AssimilationCorrection(
@@ -369,12 +424,15 @@ def _components(
           nnx.Rngs(seed),
           shared_values.SharedValues() if named else None,
       ),
+      learned_physics_randomness=(
+          _physics_randomness(grids, dt, sim_units) if named else {}
+      ),
       tendency_diagnostics={
-          'instant': diagnostics.InstantDiagnostic(
+          'instant': instant_cls(
               _Extract('log_surface_pressure', 'lsp_tendency'),
               {'lsp_tendency': ylm_grid},
           ),
-          'interval': diagnostics.IntervalDiagnostic(
+          'interval': interval_cls(
               _Extract('temperature', 'temperature_tendency'),
               {
                   'temperature_tendency': cx.coords.compose(
@@ -502,7 +560,8 @@ def _reference_model(
       dycore_substeps=model_timesteps.dycore_substeps,
       time_integrator_cls=time_integrators.ImexRk3Sil,
       step_filter=dycore.step_filter,
-      tendency_diagnostics=components.tendency_diagnostics,
+      # The reference's components are built with stateful diagnostics.
+      tendency_diagnostics=components.tendency_diagnostics,  # pyrefly: ignore[bad-argument-type]
       # dict is invariant, and terrax types this with its operator Protocol.
       operators=components.operators,  # pyrefly: ignore[bad-argument-type]
       remat_substep=(remat == 'physics_step'),
@@ -770,21 +829,6 @@ class ModelTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'exactly one'):
       model.initial_state(inputs, _forcings(grids), cx.field(jax.random.key(0)))
 
-  def test_shared_state_raises(self):
-    grids = test_utils.small_grids(False)
-    shared = diagnostics.InstantDiagnostic(
-        _Extract('log_surface_pressure', 'lsp_tendency'),
-        {'lsp_tendency': grids.model.ylm_grid},
-    )
-
-    def components(grids, model_timesteps, sim_units):
-      built = _components(grids, model_timesteps, sim_units)
-      built.tendency_diagnostics = {'a': shared, 'b': shared}
-      return built
-
-    with self.assertRaisesRegex(ValueError, 'shares mutable state'):
-      _assemble(_config(separate_dycore=False), components)
-
   def test_learned_physics_holding_state_raises(self):
     # Learned physics that reads its own forcing and random process variables,
     # as in the reference model, which nothing would set or advance.
@@ -794,29 +838,12 @@ class ModelTest(parameterized.TestCase):
     ):
       _assemble(_config(separate_dycore=False), components)
 
-  def test_diagnostic_holding_another_diagnostic_raises(self):
+  def test_diagnostic_holding_state_raises(self):
     def components(grids, model_timesteps, sim_units):
       built = _components(grids, model_timesteps, sim_units)
-      extract = _Extract('log_surface_pressure', 'outer')
-      # Read by no test; the state of a nested diagnostic is held by no one.
-      extract.inner = built.tendency_diagnostics['instant']  # pyrefly: ignore[missing-attribute]
+      # The stateful diagnostic of the reference model, which nothing resets.
       built.tendency_diagnostics = {
-          'outer': diagnostics.InstantDiagnostic(
-              extract, {'outer': grids.model.ylm_grid}
-          )
-      }
-      return built
-
-    with self.assertRaisesRegex(
-        ValueError, "Tendency diagnostic 'outer' holds 2 diagnostic modules"
-    ):
-      _assemble(_config(separate_dycore=False), components)
-
-  def test_diagnostic_without_caller_held_state_raises(self):
-    def components(grids, model_timesteps, sim_units):
-      built = _components(grids, model_timesteps, sim_units)
-      built.tendency_diagnostics = {
-          'cumulative': diagnostics.CumulativeDiagnostic(
+          'stateful': diagnostics.InstantDiagnostic(
               _Extract('log_surface_pressure', 'lsp_tendency'),
               {'lsp_tendency': grids.model.ylm_grid},
           )
@@ -824,7 +851,7 @@ class ModelTest(parameterized.TestCase):
       return built
 
     with self.assertRaisesRegex(
-        TypeError, "Tendency diagnostic 'cumulative' is a CumulativeDiagnostic"
+        ValueError, "Tendency diagnostic 'stateful' holds state at"
     ):
       _assemble(_config(separate_dycore=False), components)
 
@@ -858,7 +885,7 @@ class ModelTest(parameterized.TestCase):
     def components(grids, model_timesteps, sim_units):
       built = _components(grids, model_timesteps, sim_units)
       built.tendency_diagnostics = {
-          'instant': diagnostics.InstantDiagnostic(
+          'instant': diagnostics.FunctionalInstantDiagnostic(
               _Extract('log_surface_pressure', 'temperature'),
               {'temperature': grids.model.ylm_grid},
           )
@@ -1075,15 +1102,23 @@ class AssimilationTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'no assimilation source'):
       _build(False, with_correction=True)
 
-  def test_correction_sharing_state_with_physics_raises(self):
+  def test_correction_sharing_state_with_operator_raises(self):
 
     def components(grids, model_timesteps, sim_units):
       built = _components(
           grids, model_timesteps, sim_units, with_correction=True
       )
       correction = built.assimilation_corrections[_SOURCE].module
-      # Both are typed nnx.Module; here they are _Correction and _LearnedPhysics.
-      correction.grf = built.learned_physics.randomness.random_process  # pyrefly: ignore[missing-attribute]
+      built.operators = {
+          'noise': observation_operators.TransformObservationOperator(
+              feature_transforms.RandomnessFeatures(
+                  # Typed nnx.Module; here it is a _Correction.
+                  random_process=correction.grf,  # pyrefly: ignore[missing-attribute]
+                  coord=grids.model.ylm_grid,
+                  feature_name='noise',
+              )
+          )
+      }
       return built
 
     with self.assertRaisesRegex(ValueError, 'shares mutable state'):
@@ -1099,7 +1134,8 @@ class AssimilationTest(parameterized.TestCase):
       # Typed nnx.Module; here it is a _Correction.
       correction.forcing = shared_values.ForcingValueFeatures(  # pyrefly: ignore[missing-attribute]
           shared_values.SharedValues(),
-          correction.forcing,  # pyrefly: ignore[missing-attribute]
+          observation_key=_FORCING_KEY,
+          keys_to_coords={_SST: grids.model.lon_lat_grid},
       )
       return built
 
@@ -1289,20 +1325,6 @@ class CoupledTest(parameterized.TestCase):
     # Operators are passed named values under the reserved key.
     with self.assertRaisesRegex(ValueError, 'reserved for shared values'):
       model.observe(state, _coupled_queries(grids), forcings)
-
-  def test_process_shared_twice_raises(self):
-    def components(grids, model_timesteps, sim_units):
-      built = _coupled_components(
-          grids, model_timesteps, sim_units, shared=True
-      )
-      [process] = built.shared_randomness.values()
-      built.shared_randomness[_P_PLUS_E] = shared_values.SharedRandomProcess(
-          process.process, grids.model.lon_lat_grid
-      )
-      return built
-
-    with self.assertRaisesRegex(ValueError, 'shares mutable state'):
-      _build_coupled(components=components)
 
   def test_shared_value_name_collision_raises(self):
     def components(grids, model_timesteps, sim_units):

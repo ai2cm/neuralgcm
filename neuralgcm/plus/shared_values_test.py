@@ -47,10 +47,11 @@ _SST = 'sea_surface_temperature'
 _START = '2000-01-01'
 
 
-def _forcing_slice(key='ocean', grid=None):
-  return dynamic_io.DynamicInputSlice(
-      keys_to_coords={_SST: _grid() if grid is None else grid},
+def _forcing_features(shared=None, key='ocean', grid=None):
+  return shared_values.ForcingValueFeatures(
+      shared_values.SharedValues() if shared is None else shared,
       observation_key=key,
+      keys_to_coords={_SST: _grid() if grid is None else grid},
   )
 
 
@@ -73,17 +74,28 @@ def _time(hour):
   return cx.field(time)  # pyrefly: ignore[bad-argument-type]
 
 
-def _random_field(seed=0):
-  grids = test_utils.small_grids(False)
-  grf_cls = random_processes.VectorizedGaussianRandomField
-  return grf_cls.with_range_of_scales(
-      ylm_map=grids.model,
+def _random_field_scales():
+  return dict(
+      ylm_map=test_utils.small_grids(False).model,
       dt=np.timedelta64(30, 'm'),
       sim_units=test_utils.SIM_UNITS,
       n_fields=2,
       correlation_time_type=nnx.Param,
       correlation_length_type=nnx.Param,
-      rngs=nnx.Rngs(seed),
+  )
+
+
+def _random_field():
+  """A random field whose state the caller holds."""
+  grf_cls = random_processes.FunctionalVectorizedGaussianRandomField
+  return grf_cls.with_range_of_scales(**_random_field_scales())
+
+
+def _stateful_random_field():
+  """The same field holding its own state, as in a terrax model."""
+  grf_cls = random_processes.VectorizedGaussianRandomField
+  return grf_cls.with_range_of_scales(
+      **_random_field_scales(), rngs=nnx.Rngs(0)
   )
 
 
@@ -253,7 +265,7 @@ class SharedValuesTest(parameterized.TestCase):
 
   def test_check_shared_keys_accepts_own_forcings(self):
     shared = shared_values.SharedValues()
-    module = shared_values.ForcingValueFeatures(shared, _forcing_slice())
+    module = _forcing_features(shared)
     shared_values.check_shared_keys(module, set(), 'Component')
 
 
@@ -265,9 +277,7 @@ class ForcingValueFeaturesTest(parameterized.TestCase):
       dict(testcase_name='at_second_time', hour=12, expected=290.0),
   )
   def test_reads_forcing_at_time_of_inputs(self, hour, expected):
-    features = shared_values.ForcingValueFeatures(
-        shared_values.SharedValues(), _forcing_slice()
-    )
+    features = _forcing_features()
     time = _time(hour)
     named = shared_values.forcing_values([features], _forcings(), time)
     self.assertEqual(set(named), {_SST})
@@ -279,8 +289,8 @@ class ForcingValueFeaturesTest(parameterized.TestCase):
   def test_one_forcing_declared_twice_is_one_named_value(self):
     shared = shared_values.SharedValues()
     modules = [
-        shared_values.ForcingValueFeatures(shared, _forcing_slice()),
-        shared_values.ForcingValueFeatures(shared, _forcing_slice()),
+        _forcing_features(shared),
+        _forcing_features(shared),
     ]
     self.assertEqual(shared_values.forcing_names(modules), {_SST})
 
@@ -291,16 +301,14 @@ class ForcingValueFeaturesTest(parameterized.TestCase):
   def test_differing_declarations_raise(self, key, grid):
     shared = shared_values.SharedValues()
     modules = [
-        shared_values.ForcingValueFeatures(shared, _forcing_slice()),
-        shared_values.ForcingValueFeatures(shared, _forcing_slice(key, grid)),
+        _forcing_features(shared),
+        _forcing_features(shared, key, grid),
     ]
     with self.assertRaisesRegex(ValueError, f'Forcing {_SST!r} is read from'):
       shared_values.forcing_names(modules)
 
   def test_named_shapes_match_values(self):
-    features = shared_values.ForcingValueFeatures(
-        shared_values.SharedValues(), _forcing_slice()
-    )
+    features = _forcing_features()
     time = _time(0)
     named = shared_values.forcing_values([features], _forcings(), time)
     shapes = features.named_shapes
@@ -308,9 +316,7 @@ class ForcingValueFeaturesTest(parameterized.TestCase):
     self.assertEqual(shapes[_SST].coordinate, named[_SST].coordinate)
 
   def test_reads_shared_values_behind_adapter(self):
-    features = shared_values.ForcingValueFeatures(
-        shared_values.SharedValues(), _forcing_slice()
-    )
+    features = _forcing_features()
     adapter = nnx_adapter.NnxAdapter(features)
     forcings = _forcings()
     time = _time(12)
@@ -325,71 +331,36 @@ class ForcingValueFeaturesTest(parameterized.TestCase):
 
 class RandomnessTest(absltest.TestCase):
 
-  def test_owned_sample_matches_stateful_process(self):
-    grid = _grid()
-    features = shared_values.OwnedRandomnessFeatures(
-        _random_field(), grid, 'grf'
-    )
-    reference = _random_field()
-    rng = cx.field(jax.random.key(3))
-    reference.unconditional_sample(rng)
-    state = features.initial_state(rng)
-    for step in range(2):
-      with self.subTest(step=step):
-        actual = features({'grf': features.value(state)})
-        _assert_fields_equal(self, actual['grf'], reference.state_values(grid))
-        reference.advance()
-        state = features.advanced_state(state)
-
-  def test_owned_named_shapes_match_sample(self):
-    features = shared_values.OwnedRandomnessFeatures(
-        _random_field(), _grid(), 'grf'
-    )
-    sample = features.value(features.initial_state(cx.field(jax.random.key(0))))
-    shapes = features.named_shapes
-    self.assertEqual(list(shapes), ['grf'])
-    self.assertEqual(shapes['grf'].coordinate, sample.coordinate)
-
-  def test_owned_sample_missing_from_inputs_raises(self):
-    features = shared_values.OwnedRandomnessFeatures(
-        _random_field(), _grid(), 'grf'
-    )
-    with self.assertRaisesRegex(ValueError, "'grf' not found in inputs"):
-      features({})
-
-  def test_process_with_stateful_sampler_raises(self):
-    # A sampler recording its draws to a tape holds state of its own.
-    def field():
+  def test_process_holding_state_raises(self):
+    with self.subTest('stateful_process'):
+      with self.assertRaisesRegex(ValueError, 'Random process holds state'):
+        shared_values.SharedRandomProcess(_stateful_random_field(), _grid())
+    with self.subTest('stateful_sampler'):
+      # A sampler recording its draws to a tape holds state of its own.
       field = _random_field()
       recording = random_processes.RecordingSampler.with_fixed_tape_length(
           field.sampler, max_steps=3
       )
       field.samplers['modal_normal'] = recording
-      return field
+      with self.assertRaisesRegex(ValueError, 'Random process holds state'):
+        shared_values.SharedRandomProcess(field, _grid())
 
-    with self.assertRaisesRegex(ValueError, 'RecordingSampler sampler holding'):
-      shared_values.OwnedRandomnessFeatures(field(), _grid(), 'grf')
-    with self.assertRaisesRegex(ValueError, 'RecordingSampler sampler holding'):
-      shared_values.SharedRandomProcess(field(), _grid())
-
-  def test_shared_process_matches_stateful_process(self):
+  def test_matches_stateful_process(self):
     grid = _grid()
     shared = shared_values.SharedRandomProcess(_random_field(), grid)
-    reference = _random_field()
+    reference = _stateful_random_field()
     rng = cx.field(jax.random.key(3))
-    # A shared process is sampled as a group of one process.
-    [key] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(rng)
-    reference.unconditional_sample(key)
-    context = shared.init_context(rng)
+    reference.unconditional_sample(rng)
+    state = shared.initial_state(rng)
     for step in range(2):
       with self.subTest(step=step):
         _assert_fields_equal(
-            self, shared.value(context), reference.state_values(grid)
+            self, shared.value(state), reference.state_values(grid)
         )
         reference.advance()
-        context = shared.advance(context)
+        state = shared.advanced_state(state)
     self.assertEqual(
-        shared.sample_shape().coordinate, shared.value(context).coordinate
+        shared.sample_shape().coordinate, shared.value(state).coordinate
     )
 
 
@@ -402,32 +373,31 @@ class _HoldsState(nnx.Module):
 class CheckHoldsNoStateTest(absltest.TestCase):
 
   def test_forcing_slice_read_directly_raises(self):
-    module = _HoldsState(_forcing_slice())
-    with self.assertRaisesRegex(ValueError, 'Component holds state at'):
-      shared_values.check_holds_no_state(module, [], 'Component')
-
-  def test_random_process_read_directly_raises(self):
-    module = _HoldsState(_random_field())
-    with self.assertRaisesRegex(ValueError, 'Component holds state at'):
-      shared_values.check_holds_no_state(module, [], 'Component')
-
-  def test_named_value_modules_are_allowed(self):
     module = _HoldsState(
-        shared_values.ForcingValueFeatures(
-            shared_values.SharedValues(), _forcing_slice()
+        dynamic_io.DynamicInputSlice(
+            keys_to_coords={_SST: _grid()}, observation_key='ocean'
         )
     )
-    shared_values.check_holds_no_state(
-        module, shared_values.named_value_modules(module), 'Component'
-    )
+    with self.assertRaisesRegex(ValueError, 'Component holds state at'):
+      shared_values.check_holds_no_state(module, 'Component')
 
-  def test_caller_held_state_is_allowed(self):
+  def test_random_process_read_directly_raises(self):
+    module = _HoldsState(_stateful_random_field())
+    with self.assertRaisesRegex(ValueError, 'Component holds state at'):
+      shared_values.check_holds_no_state(module, 'Component')
+
+  def test_diagnostic_read_directly_raises(self):
     module = diagnostics.InstantDiagnostic(_Identity(), {'a': _grid()})
     with self.assertRaisesRegex(ValueError, 'Component holds state at'):
-      shared_values.check_holds_no_state(module, [], 'Component')
-    shared_values.check_holds_no_state(
-        module, [], 'Component', caller_held=typing.Diagnostic
-    )
+      shared_values.check_holds_no_state(module, 'Component')
+
+  def test_named_value_readers_and_stateless_modules_are_allowed(self):
+    module = nnx.List([
+        _forcing_features(),
+        _random_field(),
+        diagnostics.FunctionalInstantDiagnostic(_Identity(), {'a': _grid()}),
+    ])
+    shared_values.check_holds_no_state(module, 'Component')
 
 
 if __name__ == '__main__':

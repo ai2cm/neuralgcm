@@ -28,7 +28,7 @@ class TendencyDiagnosticConfig(abc.ABC):
       self,
       parts: features_lib.FeatureParts,
       operators: Mapping[str, typing.ObservationOperator],
-  ) -> diagnostics.DiagnosticModule:
+  ) -> diagnostics.FunctionalDiagnostic:
     """Builds the diagnostic.
 
     Args:
@@ -62,7 +62,7 @@ class PrecipitationPlusEvaporationConfig(TendencyDiagnosticConfig):
 
   def build(self, parts, operators):
     del operators  # unused
-    return diagnostics.InstantDiagnostic(
+    return diagnostics.FunctionalInstantDiagnostic(
         _extract_p_plus_e(parts), {P_PLUS_E_KEY: parts.grid}
     )
 
@@ -130,7 +130,7 @@ class PrecipitationAndEvaporationConfig(TendencyDiagnosticConfig):
         precipitation_scaling='cumulative',
         sim_units=parts.sim_units,
     )
-    return diagnostics.IntervalDiagnostic(
+    return diagnostics.FunctionalIntervalDiagnostic(
         extract,
         {'total_precipitation': grid, 'total_evaporation': grid},
         interval=self._intervals(),
@@ -156,7 +156,7 @@ class TendencyDiagnosticSelector:
   def __post_init__(self):
     self._diagnostic = TENDENCY_DIAGNOSTICS.from_dict(self.type, self.config)
 
-  def build(self, parts, operators) -> diagnostics.DiagnosticModule:
+  def build(self, parts, operators) -> diagnostics.FunctionalDiagnostic:
     return self._diagnostic.build(parts, operators)
 
   @property
@@ -166,12 +166,11 @@ class TendencyDiagnosticSelector:
 
   def build_observers(
       self,
-      diagnostic: diagnostics.DiagnosticModule,
+      diagnostic: diagnostics.FunctionalDiagnostic,
       shared: shared_values_lib.SharedValues,
   ) -> dict[str, typing.ObservationOperator]:
     """Operators observing the values of `diagnostic`, by `operator_keys`."""
-    # A newly built diagnostic holds its initial values.
-    names = diagnostic.diagnostic_values()
+    names = diagnostic.values_of_state(diagnostic.initial_state())
     return {
         k: operators_lib.shared_values_operator(shared, names)
         for k in self.operator_keys

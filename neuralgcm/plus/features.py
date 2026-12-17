@@ -28,7 +28,6 @@ from neuralgcm.plus import registry
 from neuralgcm.plus import shared_values as shared_values_lib
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
-from terrax.core import dynamic_io
 from terrax.core import feature_transforms
 from terrax.core import learned_transforms
 from terrax.core import orographies
@@ -122,7 +121,7 @@ class FeatureParts:
     """The model's shared random processes, by the name of their sample."""
     return {
         name: shared_values_lib.SharedRandomProcess(
-            config.build(self), self.grid
+            config.build_process(self), self.grid
         )
         for name, config in self._shared_randomness.items()
     }
@@ -365,17 +364,13 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
     grid = parts.grid
     sst = shared_values_lib.ForcingValueFeatures(
         parts.shared_values,
-        dynamic_io.DynamicInputSlice(
-            keys_to_coords={_SEA_SURFACE_TEMPERATURE: grid},
-            observation_key=self.forcing_key,
-        ),
+        observation_key=self.forcing_key,
+        keys_to_coords={_SEA_SURFACE_TEMPERATURE: grid},
     )
     sea_ice = shared_values_lib.ForcingValueFeatures(
         parts.shared_values,
-        dynamic_io.DynamicInputSlice(
-            keys_to_coords={_SEA_ICE_COVER: grid},
-            observation_key=self.forcing_key,
-        ),
+        observation_key=self.forcing_key,
+        keys_to_coords={_SEA_ICE_COVER: grid},
     )
     named_shapes = sst.named_shapes | sea_ice.named_shapes
     shapes = _with_named_shapes(parts.state_shapes, named_shapes, name)
@@ -489,53 +484,58 @@ class RandomFieldConfig:
           f' {self.max_length_km}.'
       )
 
-  def build(
-      self, parts: FeatureParts
-  ) -> random_processes.VectorizedGaussianRandomField:
-    """Builds the random fields, advanced every physics timestep."""
-    return random_processes.VectorizedGaussianRandomField.with_range_of_scales(
+  def _scales(self, parts: FeatureParts) -> dict[str, Any]:
+    return dict(
         ylm_map=parts.grids.model,
         dt=parts.physics_timestep,
         sim_units=parts.sim_units,
         n_fields=self.n_fields,
-        # Annotated as int, but used only as `x ** (1 / power)`.
-        min_time_hrs=self.min_time_hours,  # pyrefly: ignore[bad-argument-type]
-        max_time_hrs=self.max_time_hours,  # pyrefly: ignore[bad-argument-type]
-        min_length_km=self.min_length_km,  # pyrefly: ignore[bad-argument-type]
-        max_length_km=self.max_length_km,  # pyrefly: ignore[bad-argument-type]
+        min_time_hrs=self.min_time_hours,
+        max_time_hrs=self.max_time_hours,
+        min_length_km=self.min_length_km,
+        max_length_km=self.max_length_km,
         power=self.power,
         correlation_time_type=nnx.Param,
         correlation_length_type=nnx.Param,
-        rngs=parts.rngs,
     )
+
+  def build_process(
+      self, parts: FeatureParts
+  ) -> random_processes.FunctionalVectorizedGaussianRandomField:
+    """Builds the random fields, whose state the caller holds."""
+    cls = random_processes.FunctionalVectorizedGaussianRandomField
+    return cls.with_range_of_scales(**self._scales(parts))
 
   def build_feature(self, name: str, parts: FeatureParts) -> Feature:
     """Builds random fields read as a feature named `name`.
 
-    The feature holds the state of its random process, so it is for
-    components wrapped by an `NnxAdapter`.
+    The feature holds the state of its random process, advanced every physics
+    timestep, so it is for components wrapped by an `NnxAdapter`.
     """
+    cls = random_processes.VectorizedGaussianRandomField
     return Feature(
         feature_transforms.RandomnessFeatures(
-            random_process=self.build(parts),
+            random_process=cls.with_range_of_scales(
+                **self._scales(parts), rngs=parts.rngs
+            ),
             coord=parts.grid,
             feature_name=name,
         ),
         normalized=True,
     )
 
-  def build_owned_feature(self, name: str, parts: FeatureParts) -> Feature:
-    """Builds random fields read as a feature named `name` from the inputs.
 
-    The caller of the component holds the state of the random process and
-    passes its sample as a named value, see `OwnedRandomnessFeatures`.
-    """
-    transform = shared_values_lib.OwnedRandomnessFeatures(
-        random_process=self.build(parts), coord=parts.grid, feature_name=name
-    )
-    return Feature(
-        transform, normalized=True, named_shapes=transform.named_shapes
-    )
+def named_randomness_feature(
+    name: str,
+    process: shared_values_lib.SharedRandomProcess,
+    parts: FeatureParts,
+) -> Feature:
+  """The sample of `process`, passed as the named value `name`, as a feature."""
+  return Feature(
+      shared_values_lib.SharedValueFeatures(parts.shared_values, [name]),
+      normalized=True,
+      named_shapes={name: process.sample_shape()},
+  )
 
 
 def shared_randomness_feature(name: str, parts: FeatureParts) -> Feature:
@@ -546,11 +546,7 @@ def shared_randomness_feature(name: str, parts: FeatureParts) -> Feature:
         f'Shared random process {name!r} is not defined, available:'
         f' {sorted(processes)}.'
     )
-  return Feature(
-      shared_values_lib.SharedValueFeatures(parts.shared_values, [name]),
-      normalized=True,
-      named_shapes={name: processes[name].sample_shape()},
-  )
+  return named_randomness_feature(name, processes[name], parts)
 
 
 def _with_named_shapes(
@@ -622,10 +618,9 @@ def component_features(
     component: str,
     features: Mapping[str, Feature],
     names: Sequence[str],
-    randomness: Mapping[str, RandomFieldConfig],
+    randomness: Mapping[str, Feature],
     shared_randomness: Sequence[str],
     parts: FeatureParts,
-    owns_randomness: bool,
     reads_state: bool = True,
 ) -> dict[str, Feature]:
   """The features a component reads besides those of its own inputs.
@@ -634,24 +629,16 @@ def component_features(
     component: Name of the component, for error messages.
     features: Features of the model, by name.
     names: Names of the model features the component reads.
-    randomness: The component's own random fields, by feature name.
+    randomness: Features of the component's own random fields, by name.
     shared_randomness: Names of the shared random processes it reads.
     parts: Parts that the features of the model are built from.
-    owns_randomness: Whether the component's caller holds the state of its
-      own random fields and passes their samples in the inputs, as the
-      physics step does for learned physics. Otherwise the features hold the
-      state themselves, for an `NnxAdapter` to carry.
     reads_state: Whether the component's inputs are model states.
 
   Returns:
     The features, by name.
   """
   selected = select(features, names, component, reads_state)
-  for name, config in randomness.items():
-    if owns_randomness:
-      selected[name] = config.build_owned_feature(name, parts)
-    else:
-      selected[name] = config.build_feature(name, parts)
+  selected |= randomness
   selected |= {
       name: shared_randomness_feature(name, parts) for name in shared_randomness
   }

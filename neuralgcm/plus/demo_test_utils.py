@@ -232,6 +232,25 @@ def copy_state(
     variable.set_value(expected[path].get_value())
 
 
+def copy_random_process(source, target: shared_values.SharedRandomProcess):
+  """Sets the variables of `target` to those of the one process in `source`.
+
+  A terrax module holds the random process it reads, state included, while
+  `target` holds only the process's parameters.
+  """
+  [process] = module_utils.retrieve_subclass_modules(
+      source, random_processes.RandomProcessModule
+  )
+  expected = dict(nnx.to_flat_state(nnx.state(process)))
+  actual = dict(nnx.to_flat_state(nnx.state(target.process)))
+  if not set(actual) <= set(expected):
+    raise AssertionError(
+        f'Only in target: {sorted(set(actual) - set(expected))}'
+    )
+  for path, variable in actual.items():
+    variable.set_value(expected[path].get_value())
+
+
 def randomize_statistics(module, seed: int = 0):
   """Sets normalization statistics to random, valid values."""
   rng = np.random.default_rng(seed)
@@ -375,9 +394,13 @@ def plus_model(
       components.learned_physics,
       renames | {'randomness': 'advance_grf'},
       aliases=_land_sea_mask_alias(('features_transform',)),
-      # Forcing features hold the model's shared values, to read forcings
-      # from behind an adapter.
-      ignore=('shared',),
+      # Learned physics reads forcings and its random field as named values;
+      # the physics step holds the field's process.
+      ignore=('shared', 'dynamic_input_module', 'advance_grf'),
+  )
+  copy_random_process(
+      reference.learned_physics,
+      components.learned_physics_randomness['advance_grf'],
   )
   copy_state(
       reference.assimilation_sources['pressure'].correction,
@@ -387,7 +410,13 @@ def plus_model(
   # The demo's operators read their own instance of a random process and the
   # diagnostic they are constrained by, which are shared values here.
   observation_renames = renames | {'sea_ice_embedding': 'surface_embedding'}
-  ignore = ('randomness', 'observe_grf', 'p_plus_e_diagnostic', 'shared')
+  ignore = (
+      'randomness',
+      'observe_grf',
+      'p_plus_e_diagnostic',
+      'shared',
+      'dynamic_input_module',
+  )
   operator_features = {
       'era5:pressure': ('observation_correction', 'transforms', 0),
       'era5:surface': ('transform',) + ('transforms', 0) * 2,
@@ -437,22 +466,23 @@ def set_forcings(module, values=None):
 
 
 def named_values(
-    module, inputs: dict[str, cx.Field], seed: int = 0
+    module,
+    inputs: dict[str, cx.Field],
+    randomness: Mapping[str, shared_values.SharedRandomProcess] | None = None,
+    seed: int = 0,
 ) -> dict[str, cx.Field]:
-  """Named values a model would pass to `module` with `inputs`.
+  """Named values a physics step would pass to `module` with `inputs`.
 
-  These are `forcings()` at the time of `inputs` and samples of the random
-  fields `module` owns, from the keys `sample_random_processes` gives to the
+  These are `forcings()` at the time of `inputs` and a sample of each process
+  of `randomness`, from the keys `sample_random_processes` gives to the
   processes of a terrax module seeded by `init_random_processes`.
   """
   values = shared_values.forcing_values([module], forcings(), inputs['time'])
-  owned = module_utils.retrieve_subclass_modules(
-      module, shared_values.OwnedRandomnessFeatures
-  )
+  randomness = randomness or {}
   rng = cx.field(jax.random.key(seed))
-  keys = cx.cmap(lambda k: tuple(jax.random.split(k, len(owned))))(rng)
-  for features, key in zip(owned, keys):
-    values[features.feature_name] = features.value(features.initial_state(key))
+  keys = cx.cmap(lambda k: tuple(jax.random.split(k, len(randomness))))(rng)
+  for (name, process), key in zip(randomness.items(), keys):
+    values[name] = process.value(process.initial_state(key))
   return values
 
 

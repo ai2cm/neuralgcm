@@ -58,10 +58,11 @@ def _column_network(
       component=component,
       features=features,
       names=feature_names,
-      randomness=randomness,
+      randomness={
+          name: c.build_feature(name, parts) for name, c in randomness.items()
+      },
       shared_randomness=shared_randomness,
       parts=parts,
-      owns_randomness=False,
   )
   state_shapes = features_lib.input_shapes(
       parts.state_shapes, selected, component

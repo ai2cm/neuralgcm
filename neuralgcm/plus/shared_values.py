@@ -23,7 +23,7 @@ only values available to it, see `check_shared_keys`.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import final
 
 import coordax as cx
@@ -69,14 +69,6 @@ def merge_shared_values(
   return shared | values
 
 
-def add_shared_names(
-    names: Collection[str], new: Collection[str], source: str
-) -> set[str]:
-  """Returns `names` with `new` of `source` added, raising on overlap."""
-  check_disjoint_names(names, new, source)
-  return set(names) | set(new)
-
-
 def check_disjoint_names(
     names: Collection[str], new: Collection[str], source: str
 ) -> None:
@@ -105,30 +97,6 @@ def check_not_prognostics(
     raise ValueError(f'Named values {clash} have the names of prognostics.')
 
 
-def check_stateless_sampler(
-    process: random_processes.VectorizedGaussianRandomField, component: str
-) -> None:
-  """Raises if the sampler of `process` holds state.
-
-  The methods of `process` that take its state draw from its sampler, so a
-  sampler with state of its own, such as a tape, would be changed by a caller
-  that holds the state of the process.
-
-  Args:
-    process: Random process whose state the caller holds.
-    component: Description of `process` used in errors.
-  """
-  held = nnx_adapter.variable_paths(
-      process.sampler, typing.SimulationVariable, typing.DynamicInput
-  )
-  if held:
-    raise ValueError(
-        f'{component} has a {type(process.sampler).__name__} sampler holding'
-        f' state at {sorted(held.values())}, which a caller holding the state'
-        ' of the process would not hold.'
-    )
-
-
 def check_shared_keys(
     module: nnx.Module, available: Collection[str], component: str
 ) -> None:
@@ -155,86 +123,55 @@ def check_shared_keys(
       )
 
 
-def named_value_modules(module: nnx.Module) -> list[nnx.Module]:
-  """Returns submodules of `module` whose variables the model stands in for.
-
-  These are `SharedValues`, set only behind an `NnxAdapter`, and the
-  `DynamicInputSlice` declaring the forcing of a `ForcingValueFeatures`. A
-  component called directly reads their values from its inputs instead, see
-  `check_holds_no_state`.
-  """
-  return [
-      *module_utils.retrieve_subclass_modules(module, SharedValues),
-      *(
-          reader.dynamic_input_module
-          for reader in module_utils.retrieve_subclass_modules(
-              module, ForcingValueFeatures
-          )
-      ),
-  ]
-
-
-def check_holds_no_state(
-    module: nnx.Module,
-    allowed: Iterable[nnx.Module],
-    component: str,
-    caller_held: type[typing.SimulationVariable] | None = None,
-) -> None:
-  """Raises if `module` holds state outside of the `allowed` submodules.
+def check_holds_no_state(module: nnx.Module, component: str) -> None:
+  """Raises if `module` holds state.
 
   A component that is called directly, rather than through an `NnxAdapter`,
   has no context: nothing sets its dynamic inputs, samples or advances its
   random processes or resets its diagnostics. State it reads must be passed to
-  it as named values instead.
+  it as named values instead. Its `SharedValues` are exempt, since they are
+  only read behind an adapter.
 
   Args:
     module: Module called directly.
-    allowed: Submodules whose variables are never read on this path, since
-      the caller passes their values instead.
     component: Description of `module` used in errors.
-    caller_held: Type of state variables of `module` that are not read on
-      this path either, since the caller holds that state, if any.
   """
   state = (typing.SimulationVariable, typing.DynamicInput)
-  allowed_ids = set()
-  for submodule in allowed:
-    allowed_ids |= set(nnx_adapter.variable_paths(submodule, *state))
-  if caller_held is not None:
-    allowed_ids |= set(nnx_adapter.variable_paths(module, caller_held))
+  exempt = set()
+  for shared in module_utils.retrieve_subclass_modules(module, SharedValues):
+    exempt |= set(nnx_adapter.variable_paths(shared, *state))
   held = nnx_adapter.variable_paths(module, *state)
-  if paths := sorted(p for i, p in held.items() if i not in allowed_ids):
+  if paths := sorted(p for i, p in held.items() if i not in exempt):
     raise ValueError(
         f'{component} holds state at {paths}, which nothing sets or advances'
         ' since it is called directly. Read forcings with'
-        ' `ForcingValueFeatures`, random fields with `OwnedRandomnessFeatures`'
-        ' or `SharedValueFeatures`, and diagnostics with'
+        ' `ForcingValueFeatures`, and random fields and diagnostics with'
         ' `SharedValueFeatures`.'
     )
 
 
 def _forcing_declarations(
     modules: Iterable[nnx.Module],
-) -> dict[str, dynamic_io.DynamicInputSlice]:
+) -> dict[str, ForcingValueFeatures]:
   """Returns the declaration of every forcing variable `modules` read."""
   declarations = {}
   for module in modules:
     for reader in module_utils.retrieve_subclass_modules(
         module, ForcingValueFeatures
     ):
-      declaration = reader.dynamic_input_module
-      for name, coord in declaration.keys_to_coords.items():
+      for name, coord in reader.keys_to_coords.items():
         if name in declarations:
           other = declarations[name]
           if (other.observation_key, other.keys_to_coords[name]) != (
-              declaration.observation_key,
+              reader.observation_key,
               coord,
           ):
             raise ValueError(
                 f'Forcing {name!r} is read from dataset'
-                f' {declaration.observation_key!r} on {coord} and from'
+                f' {reader.observation_key!r} on {coord} and from'
                 f' {other.observation_key!r} on {other.keys_to_coords[name]}.'
             )
-        declarations[name] = declaration
+        declarations[name] = reader
   return declarations
 
 
@@ -263,8 +200,10 @@ def forcing_values(
     The most recent values at `time`, by variable name.
   """
   return {
-      name: declaration.sliced(forcings, time)[name]
-      for name, declaration in _forcing_declarations(modules).items()
+      name: dynamic_io.sliced_dynamic_inputs(
+          forcings, reader.observation_key, reader.keys_to_coords, time
+      )[name]
+      for name, reader in _forcing_declarations(modules).items()
   }
 
 
@@ -351,23 +290,26 @@ class ForcingValueFeatures(transforms.TransformABC):
   Replaces `terrax.core.feature_transforms.DynamicInputFeatures`. The model
   slices the forcings at the time of the state a component is called with,
   see `forcing_values`, and this transform reads the result by name.
-
-  The forcing is declared by a `DynamicInputSlice` held under the attribute
-  name of `DynamicInputFeatures`. Its variables are never read here. A module
-  is held rather than a bare specification so that the model's forcings
-  specification includes it like any other dynamic input, and so that paths of
-  variables match those of terrax models using `DynamicInputFeatures`.
   """
 
   def __init__(
       self,
       shared: SharedValues,
-      dynamic_input_module: dynamic_io.DynamicInputSlice,
+      *,
+      observation_key: str,
+      keys_to_coords: Mapping[str, cx.Coordinate],
   ):
-    self.dynamic_input_module = dynamic_input_module
-    self.values = SharedValueFeatures(
-        shared, sorted(dynamic_input_module.keys_to_coords)
-    )
+    """Initializes the transform.
+
+    Args:
+      shared: The shared values of the model.
+      observation_key: Key of the dataset of forcings read.
+      keys_to_coords: Coordinates of the variables read, without the
+        `timedelta` axis of the dataset.
+    """
+    self.observation_key = observation_key
+    self.keys_to_coords = dict(keys_to_coords)
+    self.values = SharedValueFeatures(shared, sorted(keys_to_coords))
 
   def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
     return self.values(inputs)
@@ -375,68 +317,16 @@ class ForcingValueFeatures(transforms.TransformABC):
   @property
   def named_shapes(self) -> dict[str, cx.Field]:
     """Shapes of the forcing variables read, by name."""
-    return {
-        k: cx.shape_struct_field(c)
-        for k, c in self.dynamic_input_module.keys_to_coords.items()
-    }
-
-
-@final
-class OwnedRandomnessFeatures(transforms.TransformABC):
-  """Returns the sample of a random process from the inputs, by name.
-
-  Replaces `terrax.core.feature_transforms.RandomnessFeatures` in a component
-  called directly, with the same attribute names so paths of parameters are
-  the same. The caller holds the state of the process, obtained from
-  `initial_state` and `advanced_state`, and passes `value` of it in the inputs
-  under `feature_name`. The state variables of `random_process` are not read.
-  """
-
-  def __init__(
-      self,
-      random_process: random_processes.VectorizedGaussianRandomField,
-      coord: cx.Coordinate,
-      feature_name: str,
-  ):
-    check_stateless_sampler(random_process, f'Random field {feature_name!r}')
-    self.random_process = random_process
-    self.coord = coord
-    self.feature_name = feature_name
-
-  def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
-    if self.feature_name not in inputs:
-      raise ValueError(
-          f'Random sample {self.feature_name!r} not found in inputs with keys'
-          f' {sorted(inputs)}, the caller passes it by name.'
-      )
-    return {self.feature_name: inputs[self.feature_name]}
-
-  def initial_state(
-      self, rng: cx.Field
-  ) -> random_processes.VectorizedRandomFieldState:
-    """Returns the state of an unconditional sample from `rng`."""
-    return self.random_process.initial_state(rng)
-
-  def advanced_state(
-      self, state: random_processes.VectorizedRandomFieldState
-  ) -> random_processes.VectorizedRandomFieldState:
-    """Returns `state` advanced by one step of the process."""
-    return self.random_process.advanced_state(state)
-
-  def value(
-      self, state: random_processes.VectorizedRandomFieldState
-  ) -> cx.Field:
-    """Returns the sample of `state` on `coord`."""
-    return self.random_process.values_of_state(state, self.coord)
+    return {k: cx.shape_struct_field(c) for k, c in self.keys_to_coords.items()}
 
   @property
-  def named_shapes(self) -> dict[str, cx.Field]:
-    """Shape of the sample, by `feature_name`."""
-    shape = jax.eval_shape(
-        lambda key: self.value(self.initial_state(cx.field(key))),
-        jax.random.key(0),
+  def inputs_spec(
+      self,
+  ) -> dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]:
+    """Specification of the forcings read, by dataset."""
+    return dynamic_io.dynamic_inputs_spec(
+        self.observation_key, self.keys_to_coords
     )
-    return {self.feature_name: shape}
 
 
 @final
@@ -491,46 +381,43 @@ class ConstrainWaterBudget(transforms.TransformABC):
 
 @final
 class SharedRandomProcess(nnx.Module):
-  """A random process shared by several components of a model.
+  """A random process whose sample on `coord` is a named value.
 
-  Its sample on `coord` is a named value, advanced once per physics step.
-  Replaces a `RandomnessFeatures` instance held by several components. The
-  model holds its state; the state variables of `process` are not read.
+  Replaces a `RandomnessFeatures` instance, whose state a terrax model holds
+  in the module. Here the caller holds the state, advances it once per
+  physics step and passes the sample to the components that read it.
   """
 
   def __init__(
       self,
-      process: random_processes.VectorizedGaussianRandomField,
+      process: random_processes.FunctionalVectorizedGaussianRandomField,
       coord: cx.Coordinate,
   ):
-    check_stateless_sampler(process, 'Shared random process')
+    check_holds_no_state(process, 'Random process')
     self.process = process
     self.coord = coord
 
-  def init_context(
+  def initial_state(
       self, rng: cx.Field
   ) -> random_processes.VectorizedRandomFieldState:
-    """Returns the initial state, sampling the process from `rng`."""
-    # Split as for a group of one process, so samples match those of the
-    # process in a terrax model, see `NnxAdapter.init_context`.
-    [key] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(rng)
-    return self.process.initial_state(key)
+    """Returns the state of an unconditional sample from `rng`."""
+    return self.process.initial_state(rng)
+
+  def advanced_state(
+      self, state: random_processes.VectorizedRandomFieldState
+  ) -> random_processes.VectorizedRandomFieldState:
+    """Returns `state` advanced by one step of the process."""
+    return self.process.advanced_state(state)
+
+  def value(
+      self, state: random_processes.VectorizedRandomFieldState
+  ) -> cx.Field:
+    """Returns the sample of `state` on `coord`."""
+    return self.process.values_of_state(state, self.coord)
 
   def sample_shape(self) -> cx.Field:
     """Returns the shape of samples, as a `jax.ShapeDtypeStruct` field."""
     return jax.eval_shape(
-        lambda key: self.value(self.init_context(cx.field(key))),
+        lambda key: self.value(self.initial_state(cx.field(key))),
         jax.random.key(0),
     )
-
-  def value(
-      self, context: random_processes.VectorizedRandomFieldState
-  ) -> cx.Field:
-    """Returns the current sample on `coord`."""
-    return self.process.values_of_state(context, self.coord)
-
-  def advance(
-      self, context: random_processes.VectorizedRandomFieldState
-  ) -> random_processes.VectorizedRandomFieldState:
-    """Returns the state advanced by one step of the process."""
-    return self.process.advanced_state(context)

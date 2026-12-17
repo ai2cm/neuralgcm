@@ -29,7 +29,8 @@ class LearnedPhysicsConfigTest(absltest.TestCase):
     reference = demo_test_utils.reference_model().learned_physics
     parts = demo_test_utils.feature_parts()
     built = features.build_features(demo_test_utils.feature_configs(), parts)
-    physics = _demo_config().build(built, parts)
+    randomness = _demo_config().build_randomness(parts)
+    physics = _demo_config().build(built, parts, randomness)
 
     demo_test_utils.randomize_statistics(reference)
     demo_test_utils.init_random_processes(reference)
@@ -49,13 +50,14 @@ class LearnedPhysicsConfigTest(absltest.TestCase):
                 'land_sea_mask',
             ): _PREFIX + ('surface_covariates', 'features', 'land_sea_mask'),
         },
-        # Forcing features hold shared values, set only behind an adapter.
-        ignore=('shared',),
+        # Learned physics reads forcings and its random field as named values.
+        ignore=('shared', 'dynamic_input_module', 'advance_grf'),
     )
+    demo_test_utils.copy_random_process(reference, randomness['advance_grf'])
 
     inputs = demo_test_utils.prognostics()
     expected = reference(inputs)
-    named = demo_test_utils.named_values(physics, inputs)
+    named = demo_test_utils.named_values(physics, inputs, randomness)
     self.assertEqual(
         set(named),
         {'advance_grf', 'sea_surface_temperature', 'sea_ice_cover'},
@@ -112,7 +114,7 @@ class LearnedPhysicsConfigTest(absltest.TestCase):
         features=['missing'],
     )
     with self.assertRaisesRegex(ValueError, r"\['missing'\] that are not"):
-      config.build({}, parts)
+      config.build({}, parts, {})
 
   def test_unknown_scale_table_raises(self):
     parts = demo_test_utils.feature_parts()
@@ -121,7 +123,7 @@ class LearnedPhysicsConfigTest(absltest.TestCase):
         tendency_scales='missing',
     )
     with self.assertRaisesRegex(ValueError, 'not in the model data'):
-      config.build({}, parts)
+      config.build({}, parts, {})
 
 
 if __name__ == '__main__':
