@@ -26,6 +26,7 @@ from neuralgcm.plus import networks
 from neuralgcm.plus import orography as orography_lib
 from neuralgcm.plus import registry
 from neuralgcm.plus import shared_values as shared_values_lib
+from neuralgcm.plus.terrax_pending import random_processes as pending_random_processes
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
 from terrax.core import feature_transforms
@@ -33,7 +34,6 @@ from terrax.core import learned_transforms
 from terrax.core import orographies
 from terrax.core import parallelism
 from terrax.core import pytree_utils
-from terrax.core import random_processes
 from terrax.core import towers
 from terrax.core import transforms
 from terrax.core import typing
@@ -477,9 +477,9 @@ class RandomFieldConfig:
 
   def build_process(
       self, parts: FeatureParts
-  ) -> random_processes.FunctionalVectorizedGaussianRandomField:
+  ) -> pending_random_processes.FunctionalVectorizedGaussianRandomField:
     """Builds the random fields, whose state the caller holds."""
-    cls = random_processes.FunctionalVectorizedGaussianRandomField
+    cls = pending_random_processes.FunctionalVectorizedGaussianRandomField
     # terrax annotates the scales as int, but only uses them as floats.
     scales: dict[str, Any] = dict(
         min_time_hrs=self.min_time_hours,

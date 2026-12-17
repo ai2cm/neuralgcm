@@ -12,9 +12,9 @@ import jax
 import jax_datetime as jdt
 from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import shared_values as shared_values_lib
+from neuralgcm.plus.terrax_pending import random_processes as pending_random_processes
+from neuralgcm.plus.terrax_pending import diagnostics as pending_diagnostics
 import numpy as np
-from terrax.core import diagnostics
-from terrax.core import random_processes
 from terrax.core import typing
 
 State = dict[str, cx.Field]
@@ -30,7 +30,7 @@ class PhysicsStepContext:
     tendency_diagnostics: States of the tendency diagnostics, by name.
   """
 
-  randomness: dict[str, random_processes.VectorizedRandomFieldState]
+  randomness: dict[str, pending_random_processes.VectorizedRandomFieldState]
   tendency_diagnostics: dict[str, typing.Pytree]
 
 
@@ -70,7 +70,9 @@ class PhysicsStep(nnx.Module):
       learned_physics: nnx.Module,
       dycore: dycore_lib.DynamicalCore,
       timestep: np.timedelta64,
-      tendency_diagnostics: Mapping[str, diagnostics.FunctionalDiagnostic],
+      tendency_diagnostics: Mapping[
+          str, pending_diagnostics.FunctionalDiagnostic
+      ],
       randomness: Mapping[str, shared_values_lib.SharedRandomProcess],
   ):
     """Initializes the physics step.

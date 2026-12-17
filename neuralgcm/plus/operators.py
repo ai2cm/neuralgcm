@@ -13,7 +13,7 @@ from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
 from neuralgcm.plus import registry
 from neuralgcm.plus import shared_values as shared_values_lib
-from terrax.atmosphere import observation_operators as atm_observations
+from neuralgcm.plus.terrax_pending import observation_operators as pending_observation_operators
 from terrax.core import coordinates
 from terrax.core import observation_operators
 from terrax.core import transforms
@@ -176,7 +176,7 @@ class PressureLevelsOperatorConfig(OperatorConfig):
             levels,
         ),
     ])
-    return atm_observations.StandardVariablesObservationOperator(
+    return pending_observation_operators.StandardVariablesObservationOperator(
         ylm_map=parts.grids.model,
         orography=parts.orography.model,
         levels=levels,

@@ -23,13 +23,13 @@ from neuralgcm.plus import physics_step as physics_step_lib
 from neuralgcm.plus import shared_values as shared_values_lib
 from neuralgcm.plus import tendency_diagnostics as tendency_diagnostics_lib
 from neuralgcm.plus import timesteps as timesteps_lib
+from neuralgcm.plus.terrax_pending import random_processes as pending_random_processes
+from neuralgcm.plus.terrax_pending import diagnostics as pending_diagnostics
 import numpy as np
 from terrax.core import data_specs
-from terrax.core import diagnostics
 from terrax.core import module_utils
 from terrax.core import observation_operators
 from terrax.core import parallelism
-from terrax.core import random_processes
 from terrax.core import typing
 from terrax.core import units
 
@@ -62,9 +62,11 @@ class ModelContext:
 
   physics_step: physics_step_lib.PhysicsStepContext
   operator_randomness: dict[
-      str, dict[str, random_processes.VectorizedRandomFieldState]
+      str, dict[str, pending_random_processes.VectorizedRandomFieldState]
   ]
-  shared_randomness: dict[str, random_processes.VectorizedRandomFieldState]
+  shared_randomness: dict[
+      str, pending_random_processes.VectorizedRandomFieldState
+  ]
 
 
 @jax.tree_util.register_dataclass
@@ -486,7 +488,7 @@ class _ModelComponents:
 
   learned_physics: nnx.Module
   learned_physics_randomness: dict[str, shared_values_lib.SharedRandomProcess]
-  tendency_diagnostics: dict[str, diagnostics.FunctionalDiagnostic] = (
+  tendency_diagnostics: dict[str, pending_diagnostics.FunctionalDiagnostic] = (
       dataclasses.field(default_factory=dict)
   )
   operators: dict[str, observation_operators.ObservationOperatorABC] = (

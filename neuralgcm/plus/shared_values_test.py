@@ -9,6 +9,8 @@ import jax_datetime as jdt
 import numpy as np
 from neuralgcm.plus import shared_values
 from neuralgcm.plus import test_utils
+from neuralgcm.plus.terrax_pending import random_processes as pending_random_processes
+from neuralgcm.plus.terrax_pending import diagnostics as pending_diagnostics
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
 from terrax.core import diagnostics
@@ -77,7 +79,7 @@ def _random_field_scales():
 
 def _random_field():
   """A random field whose state the caller holds."""
-  grf_cls = random_processes.FunctionalVectorizedGaussianRandomField
+  grf_cls = pending_random_processes.FunctionalVectorizedGaussianRandomField
   return grf_cls.with_range_of_scales(**_random_field_scales())
 
 
@@ -273,7 +275,11 @@ class RandomnessTest(absltest.TestCase):
   def test_process_holding_state_raises(self):
     with self.subTest('stateful_process'):
       with self.assertRaisesRegex(ValueError, 'Random process holds state'):
-        shared_values.SharedRandomProcess(_stateful_random_field(), _grid())
+        # A stateful field is not of the type taken; the check is at runtime too.
+        shared_values.SharedRandomProcess(
+            _stateful_random_field(),  # pyrefly: ignore[bad-argument-type]
+            _grid(),
+        )
     with self.subTest('stateful_sampler'):
       # A sampler recording its draws to a tape holds state of its own.
       field = _random_field()
@@ -361,7 +367,9 @@ class CheckHoldsNoStateTest(absltest.TestCase):
     module = nnx.List([
         _forcing_features(),
         _random_field(),
-        diagnostics.FunctionalInstantDiagnostic(_Identity(), {'a': _grid()}),
+        pending_diagnostics.FunctionalInstantDiagnostic(
+            _Identity(), {'a': _grid()}
+        ),
     ])
     shared_values.check_holds_no_state(module, 'Component')
 

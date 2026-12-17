@@ -25,10 +25,10 @@ import coordax as cx
 from flax import nnx
 import jax
 import jax.numpy as jnp
+from neuralgcm.plus.terrax_pending import dynamic_io as pending_dynamic_io
+from neuralgcm.plus.terrax_pending import random_processes as pending_random_processes
 from terrax.core import data_specs
-from terrax.core import dynamic_io
 from terrax.core import module_utils
-from terrax.core import random_processes
 from terrax.core import transforms
 from terrax.core import typing
 
@@ -210,7 +210,7 @@ def forcing_values(
   readers = {id(r): r for r in _forcing_declarations(modules).values()}
   values = {}
   for reader in readers.values():
-    values |= dynamic_io.sliced_dynamic_inputs(
+    values |= pending_dynamic_io.sliced_dynamic_inputs(
         forcings, reader.observation_key, reader.keys_to_coords, time
     )
   return values
@@ -282,7 +282,7 @@ class ForcingValueFeatures(transforms.TransformABC):
       self,
   ) -> dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]:
     """Specification of the forcings read, by dataset."""
-    return dynamic_io.dynamic_inputs_spec(
+    return pending_dynamic_io.dynamic_inputs_spec(
         self.observation_key, self.keys_to_coords
     )
 
@@ -348,7 +348,7 @@ class SharedRandomProcess(nnx.Module):
 
   def __init__(
       self,
-      process: random_processes.FunctionalVectorizedGaussianRandomField,
+      process: pending_random_processes.FunctionalVectorizedGaussianRandomField,
       coord: cx.Coordinate,
   ):
     check_holds_no_state(process, 'Random process')
@@ -357,18 +357,18 @@ class SharedRandomProcess(nnx.Module):
 
   def initial_state(
       self, rng: cx.Field
-  ) -> random_processes.VectorizedRandomFieldState:
+  ) -> pending_random_processes.VectorizedRandomFieldState:
     """Returns the state of an unconditional sample from `rng`."""
     return self.process.initial_state(rng)
 
   def advanced_state(
-      self, state: random_processes.VectorizedRandomFieldState
-  ) -> random_processes.VectorizedRandomFieldState:
+      self, state: pending_random_processes.VectorizedRandomFieldState
+  ) -> pending_random_processes.VectorizedRandomFieldState:
     """Returns `state` advanced by one step of the process."""
     return self.process.advanced_state(state)
 
   def value(
-      self, state: random_processes.VectorizedRandomFieldState
+      self, state: pending_random_processes.VectorizedRandomFieldState
   ) -> cx.Field:
     """Returns the sample of `state` on `coord`."""
     return self.process.values_of_state(state, self.coord)
@@ -383,7 +383,7 @@ class SharedRandomProcess(nnx.Module):
 
 def initial_random_states(
     processes: Mapping[str, SharedRandomProcess], rng: cx.Field | None
-) -> dict[str, random_processes.VectorizedRandomFieldState]:
+) -> dict[str, pending_random_processes.VectorizedRandomFieldState]:
   """Returns the states of unconditional samples of `processes`.
 
   Args:

@@ -30,6 +30,8 @@ from neuralgcm.plus import orography
 from neuralgcm.plus import shared_values
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
+from neuralgcm.plus.terrax_pending import random_processes as pending_random_processes
+from neuralgcm.plus.terrax_pending import diagnostics as pending_diagnostics
 from neuralgcm.plus.scripts import make_demo_model_data
 import pytest
 from terrax.atmosphere import diagnostics as atm_diagnostics
@@ -231,7 +233,7 @@ class _Surface(transforms.TransformABC):
 
 def _named_randomness(name, grids, dt, sim_units, n_fields=2, coord=None):
   """A random process whose sample a component reads as named value `name`."""
-  grf_cls = random_processes.FunctionalVectorizedGaussianRandomField
+  grf_cls = pending_random_processes.FunctionalVectorizedGaussianRandomField
   grf = grf_cls.with_range_of_scales(
       **_physics_noise_scales(grids.model, dt, sim_units, n_fields)
   )
@@ -320,9 +322,9 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
         resolution=np.timedelta64(30, 'm'),
     )
 
-  tendency_diagnostics: dict[str, diagnostics.FunctionalDiagnostic]
+  tendency_diagnostics: dict[str, pending_diagnostics.FunctionalDiagnostic]
   if shared:
-    grf_cls = random_processes.FunctionalVectorizedGaussianRandomField
+    grf_cls = pending_random_processes.FunctionalVectorizedGaussianRandomField
     surface = surface_operator(
         shared_values.SharedValueFeatures([_SHARED_GRF]),
         [
@@ -335,10 +337,10 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
         ],
     )
     tendency_diagnostics = {
-        'p_plus_e': diagnostics.FunctionalInstantDiagnostic(
+        'p_plus_e': pending_diagnostics.FunctionalInstantDiagnostic(
             extract_p_plus_e, {_P_PLUS_E: grid}
         ),
-        'precip_and_evap': diagnostics.FunctionalIntervalDiagnostic(
+        'precip_and_evap': pending_diagnostics.FunctionalIntervalDiagnostic(
             **precip_and_evap_arguments(surface)
         ),
     }
@@ -371,8 +373,10 @@ def _coupled_components(grids, model_timesteps, sim_units, *, shared, seed=0):
         **precip_and_evap_arguments(surface)
     )
     tendency_diagnostics = {
-        'p_plus_e': p_plus_e,
-        'precip_and_evap': precip_and_evap,
+        # The reference model's stateful diagnostics, which subclass the stateless
+        # ones once terrax_pending.diagnostics is replaced by terrax's own.
+        'p_plus_e': p_plus_e,  # pyrefly: ignore[bad-assignment]
+        'precip_and_evap': precip_and_evap,  # pyrefly: ignore[bad-assignment]
     }
     precip_features = feature_transforms.DiagnosticValueFeatures(
         precip_and_evap
@@ -424,8 +428,8 @@ def _components(
   ylm_grid = grids.model.ylm_grid
   dt = model_timesteps.physics_timestep
   if named:
-    instant_cls = diagnostics.FunctionalInstantDiagnostic
-    interval_cls = diagnostics.FunctionalIntervalDiagnostic
+    instant_cls = pending_diagnostics.FunctionalInstantDiagnostic
+    interval_cls = pending_diagnostics.FunctionalIntervalDiagnostic
   else:
     instant_cls = diagnostics.InstantDiagnostic
     interval_cls = diagnostics.IntervalDiagnostic
@@ -459,10 +463,14 @@ def _components(
           _physics_randomness(grids, dt, sim_units) if named else {}
       ),
       tendency_diagnostics={
+          # The reference model's stateful diagnostics, which subclass the stateless
+          # ones once terrax_pending.diagnostics is replaced by terrax's own.
+          # pyrefly: ignore[bad-assignment]
           'instant': instant_cls(
               _Extract('log_surface_pressure', 'lsp_tendency'),
               {'lsp_tendency': ylm_grid},
           ),
+          # pyrefly: ignore[bad-assignment]
           'interval': interval_cls(
               _Extract('temperature', 'temperature_tendency'),
               {
@@ -874,6 +882,9 @@ class ModelTest(parameterized.TestCase):
       built = _components(grids, model_timesteps, sim_units)
       # The stateful diagnostic of the reference model, which nothing resets.
       built.tendency_diagnostics = {
+          # A stateful diagnostic is not of the type the model takes; it is given to
+          # check that the model also rejects it when built.
+          # pyrefly: ignore[bad-assignment]
           'stateful': diagnostics.InstantDiagnostic(
               _Extract('log_surface_pressure', 'lsp_tendency'),
               {'lsp_tendency': grids.model.ylm_grid},
@@ -916,7 +927,7 @@ class ModelTest(parameterized.TestCase):
     def components(grids, model_timesteps, sim_units):
       built = _components(grids, model_timesteps, sim_units)
       built.tendency_diagnostics = {
-          'instant': diagnostics.FunctionalInstantDiagnostic(
+          'instant': pending_diagnostics.FunctionalInstantDiagnostic(
               _Extract('log_surface_pressure', 'temperature'),
               {'temperature': grids.model.ylm_grid},
           )
