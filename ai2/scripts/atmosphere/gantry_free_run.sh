@@ -7,6 +7,7 @@
 #   DRY_RUN=1 ...                                     print gantry's spec without submitting
 #   PRIORITY=normal MIN_RUNTIME=6h ...                beaker priority (default low) and the runtime guaranteed
 #                                                     before preemption (default 3h, MIN_RUNTIME_DEFAULT)
+#   CLUSTERS=ai2/cm-nimbus ...                        the clusters it may run on (default ai2/cm-droplet ai2/cm-nimbus)
 #
 # NAME names the beaker experiment (ngcm-freerun-NAME) and the wandb run (ai2cm/ngcm-era5, or
 # WANDB_ENTITY/WANDB_PROJECT); WANDB_USERNAME attributes the run to you, since the key (wandb-api-key-ai2cm-sa) is a
@@ -54,8 +55,6 @@ args=(
   --description "NeuralGCM free run: $NAME (commit $(git rev-parse --short HEAD))"
   --beaker-image "$(cat "$ROOT/ai2/latest_deps_only_image.txt")"
   --workspace ai2/ngcm
-  --cluster ai2/cm-droplet
-  --cluster ai2/cm-nimbus
   --priority "${PRIORITY:-low}"
   --min-runtime "${MIN_RUNTIME:-$MIN_RUNTIME_DEFAULT}"
   --budget ai2/atec-climate
@@ -70,6 +69,7 @@ args=(
   --install "bash ai2/scripts/atmosphere/gantry_install_scoring.sh"  # a command: gantry sources a bare script path, breaking its $0
   --yes
 )
+for cluster in ${CLUSTERS:-ai2/cm-droplet ai2/cm-nimbus}; do args+=(--cluster "$cluster"); done
 if [[ -n "${DRY_RUN:-}" ]]; then args+=(--dry-run); fi
 gantry run "${args[@]}" -- \
   python ai2/scripts/atmosphere/free_run.py "$OUTPUT_DIR" \
