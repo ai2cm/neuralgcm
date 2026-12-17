@@ -1259,6 +1259,28 @@ class AssimilationTest(parameterized.TestCase):
     ):
       _assemble(_config(False, source=_source()), components)
 
+  def test_correction_reading_forcing_it_does_not_declare_raises(self):
+    # Learned physics declares the forcing, but the model slices for the
+    # correction only the forcings the correction declares itself.
+
+    def components(grids, model_timesteps, sim_units):
+      built = _components(
+          grids, model_timesteps, sim_units, with_correction=True
+      )
+      correction = built.assimilation_corrections[_SOURCE]
+      built.assimilation_corrections[_SOURCE] = dataclasses.replace(
+          correction,
+          module=shared_values.SharedValueFeatures([_SST]),
+          randomness={},
+      )
+      return built
+
+    with self.assertRaisesRegex(
+        ValueError,
+        f"Assimilation correction of 'era5:pressure' reads.*{_SST}",
+    ):
+      _assemble(_config(False, source=_source()), components)
+
   def test_model_holds_no_simulation_state(self):
     model = _build(False, source=_source())
     held = nnx.state(
@@ -1355,7 +1377,8 @@ class CoupledTest(parameterized.TestCase):
     demo_test_utils.sample_random_processes(
         reference.learned_physics, demo_test_utils.model_rngs(rng).physics
     )
-    # Typed as the operator protocol; here it is a TransformObservationOperator.
+    # Typed as the operator base class; here it is a
+    # TransformObservationOperator.
     grf = components.operators['surface'].transform.transforms[0].randomness.random_process  # pyrefly: ignore[missing-attribute]
     [grf_rng] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(
         demo_test_utils.model_rngs(rng).shared

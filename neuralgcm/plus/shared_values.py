@@ -89,9 +89,7 @@ def check_shared_keys(
     if missing := [k for k in reader.shared_keys if k not in available]:
       raise ValueError(
           f'{component} reads shared values {missing} that are not available'
-          f' to it, available: {sorted(available)}. Learned physics reads'
-          ' only forcings and random samples, and a tendency diagnostic also'
-          ' reads values of the diagnostics before it.'
+          f' to it, available: {sorted(available)}.'
       )
 
 
@@ -115,7 +113,12 @@ def with_named_values(
     inputs: Inputs of the component, such as the prognostics.
     values: Named values available to the component.
   """
-  named = {k: values[k] for k in sorted(read_names(module))}
+  names = sorted(read_names(module))
+  if missing := [k for k in names if k not in values]:
+    raise ValueError(
+        f'Named values {missing} are read but not given: {sorted(values)}'
+    )
+  named = {k: values[k] for k in names}
   check_not_prognostics(inputs, named)
   return inputs | named
 

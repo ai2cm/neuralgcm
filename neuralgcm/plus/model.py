@@ -61,7 +61,9 @@ class ModelContext:
   """Auxiliary state of a `Model`, opaque outside of it."""
 
   physics_step: physics_step_lib.PhysicsStepContext
-  operators: dict[str, dict[str, random_processes.VectorizedRandomFieldState]]
+  operator_randomness: dict[
+      str, dict[str, random_processes.VectorizedRandomFieldState]
+  ]
   shared_randomness: dict[str, random_processes.VectorizedRandomFieldState]
 
 
@@ -121,9 +123,10 @@ class Model(nnx.Module):
   values it reads by name, see `shared_values`: forcings at the time of the
   state, samples of its shared random processes and values of the tendency
   diagnostics. Every component is called directly, holds no state and reads
-  named values from its inputs. Besides the shared values, learned physics,
-  each operator and each correction of the initializer read samples of their
-  own random processes, which the model holds with their states.
+  named values from its inputs. Besides the shared values, each operator
+  reads samples of its own random processes, which the model holds with
+  their states. The physics step does the same for learned physics, and the
+  initializer samples those of its correction anew for each initial state.
   """
 
   def __init__(
@@ -190,7 +193,7 @@ class Model(nnx.Module):
       shared_values_lib.check_shared_keys(
           operator, available | set(own), component
       )
-    initializer.check_shared_keys(available | forcings)
+    initializer.check_shared_keys(available)
     self.initializer = initializer
     self.physics_step = physics_step
     self.operators = nnx.data(dict(operators))
@@ -255,7 +258,7 @@ class Model(nnx.Module):
     shared_rngs = _split(shared_rng, len(self.shared_randomness))
     context = ModelContext(
         physics_step=self.physics_step.init_context(physics_rng),
-        operators={
+        operator_randomness={
             k: shared_values_lib.initial_random_states(
                 self.operator_randomness[k], key
             )
@@ -264,7 +267,7 @@ class Model(nnx.Module):
         shared_randomness={
             # Split as for a group of one process, so samples match those
             # of the process in a terrax model.
-            k: process.initial_state(*_split(key, 1))
+            k: shared_values_lib.initial_random_states({k: process}, key)[k]
             for (k, process), key in zip(
                 self.shared_randomness.items(), shared_rngs
             )
@@ -300,9 +303,11 @@ class Model(nnx.Module):
         prognostics,
         ModelContext(
             physics_step=physics_context,
-            operators={
+            operator_randomness={
                 k: {
-                    name: process.advanced_state(context.operators[k][name])
+                    name: process.advanced_state(
+                        context.operator_randomness[k][name]
+                    )
                     for name, process in processes.items()
                 }
                 for k, processes in self.operator_randomness.items()
@@ -358,7 +363,7 @@ class Model(nnx.Module):
     for k, query in queries.items():
       if k in self.operators:
         operator = self.operators[k]
-        random_states = state.context.operators[k]
+        random_states = state.context.operator_randomness[k]
         # Only the forcings this operator reads, so that observing with one
         # operator does not need the forcings of the others.
         named = (
