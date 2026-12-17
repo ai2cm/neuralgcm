@@ -186,6 +186,12 @@ initial values. A parameter is named by its path in the model, attribute names,
 dict keys and list positions joined by `/`, and selected by glob patterns of
 those names.
 
+**Warm start** (`InitConfig.reset_optimizer_state`): a run that starts at step
+0 from the moving average of parameters of another run's checkpoint, with a new
+optimizer state, rather than continuing that run at its step. Its model may add
+parameters to the other run's, such as those of a new observation operator,
+which start at their initial values.
+
 **Rematerialization** (remat, `training.RematConfig`): computing the
 intermediate values of a part of a rollout again in the backward pass, rather
 than keeping them in memory from the forward pass. It trades computation for

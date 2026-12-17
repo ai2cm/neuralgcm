@@ -44,12 +44,14 @@ import dacite
 from etils import epath
 from flax import nnx
 import jax
+import jax.numpy as jnp
 from neuralgcm.plus import free_run as free_run_lib
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import optimizers
+from neuralgcm.plus import partial_init
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus import training
@@ -895,6 +897,7 @@ class CalibrationConfig:
       targets: Mapping[str, Sequence[str]],
       timedelta: coordinates.TimeDelta,
       time_sample_offset: np.timedelta64,
+      skip_initialized: bool = False,
   ) -> None:
     """Sets the statistics of `model` from samples of `loader`.
 
@@ -906,6 +909,10 @@ class CalibrationConfig:
         step.
       timedelta: Initial time and target times of the first stage's rollouts.
       time_sample_offset: Interval between the initial times of samples.
+      skip_initialized: Whether `StreamNorm` modules that have statistics,
+        such as those restored from a checkpoint, keep them, normalizing
+        with them while the others collect theirs. Otherwise all collect
+        theirs.
     """
     inputs_spec, forcings_spec = rollout_specs(
         timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
@@ -928,6 +935,7 @@ class CalibrationConfig:
         time_start=start,
         time_end=end,
         batch_count=self.batch_count,
+        skip_initialized=skip_initialized,
     )
     calibrator(
         terrax_model.TerraxModel(model),
@@ -1355,9 +1363,26 @@ class WandbConfig:
 class InitConfig:
   """A checkpoint of another run that a new run starts from.
 
-  The run starts from the checkpoint's parameters, optimizer state, moving
-  average of parameters and normalization statistics, at its step: stages,
-  learning rates and evaluations continue from there, as in a resumed run.
+  By default the run continues the other run: it starts from the checkpoint's
+  parameters, optimizer state, moving average of parameters and normalization
+  statistics, at its step, so that stages, learning rates and evaluations
+  continue from there, as in a resumed run. This needs the model and
+  optimizer of the other run, and that run's trainable parameters.
+
+  With `reset_optimizer_state`, the run is a warm start instead: it starts at
+  step 0 from the checkpoint's moving average of parameters, the parameters
+  that evaluations and free runs use, as both its parameters and their moving
+  average, with its own optimizer's new state and its own stages. The
+  checkpoint is restored into the model of the other run's config, read from
+  `config.yaml` in the parent of `checkpoint_dir`, and copied into this run's
+  model by name (see `training.variable_name`), with its normalization
+  statistics. With `new_parameters`, this run's model may have parameters and
+  statistics the other run's does not, such as those of an added observation
+  operator: they keep their initial values, and calibration collects the new
+  statistics, leaving the copied ones as they are. Every other variable of
+  either model must have one of the same name and shape in the other, so that
+  nothing of the checkpoint is dropped or left at its initial value unnamed.
+
   Only a run with no checkpoint of its own starts from it; a run with one,
   e.g. restarted after preemption, resumes from that.
 
@@ -1365,14 +1390,41 @@ class InitConfig:
     checkpoint_dir: Directory of the other run's checkpoints, the
       `checkpoints` directory of its experiment directory.
     step: Step of the checkpoint.
+    reset_optimizer_state: Whether the run is a warm start, as above, rather
+      than a continuation of the other run.
+    new_parameters: Patterns of the names of this run's parameters and
+      normalization statistics that the other run's model does not have,
+      matched as `TrainableParametersConfig` matches names. Only with
+      `reset_optimizer_state`. Each pattern must match a variable.
   """
 
   checkpoint_dir: str
   step: int
+  reset_optimizer_state: bool = False
+  new_parameters: list[str] = dataclasses.field(default_factory=list)
 
   def __post_init__(self):
     if self.step < 1:
       raise ValueError(f'step must be positive, got {self.step}.')
+    if self.new_parameters and not self.reset_optimizer_state:
+      raise ValueError('new_parameters needs reset_optimizer_state.')
+    if any(not p for p in self.new_parameters):
+      raise ValueError('Patterns of new_parameters must not be empty.')
+    if len(set(self.new_parameters)) != len(self.new_parameters):
+      raise ValueError(
+          'Patterns of new_parameters must be unique, got'
+          f' {self.new_parameters}.'
+      )
+
+  def source_config(self) -> TrainConfig:
+    """Returns the config of the other run, beside its checkpoint directory."""
+    path = epath.Path(self.checkpoint_dir.rstrip('/')).parent / 'config.yaml'
+    if not path.exists():
+      raise FileNotFoundError(
+          f'No config.yaml beside {self.checkpoint_dir}, which a warm start'
+          ' builds the model of the checkpoint from.'
+      )
+    return TrainConfig.from_dict(yaml.safe_load(path.read_text()))
 
 
 @dataclasses.dataclass
@@ -1740,7 +1792,7 @@ class TrainConfig:
     calibrate = None
     if (calibration := self.calibration) is not None:
 
-      def calibrate():
+      def calibrate(skip_initialized: bool = False):
         calibration.calibrate(
             model,
             loader,
@@ -1748,7 +1800,16 @@ class TrainConfig:
             targets,
             stages[0].timedelta,
             time_sample_offset,
+            skip_initialized=skip_initialized,
         )
+
+    init_from, warm_start = self.init_from, None
+    if init_from is not None and init_from.reset_optimizer_state:
+      init = init_from
+      init_from = None
+
+      def warm_start() -> partial_init.Copied:
+        return warm_start_model(model, init, calibrate)
 
     return Training(
         model=model,
@@ -1760,7 +1821,8 @@ class TrainConfig:
         log_every=self.log_every,
         checkpoint_every=self.checkpoint_every,
         keep_checkpoint_every=self.keep_checkpoint_every,
-        init_from=self.init_from,
+        init_from=init_from,
+        warm_start=warm_start,
         evaluations=evaluations,
         loss_evaluation=loss_evaluation,
         savers=functools.partial(self._savers, options),
@@ -1782,6 +1844,7 @@ class TrainConfig:
           project=self.wandb.project,
           entity=self.wandb.entity,
           name=self.wandb.name,
+          job_type='training',
           id=self._wandb_run_id(),
           resume='allow',
           config=dataclasses.asdict(self)
@@ -2044,6 +2107,8 @@ class Training:
       timedelta.
     calibrate: Sets the model's normalization statistics before the first
       step, unless resuming. Needed if the model has `StreamNorm` modules.
+      Called with `skip_initialized=True`, it sets only those of `StreamNorm`
+      modules without statistics, see `CalibrationConfig.calibrate`.
     checkpoint_dir: Directory of checkpoints of the training state and the
       normalization statistics.
     log_every: Interval in steps between logs of the loss.
@@ -2052,7 +2117,12 @@ class Training:
     keep_checkpoint_every: Interval in steps between checkpoints kept besides
       the two latest, if any.
     init_from: Checkpoint of another run that a run without checkpoints of
-      its own starts from, if any, see `InitConfig`.
+      its own continues, if any, see `InitConfig`.
+    warm_start: Sets the model's parameters and normalization statistics
+      from a checkpoint of another run, for a run without checkpoints of its
+      own, which then starts at step 0 with a new optimizer state, if any. See
+      `InitConfig.reset_optimizer_state` and `warm_start_model`. Only without
+      `init_from`.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
@@ -2066,12 +2136,13 @@ class Training:
   trainer: training.Trainer
   stages: Sequence[Stage]
   batches: Batches
-  calibrate: Callable[[], None] | None
+  calibrate: Callable[..., None] | None
   checkpoint_dir: str
   log_every: int
   checkpoint_every: int
   keep_checkpoint_every: int | None = None
   init_from: InitConfig | None = None
+  warm_start: Callable[[], partial_init.Copied] | None = None
   evaluations: Callable[[], Sequence[_Evaluation | _FreeRunEvaluation]] = list
   loss_evaluation: Callable[[Stage], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
@@ -2166,8 +2237,17 @@ class Training:
             self.init_from.checkpoint_dir,
             options=ocp.CheckpointManagerOptions(read_only=True),
         ) as source:
+          # Its optimizer state is of the parameters it trained.
+          check_trainable_parameters(
+              source.metadata(start).custom_metadata,
+              trainable_names,
+              parameter_names=training.parameter_names(self.model),
+          )
           state, statistics = _restore(source, start, state, self.statistics())
         nnx.update(self.model, statistics)
+      elif self.warm_start is not None:
+        self.warm_start()
+        state = self.trainer.init(self.model)
       else:
         self._start()
       if start >= total_steps:
@@ -2328,6 +2408,152 @@ def _restore(
       f'The checkpoint {path} has {saved} arrays, which do not match the'
       f' {len(jax.tree.leaves(current))} of the training state and'
       ' normalization statistics.'
+  )
+
+
+def restore_moving_average(
+    config: TrainConfig, checkpoint_dir: str, step: int
+) -> tuple[model_lib.Model, nnx.State, nnx.State]:
+  """Returns a run's model, and the moving average and statistics of a checkpoint.
+
+  The checkpoint is restored as a resumed run restores one (`_restore`), into
+  the training state of the model and optimizer of `config` and of the
+  parameters it trains, built unsharded.
+
+  Args:
+    config: Config of the run that saved the checkpoint.
+    checkpoint_dir: Directory of the run's checkpoints.
+    step: Step of the checkpoint.
+
+  Returns:
+    The model of `config`, with its initial parameters and statistics, and the
+    moving average of parameters and the normalization statistics of the
+    checkpoint, of the structure of the model's.
+  """
+  model = config.model.build(
+      parallelism.Mesh(), config.model_data.load(), nnx.Rngs(config.seed)
+  )
+  params = nnx.state(model, nnx.Param)
+  trainable: nnx.filterlib.Filter = nnx.Param
+  if config.trainable_parameters is not None:
+    trainable = config.trainable_parameters.build(model)
+  trained, _ = nnx.split_state(params, trainable, ...)
+  state = training.TrainState(
+      params,
+      config.optimizer.build().init(trained),
+      params,
+      jnp.zeros((), jnp.int32),
+  )
+  statistics = nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS)
+  with ocp.CheckpointManager(
+      checkpoint_dir, options=ocp.CheckpointManagerOptions(read_only=True)
+  ) as checkpoints:
+    if step not in checkpoints.all_steps():
+      raise ValueError(
+          f'{checkpoint_dir} has no checkpoint of step {step}; it has'
+          f' {sorted(checkpoints.all_steps())}.'
+      )
+    state, statistics = _restore(checkpoints, step, state, statistics)
+  return model, state.ema_params, statistics
+
+
+def _flat_values(state: nnx.State) -> dict[str, object]:
+  """Returns the values of the variables of `state`, by name."""
+  return {
+      training.variable_name(path): variable.get_value()
+      for path, variable in nnx.to_flat_state(state)
+  }
+
+
+def warm_start_model(
+    model: model_lib.Model,
+    init: InitConfig,
+    calibrate: Callable[..., None] | None,
+) -> partial_init.Copied:
+  """Sets the parameters and statistics of `model` from `init`'s checkpoint.
+
+  See `InitConfig.reset_optimizer_state`: the checkpoint's moving average of
+  parameters and its normalization statistics are copied into the variables
+  of the same names of `model`, and calibration collects the statistics of
+  `StreamNorm` modules that got none.
+
+  Args:
+    model: The model, whose variables are set in place.
+    init: The checkpoint, with `reset_optimizer_state`.
+    calibrate: Calibration of the model's statistics, see
+      `Training.calibrate`, if any.
+
+  Returns:
+    The names of the parameters and statistics copied and left new.
+
+  Raises:
+    ValueError: If the variables of the checkpoint and of `model` do not
+      match, see `partial_init.copy_matching`, if a pattern of
+      `init.new_parameters` matches no variable of `model`, if `model` has new
+      statistics but no calibration, or if calibration changes a copied
+      statistic.
+  """
+  logging.info(
+      'Warm start from the moving average of parameters of the checkpoint of'
+      ' step %d in %s.',
+      init.step,
+      init.checkpoint_dir,
+  )
+  _, params, statistics = restore_moving_average(
+      init.source_config(), init.checkpoint_dir, init.step
+  )
+  patterns = init.new_parameters
+  params, copied_params = partial_init.copy_matching(
+      params, nnx.state(model, nnx.Param), patterns, 'parameter'
+  )
+  statistics, copied_statistics = partial_init.copy_matching(
+      statistics,
+      nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS),
+      patterns,
+      'normalization statistic',
+  )
+  new = [*copied_params.new, *copied_statistics.new]
+  for pattern in patterns:
+    if not any(partial_init.is_new(name, [pattern]) for name in new):
+      raise ValueError(
+          f'Pattern {pattern!r} of new_parameters matches no parameter or'
+          ' normalization statistic of the model.'
+      )
+  nnx.update(model, params)
+  nnx.update(model, statistics)
+  logging.info(
+      'Copied %d parameters and %d normalization statistics; %d parameters'
+      ' and %d statistics are new, at their initial values: %s',
+      len(copied_params.matched),
+      len(copied_statistics.matched),
+      len(copied_params.new),
+      len(copied_statistics.new),
+      new,
+  )
+  if copied_statistics.new:
+    if calibrate is None:
+      raise ValueError(
+          'The model has new normalization statistics, which need a'
+          ' calibration config.'
+      )
+    logging.info('Collecting the new normalization statistics.')
+    copied = _flat_values(statistics)
+    calibrate(skip_initialized=True)
+    after = _flat_values(nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS))
+    for name in copied_statistics.matched:
+      for a, b in zip(
+          jax.tree.leaves(copied[name]),
+          jax.tree.leaves(after[name]),
+          strict=True,
+      ):
+        a, b = np.asarray(a), np.asarray(b)
+        if a.shape != b.shape or a.tobytes() != b.tobytes():
+          raise ValueError(
+              f'Calibration changed the copied normalization statistic {name}.'
+          )
+  return partial_init.Copied(
+      matched=sorted([*copied_params.matched, *copied_statistics.matched]),
+      new=sorted(new),
   )
 
 
