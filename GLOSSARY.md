@@ -21,8 +21,10 @@ rather than stepped forward, such as precipitation.
 **Forcings**: data a model reads but does not predict, such as sea surface
 temperature. They reach modules as dynamic inputs.
 
-**Dynamic input** (`terrax.core.typing.DynamicInput`): a module variable set
-from forcings before each call. It changes with time but is not model state.
+**Dynamic input** (`terrax.core.typing.DynamicInput`): a value set from
+forcings before each call. It changes with time but is not model state. A
+stateful terrax module holds it in a variable; a component of a plus model
+reads it from the context of its inputs.
 
 **Simulation variable** (`terrax.core.typing.SimulationVariable`): module state
 carried between steps, such as a random process's current sample.
@@ -94,7 +96,9 @@ training data.
 
 **Random process**: random fields that evolve in time, such as a Gaussian
 random field, read by stochastic components. A `terrax.core.random_processes`
-module produces one and holds its current sample as a simulation variable.
+module produces one. A stateful terrax module holds its current sample as a
+simulation variable; a plus model holds its state in the model state and
+passes the sample in the context of the inputs.
 
 ## Data and observation
 
@@ -121,8 +125,8 @@ dynamical core may integrate on a separate, finer dycore grid, with state
 mapped between the two. Both grids share the model levels.
 
 **Model timestep**, **physics timestep** and **dycore timestep**
-(`ModelTimesteps`): nested time intervals. One call of `Model.advance`
-advances one model timestep, made of aggregation intervals (`aggregate_every`) that are
+(`ModelTimesteps`): nested time intervals. One call of `Model.advance` advances
+one model timestep, made of aggregation intervals (`aggregate_every`) that are
 in turn made of physics timesteps. Learned physics runs once per physics
 timestep, and its tendencies are held fixed over the dycore steps within it.
 Each interval must divide the one containing it exactly.
@@ -149,8 +153,8 @@ start with `nondim_` are in sim units instead.
 **Context of the inputs** (terrax `contexts.Context`): values the model
 computes and passes to a component alongside its input fields, as
 `contexts.Inputs`: dynamic inputs at the time of the state, samples of random
-processes and values of tendency diagnostics. The model holds the state behind
-them, so a component reading them has no state of its own.
+processes and values of tendency diagnostics. They are computed from the model
+state, so a component reading them has no state of its own.
 
 **Model data** (`ModelData`): values read from data files that a model is
 built from: orography, the land/sea mask and scale tables. They are meant to

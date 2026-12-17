@@ -11,9 +11,9 @@ from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import operators as operators_lib
 from neuralgcm.plus import registry
 from neuralgcm.plus import timesteps as timesteps_lib
-from terrax.core import diagnostics
 import numpy as np
 from terrax.atmosphere import diagnostics as atm_diagnostics
+from terrax.core import diagnostics
 from terrax.core import observation_operators
 
 P_PLUS_E_KEY = operators_lib.P_PLUS_E_KEY

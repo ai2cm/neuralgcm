@@ -47,7 +47,7 @@ class StatefulModelTest(absltest.TestCase):
   @pytest.mark.slow
   def test_matches_model_per_ensemble_member(self):
     model = training_test_utils.tiny_model()
-    adapter = functional_api.StatefulModel(model)
+    stateful = functional_api.StatefulModel(model)
     grid = demo_test_utils.grids().model.lon_lat_grid
     levels = coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS)
     inputs = {
@@ -67,8 +67,8 @@ class StatefulModelTest(absltest.TestCase):
     steps = 2
 
     @nnx.jit
-    def adapter_rollout(adapter, inputs, forcings, rng):
-      vectorized = _initialize(adapter, inputs, forcings, rng)
+    def stateful_rollout(stateful, inputs, forcings, rng):
+      vectorized = _initialize(stateful, inputs, forcings, rng)
       observations = []
       for _ in range(steps):
         vectorized.advance()
@@ -86,8 +86,8 @@ class StatefulModelTest(absltest.TestCase):
         )
       return observations
 
-    actual = adapter_rollout(
-        adapter,
+    actual = stateful_rollout(
+        stateful,
         _with_batch(inputs),
         _with_batch(forcings),
         cx.field(keys[None], _BATCH, _ENSEMBLE),
@@ -102,7 +102,7 @@ class StatefulModelTest(absltest.TestCase):
             self.assertEqual(dims, list(field.dims))
             positions: dict[str | None, int] = {'batch': 0, 'ensemble': member}
             index = tuple(positions.get(d, slice(None)) for d in result.dims)
-            # The adapter runs the members batched, which reorders float32
+            # The stateful model runs the members batched, which reorders float32
             # operations. Values near the kinks of the model's networks
             # amplify that at a few points to differences beyond 5% of a
             # field's spread on some CPUs, so the fields are compared by RMS:

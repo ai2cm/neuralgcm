@@ -187,6 +187,12 @@ class Model(functional_api.FunctionalModel):
     self.operators = nnx.data(dict(operators))
     self.operator_randomness = nnx.data(operator_randomness)
     self.shared_randomness = nnx.data(dict(shared_randomness))
+    # Names in the order given, see `random_processes.in_order`.
+    self._operator_names = tuple(operators)
+    self._operator_randomness_names = {
+        k: tuple(v) for k, v in operator_randomness.items()
+    }
+    self._shared_names = tuple(shared_randomness)
     self.timesteps = timesteps
     self.units = units
     self.mesh = mesh
@@ -241,19 +247,21 @@ class Model(functional_api.FunctionalModel):
             'physics_step': physics.randomness,
             'operators': {
                 k: random_processes_lib.initial_random_states(
-                    self.operator_randomness[k], key
+                    random_processes_lib.in_order(
+                        self.operator_randomness[k],
+                        self._operator_randomness_names[k],
+                    ),
+                    key,
                 )
-                for k, key in zip(self.operators, operator_rngs)
+                for k, key in zip(self._operator_names, operator_rngs)
             },
             'shared': {
                 # Split as for a group of one process, so samples match those
                 # of the process in a terrax model.
                 k: random_processes_lib.initial_random_states(
-                    {k: process}, key
+                    {k: self.shared_randomness[k]}, key
                 )[k]
-                for (k, process), key in zip(
-                    self.shared_randomness.items(), shared_rngs
-                )
+                for k, key in zip(self._shared_names, shared_rngs)
             },
         },
     )

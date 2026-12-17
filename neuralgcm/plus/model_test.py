@@ -1423,17 +1423,38 @@ class CoupledTest(parameterized.TestCase):
     ]
     self.assertNotEqual(float(scale_grad.get_value()), 0.0)
 
+  def test_diagnostics_update_in_given_order_when_traced(self):
+    def components(grids, model_timesteps, sim_units):
+      built = _coupled_components(
+          grids, model_timesteps, sim_units, shared=True
+      )
+      # `precip_and_evap` reads the value of the diagnostic before it, which
+      # by name comes after it.
+      diagnostics_by_name = built.tendency_diagnostics
+      built.tendency_diagnostics = {
+          'z_p_plus_e': diagnostics_by_name['p_plus_e'],
+          'precip_and_evap': diagnostics_by_name['precip_and_evap'],
+      }
+      return built
+
+    model = _build_coupled(components=components)
+    grids = test_utils.small_grids(False)
+    forcings = _forcings(grids)
+    state = _initial_state(model, grids)
+    advanced = nnx.jit(lambda m, s: m.advance(s, forcings))(model, state)
+    self.assertIn(_P_PLUS_E, model.diagnostic_values(advanced))
+
   def test_reading_later_diagnostic_raises(self):
     def components(grids, model_timesteps, sim_units):
       built = _coupled_components(
           grids, model_timesteps, sim_units, shared=True
       )
       # The surface operator in `precip_and_evap` reads the value of
-      # `p_plus_e`, which is not yet updated if called first. It is named to
-      # also come first by name, the order of a dict rebuilt by `nnx`.
+      # `p_plus_e`, which is not yet updated if called first. By name it
+      # comes last.
       diagnostics_by_name = built.tendency_diagnostics
       built.tendency_diagnostics = {
-          'a_precip_and_evap': diagnostics_by_name['precip_and_evap'],
+          'precip_and_evap': diagnostics_by_name['precip_and_evap'],
           'p_plus_e': diagnostics_by_name['p_plus_e'],
       }
       return built

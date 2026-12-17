@@ -196,7 +196,7 @@ def copy_state(
       shared by several submodules, which nnx lists only under the path that
       sorts first.
     ignore: Path keys of variables of either module left uncompared, such as
-      those of submodules one module replaces by shared values.
+      those of submodules one module replaces by values read from the context.
   """
   aliases = aliases or {}
   kept = lambda path: not set(path) & set(ignore)
@@ -418,7 +418,7 @@ def plus_model(
       reference_correction, correction.randomness['assimilate_grf']
   )
   # The demo's operators read their own instance of a random process and the
-  # diagnostic they are constrained by, which are shared values here.
+  # diagnostic they are constrained by, which they read from the context here.
   observation_renames = renames | {'sea_ice_embedding': 'surface_embedding'}
   ignore = (
       'randomness',
@@ -487,15 +487,16 @@ def context(
   processes of a terrax module seeded by `init_random_processes`.
   """
   randomness = randomness or {}
-  rng = cx.field(jax.random.key(seed))
-  keys = cx.cmap(lambda k: tuple(jax.random.split(k, len(randomness))))(rng)
+  states = random_processes_lib.initial_random_states(
+      randomness, cx.field(jax.random.key(seed))
+  )
   return contexts.Context(
       dynamic_inputs=functional_api.sliced_dynamic_inputs(
           [module], forcings(), inputs['time']
       ),
       randomness={
-          name: process.value(process.initial_state(key))
-          for (name, process), key in zip(randomness.items(), keys)
+          name: process.value(states[name])
+          for name, process in randomness.items()
       },
   )
 

@@ -6,14 +6,16 @@ in the context of their inputs, see `terrax.core.contexts`.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import final
+from collections.abc import Mapping, Sequence
+from typing import TypeVar, final
 
 import coordax as cx
 from flax import nnx
 import jax
 from terrax.core import functional_api
 from terrax.core import random_processes
+
+T = TypeVar('T')
 
 
 @final
@@ -57,6 +59,16 @@ class RandomProcess(nnx.Module):
         lambda key: self.value(self.initial_state(cx.field(key))),
         jax.random.key(0),
     )
+
+
+def in_order(values: Mapping[str, T], names: Sequence[str]) -> dict[str, T]:
+  """Returns the `values` of `names`, in the order of `names`.
+
+  A module that reads a dict it holds in the order given to it keeps the
+  names beside it and reads it with this function: `nnx` rebuilds the dicts
+  of a module in the order of their sorted keys inside its transforms.
+  """
+  return {name: values[name] for name in names}
 
 
 def initial_random_states(

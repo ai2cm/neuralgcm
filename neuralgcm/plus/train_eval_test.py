@@ -28,9 +28,9 @@ class EvaluationTest(absltest.TestCase):
   @pytest.mark.slow
   def test_matches_rollout_trainer(self):
     model = training_test_utils.tiny_model()
-    adapter = functional_api.StatefulModel(nnx.clone(model))
+    stateful = functional_api.StatefulModel(nnx.clone(model))
     reference = training_test_utils.rollout_trainer(
-        adapter, self.create_tempdir().full_path
+        stateful, self.create_tempdir().full_path
     )
     stage = reference.train_schedule.stages[0]
     (eval_schema,) = reference.eval_schedule.stages

@@ -216,6 +216,8 @@ class AssimilationInitializer(Initializer):
     self.units = units
     self.correction = correction
     self.correction_randomness = nnx.data(dict(correction_randomness))
+    # Names in the order given, see `random_processes.in_order`.
+    self._correction_randomness_names = tuple(correction_randomness)
     self.correction_timedelta = correction_timedelta
     self.to_modal_with_div_curl = atm_transforms.ToModalWithDivCurl(grids.model)
     self.clip = transforms.ClipWavenumbers.for_grids(
@@ -327,7 +329,10 @@ class AssimilationInitializer(Initializer):
     """Returns `state` plus the correction computed from `correction_inputs`."""
     assert self.correction is not None
     random_states = random_processes_lib.initial_random_states(
-        self.correction_randomness, rng
+        random_processes_lib.in_order(
+            self.correction_randomness, self._correction_randomness_names
+        ),
+        rng,
     )
     samples = {
         name: self.correction_randomness[name].value(random_state)

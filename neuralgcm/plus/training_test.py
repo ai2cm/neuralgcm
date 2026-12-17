@@ -31,9 +31,9 @@ class TrainerTest(absltest.TestCase):
     model = training_test_utils.tiny_model()
     # Plain gradient descent, so that updates are proportional to gradients.
     optimizer = optax.sgd(1.0)
-    adapter = functional_api.StatefulModel(nnx.clone(model))
+    stateful = functional_api.StatefulModel(nnx.clone(model))
     reference = training_test_utils.rollout_trainer(
-        adapter, self.create_tempdir().full_path, optimizer
+        stateful, self.create_tempdir().full_path, optimizer
     )
     _, _, experiment_state = reference.initialize_experiment()
     train_iter, reference_step, _ = reference.build_train_and_eval_iterators(0)

@@ -59,9 +59,9 @@ class PhysicsStep(nnx.Module):
   dynamical core, advances `time`, advances diagnostic clocks and finally
   advances random processes, which therefore take one value per physics step.
 
-  The step holds the state of its components and calls them with
-  `terrax.core.contexts.Inputs`, whose context has the values they read
-  besides the prognostics: forcings at the time of the prognostics and the
+  The step holds no state. It is passed the state of its components and calls
+  them with `terrax.core.contexts.Inputs`, whose context has the values they
+  read besides the prognostics: forcings at the time of the prognostics and the
   samples of shared random processes given to the step, for learned physics
   the samples of the step's own random processes, and for tendency
   diagnostics the values of the diagnostics updated earlier in the same step,
@@ -109,6 +109,9 @@ class PhysicsStep(nnx.Module):
     self.timestep = timestep
     self.tendency_diagnostics = nnx.data(dict(tendency_diagnostics))
     self.randomness = nnx.data(dict(randomness))
+    # Names in the order given, see `random_processes.in_order`.
+    self._diagnostic_names = tuple(tendency_diagnostics)
+    self._randomness_names = tuple(randomness)
 
   def components(self) -> list[nnx.Module]:
     """Returns the components the step calls directly."""
@@ -127,7 +130,10 @@ class PhysicsStep(nnx.Module):
     """
     return PhysicsStepContext(
         randomness=random_processes_lib.initial_random_states(
-            self.randomness, rng
+            random_processes_lib.in_order(
+                self.randomness, self._randomness_names
+            ),
+            rng,
         ),
         tendency_diagnostics={
             k: d.initial_state() for k, d in self.tendency_diagnostics.items()
@@ -182,7 +188,9 @@ class PhysicsStep(nnx.Module):
     )
     diagnostic_states = {}
     diagnostic_values: State = {}
-    for name, diagnostic in self.tendency_diagnostics.items():
+    for name, diagnostic in random_processes_lib.in_order(
+        self.tendency_diagnostics, self._diagnostic_names
+    ).items():
       diagnostic_states[name] = diagnostic.updated_state(
           context.tendency_diagnostics[name],
           tendencies,
