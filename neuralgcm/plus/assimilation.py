@@ -13,7 +13,6 @@ from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
-from terrax.core import learned_transforms
 from terrax.core import transforms
 
 _COMPONENT = 'Assimilation correction'
@@ -91,7 +90,7 @@ class AssimilationCorrectionConfig:
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
       levels: coordinates.PressureLevels,
-  ) -> learned_transforms.ForwardTowerTransform:
+  ) -> features_lib.ColumnNetwork:
     """Builds the correction.
 
     Args:
@@ -100,19 +99,11 @@ class AssimilationCorrectionConfig:
       levels: Pressure levels of the data.
 
     Returns:
-      Correction mapping nondimensional data on `levels`, with `time`, to
-      nodal corrections keyed by model state variables, with winds as
+      Correction mapping nondimensional data on `levels`, with `time`, the
+      forcing values it reads and samples of random fields to nodal
+      corrections keyed by model state variables, with winds as
       `u_component_of_wind` and `v_component_of_wind`.
     """
-    selected = features_lib.component_features(
-        component=_COMPONENT,
-        features=features,
-        names=self.features,
-        randomness=self.randomness,
-        shared_randomness=self.shared_randomness,
-        parts=parts,
-        reads_state=False,
-    )
     timedelta = self.timedelta_coord()
     data_coord = cx.coords.compose(
         *([timedelta] if timedelta is not None else []), levels, parts.grid
@@ -131,27 +122,34 @@ class AssimilationCorrectionConfig:
             compute_grads_transform=parts.gradients,
         ),
     ])
-    raw_features = transforms.Merge(
-        {k: f.transform for k, f in selected.items()}
-        | {_INPUT_STATE: input_state}
+    component_features = features_lib.component_features(
+        component=_COMPONENT,
+        features=features,
+        names=self.features,
+        randomness=self.randomness,
+        shared_randomness=self.shared_randomness,
+        parts=parts,
+        own_key=_INPUT_STATE,
+        own_inputs=input_state,
+        reads_state=False,
     )
     model_levels = parts.grids.levels
     split_axes: dict[str, cx.Coordinate] = {_SURFACE_PRESSURE: cx.Scalar()} | {
         k: model_levels for k in ('temperature', *_WINDS, *parts.tracers)
     }
-    return features_lib.normalized_column_network(
+    return features_lib.column_network(
+        features=component_features,
         input_shapes=input_shapes,
-        raw_features=raw_features,
         target_split_axes=split_axes,
         network_factory=self.network.column_network_factory(),
         mesh=parts.mesh,
         rngs=parts.rngs,
-        skip_normalization=features_lib.normalized_keys(selected, input_shapes),
         independent_axes=(levels,),
-        post_norm_transforms=(transforms.TanhClip(self.input_clip),),
+        input_clip=self.input_clip,
         out_transform=model_data_lib.standardize_from_normalized(
             parts.data.scale_table(self.correction_scales),
             tuple(split_axes),
             model_levels,
         ),
+        result_sharding_schema='vertical',
     )

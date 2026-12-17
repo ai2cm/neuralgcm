@@ -17,25 +17,19 @@ from neuralgcm.plus import initializers as initializers_lib
 from neuralgcm.plus import learned_physics as learned_physics_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import model_units as model_units_lib
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import operators as operators_lib
 from neuralgcm.plus import orography as orography_lib
 from neuralgcm.plus import physics_step as physics_step_lib
-from neuralgcm.plus import shared_values as shared_values_lib
-from neuralgcm.plus import tendency_diagnostics as tendency_diagnostics_lib
 from neuralgcm.plus import timesteps as timesteps_lib
+from neuralgcm.plus import water_budget as water_budget_lib
 import numpy as np
 from terrax.core import data_specs
-from terrax.core import diagnostics
-from terrax.core import dynamic_io
-from terrax.core import module_utils
-from terrax.core import observation_operators
 from terrax.core import parallelism
 from terrax.core import typing
 from terrax.core import units
 
 State = dict[str, cx.Field]
-Forcings = nnx_adapter.Forcings
+Forcings = features_lib.Forcings
 NONDIM_PREFIX = model_units_lib.NONDIM_PREFIX
 DIAGNOSTICS_KEY = 'diagnostics'
 
@@ -58,27 +52,24 @@ Remat = Literal['none', 'physics_step', 'aggregation', 'timestep']
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
-class ModelContext:
-  """Auxiliary state of a `Model`, opaque outside of it."""
-
-  physics_step: physics_step_lib.PhysicsStepContext
-  operators: dict[str, nnx_adapter.NnxContext]
-  shared_randomness: dict[str, nnx_adapter.NnxContext]
-
-
-@jax.tree_util.register_dataclass
-@dataclasses.dataclass(frozen=True)
 class ModelState:
   """Complete state of a `Model`.
 
+  Everything but `prognostics` is created by `Model.initial_state` and
+  returned by `Model.step`, to be passed back to the model unchanged.
+
   Attributes:
     prognostics: Nondimensional prognostic fields, including `time`.
-    context: Auxiliary state, such as random process samples and diagnostic
-      accumulators, to be passed back to the model unchanged.
+    physics_step: State of the physics step: the random fields of learned
+      physics and the diagnostics of the water budget.
+    operator_randomness: States of the random fields of each operator.
+    shared_randomness: States of the shared random fields.
   """
 
   prognostics: State
-  context: ModelContext
+  physics_step: physics_step_lib.PhysicsStepState
+  operator_randomness: dict[str, features_lib.RandomStates]
+  shared_randomness: features_lib.RandomStates
 
 
 StepFn = Callable[['Model', ModelState], ModelState]
@@ -117,12 +108,11 @@ class Model(nnx.Module):
     state = model.step(state, forcings)
     observations = model.observe(state, queries, forcings)
 
-  Forcings are datasets of dynamic inputs, keyed like model inputs, passed to
-  every dynamic input module of the wrapped components. The model adds shared
-  values to them, see `shared_values`: samples of its shared random processes
-  and values of the tendency diagnostics. Operators and the initializer read
-  the shared values of the state they are given, and components of the physics
-  step those described in `PhysicsStep`.
+  Forcings are datasets of dynamic inputs, keyed like model inputs. The model
+  holds weights and no simulation state: every component is called with its
+  inputs, the forcing variables it declares, sliced at the time of those
+  inputs, samples of its own and of the shared random fields, and, for
+  operators, the diagnostic values of the state.
   """
 
   def __init__(
@@ -130,14 +120,12 @@ class Model(nnx.Module):
       *,
       initializer: initializers_lib.Initializer,
       physics_step: physics_step_lib.PhysicsStep,
-      operators: Mapping[str, nnx_adapter.NnxAdapter],
+      operators: Mapping[str, operators_lib.Operator],
       timesteps: timesteps_lib.ModelTimesteps,
       units: model_units_lib.ModelUnits,
       mesh: parallelism.Mesh,
-      shared_randomness: (
-          Mapping[str, shared_values_lib.SharedRandomProcess] | None
-      ) = None,
-      remat: Remat = 'none',
+      shared_randomness: Mapping[str, features_lib.RandomField],
+      remat: Remat,
   ):
     """Initializes the model.
 
@@ -151,28 +139,13 @@ class Model(nnx.Module):
       mesh: Mesh constraining the sharding of prognostics passed to
         operators. Other arrays are sharded by the meshes of the components
         that compute them, such as the grids' spherical harmonic transforms.
-      shared_randomness: Random processes whose samples are shared values,
-        keyed by the name of their sample. They advance with every physics
-        step.
+      shared_randomness: Random fields whose samples several components
+        read, keyed by the name of their sample. They advance with every
+        physics step.
       remat: Granularity of rematerialization in `step`.
     """
     _validate_remat(remat)
     _check_operator_keys(operators)
-    shared_randomness = shared_randomness or {}
-    nnx_adapter.check_no_shared_state([
-        *physics_step.adapters(),
-        *(p.process for p in shared_randomness.values()),
-        *operators.values(),
-        *module_utils.retrieve_subclass_modules(
-            initializer, nnx_adapter.NnxAdapter
-        ),
-    ])
-    available = physics_step.check_shared_keys(shared_randomness)
-    for name, operator in operators.items():
-      shared_values_lib.check_shared_keys(
-          operator.module, available, f'Operator {name!r}'
-      )
-    shared_values_lib.check_shared_keys(initializer, available, 'Initializer')
     self.initializer = initializer
     self.physics_step = physics_step
     self.operators = nnx.data(dict(operators))
@@ -209,12 +182,11 @@ class Model(nnx.Module):
       self,
   ) -> dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]:
     """Specs of the forcings that the model's components read."""
-    return operator_utils.merge_inputs_specs(*(
-        module.inputs_spec
-        for module in module_utils.retrieve_subclass_modules(
-            self, dynamic_io.DynamicInputModule
-        )
-    ))
+    return features_lib.forcings_spec([
+        *self.initializer.forcing_reads,
+        *self.physics_step.forcing_reads,
+        *(r for op in self.operators.values() for r in op.forcing_reads),
+    ])
 
   def initial_state(
       self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
@@ -223,11 +195,11 @@ class Model(nnx.Module):
 
     Args:
       inputs: Input datasets read by the initializer.
-      forcings: Dynamic inputs at the initial time, read by learned
+      forcings: Forcing datasets covering the initial time, read by learned
         components of the initializer.
-      rng: Key for random processes. It is split into keys for the physics
-        step, the operators, the initializer and the shared random processes,
-        and the keys of operators and shared random processes are split again
+      rng: Key for random fields. It is split into keys for the physics
+        step, the operators, the initializer and the shared random fields,
+        and the keys of operators and shared random fields are split again
         across them in order.
 
     Returns:
@@ -236,70 +208,60 @@ class Model(nnx.Module):
     physics_rng, operators_rng, initializer_rng, shared_rng = _split(rng, 4)
     operator_rngs = _split(operators_rng, len(self.operators))
     shared_rngs = _split(shared_rng, len(self.shared_randomness))
-    context = ModelContext(
-        physics_step=self.physics_step.init_context(physics_rng),
-        operators={
-            k: op.init_context(key)
+    shared_randomness = {}
+    for (k, field), key in zip(self.shared_randomness.items(), shared_rngs):
+      shared_randomness |= features_lib.initial_random_states({k: field}, key)
+    prognostics = self.initializer(
+        inputs,
+        forcings,
+        initializer_rng,
+        features_lib.random_samples(self.shared_randomness, shared_randomness),
+    )
+    return ModelState(
+        prognostics=prognostics,
+        physics_step=self.physics_step.initial_state(physics_rng),
+        operator_randomness={
+            k: features_lib.initial_random_states(op.randomness, key)
             for (k, op), key in zip(self.operators.items(), operator_rngs)
         },
-        shared_randomness={
-            k: process.init_context(key)
-            for (k, process), key in zip(
-                self.shared_randomness.items(), shared_rngs
-            )
-        },
+        shared_randomness=shared_randomness,
     )
-    forcings = shared_values_lib.with_shared_values(
-        forcings, self._shared_values(context)
-    )
-    prognostics = self.initializer(inputs, forcings, initializer_rng)
-    return ModelState(prognostics, context)
 
-  def _random_samples(self, context: ModelContext) -> State:
-    return {
-        k: p.value(context.shared_randomness[k])
-        for k, p in self.shared_randomness.items()
-    }
-
-  def _shared_values(self, context: ModelContext) -> State:
-    return shared_values_lib.merge_shared_values(
-        self._random_samples(context),
-        self.physics_step.diagnostic_values(context.physics_step),
-        'tendency diagnostics',
+  def _shared_samples(self, state: ModelState) -> features_lib.Samples:
+    return features_lib.random_samples(
+        self.shared_randomness, state.shared_randomness
     )
 
   def _physics_step(self, state: ModelState, forcings: Forcings) -> ModelState:
-    context = state.context
-    prognostics, physics_context = self.physics_step(
+    prognostics, physics_step_state = self.physics_step(
         state.prognostics,
-        context.physics_step,
+        state.physics_step,
         forcings,
-        self._random_samples(context),
+        self._shared_samples(state),
     )
     return ModelState(
-        prognostics,
-        ModelContext(
-            physics_step=physics_context,
-            operators={
-                k: op.advance(context.operators[k])
-                for k, op in self.operators.items()
-            },
-            shared_randomness={
-                k: p.advance(context.shared_randomness[k])
-                for k, p in self.shared_randomness.items()
-            },
+        prognostics=prognostics,
+        physics_step=physics_step_state,
+        operator_randomness={
+            k: features_lib.advanced_random_states(
+                op.randomness, state.operator_randomness[k]
+            )
+            for k, op in self.operators.items()
+        },
+        shared_randomness=features_lib.advanced_random_states(
+            self.shared_randomness, state.shared_randomness
         ),
     )
 
   def step(self, state: ModelState, forcings: Forcings) -> ModelState:
     """Returns `state` advanced by one model timestep.
 
-    Random processes of operators and shared random processes advance with
-    every physics step, like those of the physics step.
+    Random fields of operators and shared random fields advance with every
+    physics step, after those of the physics step.
 
     Args:
       state: State to advance.
-      forcings: Dynamic inputs covering the timestep.
+      forcings: Forcing datasets covering the timestep.
 
     Returns:
       The advanced state.
@@ -330,21 +292,28 @@ class Model(nnx.Module):
     prognostics = self.mesh.with_sharding_constraint(
         state.prognostics, 'vertical'
     )
-    forcings = shared_values_lib.with_shared_values(
-        forcings, self._shared_values(state.context)
-    )
+    shared_samples = self._shared_samples(state)
+    diagnostics = self.physics_step.diagnostic_values(state.physics_step)
     outputs = {}
     for k, query in queries.items():
       if k in self.operators:
-        outputs[k], _ = self.operators[k].apply(
-            state.context.operators[k],
-            forcings,
-            lambda m, q=query: m.observe(prognostics, q),
+        operator = self.operators[k]
+        outputs[k] = operator.observe(
+            prognostics,
+            features_lib.sliced_forcings(
+                operator.forcing_reads, forcings, prognostics['time']
+            ),
+            shared_samples
+            | features_lib.random_samples(
+                operator.randomness, state.operator_randomness[k]
+            ),
+            diagnostics,
+            query,
         )
       elif k == DIAGNOSTICS_KEY:
-        values = self.physics_step.diagnostic_values(state.context.physics_step)
-        operator = observation_operators.DataObservationOperator(values)
-        outputs[k] = operator.observe({}, query)
+        outputs[k] = operators_lib.DiagnosticsOperator(diagnostics).observe(
+            prognostics, {}, {}, diagnostics, query
+        )
       else:
         raise ValueError(
             f'No observation operator for key {k!r}, available:'
@@ -362,15 +331,15 @@ class Model(nnx.Module):
 
     Query keys prefixed with `'nondim_'` are served in simulation units, and
     other keys in physical units, with `Field` entries of their queries
-    nondimensionalized before evaluation. The `'diagnostics'` key serves
-    tendency diagnostics; query them as `'nondim_diagnostics'` unless their
+    nondimensionalized before evaluation. The `'diagnostics'` key serves the
+    diagnostic values of the physics step; query them as `'nondim_diagnostics'` unless their
     names have physical units in `units_mapping`. Observing does not change
     the state.
 
     Args:
       state: State to observe.
       queries: Queries keyed by operator name or `'diagnostics'`.
-      forcings: Dynamic inputs read by operators.
+      forcings: Forcing datasets read by operators.
 
     Returns:
       Observations keyed like `queries`.
@@ -429,30 +398,22 @@ class _ModelComponents:
   """Learned and diagnostic components of a model, see `ModelConfig._assemble`.
 
   Attributes:
-    learned_physics: Maps nondimensional prognostics, including `time`, to
-      tendencies of every other prognostic.
-    tendency_diagnostics: Diagnostic modules called with the tendencies of
-      every physics step, in order.
+    learned_physics: Maps nondimensional prognostics, including `time`, the
+      forcing values it reads and samples of random fields to tendencies of
+      every other prognostic.
+    water_budget: Diagnoses the water budget of every physics step, if any.
     operators: Observation operators on nondimensional prognostics.
     assimilation_corrections: Learned corrections of assimilation sources,
       keyed by source name.
-    shared_randomness: Random processes whose samples are shared by several
-      components, keyed by the name of their sample, see `shared_values`.
+    shared_randomness: Random fields whose samples several components read,
+      keyed by the name of their sample.
   """
 
-  learned_physics: nnx.Module
-  tendency_diagnostics: dict[str, diagnostics.DiagnosticModule] = (
-      dataclasses.field(default_factory=dict)
-  )
-  operators: dict[str, typing.ObservationOperator] = dataclasses.field(
-      default_factory=dict
-  )
-  assimilation_corrections: dict[
-      str, initializers_lib.AssimilationCorrection
-  ] = dataclasses.field(default_factory=dict)
-  shared_randomness: dict[str, shared_values_lib.SharedRandomProcess] = (
-      dataclasses.field(default_factory=dict)
-  )
+  learned_physics: features_lib.Component
+  water_budget: water_budget_lib.WaterBudget | None
+  operators: dict[str, operators_lib.Operator]
+  assimilation_corrections: dict[str, initializers_lib.AssimilationCorrection]
+  shared_randomness: dict[str, features_lib.RandomField]
 
 
 @dataclasses.dataclass
@@ -469,9 +430,8 @@ class ModelConfig:
     features: Features read by learned components, by name, see `features`.
     shared_randomness: Random processes whose samples several components
       read, by sample name. Each advances once per physics step.
-    tendency_diagnostics: Diagnostics of the tendencies of every physics
-      step, in the order they are computed. A diagnostic's values are shared
-      with operators and with the diagnostics after it.
+    water_budget: The water budget diagnosed in every physics step, if any.
+      Operators that constrain precipitation or evaporation need it.
     operators: Observation operators, by dataset key.
     prognostics_data_key: Key of the prognostics dataset read at
       initialization and of the operator observing prognostics.
@@ -497,9 +457,7 @@ class ModelConfig:
   shared_randomness: dict[str, features_lib.RandomFieldConfig] = (
       dataclasses.field(default_factory=dict)
   )
-  tendency_diagnostics: dict[
-      str, tendency_diagnostics_lib.TendencyDiagnosticSelector
-  ] = dataclasses.field(default_factory=dict)
+  water_budget: water_budget_lib.WaterBudgetConfig | None = None
   operators: dict[str, operators_lib.OperatorSelector] = dataclasses.field(
       default_factory=dict
   )
@@ -511,16 +469,57 @@ class ModelConfig:
 
   def __post_init__(self):
     _validate_remat(self.remat)
-    observed = [
-        k for d in self.tendency_diagnostics.values() for k in d.operator_keys
-    ]
+    accumulation = None
+    if self.water_budget is not None:
+      accumulation = self.water_budget.accumulation
+    observed = []
+    if accumulation is not None and accumulation.observed_as is not None:
+      observed.append(accumulation.observed_as)
     keys = [*self.operators, *observed, self.prognostics_data_key]
     _check_operator_keys(keys)
     if duplicates := sorted({k for k in keys if keys.count(k) > 1}):
       raise ValueError(
           f'Operator keys {duplicates} are used more than once, by operators,'
-          ' diagnostics observed as operators or the prognostics operator.'
+          ' the accumulation observed as an operator or the prognostics'
+          ' operator.'
       )
+    for name, selector in self.operators.items():
+      if selector.operator.reads_water_budget and self.water_budget is None:
+        raise ValueError(
+            f'Operator {name!r} constrains the water budget, which needs'
+            ' `water_budget` to be configured.'
+        )
+    if accumulation is not None:
+      if accumulation.operator not in self.operators:
+        raise ValueError(
+            f'The accumulation reads operator {accumulation.operator!r},'
+            f' available: {sorted(self.operators)}.'
+        )
+      randomness = self.operators[accumulation.operator].operator.randomness
+      if randomness:
+        raise ValueError(
+            f'Operator {accumulation.operator!r} observes evaporation in the'
+            ' physics step, so it cannot have random fields of its own,'
+            f' {sorted(randomness)}; use shared randomness.'
+        )
+    readers = {
+        'Learned physics': self.learned_physics.shared_randomness,
+        **{
+            f'Operator {k!r}': s.operator.shared_randomness
+            for k, s in self.operators.items()
+        },
+        **{
+            f'Assimilation correction {k!r}': s.correction.shared_randomness
+            for k, s in self.assimilation_sources.items()
+            if s.correction is not None
+        },
+    }
+    for reader, names in readers.items():
+      if unknown := [n for n in names if n not in self.shared_randomness]:
+        raise ValueError(
+            f'{reader} reads shared randomness {unknown} that is not defined,'
+            f' available: {sorted(self.shared_randomness)}.'
+        )
 
   def build(
       self,
@@ -573,6 +572,7 @@ class ModelConfig:
         sim_units=sim_units,
         tracers=tracers,
         physics_timestep=timesteps.physics_timestep,
+        shared_randomness=self.shared_randomness,
         rngs=rngs,
     )
     return _ModelParts(
@@ -592,38 +592,25 @@ class ModelConfig:
       The components.
     """
     feature_parts = parts.feature_parts
-    shared_randomness = {
-        name: shared_values_lib.SharedRandomProcess(
-            config.build(feature_parts), feature_parts.grid
-        )
-        for name, config in self.shared_randomness.items()
-    }
-    shapes = {k: v.sample_shape() for k, v in shared_randomness.items()}
-    with feature_parts.shared_values.placeholders(shapes):
-      return self._build_components_from_feature_parts(
-          feature_parts, shared_randomness
-      )
-
-  def _build_components_from_feature_parts(
-      self,
-      feature_parts: features_lib.FeatureParts,
-      shared_randomness: dict[str, shared_values_lib.SharedRandomProcess],
-  ) -> _ModelComponents:
+    # Built first, since components read the shapes of their samples.
+    shared_randomness = feature_parts.shared_randomness
     features = features_lib.build_features(self.features, feature_parts)
-    operators: dict[str, typing.ObservationOperator] = {
+    operators = {
         k: op.build(k, features, feature_parts)
         for k, op in self.operators.items()
     }
-    tendency_diagnostics = {}
-    for name, selector in self.tendency_diagnostics.items():
-      diagnostic = selector.build(feature_parts, operators)
-      tendency_diagnostics[name] = diagnostic
-      operators |= selector.build_observers(
-          diagnostic, feature_parts.shared_values
-      )
+    water_budget = None
+    if self.water_budget is not None:
+      water_budget = self.water_budget.build(feature_parts, operators)
+      accumulation = self.water_budget.accumulation
+      if accumulation is not None and accumulation.observed_as is not None:
+        assert water_budget.accumulation is not None
+        operators[accumulation.observed_as] = operators_lib.DiagnosticsOperator(
+            water_budget.accumulation.value_names
+        )
     return _ModelComponents(
         learned_physics=self.learned_physics.build(features, feature_parts),
-        tendency_diagnostics=tendency_diagnostics,
+        water_budget=water_budget,
         operators=operators,
         assimilation_corrections={
             name: correction
@@ -656,19 +643,17 @@ class ModelConfig:
           f'Operator key {self.prognostics_data_key!r} is reserved for the'
           ' prognostics operator.'
       )
-    operators = {
-        self.prognostics_data_key: (
+    operators: dict[str, operators_lib.Operator] = {
+        self.prognostics_data_key: operators_lib.PrognosticsOperator(
             operator_utils.primitive_equations_state_operator(grids.model)
         )
-    } | components.operators
+    }
+    operators |= components.operators
     physics_step = physics_step_lib.PhysicsStep(
-        learned_physics=nnx_adapter.NnxAdapter(components.learned_physics),
+        learned_physics=components.learned_physics,
         dycore=parts.dycore,
         timestep=parts.timesteps.physics_timestep,
-        tendency_diagnostics={
-            k: nnx_adapter.NnxAdapter(d)
-            for k, d in components.tendency_diagnostics.items()
-        },
+        water_budget=components.water_budget,
     )
     corrections = components.assimilation_corrections
     if unknown := set(corrections) - set(self.assimilation_sources):
@@ -697,11 +682,7 @@ class ModelConfig:
     return Model(
         initializer=initializer,
         physics_step=physics_step,
-        operators={
-            # Built operators are nnx modules; their Protocol type omits it.
-            k: nnx_adapter.NnxAdapter(op)  # pyrefly: ignore[bad-argument-type]
-            for k, op in operators.items()
-        },
+        operators=operators,
         timesteps=parts.timesteps,
         units=parts.units,
         mesh=grids.model.mesh,

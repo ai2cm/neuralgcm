@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from typing import final
 
+from flax import nnx
 from neuralgcm.base import parameterizations
 from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import features as features_lib
@@ -16,6 +18,66 @@ from terrax.core import transforms
 _COMPONENT = 'Learned physics'
 _PROGNOSTICS = 'prognostics'
 _SURFACE_PRESSURE = 'log_surface_pressure'
+
+State = features_lib.State
+
+
+@final
+class LearnedPhysics(nnx.Module):
+  """Maps prognostics to their tendencies with a network of each column."""
+
+  def __init__(
+      self,
+      features: features_lib.ComponentFeatures,
+      parameterization: parameterizations.ModalParameterization,
+  ):
+    """Initializes the learned physics.
+
+    Args:
+      features: The features the network reads.
+      parameterization: Maps the fields of `features` to modal tendencies, as
+        its `features_transform` reads them in place of prognostics.
+    """
+    self.features = features
+    self.parameterization = parameterization
+
+  @property
+  def forcing_reads(self) -> tuple[features_lib.ForcingRead, ...]:
+    """The forcing variables the features read."""
+    return self.features.forcing_reads
+
+  @property
+  def randomness(self) -> dict[str, features_lib.RandomField]:
+    """The random fields only this component reads, by feature name."""
+    return self.features.randomness
+
+  def __call__(
+      self,
+      prognostics: State,
+      forcing_values: features_lib.ForcingValues,
+      samples: features_lib.Samples,
+  ) -> State:
+    """Returns nondimensional tendencies of every prognostic but `time`.
+
+    Args:
+      prognostics: Nondimensional prognostics, including `time`.
+      forcing_values: Variables of `forcing_reads` at the prognostics' time.
+      samples: Samples of `randomness` and of shared random fields.
+    """
+    normalize = self.parameterization.features_transform
+    assert normalize is not None  # Set by `LearnedPhysicsConfig.build`.
+    # The parameterization computes features from prognostics alone, so it
+    # is given the forcing values and samples of this call bound to them.
+    features = lambda inputs: normalize(
+        self.features(inputs, forcing_values, samples)
+    )
+    parameterization = dataclasses.replace(
+        self.parameterization,
+        # The parameterization only calls its features transform here, so a
+        # plain function suffices for its `Transform` type.
+        features_transform=features,  # pyrefly: ignore[bad-argument-type]
+    )
+    return parameterization(prognostics)
 
 
 @dataclasses.dataclass
@@ -63,7 +125,7 @@ class LearnedPhysicsConfig:
       self,
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
-  ) -> parameterizations.ModalParameterization:
+  ) -> LearnedPhysics:
     """Builds the learned physics.
 
     Args:
@@ -73,25 +135,24 @@ class LearnedPhysicsConfig:
     Returns:
       Learned physics mapping prognostics to their tendencies.
     """
-    selected = features_lib.component_features(
+    component_features = features_lib.component_features(
         component=_COMPONENT,
         features=features,
         names=self.features,
         randomness=self.randomness,
         shared_randomness=self.shared_randomness,
         parts=parts,
+        own_key=_PROGNOSTICS,
+        own_inputs=parts.prognostics,
+        reads_state=True,
     )
     state_shapes = parts.state_shapes
-    raw_features = transforms.Merge(
-        {k: f.transform for k, f in selected.items()}
-        | {_PROGNOSTICS: parts.prognostics}
-    )
-    feature_shapes = raw_features.output_shapes(state_shapes)
+    feature_shapes = component_features.output_shapes(state_shapes)
     levels = parts.grids.levels
     norm = features_lib.stream_norm(
         feature_shapes,
         independent_axes=(levels,),
-        skip=features_lib.normalized_keys(selected, state_shapes),
+        skip=component_features.normalized_keys(state_shapes),
     )
     ylm_map = parts.grids.model
     tendency_variables = (
@@ -106,14 +167,15 @@ class LearnedPhysicsConfig:
       modal_filter = self.filter.build(
           ylm_map, parts.physics_timestep, parts.sim_units
       )
-    return parameterizations.ModalParameterization.build_using_factories(
-        input_state_shapes=state_shapes,
+    build = parameterizations.ModalParameterization.build_using_factories
+    parameterization = build(
+        # The shapes of the fields that `features_transform` reads.
+        input_state_shapes=feature_shapes,
         ylm_map=ylm_map,
         levels=levels,
         volume_field_names=features_lib.volume_variables(parts.tracers),
         surface_field_names=(_SURFACE_PRESSURE,),
         features_transform=transforms.Sequential([
-            raw_features,
             norm,
             transforms.TanhClip(self.input_clip),
         ]),
@@ -134,3 +196,4 @@ class LearnedPhysicsConfig:
         rngs=parts.rngs,
         mesh=parts.mesh,
     )
+    return LearnedPhysics(component_features, parameterization)

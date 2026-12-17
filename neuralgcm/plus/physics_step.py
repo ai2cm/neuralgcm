@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 import dataclasses
 from typing import final
 
@@ -10,8 +10,8 @@ import coordax as cx
 from flax import nnx
 import jax
 from neuralgcm.plus import dycore as dycore_lib
-from neuralgcm.plus import nnx_adapter
-from neuralgcm.plus import shared_values as shared_values_lib
+from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import water_budget as water_budget_lib
 import numpy as np
 
 State = dict[str, cx.Field]
@@ -19,11 +19,16 @@ State = dict[str, cx.Field]
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
-class PhysicsStepContext:
-  """Auxiliary state of a `PhysicsStep`, opaque outside of it."""
+class PhysicsStepState:
+  """State of a `PhysicsStep` besides prognostics, opaque outside of it.
 
-  learned_physics: nnx_adapter.NnxContext
-  tendency_diagnostics: dict[str, nnx_adapter.NnxContext]
+  Attributes:
+    randomness: States of the random fields of learned physics.
+    water_budget: Diagnostic state of the water budget, if it is diagnosed.
+  """
+
+  randomness: features_lib.RandomStates
+  water_budget: water_budget_lib.WaterBudgetState | None
 
 
 def check_coordinates(
@@ -42,23 +47,25 @@ def check_coordinates(
 class PhysicsStep(nnx.Module):
   """Advances prognostics by one physics timestep.
 
-  A step computes tendencies of every prognostic with `learned_physics`,
-  updates the tendency diagnostics, integrates the tendencies with the
-  dynamical core, advances `time`, advances diagnostic clocks and finally
-  advances random processes, which therefore take one value per physics step.
+  A step, in order:
 
-  Components read shared values, see `shared_values`: those given to the step,
-  and values of the tendency diagnostics updated earlier in the same step, in
-  order. Learned physics therefore reads only the shared values given.
+  1. slices the forcings at the time of the prognostics and samples the
+     random fields of learned physics;
+  2. computes tendencies of every prognostic with `learned_physics`;
+  3. updates the water budget, if any, from the tendencies and the
+     prognostics at the start of the step;
+  4. integrates the tendencies with the dynamical core and advances `time`;
+  5. advances the clock of the water budget and the random fields of learned
+     physics, which therefore take one value per physics step.
   """
 
   def __init__(
       self,
       *,
-      learned_physics: nnx_adapter.NnxAdapter,
+      learned_physics: features_lib.Component,
       dycore: dycore_lib.DynamicalCore,
       timestep: np.timedelta64,
-      tendency_diagnostics: Mapping[str, nnx_adapter.NnxAdapter],
+      water_budget: water_budget_lib.WaterBudget | None,
   ):
     """Initializes the physics step.
 
@@ -67,55 +74,62 @@ class PhysicsStep(nnx.Module):
         tendencies of every prognostic other than `time`.
       dycore: Integrates tendencies over one physics timestep.
       timestep: Duration of one physics step.
-      tendency_diagnostics: Diagnostic modules called with the tendencies and
-        `prognostics=` the prognostics at the start of the step, in order.
+      water_budget: Diagnoses the water budget of the step, if any.
     """
-    for name, diagnostic in tendency_diagnostics.items():
-      if diagnostic.has_random_processes:
-        raise ValueError(f'Tendency diagnostic {name!r} has random processes.')
     self.learned_physics = learned_physics
     self.dycore = dycore
     self.timestep = timestep
-    self.tendency_diagnostics = nnx.data(dict(tendency_diagnostics))
-    nnx_adapter.check_no_shared_state(self.adapters())
+    self.water_budget = water_budget
 
-  def adapters(self) -> list[nnx_adapter.NnxAdapter]:
-    """Returns the adapters of every wrapped component of the step."""
-    return [self.learned_physics, *self.tendency_diagnostics.values()]
+  @property
+  def forcing_reads(self) -> tuple[features_lib.ForcingRead, ...]:
+    """The forcing variables the step reads."""
+    reads = tuple(self.learned_physics.forcing_reads)
+    if self.water_budget is not None:
+      reads += self.water_budget.forcing_reads
+    return reads
 
-  def init_context(self, rng: cx.Field | None) -> PhysicsStepContext:
-    """Returns the initial context, sampling random processes from `rng`."""
-    return PhysicsStepContext(
-        learned_physics=self.learned_physics.init_context(rng),
-        tendency_diagnostics={
-            k: d.init_context(None)
-            for k, d in self.tendency_diagnostics.items()
-        },
+  def initial_state(self, rng: cx.Field) -> PhysicsStepState:
+    """Returns the initial state, sampling random fields from `rng`."""
+    water_budget = self.water_budget
+    return PhysicsStepState(
+        randomness=features_lib.initial_random_states(
+            self.learned_physics.randomness, rng
+        ),
+        water_budget=(
+            None if water_budget is None else water_budget.initial_state()
+        ),
     )
 
   def __call__(
       self,
       prognostics: State,
-      context: PhysicsStepContext,
-      forcings: nnx_adapter.Forcings,
-      shared: State,
-  ) -> tuple[State, PhysicsStepContext]:
-    """Returns prognostics and context advanced by one physics step.
+      state: PhysicsStepState,
+      forcings: features_lib.Forcings,
+      shared_samples: features_lib.Samples,
+  ) -> tuple[State, PhysicsStepState]:
+    """Returns prognostics and state advanced by one physics step.
 
     Args:
       prognostics: Prognostics at the start of the step.
-      context: Context at the start of the step.
-      forcings: Dynamic inputs covering the step.
-      shared: Shared values at the start of the step, such as samples of
-        random processes shared with other components.
+      state: State of the step at its start.
+      forcings: Forcing datasets covering the step.
+      shared_samples: Samples of the shared random fields at the start of the
+        step.
 
     Returns:
-      Prognostics and context at the end of the step.
+      Prognostics and state at the end of the step.
     """
-    tendencies, physics_context = self.learned_physics.apply(
-        context.learned_physics,
-        shared_values_lib.with_shared_values(forcings, shared),
-        lambda m: m(prognostics),
+    time = prognostics['time']
+    learned_physics = self.learned_physics
+    randomness = learned_physics.randomness
+    tendencies = learned_physics(
+        prognostics,
+        features_lib.sliced_forcings(
+            learned_physics.forcing_reads, forcings, time
+        ),
+        shared_samples
+        | features_lib.random_samples(randomness, state.randomness),
     )
     expected_keys = set(prognostics) - {'time'}
     if set(tendencies) != expected_keys:
@@ -128,59 +142,38 @@ class PhysicsStep(nnx.Module):
         {k: v.coordinate for k, v in prognostics.items()},
         'Tendency of',
     )
-    diagnostics_context = {}
-    for name, diagnostic in self.tendency_diagnostics.items():
-      _, diagnostics_context[name] = diagnostic.apply(
-          context.tendency_diagnostics[name],
-          shared_values_lib.with_shared_values(forcings, shared),
-          lambda m: m(tendencies, prognostics=prognostics),
+    water_budget_state = state.water_budget
+    if self.water_budget is not None:
+      assert water_budget_state is not None  # Created by `initial_state`.
+      water_budget_state = self.water_budget.updated_state(
+          water_budget_state,
+          tendencies,
+          prognostics,
+          features_lib.sliced_forcings(
+              self.water_budget.forcing_reads, forcings, time
+          ),
+          shared_samples,
       )
-      values = diagnostic.diagnostic_values(diagnostics_context[name])
-      shared = shared_values_lib.merge_shared_values(shared, values, name)
 
-    state = {k: v for k, v in prognostics.items() if k != 'time'}
-    state = self.dycore.step(state, tendencies)
-    state['time'] = prognostics['time'] + self.timestep
+    advanced = {k: v for k, v in prognostics.items() if k != 'time'}
+    advanced = self.dycore.step(advanced, tendencies)
+    advanced['time'] = time + self.timestep
 
-    diagnostics_context = {
-        k: self.tendency_diagnostics[k].advance_clocks(c, self.timestep)
-        for k, c in diagnostics_context.items()
-    }
-    physics_context = self.learned_physics.advance(physics_context)
-    return state, PhysicsStepContext(
-        learned_physics=physics_context,
-        tendency_diagnostics=diagnostics_context,
+    if self.water_budget is not None:
+      assert water_budget_state is not None  # Created by `initial_state`.
+      water_budget_state = self.water_budget.clock_advanced_state(
+          water_budget_state
+      )
+    return advanced, PhysicsStepState(
+        randomness=features_lib.advanced_random_states(
+            randomness, state.randomness
+        ),
+        water_budget=water_budget_state,
     )
 
-  def check_shared_keys(self, given: Collection[str]) -> set[str]:
-    """Raises if a component reads shared values not available to it.
-
-    Args:
-      given: Names of the shared values given to the step.
-
-    Returns:
-      Names of the shared values given and of the tendency diagnostics' values.
-    """
-    available = set(given)
-    shared_values_lib.check_shared_keys(
-        self.learned_physics.module, available, 'Learned physics'
-    )
-    for name, diagnostic in self.tendency_diagnostics.items():
-      shared_values_lib.check_shared_keys(
-          diagnostic.module, available, f'Tendency diagnostic {name!r}'
-      )
-      available = shared_values_lib.add_shared_names(
-          available, diagnostic.diagnostic_value_names(), name
-      )
-    return available
-
-  def diagnostic_values(self, context: PhysicsStepContext) -> State:
-    """Returns nondimensional values of the tendency diagnostics."""
-    values = {}
-    for name, diagnostic in self.tendency_diagnostics.items():
-      values = shared_values_lib.merge_shared_values(
-          values,
-          diagnostic.diagnostic_values(context.tendency_diagnostics[name]),
-          name,
-      )
-    return values
+  def diagnostic_values(self, state: PhysicsStepState) -> State:
+    """Returns nondimensional diagnostic values of `state`, by name."""
+    if self.water_budget is None:
+      return {}
+    assert state.water_budget is not None  # Created by `initial_state`.
+    return self.water_budget.values(state.water_budget)

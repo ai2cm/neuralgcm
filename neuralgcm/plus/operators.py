@@ -3,27 +3,277 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import dataclasses
-from typing import Any
+from typing import Any, final
 
 import coordax as cx
+from flax import nnx
 from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
 from neuralgcm.plus import registry
-from neuralgcm.plus import shared_values as shared_values_lib
 from terrax.atmosphere import observation_operators as atm_observations
+from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
 from terrax.core import observation_operators
-from terrax.core import transforms
+from terrax.core import orographies
+from terrax.core import parallelism
+from terrax.core import spherical_harmonics
 from terrax.core import typing
+from terrax.core import units
 
 _PROGNOSTICS = 'prognostics'
+P_PLUS_E_KEY = 'precipitation_plus_evaporation_rate'
+
+State = features_lib.State
+
+
+class Operator(nnx.Module, abc.ABC):
+  """An observation operator of nondimensional prognostics.
+
+  Operators hold weights and no simulation state: the caller slices the
+  forcings they read, samples their random fields and passes the diagnostics.
+  """
+
+  @property
+  @abc.abstractmethod
+  def forcing_reads(self) -> tuple[features_lib.ForcingRead, ...]:
+    """The forcing variables the operator reads."""
+
+  @property
+  @abc.abstractmethod
+  def randomness(self) -> dict[str, features_lib.RandomField]:
+    """The random fields only this operator reads, by feature name."""
+
+  @abc.abstractmethod
+  def observe(
+      self,
+      prognostics: State,
+      forcing_values: features_lib.ForcingValues,
+      samples: features_lib.Samples,
+      diagnostics: State,
+      query: typing.Query,
+  ) -> dict[str, cx.Field]:
+    """Returns the observations that `query` asks for.
+
+    Args:
+      prognostics: Nondimensional prognostics, including `time`.
+      forcing_values: Variables of `forcing_reads` at the prognostics' time.
+      samples: Samples of `randomness` and of shared random fields.
+      diagnostics: Nondimensional diagnostic values of the model, by name.
+      query: The query.
+    """
+
+
+@final
+class PrognosticsOperator(Operator):
+  """An operator that observes prognostics alone."""
+
+  def __init__(self, operator: typing.ObservationOperator):
+    """Initializes the operator.
+
+    Args:
+      operator: Observes prognostics, without other inputs.
+    """
+    self.operator = operator
+
+  @property
+  def forcing_reads(self):
+    return ()
+
+  @property
+  def randomness(self):
+    return {}
+
+  def observe(self, prognostics, forcing_values, samples, diagnostics, query):
+    del forcing_values, samples, diagnostics  # Unused.
+    return self.operator.observe(prognostics, query)
+
+
+@final
+class DiagnosticsOperator(Operator):
+  """An operator that observes diagnostic values of the model."""
+
+  def __init__(self, names: Collection[str]):
+    """Initializes the operator.
+
+    Args:
+      names: Names of the diagnostic values observed.
+    """
+    self.names = tuple(sorted(names))
+
+  @property
+  def forcing_reads(self):
+    return ()
+
+  @property
+  def randomness(self):
+    return {}
+
+  def observe(self, prognostics, forcing_values, samples, diagnostics, query):
+    del prognostics, forcing_values, samples  # Unused.
+    values = {k: diagnostics[k] for k in self.names}
+    operator = observation_operators.DataObservationOperator(values)
+    return operator.observe({}, query)
+
+
+@final
+class PressureLevelsOperator(Operator):
+  """Standard variables on pressure levels, with a learned correction."""
+
+  def __init__(
+      self,
+      *,
+      correction: features_lib.Component,
+      correction_scaling: typing.Transform,
+      ylm_map: spherical_harmonics.FixedYlmMapping,
+      orography: orographies.ModalOrography,
+      levels: coordinates.PressureLevels,
+      sim_units: units.SimUnits,
+      mesh: parallelism.Mesh,
+  ):
+    """Initializes the operator.
+
+    Args:
+      correction: Network of corrections of unit scale on `levels`.
+      correction_scaling: Scales the corrections to simulation units.
+      ylm_map: Spherical harmonic mapping of the model grid.
+      orography: Orography of the model grid.
+      levels: Pressure levels observed.
+      sim_units: Simulation units.
+      mesh: Mesh of the model.
+    """
+    self.correction = correction
+    self.correction_scaling = correction_scaling
+    self.ylm_map = ylm_map
+    self.orography = orography
+    self.levels = levels
+    self.sim_units = sim_units
+    self.mesh = mesh
+
+  @property
+  def forcing_reads(self):
+    return self.correction.forcing_reads
+
+  @property
+  def randomness(self):
+    return self.correction.randomness
+
+  def observe(self, prognostics, forcing_values, samples, diagnostics, query):
+    del diagnostics  # Unused.
+    # terrax's operator computes the correction from prognostics alone, so it
+    # is given the forcing values and samples of this call bound to them.
+    correction = lambda inputs: self.correction_scaling(
+        self.correction(inputs, forcing_values, samples)
+    )
+    operator = atm_observations.StandardVariablesObservationOperator(
+        ylm_map=self.ylm_map,
+        orography=self.orography,
+        levels=self.levels,
+        sim_units=self.sim_units,
+        # `observe` only calls the correction, so a plain function suffices
+        # for its `Transform` type.
+        observation_correction=correction,  # pyrefly: ignore[bad-argument-type]
+        below_ground_extrapolation='lapse_rate',
+        pressure_interpolation_space='log',
+        mesh=self.mesh,
+    )
+    return operator.observe(prognostics, query)
+
+
+class _DiagnosticValues:
+  """Gives diagnostic values the caller holds to a terrax transform."""
+
+  def __init__(self, values: State):
+    self._values = values
+
+  def diagnostic_values(self) -> State:
+    return self._values
+
+
+@final
+class SurfaceOperator(Operator):
+  """Learned surface variables, optionally constrained by the water budget."""
+
+  def __init__(
+      self,
+      *,
+      network: features_lib.Component,
+      standardization: typing.Transform,
+      water_budget_constraint: WaterBudgetConstraintConfig | None,
+  ):
+    """Initializes the operator.
+
+    Args:
+      network: Network of surface variables of unit scale.
+      standardization: Maps the network's outputs to simulation units.
+      water_budget_constraint: Constraint of precipitation or evaporation by
+        the model's precipitation plus evaporation, if any.
+    """
+    self.network = network
+    self.standardization = standardization
+    self.water_budget_constraint = water_budget_constraint
+
+  @property
+  def forcing_reads(self):
+    return self.network.forcing_reads
+
+  @property
+  def randomness(self):
+    return self.network.randomness
+
+  def _predict(self, prognostics, forcing_values, samples, diagnostics):
+    predicted = self.standardization(
+        self.network(prognostics, forcing_values, samples)
+    )
+    constraint = self.water_budget_constraint
+    if constraint is not None:
+      if P_PLUS_E_KEY not in diagnostics:
+        raise ValueError(
+            f'The water budget constraint needs diagnostic {P_PLUS_E_KEY!r},'
+            ' which a model computes when its water budget is configured,'
+            f' got {sorted(diagnostics)}.'
+        )
+      constrain = atm_transforms.ConstrainWaterBudget(
+          # Annotated as a diagnostic module, of which only
+          # `diagnostic_values` is called.
+          _DiagnosticValues(diagnostics),  # pyrefly: ignore[bad-argument-type]
+          var_to_constrain=constraint.constrain,
+          precipitation_key=constraint.precipitation,
+          evaporation_key=constraint.evaporation,
+          p_plus_e_key=P_PLUS_E_KEY,
+      )
+      predicted = constrain(predicted)
+    return predicted | {'time': prognostics['time']}
+
+  def observe(self, prognostics, forcing_values, samples, diagnostics, query):
+    predict = lambda inputs: self._predict(
+        inputs, forcing_values, samples, diagnostics
+    )
+    # `observe` only calls the transform, so a plain function suffices for
+    # its `Transform` type.
+    operator = observation_operators.TransformObservationOperator(
+        predict  # pyrefly: ignore[bad-argument-type]
+    )
+    return operator.observe(prognostics, query)
 
 
 class OperatorConfig(abc.ABC):
-  """Configuration of an observation operator of nondimensional prognostics."""
+  """Configuration of an observation operator of nondimensional prognostics.
+
+  Parameters:
+    randomness: Random fields only the operator reads, by feature name.
+    shared_randomness: Names of the shared random fields the operator reads.
+  """
+
+  randomness: dict[str, features_lib.RandomFieldConfig]
+  shared_randomness: list[str]
+
+  @property
+  @abc.abstractmethod
+  def reads_water_budget(self) -> bool:
+    """Whether the operator reads the model's precipitation plus evaporation."""
 
   @abc.abstractmethod
   def build(
@@ -31,7 +281,7 @@ class OperatorConfig(abc.ABC):
       name: str,
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
-  ) -> typing.ObservationOperator:
+  ) -> Operator:
     """Builds the operator, keyed by `name` in the model."""
 
 
@@ -49,30 +299,29 @@ def _column_network(
     features: dict[str, features_lib.Feature],
     parts: features_lib.FeatureParts,
     target_split_axes: dict[str, cx.Coordinate],
-) -> typing.Transform:
+) -> features_lib.ColumnNetwork:
   """Column network from normalized prognostics and features to unit outputs."""
-  selected = features_lib.component_features(
+  component_features = features_lib.component_features(
       component=component,
       features=features,
       names=feature_names,
       randomness=randomness,
       shared_randomness=shared_randomness,
       parts=parts,
+      own_key=_PROGNOSTICS,
+      own_inputs=parts.prognostics,
+      reads_state=True,
   )
-  state_shapes = parts.state_shapes
-  return features_lib.normalized_column_network(
-      input_shapes=state_shapes,
-      raw_features=transforms.Merge(
-          {k: f.transform for k, f in selected.items()}
-          | {_PROGNOSTICS: parts.prognostics}
-      ),
+  return features_lib.column_network(
+      features=component_features,
+      input_shapes=parts.state_shapes,
       target_split_axes=target_split_axes,
       network_factory=network.column_network_factory(),
       mesh=parts.mesh,
       rngs=parts.rngs,
-      skip_normalization=features_lib.normalized_keys(selected, state_shapes),
       independent_axes=(parts.grids.levels,),
-      post_norm_transforms=(transforms.TanhClip(input_clip),),
+      input_clip=input_clip,
+      out_transform=None,
       result_sharding_schema='horizontal',
   )
 
@@ -123,6 +372,10 @@ class PressureLevelsOperatorConfig(OperatorConfig):
         reserved=(_PROGNOSTICS,),
     )
 
+  @property
+  def reads_water_budget(self) -> bool:
+    return False
+
   def _levels(self) -> coordinates.PressureLevels:
     if self.pressure_levels is None:
       return coordinates.PressureLevels.with_era5_levels()
@@ -141,34 +394,29 @@ class PressureLevelsOperatorConfig(OperatorConfig):
         parts=parts,
         target_split_axes={k: levels for k in self.variables},
     )
-    correction = transforms.Sequential([
-        network,
-        model_data_lib.standardize_from_normalized(
+    return PressureLevelsOperator(
+        correction=network,
+        correction_scaling=model_data_lib.standardize_from_normalized(
             parts.data.scale_table(self.correction_scales),
             self.variables,
             levels,
         ),
-    ])
-    return atm_observations.StandardVariablesObservationOperator(
         ylm_map=parts.grids.model,
         orography=parts.orography.model,
         levels=levels,
         sim_units=parts.sim_units,
-        observation_correction=correction,
-        below_ground_extrapolation='lapse_rate',
-        pressure_interpolation_space='log',
         mesh=parts.mesh,
     )
 
 
 @dataclasses.dataclass
-class WaterBudgetConfig:
+class WaterBudgetConstraintConfig:
   """Constraint of predicted precipitation or evaporation by the water budget.
 
   The constrained variable is limited to its sign (precipitation positive,
   evaporation negative) and to the model's precipitation plus evaporation,
-  and the other is diagnosed as the remainder. Requires a
-  `precipitation_plus_evaporation` tendency diagnostic.
+  and the other is diagnosed as the remainder. Requires the model's
+  `water_budget` to be configured.
 
   Parameters:
     constrain: The constrained variable, either `precipitation` or
@@ -189,16 +437,6 @@ class WaterBudgetConfig:
           f' {self.evaporation!r}.'
       )
 
-  def build(
-      self, shared: shared_values_lib.SharedValues
-  ) -> shared_values_lib.ConstrainWaterBudget:
-    return shared_values_lib.ConstrainWaterBudget(
-        shared,
-        var_to_constrain=self.constrain,
-        precipitation_key=self.precipitation,
-        evaporation_key=self.evaporation,
-    )
-
 
 @OPERATORS.register('surface')
 @dataclasses.dataclass
@@ -213,7 +451,8 @@ class SurfaceOperatorConfig(OperatorConfig):
     variables: Variables predicted.
     means: Name of the model data scale table of variable means.
     stds: Name of the model data scale table of variable standard deviations.
-    water_budget: Constraint of precipitation or evaporation, if any.
+    water_budget_constraint: Constraint of precipitation or evaporation by
+      the model's precipitation plus evaporation, if any.
     features: Names of model features read besides the prognostics.
     randomness: Random fields only this component reads, as features named
       by the keys.
@@ -226,7 +465,7 @@ class SurfaceOperatorConfig(OperatorConfig):
   variables: list[str]
   means: str
   stds: str
-  water_budget: WaterBudgetConfig | None = None
+  water_budget_constraint: WaterBudgetConstraintConfig | None = None
   features: list[str] = dataclasses.field(default_factory=list)
   randomness: dict[str, features_lib.RandomFieldConfig] = dataclasses.field(
       default_factory=dict
@@ -242,13 +481,16 @@ class SurfaceOperatorConfig(OperatorConfig):
         self.shared_randomness,
         reserved=(_PROGNOSTICS,),
     )
-    if self.water_budget is not None and (
-        self.water_budget.constrain not in self.variables
-    ):
+    constraint = self.water_budget_constraint
+    if constraint is not None and constraint.constrain not in self.variables:
       raise ValueError(
-          f'Water budget constrains {self.water_budget.constrain!r}, which'
+          f'Water budget constrains {constraint.constrain!r}, which'
           f' is not a predicted variable of {self.variables}.'
       )
+
+  @property
+  def reads_water_budget(self) -> bool:
+    return self.water_budget_constraint is not None
 
   def build(self, name, features, parts):
     network = _column_network(
@@ -262,22 +504,15 @@ class SurfaceOperatorConfig(OperatorConfig):
         parts=parts,
         target_split_axes={k: cx.Scalar() for k in self.variables},
     )
-    predict = [
-        network,
-        model_data_lib.standardize_from_normalized(
+    return SurfaceOperator(
+        network=network,
+        standardization=model_data_lib.standardize_from_normalized(
             parts.data.scale_table(self.stds),
             self.variables,
             parts.grids.levels,
             shifts=parts.data.scale_table(self.means),
         ),
-    ]
-    if self.water_budget is not None:
-      predict.append(self.water_budget.build(parts.shared_values))
-    return observation_operators.TransformObservationOperator(
-        transforms.Sequential([
-            transforms.Sequential(predict),
-            transforms.MergeFromSource(transforms.SelectKeys('time')),
-        ])
+        water_budget_constraint=self.water_budget_constraint,
     )
 
 
@@ -306,14 +541,5 @@ class OperatorSelector:
       name: str,
       features: dict[str, features_lib.Feature],
       parts: features_lib.FeatureParts,
-  ) -> typing.ObservationOperator:
+  ) -> Operator:
     return self._operator.build(name, features, parts)
-
-
-def shared_values_operator(
-    shared: shared_values_lib.SharedValues, keys
-) -> observation_operators.TransformObservationOperator:
-  """An operator observing shared values, such as tendency diagnostics."""
-  return observation_operators.TransformObservationOperator(
-      shared_values_lib.SharedValueFeatures(shared, sorted(keys))
-  )

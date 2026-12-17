@@ -1,15 +1,15 @@
 """Tests for learned physics configuration."""
 
 from absl.testing import absltest
+import coordax as cx
 import dacite
+import jax
 import numpy as np
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import dycore
 from neuralgcm.plus import features
 from neuralgcm.plus import learned_physics
 from neuralgcm.plus import networks
-
-_PREFIX = ('features_transform', 'transforms', 0, 'feature_modules')
 
 
 def _demo_config() -> learned_physics.LearnedPhysicsConfig:
@@ -33,28 +33,21 @@ class LearnedPhysicsConfigTest(absltest.TestCase):
 
     demo_test_utils.randomize_statistics(reference)
     demo_test_utils.init_random_processes(reference)
-    demo_test_utils.set_forcings(reference)
-    # The demo's land/sea mask instance is shared by the surface covariates
-    # and the surface embedding, so nnx lists it under the path sorting first.
+    forcings = demo_test_utils.forcings()
+    demo_test_utils.set_forcings(reference, forcings)
     demo_test_utils.copy_state(
-        reference,
-        physics,
-        demo_test_utils.FEATURE_RENAMES | {'randomness': 'advance_grf'},
-        aliases={
-            _PREFIX
-            + (
-                'surface_embedding',
-                'land_sea_mask_transform',
-                'features',
-                'land_sea_mask',
-            ): _PREFIX + ('surface_covariates', 'features', 'land_sea_mask'),
-        },
+        reference, physics, demo_test_utils.learned_physics_path
     )
-    demo_test_utils.set_forcings(physics)
+    rng = cx.field(jax.random.key(0))
+    states = features.initial_random_states(physics.randomness, rng)
+    samples = features.random_samples(physics.randomness, states)
 
     inputs = demo_test_utils.prognostics()
     expected = reference(inputs)
-    actual = physics(inputs)
+    forcing_values = features.sliced_forcings(
+        physics.forcing_reads, forcings, inputs['time']
+    )
+    actual = physics(inputs, forcing_values, samples)
     self.assertEqual(set(actual), set(expected))
     for k in expected:
       with self.subTest(k):
