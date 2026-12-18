@@ -1,0 +1,478 @@
+# The config.yaml of the plus training run plus-muon5e-4-pf48h-pfmix
+# (gs://ngcm-intermediate/plus/runs/plus-muon5e-4-pf48h-pfmix), as wandb run
+# ai2cm/ngcm-plus/7931d256 records it: written by feature/plus-muon-pushforward
+# before main's #57, with top-level checkpoint_every and keep_checkpoint_every.
+# Top-level keys are in the order TrainConfig.run writes them; nested ones in
+# wandb's order.
+experiment_dir: gs://ngcm-intermediate/plus/runs/plus-muon5e-4-pf48h-pfmix
+model:
+  assimilation_sources:
+    pressure:
+      correction:
+        correction_scales: assimilation_correction
+        features:
+        - lon_lat
+        - radiation
+        - orography
+        - orography_grad
+        - surface_covariates
+        - learned_surface_features
+        input_clip: 15
+        network:
+          config:
+            hidden_size: 384
+            num_process_blocks: 5
+          type: epd
+        randomness:
+          assimilate_grf:
+            max_length_km: 10000
+            max_time_hours: 117
+            min_length_km: 85
+            min_time_hours: 1
+            n_fields: 20
+            power: 4
+        shared_randomness: []
+        timedelta: null
+      data_key: era5:pressure
+      pressure_levels:
+      - 1
+      - 2
+      - 3
+      - 5
+      - 7
+      - 10
+      - 20
+      - 30
+      - 50
+      - 70
+      - 100
+      - 125
+      - 150
+      - 175
+      - 200
+      - 225
+      - 250
+      - 300
+      - 350
+      - 400
+      - 450
+      - 500
+      - 550
+      - 600
+      - 650
+      - 700
+      - 750
+      - 775
+      - 800
+      - 825
+      - 850
+      - 875
+      - 900
+      - 925
+      - 950
+      - 975
+      - 1000
+  dycore:
+    conserve_global_mean:
+    - log_surface_pressure
+    filters:
+    - cutoff: 0.4
+      order: 10
+      timescale: 1.33333 minutes
+    - cutoff: 0
+      order: 3
+      timescale: 40 minutes
+    integrator: imex_rk3_sil
+  features:
+    cnn_embedding:
+      config:
+        network:
+          channels:
+          - 64
+          - 64
+          - 64
+          - 64
+          kernel_size: 5
+        size: 32
+      type: level_cnn_embedding
+    learned_surface_features:
+      config:
+        size: 8
+      type: learned
+    lon_lat:
+      type: latitude
+    orography:
+      type: orography
+    orography_grad:
+      type: orography_gradients
+    radiation:
+      type: radiation
+    surface_covariates:
+      type: land_sea_mask
+    surface_embedding:
+      config:
+        forcing_key: era5:ocean_surface
+        network:
+          config:
+            hidden_size: 8
+            num_process_blocks: 1
+          type: epd
+        size: 8
+      type: land_sea_ice_embedding
+  grids:
+    dycore:
+      dealiasing: quadratic
+      truncation: 62
+    levels:
+      n_levels: 32
+    model:
+      truncation: 63
+  learned_physics:
+    features:
+    - lon_lat
+    - radiation
+    - orography
+    - orography_grad
+    - surface_covariates
+    - learned_surface_features
+    - cnn_embedding
+    - surface_embedding
+    filter:
+      cutoff: 0.4
+      order: 10
+      timescale: 4 minutes
+    input_clip: 15
+    network:
+      config:
+        hidden_size: 384
+        num_process_blocks: 5
+      type: epd
+    randomness:
+      advance_grf:
+        max_length_km: 10000
+        max_time_hours: 117
+        min_length_km: 85
+        min_time_hours: 1
+        n_fields: 20
+        power: 4
+    shared_randomness: []
+    tendency_scales: physics_tendency
+  operators:
+    era5:pressure:
+      config:
+        correction_scales: pressure_correction
+        features:
+        - lon_lat
+        - radiation
+        - orography
+        - orography_grad
+        - surface_covariates
+        - learned_surface_features
+        - surface_embedding
+        network:
+          config:
+            hidden_size: 384
+            num_process_blocks: 5
+          type: epd
+        pressure_levels:
+        - 1
+        - 2
+        - 3
+        - 5
+        - 7
+        - 10
+        - 20
+        - 30
+        - 50
+        - 70
+        - 100
+        - 125
+        - 150
+        - 175
+        - 200
+        - 225
+        - 250
+        - 300
+        - 350
+        - 400
+        - 450
+        - 500
+        - 550
+        - 600
+        - 650
+        - 700
+        - 750
+        - 775
+        - 800
+        - 825
+        - 850
+        - 875
+        - 900
+        - 925
+        - 950
+        - 975
+        - 1000
+        shared_randomness:
+        - observe_grf
+        variables:
+        - geopotential
+        - temperature
+        - u_component_of_wind
+        - v_component_of_wind
+        - specific_humidity
+      type: pressure_levels
+    era5:surface:
+      config:
+        features:
+        - lon_lat
+        - radiation
+        - orography
+        - orography_grad
+        - surface_covariates
+        - learned_surface_features
+        - surface_embedding
+        means: surface_means
+        network:
+          config:
+            hidden_size: 384
+            num_process_blocks: 5
+          type: epd
+        shared_randomness:
+        - observe_grf
+        stds: surface_stds
+        variables:
+        - 2m_temperature
+        - 2m_dewpoint_temperature
+        - 10m_u_component_of_wind
+        - 10m_v_component_of_wind
+        - mean_evaporation_rate
+        - mean_sea_level_pressure
+        - top_net_thermal_radiation
+        water_budget:
+          constrain: mean_evaporation_rate
+      type: surface
+  orography:
+    correction_scale: 63.71
+  prognostics_data_key: atmosphere_prognostics
+  remat: timestep
+  shared_randomness:
+    observe_grf:
+      max_length_km: 10000
+      max_time_hours: 117
+      min_length_km: 85
+      min_time_hours: 1
+      n_fields: 20
+      power: 4
+  tendency_diagnostics:
+    p_plus_e:
+      observed_as: null
+      type: precipitation_plus_evaporation
+    precip_and_evap:
+      config:
+        intervals:
+          6hr: 6h
+        operator: era5:surface
+        resolution: 1h
+      observed_as: era5:precip
+      type: precipitation_and_evaporation
+  timesteps:
+    aggregate_every: null
+    dycore_substeps: 3
+    physics_timestep: null
+    timestep: 1h
+  tracers:
+  - specific_humidity
+model_data:
+  scales:
+    assimilation_correction: gs://ngcm-intermediate/plus/model_data/demo_tl63/assimilation_correction.nc
+    physics_tendency: gs://ngcm-intermediate/plus/model_data/demo_tl63/physics_tendency.nc
+    precip_loss: gs://ngcm-intermediate/plus/model_data/demo_tl63/precip_loss.nc
+    pressure_correction: gs://ngcm-intermediate/plus/model_data/demo_tl63/pressure_correction.nc
+    pressure_loss: gs://ngcm-intermediate/plus/model_data/demo_tl63/pressure_loss.nc
+    surface_loss: gs://ngcm-intermediate/plus/model_data/demo_tl63/surface_loss.nc
+    surface_means: gs://ngcm-intermediate/plus/model_data/demo_tl63/surface_means.nc
+    surface_stds: gs://ngcm-intermediate/plus/model_data/demo_tl63/surface_stds.nc
+  surface_path: gs://ngcm-intermediate/plus/model_data/demo_tl63/surface.nc
+data:
+  batch_size: 4
+  datasets:
+    era5:ocean_surface: gs://ngcm-intermediate/datasets/era5_surface/1979-to-20260303_128x64_gauss_surface_stride6h.zarr
+    era5:precip: gs://ngcm-intermediate/datasets/era5_surface/1979-to-20260303_128x64_gauss_total-precip-6h_stride6h.zarr
+    era5:pressure: gs://ngcm-intermediate/datasets/era5_pressure/1979-to-20260303_128x64_gauss_37-level_stride6h.zarr
+    era5:surface: gs://ngcm-intermediate/datasets/era5_surface/1979-to-20260303_128x64_gauss_surface_stride6h.zarr
+  seed: 0
+  shuffle_buffer_size: 21474836480
+  time_sample_offset: 6h
+  time_slice:
+    end: '2023'
+    start: '1979'
+loss:
+  lead_time_scaling:
+    asymptotic_norm: 0.04
+    asymptotic_squared_error_in_hours: 240
+    base_squared_error_in_hours: 18
+    norm_transition_power: 1
+    norm_transition_timescale_in_hours: 36
+  spectral: true
+  targets:
+    era5:precip:
+      min_level: null
+      scale_interpolation: linear
+      scales: precip_loss
+      skip_nan: true
+      variables:
+        total_precipitation_6hr: 1
+      weight: 2
+    era5:pressure:
+      min_level: 10
+      scale_interpolation: linear
+      scales: pressure_loss
+      skip_nan: false
+      variables:
+        geopotential: 0.85
+        specific_humidity: 0.4
+        temperature: 1
+        u_component_of_wind: 1
+        v_component_of_wind: 1
+      weight: 1
+    era5:surface:
+      min_level: null
+      scale_interpolation: linear
+      scales: surface_loss
+      skip_nan: false
+      variables:
+        10m_u_component_of_wind: 0.35
+        10m_v_component_of_wind: 0.35
+        2m_dewpoint_temperature: 0.3
+        2m_temperature: 1
+        mean_evaporation_rate: 0.5
+        mean_sea_level_pressure: 1
+        top_net_thermal_radiation: 0.25
+      weight: 1
+  wavenumber_scaling_power: 0.5
+  wavenumber_weighting:
+    cutoff_wavenumber: 50
+    inflection_factor: 0.7
+    width_factor: 0.1
+stages:
+- pushforward: 0h
+  pushforward_probability: 0.5
+  pushforward_ramp_levels: 8
+  pushforward_ramp_steps: 0
+  rollout: 6h
+  steps: 2500
+  target_interval: 6h
+- pushforward: 48h
+  pushforward_probability: 0.5
+  pushforward_ramp_levels: 8
+  pushforward_ramp_steps: 500
+  rollout: 24h
+  steps: 5000
+  target_interval: 6h
+- pushforward: 48h
+  pushforward_probability: 0.5
+  pushforward_ramp_levels: 8
+  pushforward_ramp_steps: 0
+  rollout: 48h
+  steps: 7500
+  target_interval: 6h
+- pushforward: 48h
+  pushforward_probability: 0.5
+  pushforward_ramp_levels: 8
+  pushforward_ramp_steps: 0
+  rollout: 72h
+  steps: 10000
+  target_interval: 6h
+optimizer:
+  b1: 0.9
+  b2: 0.95
+  decay:
+    decay_rate: 0.5
+    transition_begin: 15000
+    transition_steps: 10000
+  eps: 1.0e-06
+  learning_rate: 0.0005
+  max_grad_norm: 150
+  muon_learning_rate: 0.0005
+  skip_non_finite: true
+  type: muon
+calibration:
+  batch_count: 10
+  seed: 0
+  time_slice:
+    end: '2005-01-30'
+    start: '2005-01-01'
+evals:
+- batch_size: 4
+  batches: 1
+  cadence: 500
+  metrics:
+    era5:pressure:
+      lead_times_in_hours:
+      - 12
+      - 24
+      - 48
+      - 72
+      - 168
+      levels:
+      - 200
+      - 500
+      - 850
+      metrics:
+      - rmse
+      - crps
+      variables:
+      - geopotential
+      - temperature
+      - u_component_of_wind
+      - v_component_of_wind
+      - specific_humidity
+  name: eval
+  rollout: 168h
+  target_interval: 6h
+  time_slice:
+    end: '2025'
+    start: '2024'
+free_run_evals:
+- cadence: 2500
+  chunk: 30d
+  drift:
+  - t850
+  duration: 366d
+  fields:
+    t850:
+      data_key: era5:pressure
+      level: 850
+      variable: temperature
+    u850:
+      data_key: era5:pressure
+      level: 850
+      variable: u_component_of_wind
+    z500:
+      data_key: era5:pressure
+      level: 500
+      variable: geopotential
+  matmul_precision: highest
+  members: 6
+  name: free_run
+  output_interval: 6h
+  seed: 0
+  start: 2020-01-01T00
+  time_mean_rmse:
+  - z500
+  - t850
+  - u850
+  trade_wind: u850
+wandb:
+  entity: ai2cm
+  name: plus-muon5e-4-pf48h-pfmix
+  project: ngcm-plus
+ensemble_size: 2
+ema_num_steps: 100
+seed: 0
+log_every: 10
+checkpoint_every: 500
+keep_checkpoint_every: 2500
+init_from:
+  checkpoint_dir: gs://ngcm-intermediate/plus/runs/plus-muon5e-4-pf0/checkpoints
+  step: 2500

@@ -90,17 +90,45 @@ def _upgrade_grids(grids: dict) -> dict:
   return upgraded
 
 
+def _upgrade_checkpoints(config: dict) -> dict:
+  """`config`, with checkpoint settings in the schema of `train.CheckpointConfig` if written in the one before it.
+
+  Runs before main's #57 wrote top-level `checkpoint_every` and `keep_checkpoint_every` (unset by default); since,
+  they are `checkpoints: {save_every, preserve_every}`, with the same meanings, and the old keys fail to parse.
+
+  Raises:
+    ValueError: `config` has both the old keys and `checkpoints`.
+  """
+  old = {
+      'checkpoint_every': 'save_every',
+      'keep_checkpoint_every': 'preserve_every',
+  }
+  if not old.keys() & config.keys():
+    return config
+  if 'checkpoints' in config:
+    raise ValueError(
+        'the config has both checkpoints and'
+        f' {sorted(old.keys() & config.keys())}'
+    )
+  upgraded = {key: value for key, value in config.items() if key not in old}
+  upgraded['checkpoints'] = {
+      new: config[key] for key, new in old.items() if key in config
+  }
+  return upgraded
+
+
 def run_config(checkpoints_dir: str) -> train.TrainConfig:
   """The config of the plus training run whose `checkpoints` directory is `checkpoints_dir`.
 
-  A config written before the grids' schema changed (`_upgrade_grids`) is read in the current one.
+  A config written before the grids' schema (`_upgrade_grids`) or the checkpoint settings' (`_upgrade_checkpoints`)
+  changed is read in the current one.
   """
   path = epath.Path(checkpoints_dir.rstrip('/')).parent / CONFIG_FILE
   if not path.exists():
     raise FileNotFoundError(
         f'no {CONFIG_FILE} beside {checkpoints_dir}: not a plus training run'
     )
-  config = yaml.safe_load(path.read_text())
+  config = _upgrade_checkpoints(yaml.safe_load(path.read_text()))
   config['model']['grids'] = _upgrade_grids(config['model']['grids'])
   return train.TrainConfig.from_dict(config)
 
@@ -126,6 +154,8 @@ def model_from_plus_checkpoint(
   statistics = nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS)
   with ocp.CheckpointManager(
       checkpoints_dir,
+      # `train._restore` reads the checkpoint's metadata before restoring it
+      item_handlers=ocp.StandardCheckpointHandler(),
       options=ocp.CheckpointManagerOptions(read_only=True),
   ) as manager:
     if step not in manager.all_steps():
