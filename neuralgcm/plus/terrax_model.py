@@ -3,7 +3,7 @@
 terrax trains and evaluates models of the stateful `terrax.core.api.Model`
 interface, which keep their state in nnx variables. `TerraxModel` holds the
 state of a `Model` in such variables: its `ModelState` as a prognostic, the key
-of its random processes as randomness and its forcings as a dynamic input.
+of its random fields as terrax's randomness and its forcings as a dynamic input.
 """
 
 from __future__ import annotations
@@ -123,7 +123,7 @@ class TerraxModel(api.Model):
   @property
   def dynamic_inputs_spec(self) -> _ApiSpecs:
     # terrax's default collects specs of `DynamicInputModule`s, but the
-    # model's forcings are read by modules hidden in its adapters.
+    # model has none: it slices the forcings its components read itself.
     return {
         k: {n: s for n, s in v.items()}
         for k, v in self.model.forcings_spec.items()

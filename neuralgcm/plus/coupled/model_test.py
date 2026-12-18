@@ -74,7 +74,7 @@ class _Adder(model_api.ModelABC[cx.Field]):
 
   def _read(self, forcings, keys):
     """Returns the sum of `x` of datasets `keys` at a time of the model."""
-    # Forcings are read at the model's time as dynamic input modules do.
+    # Forcings are read at the model's time, as `forcings.sliced_forcings` does.
     # coordax annotates `field` for arrays only, but takes a datetime.
     time = cx.field(jdt.to_datetime('2020-01-01T00'))  # pyrefly: ignore[bad-argument-type]
     total = cx.field(jnp.zeros(()))
