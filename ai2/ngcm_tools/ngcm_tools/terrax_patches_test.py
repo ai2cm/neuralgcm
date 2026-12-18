@@ -1,6 +1,3 @@
-# Copied from ai2/ngcm_tools/ngcm_tools/terrax_patches_test.py in PR #27
-# (ai2-atmosphere-training), the baseline demo training, importing siblings
-# in place of ngcm_tools. Import it from ngcm_tools once that merges.
 """Tests of the terrax changes `terrax_patches` makes, and of one it no longer needs."""
 
 import dataclasses
@@ -12,7 +9,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import jax_datetime as jdt
-import terrax_patches
+from ngcm_tools import terrax_patches
 import numpy as np
 from terrax.core import coordinates
 from terrax.core import typing

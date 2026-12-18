@@ -17,6 +17,7 @@ from collections.abc import Mapping
 import dataclasses
 from typing import Any
 
+import numpy as np
 from terrax.metrics import base as metrics_base
 from terrax.metrics import evaluators
 from terrax.training import trainer as terrax_trainer
@@ -76,7 +77,7 @@ def loss_values(
     evaluator: Evaluator of the loss.
     agg: Aggregation states of `evaluator`, summed over batches.
   """
-  total = float(evaluator.evaluate_total({}, {}, agg).data)
+  total = float(np.asarray(evaluator.evaluate_total({}, {}, agg).data))
   values = {f'{name}.total': total}
 
   def collect(evaluator, agg, path, weight):
@@ -105,14 +106,16 @@ def loss_values(
       term_total = (
           weight
           * term_weights.get(term, 1.0)
-          * float(metric.total(term_values).data)
+          * float(np.asarray(metric.total(term_values).data))
       )
       contribution = term_total / total if total else 0.0
       values[f'{name}_relative_contributions/{data_key}_{term}'] = contribution
       group = '_'.join([name, *path, term])
       debug_terms = metric.debug_terms(agg[term].mean_statistics(), term_values)
       for debug_name in sorted(debug_terms):
-        values[f'{group}/{debug_name}'] = float(debug_terms[debug_name].data)
+        values[f'{group}/{debug_name}'] = float(
+            np.asarray(debug_terms[debug_name].data)
+        )
 
   collect(evaluator, agg, [], 1.0)
   return values

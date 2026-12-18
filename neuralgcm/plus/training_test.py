@@ -7,8 +7,10 @@ import jax
 import numpy as np
 import optax
 from neuralgcm.plus import terrax_model
+from neuralgcm.plus import train
 from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
+import pytest
 from terrax.core import coordinates
 
 
@@ -25,13 +27,29 @@ def _flat(
 
 class TrainerTest(absltest.TestCase):
 
-  def test_matches_rollout_trainer(self):
+  def _assert_matches_rollout_trainer(
+      self,
+      trainable_parameters: nnx.filterlib.Filter,
+      reference_filter: nnx.filterlib.Filter,
+  ) -> set[tuple]:
+    """Checks a step matches that of terrax's `RolloutTrainer`.
+
+    Args:
+      trainable_parameters: The trainer's filter of trainable parameters.
+      reference_filter: The `RolloutTrainer`'s filter of the same parameters.
+
+    Returns:
+      Paths of the parameters the reference trains.
+    """
     model = training_test_utils.tiny_model()
     # Plain gradient descent, so that updates are proportional to gradients.
     optimizer = optax.sgd(1.0)
     adapter = terrax_model.TerraxModel(nnx.clone(model))
     reference = training_test_utils.rollout_trainer(
-        adapter, self.create_tempdir().full_path, optimizer
+        adapter,
+        self.create_tempdir().full_path,
+        optimizer,
+        trainable_parameters_filter=reference_filter,
     )
     _, _, experiment_state = reference.initialize_experiment()
     train_iter, reference_step, _ = reference.build_train_and_eval_iterators(0)
@@ -41,6 +59,8 @@ class TrainerTest(absltest.TestCase):
     experiment_state, expected_loss = reference_step(
         experiment_state, step, inputs, forcings
     )
+    # The reference's `params` and moving average hold only the parameters
+    # it trains.
     _, expected_params, expected_ema, _ = experiment_state
     expected_params = _flat(expected_params, ('model',))
     # The trainer's moving average is one `nnx.Param` holding a state.
@@ -48,28 +68,38 @@ class TrainerTest(absltest.TestCase):
 
     trainer = training.Trainer(
         optimizer=optimizer,
-        loss=stage.loss,
+        # Typed to allow nested evaluators; this stage's loss is not nested.
+        loss=stage.loss,  # pyrefly: ignore[bad-argument-type]
         queries_spec=stage.queries_spec,
         ensemble_axis=training_test_utils.ENSEMBLE,
         ema_num_steps=training_test_utils.EMA_NUM_STEPS,
+        trainable_parameters=trainable_parameters,
         random_process_rng_seed=stage.random_process_rng_seed,
     )
-    initial = trainer.init(model)
+    initial_state = trainer.init(model)
     state, loss, _ = trainer.train_step_fn(model)(
-        initial, step, inputs, forcings
+        initial_state, step, inputs, forcings
     )
-    initial = _flat(initial.params)
+    initial = _flat(initial_state.params)
     params = _flat(state.params)
     ema = _flat(state.ema_params)
+    trained = set(expected_params)
 
     # The losses of other steps, whose ensembles have other keys, differ by
     # 0.1% or more.
     np.testing.assert_allclose(loss, expected_loss, rtol=1e-4)
-    self.assertEqual(params.keys(), expected_params.keys())
-    self.assertEqual(ema.keys(), expected_ema.keys())
+    self.assertEqual(params.keys(), initial.keys())
+    self.assertEqual(ema.keys(), initial.keys())
+    self.assertEqual(set(expected_ema), trained)
+    with self.subTest('frozen_parameters_unchanged'):
+      for name, flat in [('params', params), ('ema', ema)]:
+        for k in initial.keys() - trained:
+          np.testing.assert_array_equal(
+              flat[k], initial[k], err_msg=f'{name} {k}'
+          )
 
     def updates(flat):
-      return np.concatenate([(flat[k] - initial[k]).ravel() for k in initial])
+      return np.concatenate([(flat[k] - initial[k]).ravel() for k in trained])
 
     expected_updates = updates(expected_params)
     self.assertTrue(np.any(expected_updates))
@@ -86,6 +116,26 @@ class TrainerTest(absltest.TestCase):
       with self.subTest(name):
         ratio = np.linalg.norm(actual - expected) / np.linalg.norm(expected)
         self.assertLess(ratio, 0.15)
+    return trained
+
+  @pytest.mark.slow
+  def test_matches_rollout_trainer(self):
+    trained = self._assert_matches_rollout_trainer(nnx.Param, nnx.Param)
+    model = training_test_utils.tiny_model()
+    self.assertEqual(trained, set(_flat(nnx.state(model, nnx.Param))))
+
+  @pytest.mark.slow
+  def test_matches_rollout_trainer_with_frozen_parameters(self):
+    model = training_test_utils.tiny_model()
+    # The observation operator alone is trained, as a head on a frozen model.
+    config = train.TrainableParametersConfig(include=['operators/*'])
+    trained = self._assert_matches_rollout_trainer(
+        config.build(model), nnx.PathContains('operators')
+    )
+    all_params = set(_flat(nnx.state(model, nnx.Param)))
+    expected = {k for k in all_params if k[0] == 'operators'}
+    self.assertEqual(trained, expected)
+    self.assertNotEmpty(all_params - expected)
 
   def test_processes_predictions_and_targets(self):
     model = training_test_utils.tiny_model()
@@ -109,6 +159,7 @@ class TrainerTest(absltest.TestCase):
         queries_spec=stage.queries_spec,
         ensemble_axis=training_test_utils.ENSEMBLE,
         ema_num_steps=1,
+        trainable_parameters=nnx.Param,
         process_observations=process,
     )
     # Tracing the step, without compiling it, calls `process` on what is
@@ -162,6 +213,7 @@ class TrainerConfigTest(absltest.TestCase):
           queries_spec={},
           ensemble_axis=training_test_utils.ENSEMBLE,
           ema_num_steps=0,
+          trainable_parameters=nnx.Param,
       )
 
 

@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import shutil
+from typing import Any, TypeVar
 from unittest import mock
 
 from absl import flags
@@ -27,6 +28,9 @@ from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 import numpy as np
+import optax
+import orbax.checkpoint as ocp
+import pytest
 from terrax.core import coordinates
 from terrax.core import normalizations
 from terrax.core import parallelism
@@ -78,7 +82,8 @@ def _demo_trainer_kwargs() -> dict:
 def _dataset(names, coord) -> xarray.Dataset:
   """A dataset of zeros on `coord` at two times."""
   timedelta = coordinates.TimeDelta(np.arange(2) * np.timedelta64(6, 'h'))
-  start = cx.field(jdt.to_datetime(demo_test_utils.START))
+  # coordax fields hold jax_datetime values, but its signature omits them.
+  start = cx.field(jdt.to_datetime(demo_test_utils.START))  # pyrefly: ignore[bad-argument-type]
   fields = {
       v: cx.field(
           np.zeros(cx.coords.compose(timedelta, coord).shape, np.float32),
@@ -106,12 +111,18 @@ def _demo_mesh() -> parallelism.Mesh:
   return train.Parallelism().build(DEMO_TRAINING['ensemble_size'])
 
 
-def _parse(cls, key: str):
-  value = DEMO_TRAINING[key]
+T = TypeVar('T')
+
+
+def _parse(cls: type[T], key: str) -> T:
+  return dacite.from_dict(
+      cls, DEMO_TRAINING[key], config=dacite.Config(strict=True)
+  )
+
+
+def _parse_list(cls: type[T], key: str) -> list[T]:
   config = dacite.Config(strict=True)
-  if isinstance(value, list):
-    return [dacite.from_dict(cls, v, config=config) for v in value]
-  return dacite.from_dict(cls, value, config=config)
+  return [dacite.from_dict(cls, v, config=config) for v in DEMO_TRAINING[key]]
 
 
 def _calibration_datasets(stage: trainer.TrainStage, days: int) -> dict:
@@ -123,7 +134,8 @@ def _calibration_datasets(stage: trainer.TrainStage, days: int) -> dict:
   count = days * 4
   interval = np.timedelta64(6, 'h')
   timedelta = coordinates.TimeDelta(np.arange(count) * interval)
-  start = cx.field(jdt.to_datetime(demo_test_utils.START))
+  # coordax fields hold jax_datetime values, but its signature omits them.
+  start = cx.field(jdt.to_datetime(demo_test_utils.START))  # pyrefly: ignore[bad-argument-type]
   grid = demo_test_utils.grids().model.lon_lat_grid
   levels = coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS)
   values = {
@@ -143,7 +155,7 @@ def _calibration_datasets(stage: trainer.TrainStage, days: int) -> dict:
         continue
       spatial = [
           c
-          for c in coord.coordinates
+          for c in cx.coords.canonicalize(coord)
           if not isinstance(c, coordinates.TimeDelta)
       ]
       zeros = np.zeros(cx.coords.compose(timedelta, *spatial).shape)
@@ -251,6 +263,7 @@ class TrainTest(absltest.TestCase):
     # The two latest checkpoints, and those every 2 steps.
     self.assertCountEqual(os.listdir(checkpoints), ['2', '3', '4'])
 
+  @pytest.mark.slow
   def test_trains_and_resumes(self):
     path = _write_config(self.create_tempdir().full_path)
     with open(path) as f:
@@ -558,6 +571,209 @@ class PushforwardRampTest(absltest.TestCase):
     self.assertEqual(self._stage('120h', 500).rollout, np.timedelta64(24, 'h'))
 
 
+def _trained_names(config: train.TrainableParametersConfig, model) -> set[str]:
+  """Returns the names of the parameters of `model` that `config` trains."""
+  selected = nnx.state(model, nnx.All(nnx.Param, config.build(model)))
+  return {training.variable_name(p) for p, _ in nnx.to_flat_state(selected)}
+
+
+class TrainableParametersTest(absltest.TestCase):
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    # Building the model takes seconds, and no test changes it.
+    cls.model = training_test_utils.tiny_model()
+    cls.names = set(training.parameter_names(cls.model))
+
+  def test_old_config_trains_all_parameters(self):
+    path = _write_config(self.create_tempdir().full_path)
+    with open(path) as f:
+      config = yaml.safe_load(f)
+    self.assertNotIn('trainable_parameters', config)
+    self.assertIsNone(train.TrainConfig.from_dict(config).trainable_parameters)
+
+  def test_parses(self):
+    path = _write_config(self.create_tempdir().full_path)
+    with open(path) as f:
+      config = yaml.safe_load(f)
+    config['trainable_parameters'] = {'include': ['operators/*']}
+    parsed = train.TrainConfig.from_dict(config).trainable_parameters
+    self.assertEqual(
+        parsed, train.TrainableParametersConfig(include=['operators/*'])
+    )
+
+  def test_selects_included_but_not_excluded(self):
+    operators = {n for n in self.names if n.startswith('operators/')}
+    encoders = {n for n in self.names if n.endswith('/encode/kernel')}
+    self.assertNotEmpty(operators & encoders)
+    for config, expected in [
+        (train.TrainableParametersConfig(), self.names),
+        (train.TrainableParametersConfig(include=['operators/*']), operators),
+        (
+            train.TrainableParametersConfig(exclude=['*/encode/kernel']),
+            self.names - encoders,
+        ),
+        (
+            train.TrainableParametersConfig(
+                include=['operators/*'], exclude=['*/encode/kernel']
+            ),
+            operators - encoders,
+        ),
+        (
+            train.TrainableParametersConfig(
+                include=['operators/*', '*/encode/kernel']
+            ),
+            operators | encoders,
+        ),
+    ]:
+      with self.subTest(config=config):
+        self.assertEqual(_trained_names(config, self.model), expected)
+
+  def test_patterns_match_whole_names(self):
+    # 'operators' alone is a prefix of names, not a name.
+    with self.assertRaisesRegex(ValueError, "'operators' matches no parameter"):
+      train.TrainableParametersConfig(include=['operators']).build(self.model)
+
+  def test_unmatched_patterns_raise(self):
+    for config, regex in [
+        ({'include': ['nothing/*']}, "'nothing/\\*' matches no parameter\\."),
+        (
+            {'include': ['operators/*'], 'exclude': ['physics_step/*']},
+            "'physics_step/\\*' matches no parameter that include matches",
+        ),
+        (
+            {'include': ['operators/*'], 'exclude': ['*']},
+            r"exclude \['\*'\] freezes every parameter that include"
+            r" \['operators/\*'\] matches",
+        ),
+    ]:
+      with self.subTest(config=config):
+        built = train.TrainableParametersConfig(**config)
+        with self.assertRaisesRegex(ValueError, regex):
+          built.build(self.model)
+
+  def test_invalid_patterns_raise(self):
+    for config, regex in [
+        ({'include': []}, 'include needs at least one pattern'),
+        ({'include': ['']}, 'Patterns of include must not be empty'),
+        ({'exclude': ['']}, 'Patterns of exclude must not be empty'),
+        ({'include': ['a', 'a']}, 'Patterns of include must be unique'),
+    ]:
+      with self.subTest(config=config):
+        with self.assertRaisesRegex(ValueError, regex):
+          train.TrainableParametersConfig(**config)
+
+  def test_trainer_without_trainable_parameters_raises(self):
+    trainer = training.Trainer(
+        optimizer=optax.sgd(1.0),
+        loss=None,  # pyrefly: ignore[bad-argument-type]
+        queries_spec={},
+        ensemble_axis=training_test_utils.ENSEMBLE,
+        ema_num_steps=1,
+        trainable_parameters=nnx.filterlib.PathIn(),
+    )
+    with self.assertRaisesRegex(
+        ValueError, 'matches no parameter of the model'
+    ):
+      trainer.init(self.model)
+
+
+class CheckTrainableParametersTest(absltest.TestCase):
+
+  def _custom_metadata(self, trainable_names):
+    """Returns the custom metadata orbax reads back from a checkpoint."""
+    with ocp.CheckpointManager(self.create_tempdir().full_path) as checkpoints:
+      metadata = None
+      if trainable_names is not None:
+        metadata = {'trainable_parameters': trainable_names}
+      checkpoints.save(
+          1,
+          args=ocp.args.StandardSave([np.zeros(2)]),
+          custom_metadata=metadata,
+      )
+      checkpoints.wait_until_finished()
+      return checkpoints.metadata(1).custom_metadata
+
+  def test_same_parameters_pass(self):
+    metadata = self._custom_metadata(['a', 'b'])
+    train.check_trainable_parameters(metadata, ['a', 'b'], ['a', 'b', 'c'])
+
+  def test_other_parameters_raise(self):
+    metadata = self._custom_metadata(['a', 'b'])
+    with self.assertRaisesRegex(
+        ValueError,
+        r"only by the checkpoint: \['b'\]; only by this run: \['c'\]\. To"
+        ' train other parameters, start a new experiment directory',
+    ):
+      train.check_trainable_parameters(metadata, ['a', 'c'], ['a', 'b', 'c'])
+
+  def test_checkpoint_without_names_trained_all_parameters(self):
+    # Checkpoints from before parameters could be frozen have no names.
+    metadata = self._custom_metadata(None)
+    train.check_trainable_parameters(metadata, ['a', 'b'], ['a', 'b'])
+    with self.assertRaisesRegex(ValueError, 'other parameters'):
+      train.check_trainable_parameters(metadata, ['a'], ['a', 'b'])
+
+
+class FrozenTrainingTest(absltest.TestCase):
+
+  @pytest.mark.slow
+  def test_trains_only_included_parameters_and_resumes(self):
+    root = self.create_tempdir().full_path
+    with open(_write_config(root)) as f:
+      config_dict = yaml.safe_load(f)
+    # Evaluations and logging are not needed here.
+    for key in ('evals', 'wandb'):
+      del config_dict[key]
+    config_dict['trainable_parameters'] = {
+        'include': ['operators/*'],
+        'exclude': ['*/encode/*'],
+    }
+    config = train.TrainConfig.from_dict(config_dict)
+    run = config.build()
+    initial = {
+        training.variable_name(p): np.asarray(v.get_value())
+        for p, v in nnx.to_flat_state(nnx.state(run.model, nnx.Param))
+    }
+    trained = run.run()
+    for name, state in [
+        ('params', trained.params),
+        ('ema', trained.ema_params),
+    ]:
+      values = {
+          training.variable_name(p): np.asarray(v.get_value())
+          for p, v in nnx.to_flat_state(state)
+      }
+      self.assertEqual(values.keys(), initial.keys())
+      changed = {k for k in values if not np.array_equal(values[k], initial[k])}
+      trainable = {
+          k
+          for k in initial
+          if k.startswith('operators/') and '/encode/' not in k
+      }
+      with self.subTest(name):
+        # Frozen parameters are bitwise their initial values. Not every
+        # trainable parameter need have a nonzero gradient, so this checks
+        # only that training changed some of them; the parity tests in
+        # training_test.py check the trainable updates themselves.
+        self.assertLessEqual(changed, trainable)
+        self.assertNotEmpty(changed)
+
+    with self.subTest('resumes_with_the_same_parameters'):
+      resumed = config.build().run()
+      jax.tree.map(np.testing.assert_array_equal, resumed, trained)
+    with self.subTest('refuses_to_resume_with_other_parameters'):
+      other = dataclasses.replace(
+          config,
+          trainable_parameters=train.TrainableParametersConfig(
+              include=['operators/*']
+          ),
+      )
+      with self.assertRaisesRegex(ValueError, 'trained other parameters'):
+        other.build().run()
+
+
 class ApplyOverridesTest(absltest.TestCase):
 
   def test_sets_entries(self):
@@ -600,7 +816,7 @@ class DemoConfigTest(absltest.TestCase):
     self.assertEqual(config.checkpoint_every, 500)
 
   def test_parses_sweep_overrides(self):
-    # The overrides of an arm of ai2/scripts/plus/train_sweep.sh.
+    # The overrides of an arm of a sweep of Muon with pushforwards.
     overrides = (
         [
             'experiment_dir=gs://bucket/runs/plus-muon5e-4-pf120h-pfmix',
@@ -633,6 +849,7 @@ class DemoConfigTest(absltest.TestCase):
     self.assertEqual(config.optimizer.type, 'muon')
     self.assertEqual(config.optimizer.max_grad_norm, 150.0)
     self.assertTrue(config.optimizer.skip_non_finite)
+    assert config.init_from is not None
     self.assertEqual(config.init_from.step, 2500)
     stages = [stage.build() for stage in config.stages]
     self.assertEqual([s.ramp_steps for s in stages], [0, 500, 0, 0])
@@ -747,7 +964,9 @@ class DemoParityTest(absltest.TestCase):
         )
         updates, _ = optimizer.update(grads, at_step, params)
         expected, _ = demo_optimizer.update(grads, at_step, params)
-        np.testing.assert_array_equal(updates['w'], expected['w'])
+        np.testing.assert_array_equal(
+            jax.tree.leaves(updates), jax.tree.leaves(expected)
+        )
     self.assertEqual(
         DEMO_TRAINING['ema_num_steps'],
         self.demo['optimization_config'].ema_num_steps,
@@ -756,9 +975,17 @@ class DemoParityTest(absltest.TestCase):
         DEMO_TRAINING['ensemble_size'], self.demo['ensemble_axis'].size
     )
 
+  def test_trains_all_parameters(self):
+    # The demo leaves terrax's filter of trainable parameters at its default,
+    # all parameters, as leaving `trainable_parameters` unset does.
+    self.assertNotIn('trainable_parameters_filter', self.demo)
+    self.assertIsNone(
+        train.TrainConfig.from_dict(DEMO_TRAINING).trainable_parameters
+    )
+
   def test_stages(self):
     data = _parse(train.DataConfig, 'data')
-    stages = _parse(train.StageConfig, 'stages')
+    stages = _parse_list(train.StageConfig, 'stages')
     model = demo_test_utils.model_config().build(
         parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0)
     )
@@ -797,6 +1024,7 @@ class DemoParityTest(absltest.TestCase):
         self.assertEqual(
             data.shuffle_buffer_size, demo_stage.shuffle_buffer_size
         )
+        assert data.time_slice is not None
         self.assertEqual(
             data.time_slice.as_tuple(), demo_stage.train_time_slice
         )
@@ -806,6 +1034,7 @@ class DemoParityTest(absltest.TestCase):
     # an even number of devices such as the test's 8. The demo's mesh above
     # has one ensemble shard, so that it fits on any number of devices.
     mesh = _demo_mesh()
+    assert mesh.spmd_mesh is not None
     demo_shards = (
         inspect.signature(demo.get_config).parameters['ensemble_shards'].default
     )
@@ -814,7 +1043,7 @@ class DemoParityTest(absltest.TestCase):
     self.assertEqual(mesh.field_partitions, demo_mesh.field_partitions)
 
   def test_eval(self):
-    (eval_config,) = _parse(train.EvalConfig, 'evals')
+    (eval_config,) = _parse_list(train.EvalConfig, 'evals')
     data = _parse(train.DataConfig, 'data')
     (demo_eval,) = self.demo['eval_schedule'].stages
     model = demo_test_utils.model_config().build(
@@ -851,9 +1080,11 @@ class DemoParityTest(absltest.TestCase):
         train.batch_size_per_device(eval_config.batch_size, _demo_mesh()),
         demo_eval.batch_size_per_device,
     )
+    assert eval_config.time_slice is not None
     self.assertEqual(
         eval_config.time_slice.as_tuple(), demo_eval.eval_time_slice
     )
+    assert data.time_slice is not None
     self.assertEqual(data.time_slice.as_tuple(), demo_eval.train_time_slice)
     self.assertEqual(
         train.timesteps_lib.parse_timedelta(data.time_sample_offset),
@@ -902,6 +1133,7 @@ class DemoParityTest(absltest.TestCase):
 class DemoCalibrationTest(absltest.TestCase):
   """`DEMO_TRAINING` collects the statistics the demo configuration does."""
 
+  @pytest.mark.slow
   def test_matches_demo_calibrator(self):
     with demo_test_utils.small_grid_patches():
       kwargs = _demo_trainer_kwargs()
@@ -950,7 +1182,7 @@ class DemoCalibrationTest(absltest.TestCase):
       demo_calibrator(reference, loader, schedule)
 
     data = _parse(train.DataConfig, 'data')
-    stage = _parse(train.StageConfig, 'stages')[0].build()
+    stage = _parse_list(train.StageConfig, 'stages')[0].build()
     calibration.calibrate(
         model,
         loader,
@@ -996,6 +1228,7 @@ class ParallelismTest(absltest.TestCase):
     for (ensemble_size, x_shards), shape in cases.items():
       with self.subTest(ensemble_size=ensemble_size, x_shards=x_shards):
         mesh = train.Parallelism(x_shards=x_shards).build(ensemble_size)
+        assert mesh.spmd_mesh is not None
         self.assertEqual(dict(mesh.spmd_mesh.shape), shape)
         self.assertEqual(
             mesh.field_partitions['horizontal'],
@@ -1007,7 +1240,7 @@ class ParallelismTest(absltest.TestCase):
       train.Parallelism(x_shards=3).build(2)
 
   def test_invalid_options_raise(self):
-    cases = {
+    cases: dict[str, dict[str, Any]] = {
         'positive': dict(z_shards=0),
         'needs schemas': dict(field_partitions={'horizontal': {}}),
         'cannot partition': dict(
@@ -1060,7 +1293,7 @@ class ParallelismTest(absltest.TestCase):
 class EvalConfigTest(absltest.TestCase):
 
   def _config(self, **overrides):
-    kwargs = dict(
+    kwargs: dict[str, Any] = dict(
         name='eval',
         cadence=10,
         rollout='24h',
@@ -1113,7 +1346,8 @@ class EvalConfigTest(absltest.TestCase):
           variables=['t'],
           levels=[500],
           lead_times_in_hours=[6],
-          metrics=['mae'],
+          # An invalid metric, which its Literal annotation excludes.
+          metrics=['mae'],  # pyrefly: ignore[bad-argument-type]
       )
     with self.assertRaisesRegex(ValueError, 'levels must not be empty'):
       train.EvalMetricsConfig(

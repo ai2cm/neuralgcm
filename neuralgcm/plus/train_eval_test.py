@@ -9,6 +9,7 @@ from neuralgcm.plus import terrax_model
 from neuralgcm.plus import train
 from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
+import pytest
 
 
 def _metrics_evaluator():
@@ -24,6 +25,7 @@ def _metrics_evaluator():
 
 class EvaluationTest(absltest.TestCase):
 
+  @pytest.mark.slow
   def test_matches_rollout_trainer(self):
     model = training_test_utils.tiny_model()
     adapter = terrax_model.TerraxModel(nnx.clone(model))
@@ -55,12 +57,14 @@ class EvaluationTest(absltest.TestCase):
     ]
 
     loader = reference.data_loader
+    assert loader.parallelism_mesh is not None
     plus_trainer = training.Trainer(
         optimizer=training_test_utils.DEMO_OPTIMIZER,
         loss=stage.loss,
         queries_spec=stage.queries_spec,
         ensemble_axis=training_test_utils.ENSEMBLE,
         ema_num_steps=training_test_utils.EMA_NUM_STEPS,
+        trainable_parameters=nnx.Param,
         random_process_rng_seed=stage.random_process_rng_seed,
         mesh=loader.parallelism_mesh,
     )

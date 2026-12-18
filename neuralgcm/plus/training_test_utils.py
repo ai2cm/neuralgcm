@@ -17,6 +17,7 @@ from neuralgcm.plus import test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 from terrax.core import api
 from terrax.core import coordinates
+from terrax.core import data_specs
 from terrax.core import parallelism
 from terrax.core import transforms
 from terrax.core import xarray_utils
@@ -47,7 +48,8 @@ def training_data():
   pressure = test_utils.pressure_level_dataset(
       grid,
       coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS),
-      cx.field(jdt.to_datetime(demo_test_utils.START)),
+      # coordax fields hold jax_datetime values, but its signature omits them.
+      cx.field(jdt.to_datetime(demo_test_utils.START)),  # pyrefly: ignore[bad-argument-type]
       DATA_TIMEDELTA,
   )
   fields = {'era5:pressure': pressure} | demo_test_utils.forcings(HOURS)
@@ -61,16 +63,25 @@ def _timed_spec(variables, coord, timedelta):
 
 class _NoMetricsSaver(trainer.OnlineMetricsSaver):
 
-  def save(self, step, metrics):
-    del step, metrics  # Unused.
+  def save(self, step, online_metrics):
+    del step, online_metrics  # Unused.
 
 
 def rollout_trainer(
     model: api.Model,
     experiment_dir: str,
     optimizer: optax.GradientTransformation = DEMO_OPTIMIZER,
+    trainable_parameters_filter: nnx.filterlib.Filter = nnx.Param,
 ) -> trainer.RolloutTrainer:
-  """A trainer with one stage of two-step rollouts, scored by CRPS."""
+  """A trainer with one stage of two-step rollouts, scored by CRPS.
+
+  Args:
+    model: The model to train.
+    experiment_dir: Directory of the trainer's checkpoints.
+    optimizer: Optimizer of the model's parameters.
+    trainable_parameters_filter: Filter of the trainable parameters, by their
+      paths in the trainer, which prefix those in `model` with 'model'.
+  """
   grid = demo_test_utils.grids().model.lon_lat_grid
   pressure_volume = cx.coords.compose(
       coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS), grid
@@ -87,6 +98,9 @@ def rollout_trainer(
           aggregators={'crps': aggregator},
       )
   )
+  queries_spec: data_specs.QueriesSpec = {
+      key: {k: coord for k in variables} for key, variables, coord in targets
+  }
   stage_kwargs = dict(
       inputs_spec={
           key: _timed_spec(variables, coord, ROLLOUT)
@@ -97,10 +111,7 @@ def rollout_trainer(
               demo.OCEAN_VARS + demo.ICE_VARS, grid, ROLLOUT
           )
       },
-      queries_spec={
-          key: {k: coord for k in variables}
-          for key, variables, coord in targets
-      },
+      queries_spec=queries_spec,
       time_sample_offset=np.timedelta64(1, 'h'),
       batch_size_per_device=1,
       train_time_slice=None,
@@ -145,6 +156,7 @@ def rollout_trainer(
       remat_config=trainer.RematConfig(),
       ensemble_axis=ENSEMBLE,
       online_metrics_saver=_NoMetricsSaver(),
+      trainable_parameters_filter=trainable_parameters_filter,
   )
 
 
