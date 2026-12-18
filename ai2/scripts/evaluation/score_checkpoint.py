@@ -1,9 +1,9 @@
 """Scores a demo-config or neuralgcm.plus training checkpoint (EMA weights), or Google's released NeuralGCM, on 7-day
 forecasts against ERA5, and logs the scores to Weights & Biases as an inference run.
 
-  python ai2/scripts/atmosphere/score_checkpoint.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
-  python ai2/scripts/atmosphere/score_checkpoint.py OUTPUT_DIR --plus-checkpoints-dir DIR --step STEP [--group NAME]
-  python ai2/scripts/atmosphere/score_checkpoint.py OUTPUT_DIR --released CKPT.pkl
+  python ai2/scripts/evaluation/score_checkpoint.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
+  python ai2/scripts/evaluation/score_checkpoint.py OUTPUT_DIR --plus-checkpoints-dir DIR --step STEP [--group NAME]
+  python ai2/scripts/evaluation/score_checkpoint.py OUTPUT_DIR --released CKPT.pkl
       [--name NAME] [--n-starts 64] [--members 2] [--first K] [--start-dates ISO,ISO,...]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
 

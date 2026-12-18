@@ -139,8 +139,8 @@ class SeedOutcome:
 def area_mean(
     values: np.ndarray, latitude: np.ndarray, axes: tuple[int, int] = (-2, -1)
 ) -> np.ndarray:
-  """The mean of `values` over its longitude and latitude axes (`axes`, latitude last), weighted by cos(latitude)
-  as the scores are (`metrics.area_weights`)."""
+  """The mean of `values` over its longitude and latitude axes (`axes`, latitude last), weighted by the area of
+  each latitude's band, as the scores are (`metrics.area_weights`)."""
   weights = metrics.area_weights(xarray.DataArray(latitude)).values
   longitude_axis, latitude_axis = axes
   shape = [1] * values.ndim
