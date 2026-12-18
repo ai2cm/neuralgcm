@@ -112,7 +112,7 @@ class ModelTimesteps:
 
   def nondim_dycore_timestep(self, sim_units: units.SimUnits) -> float:
     """Nondimensional dynamical core step, as used by the integrator."""
-    # Computed as (nondim physics step) / substeps to match the reference
+    # Computed as (nondim physics timestep) / substeps to match the reference
     # implementation in `LearnedParameterizationSpectralDycore` bit for bit.
     physics_dt = sim_units.nondimensionalize_timedelta64(self.physics_timestep)
     return physics_dt / self.dycore_substeps

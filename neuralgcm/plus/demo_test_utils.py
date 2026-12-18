@@ -9,13 +9,11 @@ levels, whose feature names give features the demo's output keys, and
 models' equivalence therefore check `configs/demo.yaml` at test resolution.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import copy
-import dataclasses
 import functools
 import os
-import types
 from typing import Any
 from unittest import mock
 
@@ -25,11 +23,14 @@ from flax import nnx
 import jax
 import jax_datetime as jdt
 import numpy as np
+from neuralgcm.plus import build_context as build_context_lib
 from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import orography as orography_lib
+from neuralgcm.plus import random_fields as random_fields_lib
 from neuralgcm.plus import test_utils
+from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus.scripts import make_demo_model_data
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 from terrax.core import coordinates
@@ -87,11 +88,25 @@ def _at_test_resolution(model: dict[str, Any]) -> dict[str, Any]:
 # The demo model of `configs/demo.yaml` at test resolution, as read from YAML.
 MODEL_CONFIG = _at_test_resolution(demo_training()['model'])
 FEATURES = MODEL_CONFIG['features']
-# Features of the demo's assimilation correction, which the feature lists of its
-# other networks extend.
-DEFAULT_FEATURES = MODEL_CONFIG['assimilation_sources']['pressure'][
+# Names of the features of the demo's assimilation correction, which the
+# feature lists of its other networks extend.
+DEFAULT_FEATURE_NAMES = MODEL_CONFIG['assimilation_sources']['pressure'][
     'correction'
-]['features']
+]['features']['names']
+# The demo's random fields, in the order their keys are split in, and the module
+# of the reference model that holds the random process of each.
+RANDOM_FIELD_MODULES = {
+    'advance_grf': lambda reference: reference.learned_physics,
+    'observe_grf': lambda reference: reference.operators['era5:pressure'],
+    'assimilate_grf': lambda reference: (
+        reference.assimilation_sources['pressure'].correction
+    ),
+}
+if list(MODEL_CONFIG['random_fields']) != list(RANDOM_FIELD_MODULES):
+  raise AssertionError(
+      'RANDOM_FIELD_MODULES must list the random fields of configs/demo.yaml'
+      ' in order.'
+  )
 EPD_384 = MODEL_CONFIG['learned_physics']['network']
 
 
@@ -149,21 +164,32 @@ def orographies(data=None) -> orography_lib.Orographies:
   )
 
 
-def feature_parts(
+def build_context(
     seed: int = 0,
-    shared_randomness: Mapping[str, features_lib.RandomFieldConfig] = (
-        types.MappingProxyType({})
+    random_fields: Mapping[str, random_fields_lib.RandomFieldConfig] | None = (
+        None
     ),
-) -> features_lib.FeatureParts:
+) -> build_context_lib.BuildContext:
+  """A build context on `grids()` with a one hour physics timestep.
+
+  Args:
+    seed: Seed of the parameter initialization.
+    random_fields: Configurations of the model's random fields, by default
+      none.
+  """
   data = model_data()
-  return features_lib.FeatureParts(
+  timesteps = timesteps_lib.TimestepsConfig(timestep='1h').build()
+  return build_context_lib.BuildContext(
       grids=grids(),
       orography=orographies(data),
       data=data,
       sim_units=test_utils.SIM_UNITS,
       tracers=test_utils.TRACER_NAMES,
-      physics_timestep=np.timedelta64(1, 'h'),
-      shared_randomness=shared_randomness,
+      timesteps=timesteps,
+      random_fields={
+          k: c.build(grids(), timesteps.physics_timestep, test_utils.SIM_UNITS)
+          for k, c in (random_fields or {}).items()
+      },
       rngs=nnx.Rngs(seed),
   )
 
@@ -222,19 +248,18 @@ def copy_state(source, target, rewrite: Callable[[Path], Path | None]):
     variable.set_value(expected[path].get_value())
 
 
-def feature_path(path: Path, randomness: str | None) -> Path | None:
+def feature_path(path: Path) -> Path | None:
   """Path in `ComponentFeatures` of a path in a reference feature module dict.
+
+  The reference's random processes are skipped: the plus model holds them as
+  its random fields, outside the components that read them.
 
   Args:
     path: Path below the reference's `feature_modules`.
-    randomness: Name of the component's own random field in the plus model, or
-      None if the reference's random process is a shared random field there.
   """
   name, *rest = path
   if name == 'randomness':
-    if randomness is None:
-      return None
-    return ('randomness', randomness, 'process', *rest[1:])
+    return None
   # The demo shares one land/sea mask instance between the surface covariates
   # and the surface embedding, which nnx lists only under the surface
   # covariates of the plus model.
@@ -243,10 +268,10 @@ def feature_path(path: Path, randomness: str | None) -> Path | None:
   return ('computes', FEATURE_RENAMES.get(name, name), 'transform', *rest)
 
 
-def column_network_path(path: Path, randomness: str | None) -> Path | None:
+def column_network_path(path: Path) -> Path | None:
   """Path in a `ColumnNetwork` of a path in a reference column network."""
   if path[:4] == ('inputs_transform', 'transforms', 0, 'feature_modules'):
-    new_path = feature_path(path[4:], randomness)
+    new_path = feature_path(path[4:])
     return None if new_path is None else ('features', *new_path)
   return ('tower', *path)
 
@@ -254,7 +279,7 @@ def column_network_path(path: Path, randomness: str | None) -> Path | None:
 def learned_physics_path(path: Path) -> Path | None:
   """Path in `LearnedPhysics` of a path in the reference's learned physics."""
   if path[:4] == ('features_transform', 'transforms', 0, 'feature_modules'):
-    new_path = feature_path(path[4:], 'advance_grf')
+    new_path = feature_path(path[4:])
     return None if new_path is None else ('features', *new_path)
   if path[:3] == ('features_transform', 'transforms', 1):
     return ('parameterization', 'features_transform', 'transforms', 0) + (
@@ -266,7 +291,7 @@ def learned_physics_path(path: Path) -> Path | None:
 def _pressure_operator_path(path: Path) -> Path | None:
   prefix = ('observation_correction', 'transforms')
   if path[:3] == prefix + (0,):
-    new_path = column_network_path(path[3:], randomness=None)
+    new_path = column_network_path(path[3:])
     return None if new_path is None else ('correction', *new_path)
   if path[:3] == prefix + (1,):
     return ('correction_scaling', *path[3:])
@@ -276,7 +301,7 @@ def _pressure_operator_path(path: Path) -> Path | None:
 def _surface_operator_path(path: Path) -> Path | None:
   prefix = ('transform', 'transforms', 0, 'transforms')
   if path[:5] == prefix + (0,):
-    new_path = column_network_path(path[5:], randomness=None)
+    new_path = column_network_path(path[5:])
     return None if new_path is None else ('network', *new_path)
   if path[:5] == prefix + (1,):
     return ('standardization', *path[5:])
@@ -288,6 +313,11 @@ def _random_process_path(path: Path) -> Path | None:
   if 'random_process' not in path:
     return None
   return ('process', *path[path.index('random_process') + 1 :])
+
+
+def copy_random_process(source, field: random_fields_lib.RandomField):
+  """Sets `field` to the one random process of the reference module `source`."""
+  copy_state(source, field, _random_process_path)
 
 
 def randomize_statistics(module, seed: int = 0):
@@ -317,12 +347,7 @@ def init_random_processes(module, seed: int = 0):
 
 
 def sample_random_processes(module, rng: cx.Field):
-  """Samples random processes of `module` as `NnxAdapter.init_context` does.
-
-  The reference model's `initialize_random_processes` samples all of its
-  processes from one key, while the plus model gives learned physics and each
-  initializer its own key, so the reference must be sampled per module.
-  """
+  """Samples random processes of `module` as `NnxAdapter.init_context` does."""
   processes = module_utils.retrieve_subclass_modules(
       module, random_processes.RandomProcessModule
   )
@@ -331,29 +356,32 @@ def sample_random_processes(module, rng: cx.Field):
     process.unconditional_sample(key)
 
 
-@dataclasses.dataclass(frozen=True)
-class ModelRngs:
-  physics: cx.Field
-  shared: cx.Field
-  initializer: cx.Field
+def sample_reference_process(module, rng: cx.Field):
+  """Samples the one random process of `module` as a random field given `rng`."""
+  [process] = module_utils.retrieve_subclass_modules(
+      module, random_processes.RandomProcessModule
+  )
+  process.unconditional_sample(rng)
 
 
-def model_rngs(rng: cx.Field) -> ModelRngs:
-  """Keys `Model.initial_state` derives from `rng`."""
-  split = lambda n: lambda k: tuple(jax.random.split(k, n))
-  physics, _, initializer, shared = cx.cmap(split(4))(rng)
-  return ModelRngs(physics, shared, initializer)
+def random_field_rngs(
+    rng: cx.Field, names: Sequence[str] = tuple(RANDOM_FIELD_MODULES)
+) -> dict[str, cx.Field]:
+  """Keys `Model.initial_state` gives random fields `names` from `rng`."""
+  split = lambda k: tuple(jax.random.split(k, len(names)))
+  return dict(zip(names, cx.cmap(split)(rng)))
 
 
 def init_reference_random_processes(reference, rng: cx.Field):
-  """Samples random processes of the reference as `plus_model` would."""
-  rngs = model_rngs(rng)
-  sample_random_processes(reference.learned_physics, rngs.physics)
-  sample_random_processes(
-      reference.assimilation_sources['pressure'].correction, rngs.initializer
-  )
-  [observe_rng] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(rngs.shared)
-  sample_random_processes(reference.operators['era5:pressure'], observe_rng)
+  """Samples random processes of the reference as `plus_model` would.
+
+  The reference model's `initialize_random_processes` samples all of its
+  processes from one key in the order it finds them, while the plus model
+  splits its key between its random fields in their configured order, so
+  each process of the reference is given the key of its random field.
+  """
+  for name, key in random_field_rngs(rng).items():
+    sample_reference_process(RANDOM_FIELD_MODULES[name](reference), key)
 
 
 def calibrated_reference_model(random_statistics: bool = True):
@@ -408,8 +436,8 @@ def plus_model(
     config = model_config()
   if data is None:
     data = model_data()
-  parts = config._build_parts(parallelism.Mesh(), data, nnx.Rngs(0))
-  components = config._build_components(parts)
+  context = config.build_context(parallelism.Mesh(), data, nnx.Rngs(0))
+  components = config.build_components(context)
   copy_state(
       reference.learned_physics,
       components.learned_physics,
@@ -418,7 +446,7 @@ def plus_model(
   copy_state(
       reference.assimilation_sources['pressure'].correction,
       components.assimilation_corrections['pressure'].module,
-      functools.partial(column_network_path, randomness='assimilate_grf'),
+      column_network_path,
   )
   copy_state(
       reference.operators['era5:pressure'],
@@ -430,14 +458,10 @@ def plus_model(
       components.operators['era5:surface'],
       _surface_operator_path,
   )
-  # The random process the demo's pressure operator reads is a shared random
-  # field of the plus model.
-  copy_state(
-      reference.operators['era5:pressure'],
-      components.shared_randomness['observe_grf'],
-      _random_process_path,
-  )
-  return config._assemble(parts, components)
+  # The reference's random processes are the plus model's random fields.
+  for name, module in RANDOM_FIELD_MODULES.items():
+    copy_random_process(module(reference), components.random_fields[name])
+  return config.assemble(context, components)
 
 
 def forcings(hours: int = 8) -> dict[str, dict[str, cx.Field]]:

@@ -1,9 +1,17 @@
-"""The water budget of every physics step.
+"""The water budget of every atmosphere step.
 
-Precipitation plus evaporation is diagnosed from the moisture tendencies of
-the step. Optionally, evaporation is observed by an operator and
-precipitation diagnosed as the remainder, and both are accumulated over
-intervals.
+The net surface water flux, precipitation plus evaporation (P+E), is
+diagnosed from the moisture tendencies of learned physics in each step.
+Optionally, evaporation is observed by an operator and precipitation
+diagnosed as the remainder, and both are accumulated over intervals.
+
+Sign convention: fluxes are positive downward, as in ERA5. Precipitation is
+positive and evaporation is negative, so P+E is their sum and is positive
+where the column loses water.
+
+Time convention: the budget of a step from T to T + timestep is computed
+from the tendencies and prognostics at T, and stored in the model state at
+T + timestep. See `atmosphere_step.AtmosphereStep`.
 """
 
 from __future__ import annotations
@@ -17,22 +25,24 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import jax_datetime as jdt
-from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import build_context
+from neuralgcm.plus import forcings as forcings_lib
 from neuralgcm.plus import operators as operators_lib
+from neuralgcm.plus import prognostics as prognostics_lib
+from neuralgcm.plus import random_fields as random_fields_lib
 from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus.terrax_pending import diagnostics as pending_diagnostics
 import numpy as np
 from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.core import coordinates
 from terrax.core import transforms
-from terrax.core import typing
 from terrax.core import units
 
 P_PLUS_E_KEY = operators_lib.P_PLUS_E_KEY
 _PRECIPITATION = 'total_precipitation'
 _EVAPORATION = 'total_evaporation'
 
-State = features_lib.State
+State = prognostics_lib.State
 
 
 @jax.tree_util.register_dataclass
@@ -40,9 +50,12 @@ State = features_lib.State
 class WaterBudgetState:
   """Diagnostic state of a `WaterBudget`, opaque outside of it.
 
+  Held in a model state at time T, it describes the atmosphere steps up to
+  T.
+
   Attributes:
-    p_plus_e: Precipitation plus evaporation rate of the latest physics step,
-      or zeros before the first.
+    p_plus_e: Precipitation plus evaporation rate of the step that ended at
+      T, or zeros in an initial state.
     accumulation: State of the accumulation over intervals, if any.
   """
 
@@ -50,31 +63,25 @@ class WaterBudgetState:
   accumulation: pending_diagnostics.IntervalDiagnosticState | None
 
 
-class _BoundOperator:
-  """An operator with every argument but prognostics and query given."""
-
-  def __init__(
-      self,
-      operator: operators_lib.Operator,
-      forcing_values: features_lib.ForcingValues,
-      samples: features_lib.Samples,
-      diagnostics: State,
-  ):
-    self._operator = operator
-    self._side_inputs = (forcing_values, samples, diagnostics)
-
-  def observe(self, inputs: State, query: typing.Query) -> dict[str, cx.Field]:
-    return self._operator.observe(inputs, *self._side_inputs, query)
-
-
 @final
 class WaterAccumulation(nnx.Module):
   """Accumulates precipitation and evaporation over intervals.
 
-  Evaporation is observed by an operator at the start of every physics step,
-  given the precipitation plus evaporation of that step, and precipitation is
-  the remainder. Values are `total_precipitation` and `total_evaporation`
-  accumulated over each interval, suffixed by the interval's name.
+  In each atmosphere step, evaporation is observed by an operator and
+  precipitation is P+E minus that evaporation. Each is multiplied by the
+  duration of the step and divided by the density of water, giving a depth
+  of water, and added to running totals. Values are `total_precipitation`
+  and `total_evaporation` over each interval, suffixed by the interval's
+  name.
+
+  The total of an interval in a model state at time T covers the interval
+  ending at T. Before the model has run for a whole interval, it is the
+  partial sum since the initial state, which is zero.
+
+  Evaporation is observed from the prognostics at the start of each step,
+  like the tendencies that P+E is diagnosed from. Observing the same
+  operator on a model state instead gives evaporation at the end of the
+  step, so the two differ by one step.
   """
 
   def __init__(
@@ -82,7 +89,6 @@ class WaterAccumulation(nnx.Module):
       *,
       evaporation_operator: operators_lib.Operator,
       evaporation_key: str,
-      extract_p_plus_e: atm_diagnostics.ExtractPrecipitationPlusEvaporation,
       grid: coordinates.LonLatGrid,
       intervals: Mapping[str, np.timedelta64],
       resolution: np.timedelta64,
@@ -92,29 +98,21 @@ class WaterAccumulation(nnx.Module):
     """Initializes the accumulation.
 
     Args:
-      evaporation_operator: Observes evaporation. It must have no random
-        fields of its own, since those advance with the model's operators.
+      evaporation_operator: Observes evaporation.
       evaporation_key: Name of evaporation observed by the operator.
-      extract_p_plus_e: Computes precipitation plus evaporation.
       grid: Grid of the accumulated values.
       intervals: Accumulation intervals by name.
       resolution: Duration of the sub-intervals accumulated.
-      timestep: Duration of one physics step.
+      timestep: Duration of one atmosphere step.
       sim_units: Simulation units.
     """
-    if evaporation_operator.randomness:
-      raise ValueError(
-          'The operator observing evaporation in the physics step has random'
-          f' fields of its own, {sorted(evaporation_operator.randomness)}.'
-      )
     self.evaporation_operator = evaporation_operator
     self.evaporation_key = evaporation_key
-    self.extract_p_plus_e = extract_p_plus_e
     self.grid = grid
     self.timestep = timestep
     self.sim_units = sim_units
-    # Values are computed in `updated_state`, which needs the side inputs of
-    # the operator, so the interval diagnostic extracts them unchanged.
+    # The totals of a step are computed in `step`, so the interval
+    # diagnostic takes them unchanged.
     self.interval = pending_diagnostics.FunctionalIntervalDiagnostic(
         transforms.Identity(),
         {_PRECIPITATION: grid, _EVAPORATION: grid},
@@ -123,9 +121,14 @@ class WaterAccumulation(nnx.Module):
     )
 
   @property
-  def forcing_reads(self) -> tuple[features_lib.ForcingRead, ...]:
+  def forcing_reads(self) -> tuple[forcings_lib.ForcingRead, ...]:
     """The forcing variables the evaporation operator reads."""
     return self.evaporation_operator.forcing_reads
+
+  @property
+  def random_fields(self) -> tuple[str, ...]:
+    """Names of the random fields the evaporation operator reads."""
+    return self.evaporation_operator.random_fields
 
   @property
   def value_names(self) -> tuple[str, ...]:
@@ -136,63 +139,56 @@ class WaterAccumulation(nnx.Module):
     """Returns the state before any step, of zeros."""
     return self.interval.initial_state()
 
-  def updated_state(
+  def step(
       self,
       state: pending_diagnostics.IntervalDiagnosticState,
-      tendencies: State,
-      prognostics: State,
       p_plus_e: cx.Field,
-      forcing_values: features_lib.ForcingValues,
-      samples: features_lib.Samples,
+      p_plus_e_recomputed: cx.Field,
+      prognostics: State,
+      forcing_values: forcings_lib.ForcingValues,
+      samples: random_fields_lib.Samples,
   ) -> pending_diagnostics.IntervalDiagnosticState:
-    """Returns `state` with the totals of one physics step accumulated.
+    """Returns `state` with the totals of one atmosphere step added.
 
     Args:
-      state: The state to update.
-      tendencies: Tendencies of the step.
-      prognostics: Prognostics at the start of the step.
+      state: The state at the start of the step.
       p_plus_e: Precipitation plus evaporation rate of the step.
-      forcing_values: Variables of `forcing_reads` at the prognostics' time.
-      samples: Samples of shared random fields at the start of the step.
+      p_plus_e_recomputed: The same rate from a second evaluation, see
+        `WaterBudget.step`.
+      prognostics: Prognostics at the start of the step.
+      forcing_values: Variables of `forcing_reads` at the start of the step.
+      samples: Samples of `random_fields` at the start of the step.
     """
-    operator = _BoundOperator(
-        self.evaporation_operator,
+    evaporation = self.evaporation_operator.observe(
+        prognostics,
         forcing_values,
         samples,
         {P_PLUS_E_KEY: p_plus_e},
+        {self.evaporation_key: self.grid},
+    )[self.evaporation_key]
+    # A mass flux times the step's duration, over the density of water, is
+    # a depth of water. The arithmetic follows terrax's
+    # ExtractPrecipitationAndEvaporation, so results match it bit for bit.
+    timestep = units.nondimensionalize_timedelta64(
+        self.timestep, self.sim_units
     )
-    extract = atm_diagnostics.ExtractPrecipitationAndEvaporation(
-        # Annotated as a terrax operator, of which only `observe` is called.
-        observation_operator=operator,  # pyrefly: ignore[bad-argument-type]
-        operator_query={self.evaporation_key: self.grid},
-        extract_p_plus_e=self.extract_p_plus_e,
-        prognostics_arg_key='prognostics',
-        dt=self.timestep,
-        evaporation_key=self.evaporation_key,
-        output_precipitation_key=_PRECIPITATION,
-        output_evaporation_key=_EVAPORATION,
-        evaporation_scaling='cumulative',
-        precipitation_scaling='cumulative',
-        sim_units=self.sim_units,
-    )
-    totals = extract(tendencies, prognostics=prognostics)
-    return self.interval.updated_state(state, totals)
-
-  def clock_advanced_state(
-      self, state: pending_diagnostics.IntervalDiagnosticState
-  ) -> pending_diagnostics.IntervalDiagnosticState:
-    """Returns `state` with its clock advanced by one physics step."""
+    to_depth = timestep / self.sim_units.water_density
+    totals = {
+        _PRECIPITATION: (p_plus_e_recomputed - evaporation) * to_depth,
+        _EVAPORATION: evaporation * to_depth,
+    }
+    state = self.interval.updated_state(state, totals)
     timedelta = jdt.to_timedelta(self.timestep)
     return self.interval.clock_advanced_state(state, {'timedelta': timedelta})
 
   def values(self, state: pending_diagnostics.IntervalDiagnosticState) -> State:
-    """Returns the totals over the last completed intervals."""
+    """Returns the totals over the intervals ending at the state's time."""
     return self.interval.values_of_state(state)
 
 
 @final
 class WaterBudget(nnx.Module):
-  """Diagnoses the water budget of every physics step.
+  """Diagnoses the water budget of every atmosphere step.
 
   Its values are `precipitation_plus_evaporation_rate` of the latest step,
   and those of the accumulation, if any.
@@ -218,14 +214,21 @@ class WaterBudget(nnx.Module):
     self.accumulation = accumulation
 
   @property
-  def forcing_reads(self) -> tuple[features_lib.ForcingRead, ...]:
-    """The forcing variables read when the state is updated."""
+  def forcing_reads(self) -> tuple[forcings_lib.ForcingRead, ...]:
+    """The forcing variables read in a step."""
     if self.accumulation is None:
       return ()
     return self.accumulation.forcing_reads
 
+  @property
+  def random_fields(self) -> tuple[str, ...]:
+    """Names of the random fields whose samples are read in a step."""
+    if self.accumulation is None:
+      return ()
+    return self.accumulation.random_fields
+
   def initial_state(self) -> WaterBudgetState:
-    """Returns the state before any step."""
+    """Returns the state before any step, of zeros."""
     accumulation = self.accumulation
     return WaterBudgetState(
         p_plus_e=cx.field(jnp.zeros(self.grid.shape), self.grid),
@@ -234,47 +237,44 @@ class WaterBudget(nnx.Module):
         ),
     )
 
-  def updated_state(
+  def step(
       self,
       state: WaterBudgetState,
       tendencies: State,
       prognostics: State,
-      forcing_values: features_lib.ForcingValues,
-      samples: features_lib.Samples,
+      forcing_values: forcings_lib.ForcingValues,
+      samples: random_fields_lib.Samples,
   ) -> WaterBudgetState:
-    """Returns `state` updated with the water budget of one physics step.
+    """Returns the state after one atmosphere step.
 
     Args:
-      state: The state to update.
-      tendencies: Tendencies of the step.
+      state: The state at the start of the step.
+      tendencies: Tendencies of the step, from learned physics.
       prognostics: Prognostics at the start of the step.
-      forcing_values: Variables of `forcing_reads` at the prognostics' time.
-      samples: Samples of shared random fields at the start of the step.
+      forcing_values: Variables of `forcing_reads` at the start of the step.
+      samples: Samples of `random_fields` at the start of the step.
     """
     extracted = self.extract_p_plus_e(tendencies, prognostics=prognostics)
     p_plus_e = extracted[P_PLUS_E_KEY]
     accumulation = state.accumulation
     if self.accumulation is not None:
       assert accumulation is not None  # Created by `initial_state`.
-      accumulation = self.accumulation.updated_state(
+      # P+E is evaluated a second time for the accumulated precipitation,
+      # as terrax does. The two are the same quantity, but compiled code
+      # rounds the precipitation differently when it comes from the value
+      # that is also stored and read by the operator: by one unit in the
+      # last place at a few points, which would break bitwise agreement
+      # with the terrax model.
+      recomputed = self.extract_p_plus_e(tendencies, prognostics=prognostics)
+      accumulation = self.accumulation.step(
           accumulation,
-          tendencies,
-          prognostics,
           p_plus_e,
+          recomputed[P_PLUS_E_KEY],
+          prognostics,
           forcing_values,
           samples,
       )
     return WaterBudgetState(p_plus_e=p_plus_e, accumulation=accumulation)
-
-  def clock_advanced_state(self, state: WaterBudgetState) -> WaterBudgetState:
-    """Returns `state` with its clock advanced by one physics step."""
-    if self.accumulation is None:
-      return state
-    assert state.accumulation is not None  # Created by `initial_state`.
-    return WaterBudgetState(
-        p_plus_e=state.p_plus_e,
-        accumulation=self.accumulation.clock_advanced_state(state.accumulation),
-    )
 
   def values(self, state: WaterBudgetState) -> State:
     """Returns the nondimensional diagnostic values of `state`, by name."""
@@ -289,14 +289,16 @@ class WaterBudget(nnx.Module):
 class AccumulationConfig:
   """Configuration of precipitation and evaporation accumulated over intervals.
 
-  Evaporation is observed by an operator every physics step, and
+  Evaporation is observed by an operator every atmosphere step, and
   precipitation diagnosed from it and the moisture tendencies. Values are
   `total_precipitation` and `total_evaporation` accumulated over each
-  interval, suffixed by the interval's name.
+  interval, as depths of water, suffixed by the interval's name. In a model
+  state at time T they cover the interval ending at T; see
+  `WaterAccumulation` for the timing of evaporation and the values before a
+  whole interval has passed.
 
   Parameters:
-    operator: Key of the operator observing evaporation. It must have no
-      random fields of its own.
+    operator: Key of the operator observing evaporation.
     intervals: Accumulation intervals by name, such as `{6hr: 6h}`.
     resolution: Duration of the sub-intervals accumulated.
     evaporation_key: Name of evaporation observed by the operator.
@@ -339,17 +341,11 @@ class AccumulationConfig:
   def validate(
       self, operators: Mapping[str, operators_lib.OperatorConfig]
   ) -> None:
-    """Raises unless `operators` has a suitable evaporation operator."""
+    """Raises unless `operators` has the evaporation operator."""
     if self.operator not in operators:
       raise ValueError(
           f'The accumulation reads operator {self.operator!r},'
           f' available: {sorted(operators)}.'
-      )
-    if operators[self.operator].has_own_randomness:
-      raise ValueError(
-          f'Operator {self.operator!r} observes evaporation in the physics'
-          ' step, so it cannot have random fields of its own; use shared'
-          ' randomness.'
       )
 
   def build_observers(
@@ -363,35 +359,31 @@ class AccumulationConfig:
 
   def build(
       self,
-      parts: features_lib.FeatureParts,
+      context: build_context.BuildContext,
       operators: Mapping[str, operators_lib.Operator],
-      extract_p_plus_e: atm_diagnostics.ExtractPrecipitationPlusEvaporation,
   ) -> WaterAccumulation:
     """Builds the accumulation, see `WaterBudgetConfig.build`."""
-    if self.operator not in operators:
-      raise ValueError(
-          f'The accumulation reads operator {self.operator!r},'
-          f' available: {sorted(operators)}.'
-      )
     return WaterAccumulation(
         evaporation_operator=operators[self.operator],
         evaporation_key=self.evaporation_key,
-        extract_p_plus_e=extract_p_plus_e,
-        grid=parts.grid,
+        grid=context.grid,
         intervals=self._intervals(),
         resolution=self._resolution(),
-        timestep=parts.physics_timestep,
-        sim_units=parts.sim_units,
+        timestep=context.physics_timestep,
+        sim_units=context.sim_units,
     )
 
 
 @dataclasses.dataclass
 class WaterBudgetConfig:
-  """Configuration of the water budget diagnosed in every physics step.
+  """Configuration of the water budget diagnosed in every atmosphere step.
 
   The precipitation plus evaporation rate implied by the moisture tendencies
   of the step is diagnosed as `precipitation_plus_evaporation_rate`, which
-  water budget constraints of operators read.
+  water budget constraints of operators read. Fluxes are positive downward:
+  precipitation is positive and evaporation negative. In a model state at
+  time T, the rate is that of the step ending at T, and zero in an initial
+  state.
 
   Parameters:
     accumulation: Precipitation and evaporation accumulated over intervals,
@@ -429,26 +421,26 @@ class WaterBudgetConfig:
 
   def build(
       self,
-      parts: features_lib.FeatureParts,
+      context: build_context.BuildContext,
       operators: Mapping[str, operators_lib.Operator],
   ) -> WaterBudget:
     """Builds the water budget.
 
     Args:
-      parts: Parts that the features of the model are built from.
+      context: What the model's components are built from.
       operators: Observation operators of the model, by key.
     """
     extract_p_plus_e = atm_diagnostics.ExtractPrecipitationPlusEvaporation(
-        ylm_map=parts.grids.model,
-        levels=parts.grids.levels,
-        moisture_species=parts.tracers,
-        sim_units=parts.sim_units,
+        ylm_map=context.grids.model,
+        levels=context.grids.levels,
+        moisture_species=context.tracers,
+        sim_units=context.sim_units,
     )
     accumulation = None
     if self.accumulation is not None:
-      accumulation = self.accumulation.build(parts, operators, extract_p_plus_e)
+      accumulation = self.accumulation.build(context, operators)
     return WaterBudget(
         extract_p_plus_e=extract_p_plus_e,
-        grid=parts.grid,
+        grid=context.grid,
         accumulation=accumulation,
     )

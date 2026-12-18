@@ -170,9 +170,12 @@ def tiny_model_config() -> dict:
       'learned_physics': {
           'network': TINY_NETWORK,
           'tendency_scales': 'physics_tendency',
-          'features': TINY_FEATURES,
-          'randomness': {'advance_grf': {}},
+          'features': {
+              'names': TINY_FEATURES,
+              'random_fields': ['advance_grf'],
+          },
       },
+      'random_fields': {'advance_grf': {}},
       'operators': {
           'era5:pressure': {
               'type': 'pressure_levels',
@@ -181,7 +184,7 @@ def tiny_model_config() -> dict:
                   'variables': list(demo.CORE_PRESSURE_VARS),
                   'correction_scales': 'pressure_correction',
                   'pressure_levels': list(demo_test_utils.PRESSURE_LEVELS),
-                  'features': ['lon_lat'],
+                  'features': {'names': ['lon_lat']},
               },
           },
       },

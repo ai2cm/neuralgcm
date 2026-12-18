@@ -1,9 +1,5 @@
 """Equivalence tests of `Model` against the reference hybrid model."""
 
-# Tests build models in steps, through private `ModelConfig` methods, to
-# assemble toy components or copy reference state into built ones.
-# pylint: disable=protected-access
-
 import copy
 import dataclasses
 import functools
@@ -22,13 +18,14 @@ from neuralgcm.hybrid import atmosphere as hybrid_atmosphere
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import dycore as dycore_lib
-from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import forcings as forcings_lib
 from neuralgcm.plus import initializers
 from neuralgcm.plus import learned_physics
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import networks
 from neuralgcm.plus import operators as operators_lib
 from neuralgcm.plus import orography
+from neuralgcm.plus import random_fields as random_fields_lib
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
 from neuralgcm.plus import water_budget as water_budget_lib
@@ -74,8 +71,9 @@ _EVAPORATION = 'mean_evaporation_rate'
 
 # Toy components come in pairs computing the same outputs: stateful modules
 # of the reference model, which read their random processes and forcings
-# themselves, and components of `Model`, given samples and forcing values.
-# Each pair shares the function computing its outputs from those inputs.
+# themselves, and components of `Model`, given forcing values and samples of
+# the model's random fields. Each pair shares the function computing its
+# outputs from those inputs.
 
 
 def _grf_kwargs(ylm_map, dt, sim_units, n_fields):
@@ -96,7 +94,9 @@ def _reference_grf(rngs, **kwargs):
 
 def _random_field(coord, **kwargs):
   grf_cls = pending_random_processes.FunctionalVectorizedGaussianRandomField
-  return features_lib.RandomField(grf_cls.with_range_of_scales(**kwargs), coord)
+  return random_fields_lib.RandomField(
+      grf_cls.with_range_of_scales(**kwargs), coord
+  )
 
 
 def _reference_sst(ylm_map):
@@ -106,7 +106,7 @@ def _reference_sst(ylm_map):
 
 
 def _sst_read(ylm_map):
-  return features_lib.ForcingRead(_FORCING_KEY, {_SST: ylm_map.lon_lat_grid})
+  return forcings_lib.ForcingRead(_FORCING_KEY, {_SST: ylm_map.lon_lat_grid})
 
 
 def _physics_tendencies(scale, ylm_map, prognostics, noise, sst):
@@ -141,14 +141,10 @@ class _ReferencePhysics(nnx.Module):
 class _Physics(nnx.Module):
   """State-dependent learned physics with a random field and a forcing."""
 
-  def __init__(self, ylm_map, dt, sim_units):
+  def __init__(self, ylm_map):
     self.ylm_map = ylm_map
     self.scale = nnx.Param(jnp.array(-1e-6))
-    self.randomness = nnx.data({
-        _PHYSICS_GRF: _random_field(
-            ylm_map.ylm_grid, **_grf_kwargs(ylm_map, dt, sim_units, 2)
-        )
-    })
+    self.random_fields = (_PHYSICS_GRF,)
     self.forcing_reads = (_sst_read(ylm_map),)
 
   def __call__(self, inputs, forcing_values, samples):
@@ -213,15 +209,11 @@ class _ReferenceCorrection(nnx.Module):
 class _Correction(nnx.Module):
   """Assimilation correction with a parameter, a random field and a forcing."""
 
-  def __init__(self, ylm_map, levels, dt, sim_units):
+  def __init__(self, ylm_map, levels):
     self.ylm_map = ylm_map
     self.levels = levels
     self.scale = nnx.Param(jnp.array(1e-2))
-    self.randomness = nnx.data({
-        _CORRECTION_GRF: _random_field(
-            ylm_map.ylm_grid, **_grf_kwargs(ylm_map, dt, sim_units, 1)
-        )
-    })
+    self.random_fields = (_CORRECTION_GRF,)
     self.forcing_reads = (_sst_read(ylm_map),)
 
   def __call__(self, inputs, forcing_values, samples):
@@ -248,8 +240,8 @@ class _EditedCorrection(nnx.Module):
     return self.correction.forcing_reads
 
   @property
-  def randomness(self):
-    return self.correction.randomness
+  def random_fields(self):
+    return self.correction.random_fields
 
   def __call__(self, inputs, forcing_values, samples):
     outputs = dict(self.correction(inputs, forcing_values, samples))
@@ -306,13 +298,13 @@ class _ReferenceSurface(transforms.TransformABC):
 
 
 class _SurfaceNetwork(nnx.Module):
-  """Predicts evaporation from surface pressure, a shared field and SST."""
+  """Predicts evaporation from surface pressure, a random field and SST."""
 
   def __init__(self, ylm_map):
     self.ylm_map = ylm_map
     self.scale = nnx.Param(jnp.array(3e-5))
     self.norm = _calibrated_norm(ylm_map.lon_lat_grid)
-    self.randomness = nnx.data({})
+    self.random_fields = (_SHARED_GRF,)
     self.forcing_reads = (_sst_read(ylm_map),)
 
   def __call__(self, inputs, forcing_values, samples):
@@ -422,37 +414,47 @@ def _reference_coupled_components(grids, model_timesteps, sim_units):
   )
 
 
+def _toy_random_field(context, coord, n_fields):
+  """A random field like `_reference_grf`, sampled on `coord`."""
+  kwargs = _grf_kwargs(
+      context.grids.model, context.physics_timestep, context.sim_units, n_fields
+  )
+  return _random_field(coord, **kwargs)
+
+
 def _components(
-    parts,
+    context,
     with_correction=False,
     correction_timedelta=None,
     edit_correction=None,
 ):
   """Toy components of `Model` equal to those of `_reference_components`."""
-  grids = parts.grids
-  dt = parts.timesteps.physics_timestep
+  grids = context.grids
+  ylm_grid = grids.model.ylm_grid
+  random_fields = {_PHYSICS_GRF: _toy_random_field(context, ylm_grid, 2)}
   corrections: dict[str, initializers.AssimilationCorrection] = {}
   if with_correction:
-    correction = _Correction(grids.model, grids.levels, dt, parts.sim_units)
+    correction = _Correction(grids.model, grids.levels)
     if edit_correction is not None:
       correction = edit_correction(correction)
     corrections[_SOURCE] = initializers.AssimilationCorrection(
         correction, _timedelta_coord(correction_timedelta)
     )
-  return model_lib._ModelComponents(
-      learned_physics=_Physics(grids.model, dt, parts.sim_units),
+    random_fields[_CORRECTION_GRF] = _toy_random_field(context, ylm_grid, 1)
+  return model_lib.ModelComponents(
+      learned_physics=_Physics(grids.model),
       water_budget=None,
       operators={},
       assimilation_corrections=corrections,
-      shared_randomness={},
+      random_fields=random_fields,
   )
 
 
-def _coupled_components(parts, with_water_budget=True):
+def _coupled_components(context, with_water_budget=True):
   """Toy components equal to those of `_reference_coupled_components`.
 
   Args:
-    parts: Parts of the model.
+    context: Build context of the model.
     with_water_budget: Whether the model diagnoses the water budget, which
       the surface operator's constraint reads, and accumulates precipitation
       and evaporation, which the precipitation operator observes.
@@ -460,8 +462,7 @@ def _coupled_components(parts, with_water_budget=True):
   Returns:
     The components.
   """
-  grids = parts.grids
-  dt = parts.timesteps.physics_timestep
+  grids = context.grids
   grid = grids.model.lon_lat_grid
   operators: dict[str, operators_lib.Operator] = {
       'surface': operators_lib.SurfaceOperator(
@@ -480,20 +481,19 @@ def _coupled_components(parts, with_water_budget=True):
             intervals={_INTERVAL: '1h'},
             resolution='30 minutes',
         )
-    ).build(parts.feature_parts, operators)
+    ).build(context, operators)
     assert water_budget.accumulation is not None
     operators['precip'] = operators_lib.DiagnosticsOperator(
         water_budget.accumulation.value_names
     )
-  return model_lib._ModelComponents(
-      learned_physics=_Physics(grids.model, dt, parts.sim_units),
+  return model_lib.ModelComponents(
+      learned_physics=_Physics(grids.model),
       water_budget=water_budget,
       operators=operators,
       assimilation_corrections={},
-      shared_randomness={
-          _SHARED_GRF: _random_field(
-              grid, **_grf_kwargs(grids.model, dt, parts.sim_units, 2)
-          )
+      random_fields={
+          _PHYSICS_GRF: _toy_random_field(context, grids.model.ylm_grid, 2),
+          _SHARED_GRF: _toy_random_field(context, grid, 2),
       },
   )
 
@@ -516,14 +516,14 @@ def _config(separate_dycore, remat: model_lib.Remat = 'none', source=None):
 
 def _assemble(config, components, separate_dycore=False):
   """Builds a model of `config` with components built by `components`."""
-  parts = config._build_parts(
+  context = config.build_context(
       parallelism.Mesh(),
       test_utils.model_data(
           test_utils.small_grids(separate_dycore).model.lon_lat_grid
       ),
       nnx.Rngs(0),
   )
-  return config._assemble(parts, components(parts))
+  return config.assemble(context, components(context))
 
 
 def _build(
@@ -564,7 +564,7 @@ def _reference_model(
   Returns:
     The reference model.
   """
-  dycore = model.physics_step.dycore
+  dycore = model.atmosphere_step.dycore
   model_timesteps = model.timesteps
   grids = test_utils.small_grids(dycore.to_dycore is not None)
   separate = grids.has_separate_dycore_grid
@@ -609,7 +609,7 @@ def _reference_model(
       tendency_diagnostics=components.tendency_diagnostics,
       # dict is invariant, and terrax types this with its operator Protocol.
       operators=components.operators,  # pyrefly: ignore[bad-argument-type]
-      remat_substep=(remat == 'physics_step'),
+      remat_substep=(remat == 'atmosphere_step'),
       remat_to_aggregate=(remat == 'aggregation'),
       remat_advance=(remat == 'timestep'),
       mesh=grids.model.mesh,
@@ -667,11 +667,17 @@ def _initial_state(model, grids):
   )
 
 
-def _init_reference_physics(reference, rng):
-  """Samples the reference's learned physics as `Model.initial_state` does."""
-  demo_test_utils.sample_random_processes(
-      reference.learned_physics, demo_test_utils.model_rngs(rng).physics
-  )
+def _sample_reference(rng, modules):
+  """Samples random processes of the reference as `Model.initial_state` does.
+
+  Args:
+    rng: The key given to `Model.initial_state`.
+    modules: The reference module holding the random process of each of the
+      model's random fields, by name of the field in the model's order.
+  """
+  keys = demo_test_utils.random_field_rngs(rng, list(modules))
+  for name, module in modules.items():
+    demo_test_utils.sample_reference_process(module, keys[name])
 
 
 def _unwrap_keys(x):
@@ -714,9 +720,9 @@ class ModelTest(parameterized.TestCase):
           remat='none',
       ),
       dict(
-          testcase_name='remat_physics_step',
+          testcase_name='remat_atmosphere_step',
           separate_dycore=False,
-          remat='physics_step',
+          remat='atmosphere_step',
       ),
       dict(
           testcase_name='remat_aggregation',
@@ -739,7 +745,7 @@ class ModelTest(parameterized.TestCase):
 
     state = model.initial_state(inputs, forcings, rng)
     reference.assimilate(inputs)
-    _init_reference_physics(reference, rng)
+    _sample_reference(rng, {_PHYSICS_GRF: reference.learned_physics})
     reference.update_dynamic_inputs(forcings)
     _assert_fields_equal(
         self, state.prognostics, reference.prognostics.get_value()
@@ -784,7 +790,7 @@ class ModelTest(parameterized.TestCase):
     rng = cx.field(jax.random.key(0))
     state = model.initial_state(inputs, forcings, rng)
     reference.assimilate(inputs)
-    _init_reference_physics(reference, rng)
+    _sample_reference(rng, {_PHYSICS_GRF: reference.learned_physics})
     reference.update_dynamic_inputs(forcings)
 
     def loss(model, state):
@@ -798,7 +804,7 @@ class ModelTest(parameterized.TestCase):
 
     grads = nnx.grad(loss)(model, state)
     reference_grads = nnx.grad(reference_loss)(reference)
-    scale_grad = grads['physics_step']['learned_physics']['scale']
+    scale_grad = grads['atmosphere_step']['learned_physics']['scale']
     self.assertNotEqual(float(scale_grad.get_value()), 0.0)
     np.testing.assert_array_equal(
         scale_grad.get_value(),
@@ -858,6 +864,45 @@ class ModelTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'exactly one'):
       model.initial_state(inputs, _forcings(grids), cx.field(jax.random.key(0)))
 
+  def test_undeclared_random_field_raises(self):
+    def components(context):
+      built = _components(context)
+      built.random_fields = {}
+      return built
+
+    with self.assertRaisesRegex(
+        ValueError, rf"atmosphere step reads random fields \['{_PHYSICS_GRF}'\]"
+    ):
+      _assemble(_config(separate_dycore=False), components)
+
+  def test_random_fields_advance_with_every_atmosphere_step(self):
+    model = _build(separate_dycore=False)
+    grids = test_utils.small_grids(False)
+    state = _initial_state(model, grids)
+    field = model.random_fields[_PHYSICS_GRF]
+    expected = state.random_states[_PHYSICS_GRF]
+    steps = (
+        model.timesteps.num_aggregation_steps
+        * model.timesteps.num_physics_steps
+    )
+    self.assertEqual(steps, 4)
+    for _ in range(steps):
+      expected = field.advanced_state(expected)
+    state = model.step(state, _forcings(grids))
+    actual = state.random_states[_PHYSICS_GRF]
+    # The step counter and key are integers, so they are exact.
+    np.testing.assert_array_equal(actual.rng_step.data, expected.rng_step.data)
+    _assert_trees_equal(actual.state_rng, expected.state_rng)
+    # The model step is compiled as a scan, which reorders floating point
+    # operations, so the field agrees with eager advances only to round-off,
+    # as in `test_jitted_step_matches_eager`.
+    np.testing.assert_allclose(
+        np.asarray(actual.core.data),
+        np.asarray(expected.core.data),
+        rtol=0,
+        atol=1e-6 * np.abs(np.asarray(expected.core.data)).max(),
+    )
+
   def test_invalid_remat_raises_at_config(self):
     with self.assertRaisesRegex(ValueError, 'remat'):
       # An invalid value on purpose, so it is not of the Remat type.
@@ -869,12 +914,12 @@ class ModelTest(parameterized.TestCase):
       dict(testcase_name='prognostics', key='atmosphere_prognostics'),
   )
   def test_reserved_operator_key_raises(self, key):
-    def components(parts):
-      built = _components(parts)
+    def components(context):
+      built = _components(context)
       built.operators = {
           key: operators_lib.PrognosticsOperator(
               operator_utils.primitive_equations_state_operator(
-                  parts.grids.model
+                  context.grids.model
               )
           )
       }
@@ -938,10 +983,12 @@ class AssimilationTest(parameterized.TestCase):
     rng = cx.field(jax.random.key(42))
 
     state = model.initial_state(inputs, forcings, rng)
-    _init_reference_physics(reference, rng)
-    demo_test_utils.sample_random_processes(
-        reference.assimilation_sources[_SOURCE].correction,
-        demo_test_utils.model_rngs(rng).initializer,
+    _sample_reference(
+        rng,
+        {
+            _PHYSICS_GRF: reference.learned_physics,
+            _CORRECTION_GRF: reference.assimilation_sources[_SOURCE].correction,
+        },
     )
     reference.update_dynamic_inputs(forcings)
     reference.assimilate(inputs)
@@ -954,6 +1001,21 @@ class AssimilationTest(parameterized.TestCase):
     _assert_fields_equal(
         self, state.prognostics, reference.prognostics.get_value()
     )
+
+  def test_state_holds_only_random_fields_read_after_initialization(self):
+    source = _source()
+    model = _build(False, source=source)
+    grids = test_utils.small_grids(False)
+    self.assertEqual(set(model.random_fields), {_PHYSICS_GRF, _CORRECTION_GRF})
+    state = model.initial_state(
+        _source_inputs(grids, source),
+        _forcings(grids),
+        cx.field(jax.random.key(0)),
+    )
+    # The correction's field is read once, to compute the initial state.
+    self.assertEqual(set(state.random_states), {_PHYSICS_GRF})
+    state = model.step(state, _forcings(grids))
+    self.assertEqual(set(state.random_states), {_PHYSICS_GRF})
 
   def test_correction_changes_state(self):
     source = _source()
@@ -1108,7 +1170,7 @@ def _coupled_queries(grids) -> typing.Queries:
 
 
 class CoupledTest(parameterized.TestCase):
-  """Tests of components coupled through the water budget and randomness."""
+  """Tests of components coupled through the water budget and a random field."""
 
   @parameterized.named_parameters(
       dict(testcase_name='no_remat', remat='none'),
@@ -1126,14 +1188,12 @@ class CoupledTest(parameterized.TestCase):
     rng = cx.field(jax.random.key(42))
 
     state = model.initial_state(inputs, forcings, rng)
-    _init_reference_physics(reference, rng)
-    # Shared random fields each split their key again, like components with
-    # random fields of their own.
-    [grf_rng] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(
-        demo_test_utils.model_rngs(rng).shared
-    )
-    demo_test_utils.sample_random_processes(
-        components.operators['surface'], grf_rng
+    _sample_reference(
+        rng,
+        {
+            _PHYSICS_GRF: reference.learned_physics,
+            _SHARED_GRF: components.operators['surface'],
+        },
     )
     reference.update_dynamic_inputs(forcings)
     reference.assimilate(inputs)
@@ -1148,7 +1208,7 @@ class CoupledTest(parameterized.TestCase):
         )
         _assert_fields_equal(
             self,
-            model.physics_step.diagnostic_values(state.physics_step),
+            model.atmosphere_step.diagnostic_values(state.water_budget),
             reference.diagnostic_values(),
         )
         actual_obs = model.observe(state, queries, forcings)
@@ -1160,7 +1220,7 @@ class CoupledTest(parameterized.TestCase):
     model = _build_coupled()
     grids = test_utils.small_grids(False)
     state = model.step(_initial_state(model, grids), _forcings(grids))
-    values = model.physics_step.diagnostic_values(state.physics_step)
+    values = model.atmosphere_step.diagnostic_values(state.water_budget)
     for k in _INTERVAL_KEYS:
       with self.subTest(k):
         self.assertGreater(np.abs(np.asarray(values[k].data)).max(), 0)
@@ -1174,7 +1234,9 @@ class CoupledTest(parameterized.TestCase):
         'nondim_surface'
     ]
     p_plus_e = np.asarray(
-        model.physics_step.diagnostic_values(state.physics_step)[_P_PLUS_E].data
+        model.atmosphere_step.diagnostic_values(state.water_budget)[
+            _P_PLUS_E
+        ].data
     )
     evaporation = np.asarray(surface[_EVAPORATION].data)
     # Precipitation is computed as P+E minus evaporation, so the sum differs
@@ -1207,14 +1269,19 @@ class CoupledTest(parameterized.TestCase):
     # The precipitation operator depends on the surface operator's parameter
     # only through the accumulation calling the same operator, whose
     # parameter is listed once, under the first path to it.
-    water_budget = model.physics_step.water_budget
+    water_budget = model.atmosphere_step.water_budget
     assert water_budget is not None and water_budget.accumulation is not None
     self.assertIs(
         water_budget.accumulation.evaporation_operator,
         model.operators['surface'],
     )
     grads = nnx.grad(loss)(model)
-    scale_grad = grads['operators']['surface']['network']['scale']
+    # The surface operator is shared with the accumulation, and nnx lists a
+    # shared module under the first attribute path that reaches it.
+    accumulation_grads = grads['atmosphere_step']['water_budget'][
+        'accumulation'
+    ]
+    scale_grad = accumulation_grads['evaporation_operator']['network']['scale']
     self.assertNotEqual(float(scale_grad.get_value()), 0.0)
 
   def test_step_and_observe_leave_model_unchanged(self):
@@ -1234,52 +1301,6 @@ class CoupledTest(parameterized.TestCase):
     queries = {'nondim_surface': {_EVAPORATION: grids.model.lon_lat_grid}}
     with self.assertRaisesRegex(ValueError, 'needs diagnostic'):
       model.observe(state, queries, forcings)
-
-  def test_accumulation_operator_with_own_randomness_raises(self):
-    grids = test_utils.small_grids(False)
-    surface = operators_lib.SurfaceOperator(
-        network=_EditedRandomness(_SurfaceNetwork(grids.model)),
-        standardization=transforms.Identity(),
-        water_budget_constraint=None,
-    )
-    parts = _config(separate_dycore=False)._build_parts(
-        parallelism.Mesh(),
-        test_utils.model_data(grids.model.lon_lat_grid),
-        nnx.Rngs(0),
-    )
-    config = water_budget_lib.WaterBudgetConfig(
-        water_budget_lib.AccumulationConfig(
-            operator='surface', intervals={_INTERVAL: '1h'}, resolution='1h'
-        )
-    )
-    with self.assertRaisesRegex(ValueError, 'random fields of its own'):
-      config.build(parts.feature_parts, {'surface': surface})
-
-
-class _EditedRandomness(nnx.Module):
-  """A component given a random field of its own, which it does not read."""
-
-  def __init__(self, component):
-    self.component = component
-    grids = test_utils.small_grids(False)
-    self.randomness = nnx.data({
-        'own': _random_field(
-            grids.model.lon_lat_grid,
-            **_grf_kwargs(
-                grids.model,
-                np.timedelta64(1, 'h'),
-                test_utils.SIM_UNITS,
-                1,
-            ),
-        )
-    })
-
-  @property
-  def forcing_reads(self):
-    return self.component.forcing_reads
-
-  def __call__(self, inputs, forcing_values, samples):
-    return self.component(inputs, forcing_values, samples)
 
 
 def _water_budget(**accumulation):
@@ -1326,19 +1347,29 @@ class ModelConfigTest(absltest.TestCase):
           water_budget=_water_budget(operator='missing')
       )
 
-  def test_accumulation_operator_with_own_randomness_raises(self):
-    with self.assertRaisesRegex(ValueError, 'random fields of its own'):
-      demo_test_utils.model_config(
-          operators=_operators(randomness={'own_grf': {}})
-      )
-
-  def test_unknown_shared_randomness_raises(self):
+  def test_operator_reading_unknown_random_field_raises(self):
     with self.assertRaisesRegex(
-        ValueError, r"Operator 'era5:surface' reads shared randomness"
+        ValueError, r"Operator 'era5:surface' reads random fields \['missing'\]"
     ):
       demo_test_utils.model_config(
-          operators=_operators(shared_randomness=['missing'])
+          operators=_operators(
+              features={'names': ['lon_lat'], 'random_fields': ['missing']}
+          )
       )
+
+  def test_component_reading_removed_random_field_raises(self):
+    all_fields = demo_test_utils.MODEL_CONFIG['random_fields']
+    for name, reader in (
+        ('advance_grf', 'Learned physics'),
+        ('observe_grf', "Operator 'era5:pressure'"),
+        ('assimilate_grf', "Assimilation correction 'pressure'"),
+    ):
+      with self.subTest(name):
+        fields = {k: v for k, v in all_fields.items() if k != name}
+        with self.assertRaisesRegex(
+            ValueError, rf"{reader} reads random fields \['{name}'\]"
+        ):
+          demo_test_utils.model_config(random_fields=fields)
 
   def test_build_leaves_model_free_of_simulation_state(self):
     config = demo_test_utils.model_config()

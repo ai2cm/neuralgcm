@@ -47,11 +47,7 @@ class OperatorSelectorTest(absltest.TestCase):
 
   def test_reserved_feature_raises(self):
     with self.assertRaisesRegex(ValueError, 'reserved'):
-      _surface(features=['prognostics'])
-
-  def test_duplicate_feature_raises(self):
-    with self.assertRaisesRegex(ValueError, 'twice'):
-      _surface(features=['lon_lat'], shared_randomness=['lon_lat'])
+      _surface(features={'names': ['prognostics']})
 
   def test_water_budget_of_unpredicted_variable_raises(self):
     with self.assertRaisesRegex(ValueError, 'not a predicted variable'):

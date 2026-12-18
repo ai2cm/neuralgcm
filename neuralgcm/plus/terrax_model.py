@@ -3,7 +3,7 @@
 terrax trains and evaluates models of the stateful `terrax.core.api.Model`
 interface, which keep their state in nnx variables. `TerraxModel` holds the
 state of a `Model` in such variables: its `ModelState` as a prognostic, the key
-of its random processes as randomness and its forcings as a dynamic input.
+of its random fields as terrax's randomness and its forcings as a dynamic input.
 """
 
 from __future__ import annotations
