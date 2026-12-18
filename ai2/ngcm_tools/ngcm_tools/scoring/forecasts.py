@@ -203,6 +203,48 @@ def model_from_training_checkpoint(
   )
 
 
+# the keys of the observation operators the demo config and neuralgcm.plus's demo config observe ERA5 by, and the
+# variables each gives
+OPERATORS = {
+    'era5:pressure': fields.PRESSURE_VARIABLES,
+    'era5:surface': (fields.TEMPERATURE_2M,),
+    'era5:precip': (fields.PRECIPITATION,),
+}
+
+
+def observation_queries() -> dict[str, dict[str, coordax.Coordinate]]:
+  """The queries of `OPERATORS`' variables, on ERA5's TL63 grid and, for pressure-level variables, its 37 levels."""
+  grid = coordinates.LonLatGrid.TL63()
+  levels = coordinates.PressureLevels.with_era5_levels()
+  return {
+      'era5:pressure': {
+          variable: coordax.CartesianProduct([levels, grid])
+          for variable in fields.PRESSURE_VARIABLES
+      },
+      'era5:surface': {fields.TEMPERATURE_2M: grid},
+      'era5:precip': {fields.PRECIPITATION: grid},
+  }
+
+
+def scored_layout(
+    observed: xarray.Dataset, start: pd.Timestamp, data: Era5
+) -> xarray.Dataset:
+  """A forecast observed by `observation_queries` along `'timedelta'`, laid out as `fields` describes.
+
+  Raises:
+    ValueError: its timedeltas are not `fields.LEAD_HOURS`, or it is not on ERA5's grid.
+  """
+  forecast = observed.rename({'pressure': 'level'}).sel(
+      level=list(fields.LEVELS)
+  )
+  forecast = forecast.assign_coords(level=list(fields.LEVELS))
+  forecast = _with_lead_hours(forecast, 'timedelta', start)
+  forecast = forecast.transpose(
+      fields.LEAD_DIM, 'level', 'longitude', 'latitude'
+  )
+  return _without_accumulation_at_start(data.on_grid(forecast))
+
+
 class TrainingCheckpointForecaster(Forecaster):
   """A demo-config model restored from a training checkpoint, with its EMA weights.
 
@@ -211,13 +253,6 @@ class TrainingCheckpointForecaster(Forecaster):
   temperature and sea ice as dynamic inputs, and is observed every 6 h by its own ERA5 observation operators, as the
   trainer's evaluation observes it.
   """
-
-  # its observation operators' keys, as the demo config names them, and the variables each gives
-  _OPERATORS = {
-      'era5:pressure': fields.PRESSURE_VARIABLES,
-      'era5:surface': (fields.TEMPERATURE_2M,),
-      'era5:precip': (fields.PRECIPITATION,),
-  }
 
   def __init__(
       self,
@@ -229,16 +264,7 @@ class TrainingCheckpointForecaster(Forecaster):
     self._data = data
     model = model_from_training_checkpoint(checkpoints_dir, step)
     self._model = api.InferenceModel.from_model_api(model)
-    grid = coordinates.LonLatGrid.TL63()
-    levels = coordinates.PressureLevels.with_era5_levels()
-    self._queries = {
-        'era5:pressure': {
-            variable: coordax.CartesianProduct([levels, grid])
-            for variable in fields.PRESSURE_VARIABLES
-        },
-        'era5:surface': {fields.TEMPERATURE_2M: grid},
-        'era5:precip': {fields.PRECIPITATION: grid},
-    }
+    self._queries = observation_queries()
 
   @property
   def variables(self) -> tuple[str, ...]:
@@ -274,17 +300,9 @@ class TrainingCheckpointForecaster(Forecaster):
     )
     trajectory = jax.device_get(trajectory)
     forecast = xarray.merge(
-        [xarray_utils.to_xarray(trajectory[key]) for key in self._OPERATORS]
+        [xarray_utils.to_xarray(trajectory[key]) for key in OPERATORS]
     )
-    forecast = forecast.rename({'pressure': 'level'}).sel(
-        level=list(fields.LEVELS)
-    )
-    forecast = forecast.assign_coords(level=list(fields.LEVELS))
-    forecast = _with_lead_hours(forecast, 'timedelta', start)
-    forecast = forecast.transpose(
-        fields.LEAD_DIM, 'level', 'longitude', 'latitude'
-    )
-    return _without_accumulation_at_start(self._data.on_grid(forecast))
+    return scored_layout(forecast, start, self._data)
 
 
 class ReleasedModelForecaster(Forecaster):

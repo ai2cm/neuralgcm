@@ -1,7 +1,8 @@
-"""Scores a demo-config training checkpoint (EMA weights), or Google's released NeuralGCM, on 7-day forecasts against
-ERA5, and logs the scores to Weights & Biases as an inference run.
+"""Scores a demo-config or neuralgcm.plus training checkpoint (EMA weights), or Google's released NeuralGCM, on 7-day
+forecasts against ERA5, and logs the scores to Weights & Biases as an inference run.
 
   python ai2/scripts/evaluation/score_checkpoint.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
+  python ai2/scripts/evaluation/score_checkpoint.py OUTPUT_DIR --plus-checkpoints-dir DIR --step STEP [--group NAME]
   python ai2/scripts/evaluation/score_checkpoint.py OUTPUT_DIR --released CKPT.pkl
       [--name NAME] [--n-starts 64] [--members 2] [--first K] [--start-dates ISO,ISO,...]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
@@ -11,14 +12,15 @@ The forecasts (`ngcm_tools.scoring.forecasts`) run from `--n-starts` start dates
 `--members` members each, with float32 matmuls at `--matmul-precision` (default highest: no TF32 on GPUs);
 `--first K` scores only the first K start dates, for a quick check. A training checkpoint's model is built from
 the config its run keeps beside its checkpoints (`metadata/_ROOT_METADATA`); a run that has lost it, as a run resumed
-on gs:// does, is refused. The scores
+on gs:// does, is refused. A plus training checkpoint's model is built from the `config.yaml` its run keeps beside its
+checkpoints (`ngcm_tools.scoring.plus_forecasts`). The scores
 (`ngcm_tools.scoring.metrics`) are written to OUTPUT_DIR (local or gs://): `skill.nc` (RMSE, ensemble-mean
 RMSE, CRPS and global-mean bias by field and lead), `scores_per_start.nc` (the area means of each start date)
 and `bias_maps.nc` (forecast minus ERA5 at days 1, 3 and 7).
 
 The wandb run (`ngcm_tools.scoring.wandb_logging`, keyed as ACE's inference runs) is named NAME (default: the group and the step, or the
 released checkpoint's file name) and grouped under the training run's name: `--group`, or else the name of the wandb
-run whose id the training run directory (the parent of DIR) keeps. Google's released model is grouped as
+run whose id the training run directory (the parent of DIR) keeps, or for a plus run the wandb name in its config. Google's released model is grouped as
 `google-released` and tagged `reference`. It refuses to start from uncommitted or unpushed source, or submodules off their pins
 (`ngcm_tools.provenance`), unless --allow-unreproducible. The entity and project default to
 WANDB_ENTITY and WANDB_PROJECT. --no-wandb writes only the files.
@@ -40,6 +42,7 @@ from ngcm_tools import tracking
 from ngcm_tools.scoring import fields
 from ngcm_tools.scoring import forecasts
 from ngcm_tools.scoring import metrics
+from ngcm_tools.scoring import plus_forecasts
 from ngcm_tools.scoring import wandb_logging
 import pandas as pd
 import wandb
@@ -93,6 +96,14 @@ def _group(
     return args.group
   if args.released:
     return RELEASED_GROUP
+  if args.plus_checkpoints_dir:
+    wandb_config = plus_forecasts.run_config(args.plus_checkpoints_dir).wandb
+    if wandb_config is None:
+      raise ValueError(
+          f'{args.plus_checkpoints_dir} belongs to a run without wandb: give'
+          " the training run's name with --group"
+      )
+    return wandb_config.name
   if training_run_id is None:
     raise ValueError(
         f'{args.checkpoints_dir} keeps no wandb run id beside it: give the'
@@ -120,12 +131,19 @@ def main() -> None:
       help="a demo-config training run's checkpoints directory",
   )
   model.add_argument(
+      '--plus-checkpoints-dir',
+      help="a neuralgcm.plus training run's checkpoints directory",
+  )
+  model.add_argument(
       '--released', help="a pickled checkpoint of Google's released NeuralGCM"
   )
   parser.add_argument(
       '--step',
       type=int,
-      help='the training step to score (with --checkpoints-dir)',
+      help=(
+          'the training step to score (with --checkpoints-dir or'
+          ' --plus-checkpoints-dir)'
+      ),
   )
   parser.add_argument(
       '--group', help="the wandb group: the training run's name"
@@ -173,10 +191,11 @@ def main() -> None:
       help='write the scores without logging them to wandb',
   )
   args = parser.parse_args()
-  if args.checkpoints_dir and args.step is None:
-    parser.error('--checkpoints-dir needs --step')
+  training_checkpoints = args.checkpoints_dir or args.plus_checkpoints_dir
+  if training_checkpoints and args.step is None:
+    parser.error('--checkpoints-dir and --plus-checkpoints-dir need --step')
   if args.released and args.step is not None:
-    parser.error('--step is for --checkpoints-dir')
+    parser.error('--step is for --checkpoints-dir or --plus-checkpoints-dir')
 
   _log_progress()
   # On GPUs jax's default lets float32 matmuls run in TF32, which adds a lead-independent error to the released
@@ -188,7 +207,7 @@ def main() -> None:
       args.allow_unreproducible or args.no_wandb
   )
   training_run_id = (
-      _training_run_id(args.checkpoints_dir) if args.checkpoints_dir else None
+      _training_run_id(training_checkpoints) if training_checkpoints else None
   )
   group = (
       _group(args, training_run_id, entity, project)
@@ -202,13 +221,21 @@ def main() -> None:
   if args.released:
     forecaster = forecasts.ReleasedModelForecaster(args.released, data)
     name = args.name or 'google-' + pathlib.PurePath(args.released).stem
+    model_kind = 'released'
+  elif args.plus_checkpoints_dir:
+    forecaster = plus_forecasts.PlusCheckpointForecaster(
+        args.plus_checkpoints_dir, args.step, data
+    )
+    model_kind = 'plus_training_checkpoint'
   else:
     forecaster = forecasts.TrainingCheckpointForecaster(
         args.checkpoints_dir, args.step, data
     )
+    model_kind = 'training_checkpoint'
+  if training_checkpoints:
     name = (
         args.name
-        or f'{group or pathlib.PurePath(args.checkpoints_dir.rstrip("/")).parent.name}-step{args.step}'
+        or f'{group or pathlib.PurePath(training_checkpoints.rstrip("/")).parent.name}-step{args.step}'
     )
   forecast_variables = set(forecaster.variables)
   skill_fields = tuple(
@@ -234,8 +261,8 @@ def main() -> None:
       for key in ('skill', 'scores_per_start', 'bias_maps')
   }
   config = {
-      'model': 'released' if args.released else 'training_checkpoint',
-      'checkpoint_path': args.released or args.checkpoints_dir,
+      'model': model_kind,
+      'checkpoint_path': args.released or training_checkpoints,
       'step': args.step,
       'use_ema': not args.released,
       'training_run_id': training_run_id,
