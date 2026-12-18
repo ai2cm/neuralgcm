@@ -331,6 +331,36 @@ class AccumulationConfig:
   def _resolution(self) -> np.timedelta64:
     return timesteps_lib.parse_timedelta(self.resolution)
 
+  @property
+  def operator_keys(self) -> list[str]:
+    """Keys of the operators observing the accumulated values."""
+    return [] if self.observed_as is None else [self.observed_as]
+
+  def validate(
+      self, operators: Mapping[str, operators_lib.OperatorConfig]
+  ) -> None:
+    """Raises unless `operators` has a suitable evaporation operator."""
+    if self.operator not in operators:
+      raise ValueError(
+          f'The accumulation reads operator {self.operator!r},'
+          f' available: {sorted(operators)}.'
+      )
+    if operators[self.operator].has_own_randomness:
+      raise ValueError(
+          f'Operator {self.operator!r} observes evaporation in the physics'
+          ' step, so it cannot have random fields of its own; use shared'
+          ' randomness.'
+      )
+
+  def build_observers(
+      self, accumulation: WaterAccumulation
+  ) -> dict[str, operators_lib.Operator]:
+    """Builds the operators observing the values of `accumulation`."""
+    return {
+        k: operators_lib.DiagnosticsOperator(accumulation.value_names)
+        for k in self.operator_keys
+    }
+
   def build(
       self,
       parts: features_lib.FeatureParts,
@@ -369,6 +399,33 @@ class WaterBudgetConfig:
   """
 
   accumulation: AccumulationConfig | None = None
+
+  @property
+  def operator_keys(self) -> list[str]:
+    """Keys of the operators observing values of the water budget."""
+    if self.accumulation is None:
+      return []
+    return self.accumulation.operator_keys
+
+  def validate(
+      self, operators: Mapping[str, operators_lib.OperatorConfig]
+  ) -> None:
+    """Raises unless the model's `operators` suit the water budget."""
+    if self.accumulation is not None:
+      self.accumulation.validate(operators)
+
+  def build_observers(
+      self, water_budget: WaterBudget
+  ) -> dict[str, operators_lib.Operator]:
+    """Builds the operators observing values of `water_budget`.
+
+    Args:
+      water_budget: The water budget built by `build`.
+    """
+    if self.accumulation is None:
+      return {}
+    assert water_budget.accumulation is not None  # Built by `build`.
+    return self.accumulation.build_observers(water_budget.accumulation)
 
   def build(
       self,

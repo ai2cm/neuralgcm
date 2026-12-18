@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import dataclasses
 from typing import final
 
@@ -469,6 +469,13 @@ class AssimilationSourceConfig:
     if self.pressure_levels is None:
       return coordinates.PressureLevels.with_era5_levels()
     return coordinates.PressureLevels(self.pressure_levels)
+
+  def check_shared_randomness(
+      self, name: str, available: Collection[str]
+  ) -> None:
+    """Raises if the source, keyed by `name`, reads unknown shared fields."""
+    if self.correction is not None:
+      self.correction.check_shared_randomness(name, available)
 
   def build_correction(
       self,

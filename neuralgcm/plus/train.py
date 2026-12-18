@@ -80,6 +80,13 @@ import wandb
 import xarray
 import yaml
 
+# Variable types of the normalization statistics `StreamNorm` modules collect
+# during calibration; they are weights the rest of the time.
+NORMALIZATION_STATISTICS = (
+    normalizations.StreamingCounter,
+    normalizations.StreamingValue,
+)
+
 _OVERRIDES = flags.DEFINE_multi_string(
     'override',
     [],
@@ -102,12 +109,6 @@ _FIELD_PARTITIONS = flags.DEFINE_string(
     '{horizontal: {}, vertical: {}}',
     'YAML mapping of each schema to the mesh axis each dimension of fields is'
     ' sharded over, e.g. "{horizontal: {longitude: x}, vertical: {}}".',
-)
-# Variable types of the normalization statistics `StreamNorm` modules collect
-# during calibration; they are weights the rest of the time.
-NORMALIZATION_STATISTICS = (
-    normalizations.StreamingCounter,
-    normalizations.StreamingValue,
 )
 _REMAT_PARTS = ('step', 'observe', 'process')
 _REMAT = flags.DEFINE_list(

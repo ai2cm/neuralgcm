@@ -332,9 +332,9 @@ class Model(nnx.Module):
     Query keys prefixed with `'nondim_'` are served in simulation units, and
     other keys in physical units, with `Field` entries of their queries
     nondimensionalized before evaluation. The `'diagnostics'` key serves the
-    diagnostic values of the physics step; query them as `'nondim_diagnostics'` unless their
-    names have physical units in `units_mapping`. Observing does not change
-    the state.
+    diagnostic values of the physics step; query them as
+    `'nondim_diagnostics'` unless their names have physical units in
+    `units_mapping`. Observing does not change the state.
 
     Args:
       state: State to observe.
@@ -469,12 +469,10 @@ class ModelConfig:
 
   def __post_init__(self):
     _validate_remat(self.remat)
-    accumulation = None
-    if self.water_budget is not None:
-      accumulation = self.water_budget.accumulation
+    operators = {k: s.operator for k, s in self.operators.items()}
     observed = []
-    if accumulation is not None and accumulation.observed_as is not None:
-      observed.append(accumulation.observed_as)
+    if self.water_budget is not None:
+      observed = self.water_budget.operator_keys
     keys = [*self.operators, *observed, self.prognostics_data_key]
     _check_operator_keys(keys)
     if duplicates := sorted({k for k in keys if keys.count(k) > 1}):
@@ -483,43 +481,20 @@ class ModelConfig:
           ' the accumulation observed as an operator or the prognostics'
           ' operator.'
       )
-    for name, selector in self.operators.items():
-      if selector.operator.reads_water_budget and self.water_budget is None:
+    for name, operator in operators.items():
+      if operator.reads_water_budget and self.water_budget is None:
         raise ValueError(
             f'Operator {name!r} constrains the water budget, which needs'
             ' `water_budget` to be configured.'
         )
-    if accumulation is not None:
-      if accumulation.operator not in self.operators:
-        raise ValueError(
-            f'The accumulation reads operator {accumulation.operator!r},'
-            f' available: {sorted(self.operators)}.'
-        )
-      randomness = self.operators[accumulation.operator].operator.randomness
-      if randomness:
-        raise ValueError(
-            f'Operator {accumulation.operator!r} observes evaporation in the'
-            ' physics step, so it cannot have random fields of its own,'
-            f' {sorted(randomness)}; use shared randomness.'
-        )
-    readers = {
-        'Learned physics': self.learned_physics.shared_randomness,
-        **{
-            f'Operator {k!r}': s.operator.shared_randomness
-            for k, s in self.operators.items()
-        },
-        **{
-            f'Assimilation correction {k!r}': s.correction.shared_randomness
-            for k, s in self.assimilation_sources.items()
-            if s.correction is not None
-        },
-    }
-    for reader, names in readers.items():
-      if unknown := [n for n in names if n not in self.shared_randomness]:
-        raise ValueError(
-            f'{reader} reads shared randomness {unknown} that is not defined,'
-            f' available: {sorted(self.shared_randomness)}.'
-        )
+    if self.water_budget is not None:
+      self.water_budget.validate(operators)
+    shared = list(self.shared_randomness)
+    self.learned_physics.check_shared_randomness(shared)
+    for name, operator in operators.items():
+      operator.check_shared_randomness(name, shared)
+    for name, source in self.assimilation_sources.items():
+      source.check_shared_randomness(name, shared)
 
   def build(
       self,
@@ -602,12 +577,7 @@ class ModelConfig:
     water_budget = None
     if self.water_budget is not None:
       water_budget = self.water_budget.build(feature_parts, operators)
-      accumulation = self.water_budget.accumulation
-      if accumulation is not None and accumulation.observed_as is not None:
-        assert water_budget.accumulation is not None
-        operators[accumulation.observed_as] = operators_lib.DiagnosticsOperator(
-            water_budget.accumulation.value_names
-        )
+      operators |= self.water_budget.build_observers(water_budget)
     return _ModelComponents(
         learned_physics=self.learned_physics.build(features, feature_parts),
         water_budget=water_budget,

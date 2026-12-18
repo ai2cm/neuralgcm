@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 import dataclasses
 
 import coordax as cx
@@ -77,6 +77,19 @@ class AssimilationCorrectionConfig:
       raise ValueError(
           f'Correction timedelta must include zero, got {self.timedelta}.'
       )
+
+  def check_shared_randomness(
+      self, source: str, available: Collection[str]
+  ) -> None:
+    """Raises if the correction reads shared fields not in `available`.
+
+    Args:
+      source: Name of the assimilation source, for error messages.
+      available: Names of the model's shared random fields.
+    """
+    features_lib.check_shared_randomness(
+        f'{_COMPONENT} {source!r}', self.shared_randomness, available
+    )
 
   def timedelta_coord(self) -> coordinates.TimeDelta | None:
     """Timedeltas of the data read, if any."""

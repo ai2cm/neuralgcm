@@ -193,6 +193,53 @@ class _DiagnosticValues:
 
 
 @final
+@dataclasses.dataclass(frozen=True)
+class WaterBudgetConstraint:
+  """Constrains precipitation or evaporation by the water budget.
+
+  The constrained variable is limited to its sign (precipitation positive,
+  evaporation negative) and to the model's precipitation plus evaporation,
+  and the other is diagnosed as the remainder.
+
+  Attributes:
+    constrain: Name of the constrained variable, `precipitation` or
+      `evaporation`.
+    precipitation: Name of precipitation.
+    evaporation: Name of evaporation.
+  """
+
+  constrain: str
+  precipitation: str
+  evaporation: str
+
+  def __call__(self, predicted: State, diagnostics: State) -> State:
+    """Returns `predicted` constrained by the diagnosed water budget.
+
+    Args:
+      predicted: Predicted variables, including precipitation and
+        evaporation.
+      diagnostics: Diagnostic values of the model, which must include
+        precipitation plus evaporation.
+    """
+    if P_PLUS_E_KEY not in diagnostics:
+      raise ValueError(
+          f'The water budget constraint needs diagnostic {P_PLUS_E_KEY!r},'
+          ' which a model computes when its water budget is configured,'
+          f' got {sorted(diagnostics)}.'
+      )
+    constrain = atm_transforms.ConstrainWaterBudget(
+        # Annotated as a diagnostic module, of which only
+        # `diagnostic_values` is called.
+        _DiagnosticValues(diagnostics),  # pyrefly: ignore[bad-argument-type]
+        var_to_constrain=self.constrain,
+        precipitation_key=self.precipitation,
+        evaporation_key=self.evaporation,
+        p_plus_e_key=P_PLUS_E_KEY,
+    )
+    return constrain(predicted)
+
+
+@final
 class SurfaceOperator(Operator):
   """Learned surface variables, optionally constrained by the water budget."""
 
@@ -201,7 +248,7 @@ class SurfaceOperator(Operator):
       *,
       network: features_lib.Component,
       standardization: typing.Transform,
-      water_budget_constraint: WaterBudgetConstraintConfig | None,
+      water_budget_constraint: WaterBudgetConstraint | None,
   ):
     """Initializes the operator.
 
@@ -227,24 +274,8 @@ class SurfaceOperator(Operator):
     predicted = self.standardization(
         self.network(prognostics, forcing_values, samples)
     )
-    constraint = self.water_budget_constraint
-    if constraint is not None:
-      if P_PLUS_E_KEY not in diagnostics:
-        raise ValueError(
-            f'The water budget constraint needs diagnostic {P_PLUS_E_KEY!r},'
-            ' which a model computes when its water budget is configured,'
-            f' got {sorted(diagnostics)}.'
-        )
-      constrain = atm_transforms.ConstrainWaterBudget(
-          # Annotated as a diagnostic module, of which only
-          # `diagnostic_values` is called.
-          _DiagnosticValues(diagnostics),  # pyrefly: ignore[bad-argument-type]
-          var_to_constrain=constraint.constrain,
-          precipitation_key=constraint.precipitation,
-          evaporation_key=constraint.evaporation,
-          p_plus_e_key=P_PLUS_E_KEY,
-      )
-      predicted = constrain(predicted)
+    if self.water_budget_constraint is not None:
+      predicted = self.water_budget_constraint(predicted, diagnostics)
     return predicted | {'time': prognostics['time']}
 
   def observe(self, prognostics, forcing_values, samples, diagnostics, query):
@@ -260,15 +291,18 @@ class SurfaceOperator(Operator):
 
 
 class OperatorConfig(abc.ABC):
-  """Configuration of an observation operator of nondimensional prognostics.
+  """Configuration of an observation operator of nondimensional prognostics."""
 
-  Parameters:
-    randomness: Random fields only the operator reads, by feature name.
-    shared_randomness: Names of the shared random fields the operator reads.
-  """
+  @property
+  @abc.abstractmethod
+  def has_own_randomness(self) -> bool:
+    """Whether the operator has random fields that only it reads."""
 
-  randomness: dict[str, features_lib.RandomFieldConfig]
-  shared_randomness: list[str]
+  @abc.abstractmethod
+  def check_shared_randomness(
+      self, name: str, available: Collection[str]
+  ) -> None:
+    """Raises if the operator, keyed by `name`, reads unknown shared fields."""
 
   @property
   @abc.abstractmethod
@@ -376,6 +410,15 @@ class PressureLevelsOperatorConfig(OperatorConfig):
   def reads_water_budget(self) -> bool:
     return False
 
+  @property
+  def has_own_randomness(self) -> bool:
+    return bool(self.randomness)
+
+  def check_shared_randomness(self, name, available):
+    features_lib.check_shared_randomness(
+        f'Operator {name!r}', self.shared_randomness, available
+    )
+
   def _levels(self) -> coordinates.PressureLevels:
     if self.pressure_levels is None:
       return coordinates.PressureLevels.with_era5_levels()
@@ -437,6 +480,18 @@ class WaterBudgetConstraintConfig:
           f' {self.evaporation!r}.'
       )
 
+  @property
+  def variable(self) -> str:
+    """Name of the constrained variable."""
+    return self.constrain
+
+  def build(self) -> WaterBudgetConstraint:
+    return WaterBudgetConstraint(
+        constrain=self.constrain,
+        precipitation=self.precipitation,
+        evaporation=self.evaporation,
+    )
+
 
 @OPERATORS.register('surface')
 @dataclasses.dataclass
@@ -482,15 +537,24 @@ class SurfaceOperatorConfig(OperatorConfig):
         reserved=(_PROGNOSTICS,),
     )
     constraint = self.water_budget_constraint
-    if constraint is not None and constraint.constrain not in self.variables:
+    if constraint is not None and constraint.variable not in self.variables:
       raise ValueError(
-          f'Water budget constrains {constraint.constrain!r}, which'
+          f'Water budget constrains {constraint.variable!r}, which'
           f' is not a predicted variable of {self.variables}.'
       )
 
   @property
   def reads_water_budget(self) -> bool:
     return self.water_budget_constraint is not None
+
+  @property
+  def has_own_randomness(self) -> bool:
+    return bool(self.randomness)
+
+  def check_shared_randomness(self, name, available):
+    features_lib.check_shared_randomness(
+        f'Operator {name!r}', self.shared_randomness, available
+    )
 
   def build(self, name, features, parts):
     network = _column_network(
@@ -512,7 +576,11 @@ class SurfaceOperatorConfig(OperatorConfig):
             parts.grids.levels,
             shifts=parts.data.scale_table(self.means),
         ),
-        water_budget_constraint=self.water_budget_constraint,
+        water_budget_constraint=(
+            None
+            if self.water_budget_constraint is None
+            else self.water_budget_constraint.build()
+        ),
     )
 
 

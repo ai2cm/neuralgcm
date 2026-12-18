@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 import dataclasses
 import functools
 from typing import final
@@ -119,6 +120,12 @@ class LearnedPhysicsConfig:
         self.randomness,
         self.shared_randomness,
         reserved=(_PROGNOSTICS,),
+    )
+
+  def check_shared_randomness(self, available: Collection[str]) -> None:
+    """Raises if learned physics reads shared fields not in `available`."""
+    features_lib.check_shared_randomness(
+        _COMPONENT, self.shared_randomness, available
     )
 
   def build(

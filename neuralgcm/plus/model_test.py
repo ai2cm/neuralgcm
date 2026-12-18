@@ -269,17 +269,15 @@ def _calibrated_norm(grid):
   return norm
 
 
-def _evaporation(scale, norm, ylm_map, inputs, noise):
-  """Evaporation from normalized surface pressure and noise."""
+def _evaporation(scale, norm, ylm_map, inputs, noise, sst):
+  """Evaporation from normalized surface pressure, noise and SST."""
   grid = ylm_map.lon_lat_grid
   noise = jnp.asarray(noise.data).sum(axis=0)
   lsp = ylm_map.to_nodal(inputs['log_surface_pressure'])
   normalized = jnp.asarray(norm({'lsp': lsp})['lsp'].data)
-  evaporation = -scale * (1.0 + normalized + noise)
+  warming = 1e-2 * (jnp.asarray(sst.data) - 280.0)
+  evaporation = -scale * (1.0 + normalized + noise + warming)
   return {_EVAPORATION: cx.field(evaporation, grid)}
-
-
-_CONSTRAINT = operators_lib.WaterBudgetConstraintConfig(_EVAPORATION)
 
 
 class _ReferenceSurface(transforms.TransformABC):
@@ -291,34 +289,40 @@ class _ReferenceSurface(transforms.TransformABC):
     self.constraint = constraint
     self.scale = nnx.Param(jnp.array(3e-5))
     self.norm = _calibrated_norm(ylm_map.lon_lat_grid)
+    self.forcing = _reference_sst(ylm_map)
 
   def __call__(self, inputs):
     noise = self.randomness(inputs)[_SHARED_GRF]
     return self.constraint(
         _evaporation(
-            self.scale.get_value(), self.norm, self.ylm_map, inputs, noise
+            self.scale.get_value(),
+            self.norm,
+            self.ylm_map,
+            inputs,
+            noise,
+            self.forcing(inputs['time'])[_SST],
         )
     )
 
 
 class _SurfaceNetwork(nnx.Module):
-  """Predicts evaporation from surface pressure and a shared random field."""
+  """Predicts evaporation from surface pressure, a shared field and SST."""
 
   def __init__(self, ylm_map):
     self.ylm_map = ylm_map
     self.scale = nnx.Param(jnp.array(3e-5))
     self.norm = _calibrated_norm(ylm_map.lon_lat_grid)
     self.randomness = nnx.data({})
-    self.forcing_reads = ()
+    self.forcing_reads = (_sst_read(ylm_map),)
 
   def __call__(self, inputs, forcing_values, samples):
-    del forcing_values  # Unused.
     return _evaporation(
         self.scale.get_value(),
         self.norm,
         self.ylm_map,
         inputs,
         samples[_SHARED_GRF],
+        forcing_values[_FORCING_KEY][_SST],
     )
 
 
@@ -378,9 +382,9 @@ def _reference_coupled_components(grids, model_timesteps, sim_units):
           ),
           atm_transforms.ConstrainWaterBudget(
               p_plus_e_diagnostic=p_plus_e,
-              var_to_constrain=_CONSTRAINT.constrain,
-              precipitation_key=_CONSTRAINT.precipitation,
-              evaporation_key=_CONSTRAINT.evaporation,
+              var_to_constrain=_EVAPORATION,
+              precipitation_key='precipitation',
+              evaporation_key=_EVAPORATION,
           ),
       )
   )
@@ -463,7 +467,9 @@ def _coupled_components(parts, with_water_budget=True):
       'surface': operators_lib.SurfaceOperator(
           network=_SurfaceNetwork(grids.model),
           standardization=transforms.Identity(),
-          water_budget_constraint=_CONSTRAINT,
+          water_budget_constraint=operators_lib.WaterBudgetConstraintConfig(
+              _EVAPORATION
+          ).build(),
       )
   }
   water_budget = None
@@ -1230,20 +1236,24 @@ class CoupledTest(parameterized.TestCase):
       model.observe(state, queries, forcings)
 
   def test_accumulation_operator_with_own_randomness_raises(self):
-    def components(parts):
-      surface = operators_lib.SurfaceOperator(
-          network=_EditedRandomness(_SurfaceNetwork(parts.grids.model)),
-          standardization=transforms.Identity(),
-          water_budget_constraint=None,
-      )
-      return water_budget_lib.WaterBudgetConfig(
-          water_budget_lib.AccumulationConfig(
-              operator='surface', intervals={_INTERVAL: '1h'}, resolution='1h'
-          )
-      ).build(parts.feature_parts, {'surface': surface})
-
+    grids = test_utils.small_grids(False)
+    surface = operators_lib.SurfaceOperator(
+        network=_EditedRandomness(_SurfaceNetwork(grids.model)),
+        standardization=transforms.Identity(),
+        water_budget_constraint=None,
+    )
+    parts = _config(separate_dycore=False)._build_parts(
+        parallelism.Mesh(),
+        test_utils.model_data(grids.model.lon_lat_grid),
+        nnx.Rngs(0),
+    )
+    config = water_budget_lib.WaterBudgetConfig(
+        water_budget_lib.AccumulationConfig(
+            operator='surface', intervals={_INTERVAL: '1h'}, resolution='1h'
+        )
+    )
     with self.assertRaisesRegex(ValueError, 'random fields of its own'):
-      _assemble(_config(separate_dycore=False), components)
+      config.build(parts.feature_parts, {'surface': surface})
 
 
 class _EditedRandomness(nnx.Module):

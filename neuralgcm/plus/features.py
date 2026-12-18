@@ -676,7 +676,6 @@ class RandomFieldConfig:
             dt=parts.physics_timestep,
             sim_units=parts.sim_units,
             n_fields=self.n_fields,
-            # Annotated as int, but used only as `x ** (1 / power)`.
             min_time_hrs=self.min_time_hours,
             max_time_hrs=self.max_time_hours,
             min_length_km=self.min_length_km,
@@ -785,6 +784,23 @@ def check_input_names(
   if used := sorted(set(names) & set(reserved)):
     raise ValueError(
         f'{component} feature names {used} are reserved for its own inputs.'
+    )
+
+
+def check_shared_randomness(
+    component: str, names: Sequence[str], available: Collection[str]
+) -> None:
+  """Raises if a component reads shared random fields not in `available`.
+
+  Args:
+    component: Name of the component, for error messages.
+    names: Names of the shared random fields the component reads.
+    available: Names of the model's shared random fields.
+  """
+  if unknown := [n for n in names if n not in available]:
+    raise ValueError(
+        f'{component} reads shared randomness {unknown} that is not defined,'
+        f' available: {sorted(available)}.'
     )
 
 

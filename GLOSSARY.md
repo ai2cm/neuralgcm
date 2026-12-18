@@ -19,7 +19,9 @@ rather than stepped forward, such as precipitation.
 **Tendency**: the time derivative of a prognostic variable.
 
 **Forcings**: data a model reads but does not predict, such as sea surface
-temperature. They reach modules as dynamic inputs.
+temperature. In terrax they reach modules as dynamic inputs; the plus model
+instead slices them at the time of each call and passes the values to the
+components that read them (see forcing read).
 
 **Dynamic input** (`terrax.core.typing.DynamicInput`): a module variable set
 from forcings before each call. It changes with time but is not model state.
@@ -94,7 +96,9 @@ training data.
 
 **Random process**: random fields that evolve in time, such as a Gaussian
 random field, read by stochastic components. A `terrax.core.random_processes`
-module produces one and holds its current sample as a simulation variable.
+module produces one and holds its current sample as a simulation variable;
+in the plus model a `RandomField` keeps no state, and the model state holds
+the states of its random fields.
 
 ## Data and observation
 
