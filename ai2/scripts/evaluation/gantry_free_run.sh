@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Submits a checkpoint's year-long free run (free_run.py) to beaker with gantry: the deps-only image in
 # ai2/latest_deps_only_image.txt, this repository cloned at the current commit (which must be pushed), and
-# gantry_install.sh installing it, its submodules and ai2/ngcm_tools onto the image.
+# ai2/scripts/gantry_install.sh installing it, its submodules and ai2/ngcm_tools onto the image.
 #
 #   WANDB_USERNAME=you ai2/scripts/evaluation/gantry_free_run.sh NAME OUTPUT_DIR -- FREE_RUN_ARGS...
 #   DRY_RUN=1 ...                                     print gantry's spec without submitting
@@ -63,7 +63,7 @@ args=(
   --gpus 1
   --shared-memory 16GiB
   --system-python
-  --install "bash ai2/scripts/evaluation/gantry_install.sh"  # a command: gantry sources a bare script path, breaking its $0
+  --install "bash ai2/scripts/gantry_install.sh"  # a command: gantry sources a bare script path, breaking its $0
   --yes
 )
 if [[ -n "${DRY_RUN:-}" ]]; then args+=(--dry-run); fi
