@@ -4,6 +4,10 @@ Terms used across NeuralGCM and its dependencies (coordax, terrax, dinosaur,
 fesom-jax) that have a specific meaning here. Code names are given where a term
 maps to one class or module.
 
+This file holds only jargon that would otherwise be unclear to a reader of the
+code. It is not an index of the concepts in the code: a term whose name, or the
+docstring of the class it names, already says what it is does not belong here.
+
 ## Model state
 
 **Prognostics** (prognostic variables): the variables a model steps forward in
@@ -19,7 +23,9 @@ rather than stepped forward, such as precipitation.
 **Tendency**: the time derivative of a prognostic variable.
 
 **Forcings**: data a model reads but does not predict, such as sea surface
-temperature. They reach modules as dynamic inputs.
+temperature. In terrax they reach modules as dynamic inputs; the plus model
+instead slices them at the time of each call and passes the values to the
+components that read them (see forcing read).
 
 **Dynamic input** (`terrax.core.typing.DynamicInput`): a module variable set
 from forcings before each call. It changes with time but is not model state.
@@ -94,7 +100,9 @@ training data.
 
 **Random process**: random fields that evolve in time, such as a Gaussian
 random field, read by stochastic components. A `terrax.core.random_processes`
-module produces one and holds its current sample as a simulation variable.
+module produces one and holds its current sample as a simulation variable;
+in the plus model a `RandomField` keeps no state, and the model state holds
+the states of its random fields.
 
 ## Data and observation
 
@@ -128,42 +136,40 @@ timestep, and its tendencies are held fixed over the dycore steps within it.
 Each interval must divide the one containing it exactly.
 
 **Model state** (`ModelState`): everything a model needs to continue a run:
-the prognostics and the model context.
+the prognostics, the states of its random fields and the diagnostic state of
+its water budget. The model's modules hold only weights; `Model.initial_state`
+creates the state and `Model.step` returns the next one. Code outside the
+model passes everything but the prognostics from one step to the next without
+reading it.
 
-**Model context** (`ModelContext`): the part of the model state besides the
-prognostics, such as random process samples and diagnostic accumulators.
-Code outside the model passes it from one step to the next without reading
-it.
+**Side inputs**: what a component reads besides the prognostics, passed to it
+as arguments on every call: values of its forcing reads and samples of its
+random fields, and for an observation operator also the diagnostics of the
+state it observes. The model gathers them, so a component holds weights and
+no simulation state.
 
-**NNX adapter** (`NnxAdapter`): a wrapper that moves a stateful nnx module's
-simulation variables into an explicit context, passed in and returned by each
-call, so a model step is a function of its state.
-
-**Physics step** (`PhysicsStep`): one evaluation of learned physics, then the
-tendency diagnostics of its tendencies, then the tendency fixers, then the
-dynamical core integrating over one physics timestep with those tendencies
-held fixed, then the state fixers.
+**Forcing read** (`ForcingRead`): the forcing variables a component reads from
+one dataset of forcings. The model slices the forcings at the time of each
+call and passes the values to the components that declare the reads.
 
 **Tendency fixer** (`fixers.TendencyFixer`, `tendency_fixers` in a model
 config): a correction applied to the tendencies of learned physics in every
-physics step, after the tendency diagnostics and before the dynamical core,
-from values of those diagnostics, such as heating each column to remove its
-energy imbalance. Tendency diagnostics see the tendencies before the fixers.
+atmosphere step, after the water budget and before the dynamical core, from
+values it computes from them and the prognostics at the start of the step,
+such as heating each column to remove its energy imbalance. The water budget
+sees the tendencies before the fixers.
 
 **State fixer** (`fixers.StateFixer`, `state_fixers` in a model config): a
-correction applied to the prognostics at the end of every physics step, after
-the dynamical core and on the model grid, to restore a global quantity the
-step should conserve, such as global dry air mass, or a global budget, such
-as global energy. It compares the state with a value computed at the start of
-the step from the prognostics and, where an operator predicts part of it,
-from the forcings and shared values of the step.
+correction applied to the prognostics at the end of every atmosphere step,
+after the dynamical core and on the model grid, to restore a global quantity
+the step should conserve, such as global dry air mass, or a global budget,
+such as global energy. It compares the state with a value computed at the
+start of the step from the prognostics and, where an operator predicts part
+of it, from the side inputs and water budget values of the step.
 
 **Dry air mass**: the mass of air excluding its moisture species, the tracers
 whose mass is water, such as specific humidity. A column's dry air mass is
 the integral over pressure of one minus their sum, divided by gravity.
-
-**Tendency diagnostic**: a diagnostic computed from the tendencies of a
-physics step rather than from the state.
 
 **Column energy**: the energy of an atmospheric column per unit area,
 p_s Φ_s / g + (p_s / g) ∫ (Cp T + Lv q + k) dσ, with surface pressure p_s,
@@ -171,27 +177,21 @@ surface geopotential Φ_s, specific humidity q and kinetic energy per unit
 mass k, less Lf q_i, the latent heat of fusion of cloud ice, when cloud ice is
 included; the moist enthalpy form of `terrax.atmosphere.diagnostics`.
 
-**Energy imbalance** (`imbalance`, of an `energy_residuals` tendency
-diagnostic): the net energy flux into a column, top of atmosphere minus
-surface, less the rate of change of its column energy implied by the
-tendencies of learned physics. Zero when learned physics conserves energy
-given the fluxes an operator predicts.
+**Energy imbalance** (`fixers.EnergyImbalance`): the net energy flux into a
+column, top of atmosphere minus surface, as an operator predicts it, less the
+rate of change of its column energy implied by the tendencies of learned
+physics. Zero when learned physics conserves energy given those fluxes.
 
-**Column energy budget** (`column_energy_budget`, read by a `global_energy`
-state fixer): the column energy at the start of a physics step plus the net
-energy flux into the column over the step, top of atmosphere minus surface,
-as an operator predicts it. The global energy fixer shifts temperature so the
-global integral of column energy at the end of the step equals that of the
-budget.
+**Column energy budget** (`column_energy_budget`, of
+`fixers.ColumnEnergyBudget`): the column energy at the start of an
+atmosphere step plus the net energy flux into the column over the step, top
+of atmosphere minus surface, as an operator predicts it. The global energy
+fixer shifts temperature so the global integral of column energy at the end
+of the step equals that of the budget.
 
 **Model units** (`ModelUnits`): sim units together with the physical units of
 each variable entering or leaving the model. Datasets and queries whose keys
 start with `nondim_` are in sim units instead.
-
-**Shared values**: values one component computes and others read, such as
-samples of shared random processes and tendency diagnostics. Components
-wrapped by separate NNX adapters cannot share state, so the model passes
-these values to them with the forcings.
 
 **Model data** (`ModelData`): values read from data files that a model is
 built from: orography, the land/sea mask and scale tables. They are meant to
@@ -227,15 +227,12 @@ options. Each kind of config has a `registry.Registry` of its types.
 reads. A feature read by several components is one module, so its parameters
 are shared.
 
-**Feature parts** (`FeatureParts`): what a model's features are built from:
-grids, model data, units, and modules that several features share, such as
-the land/sea mask, each built once.
-
 **Learned component**: a part of a model with a column network that reads
 features: learned physics, assimilation corrections and the learned
 corrections of observation operators.
 
-**Shared randomness** (`shared_randomness` in a model config): random
-processes declared once for a model, advanced once per physics step and read
-as features by several components, each under its key. A component's own
-`randomness` holds random fields that only it reads.
+**Random field** (`random_fields` in a model config): a Gaussian process in
+space and time, the model's source of stochasticity, declared once by name
+and read by the learned components that list it. Components read a sample,
+the field's values on the model grid; a field read by several components
+gives all of them the same sample.

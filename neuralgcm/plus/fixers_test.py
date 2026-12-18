@@ -43,7 +43,7 @@ class TendencyFixerSelectorTest(absltest.TestCase):
   def test_from_dict(self):
     selector = dacite.from_dict(
         fixers.TendencyFixerSelector,
-        {'type': 'temperature_energy_balance', 'config': {'diagnostic': 'e'}},
+        {'type': 'temperature_energy_balance', 'config': {'operator': 'e'}},
         config=dacite.Config(strict=True),
     )
     self.assertEqual(selector.adjusted_prognostics, frozenset({'temperature'}))
@@ -52,7 +52,7 @@ class TendencyFixerSelectorTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "type 'bogus'"):
       fixers.TendencyFixerSelector('bogus')
 
-  def test_missing_diagnostic_raises(self):
+  def test_missing_operator_raises(self):
     with self.assertRaises(dacite.MissingValueError):
       fixers.TendencyFixerSelector('temperature_energy_balance')
 
