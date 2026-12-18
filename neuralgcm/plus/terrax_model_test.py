@@ -11,6 +11,7 @@ from neuralgcm.plus import terrax_model
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
+import pytest
 from terrax.core import api
 from terrax.core import coordinates
 from terrax.core import typing
@@ -43,6 +44,7 @@ def _initialize(model: api.Model, inputs, forcings, rng) -> api.Model:
 
 class TerraxModelTest(absltest.TestCase):
 
+  @pytest.mark.slow
   def test_matches_model_per_ensemble_member(self):
     model = training_test_utils.tiny_model()
     adapter = terrax_model.TerraxModel(model)

@@ -60,18 +60,14 @@ class TrainerTest(absltest.TestCase):
     # The trainer's moving average is one `nnx.Param` holding a state.
     expected_ema = _flat(expected_ema['pytree_ema'].get_value(), ('model',))
 
-    trainer = training.Trainer(
-        optimizer=optimizer,
-        # Typed to allow nested evaluators; this stage's loss is not nested.
-        loss=stage.loss,  # pyrefly: ignore[bad-argument-type]
-        queries_spec=stage.queries_spec,
-        ensemble_axis=training_test_utils.ENSEMBLE,
+    trainer = training_test_utils.plus_trainer(
+        stage,
+        optimizer,
         ema_num_steps=training_test_utils.EMA_NUM_STEPS,
         include_initial_loss=include_initial_loss,
-        random_process_rng_seed=stage.random_process_rng_seed,
     )
     initial_state = trainer.init(model)
-    state, loss = trainer.train_step_fn(model)(
+    state, loss, *_ = trainer.train_step_fn(model)(
         initial_state, step, inputs, forcings
     )
     initial = _flat(initial_state.params)
@@ -120,11 +116,9 @@ class TrainerTest(absltest.TestCase):
       processed.append(datasets)
       return datasets
 
-    trainer = training.Trainer(
-        optimizer=optax.sgd(1.0),
-        loss=stage.loss,
-        queries_spec=stage.queries_spec,
-        ensemble_axis=training_test_utils.ENSEMBLE,
+    trainer = training_test_utils.plus_trainer(
+        stage,
+        optax.sgd(1.0),
         ema_num_steps=1,
         include_initial_loss=False,
         process_observations=process,
@@ -190,6 +184,7 @@ class InitialLossTest(absltest.TestCase):
           ensemble_axis=training_test_utils.ENSEMBLE,
           ema_num_steps=1,
           include_initial_loss=include_initial_loss,
+          skip_non_finite=False,
       )
       eval_step = trainer.eval_step_fn(model, [evaluator], queries_spec)
       (agg,) = eval_step(trainer.init(model).params, 0, inputs, forcings)
@@ -247,6 +242,7 @@ class TrainerConfigTest(absltest.TestCase):
           ensemble_axis=training_test_utils.ENSEMBLE,
           ema_num_steps=0,
           include_initial_loss=False,
+          skip_non_finite=False,
       )
 
 

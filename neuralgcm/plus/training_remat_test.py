@@ -26,19 +26,18 @@ class RematTest(absltest.TestCase):
     stage = reference.train_schedule.stages[0]
 
     def params_after_step(remat):
-      trainer = training.Trainer(
+      trainer = training_test_utils.plus_trainer(
+          stage,
           # Plain gradient descent, so that updates are gradients.
-          optimizer=optax.sgd(1.0),
-          loss=stage.loss,
-          queries_spec=stage.queries_spec,
-          ensemble_axis=training_test_utils.ENSEMBLE,
+          optax.sgd(1.0),
           ema_num_steps=training_test_utils.EMA_NUM_STEPS,
           include_initial_loss=False,
-          random_process_rng_seed=stage.random_process_rng_seed,
           remat=remat,
       )
       initial = trainer.init(model)
-      state, loss = trainer.train_step_fn(model)(initial, 0, inputs, forcings)
+      state, loss, *_ = trainer.train_step_fn(model)(
+          initial, 0, inputs, forcings
+      )
       return jax.device_get((initial.params, state.params)), loss
 
     (initial, expected_params), expected_loss = params_after_step(

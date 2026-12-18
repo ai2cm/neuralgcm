@@ -51,7 +51,7 @@ from .state import State
 _P = PartitionSpec("p")          # sharded on the device axis (folded leading dim)
 _R = PartitionSpec()             # replicated (every device gets the full array)
 _TP = PartitionSpec(None, "p")   # [n_steps, P*Lmax]: time replicated, the folded dim sharded (A4)
-from .surface_forcing import STEP_SCALARS as _STEP_SCALARS  # noqa: E402  (REcoM calendar: replicated [T] xs)
+from .surface_forcing import STEP_SCALARS as _STEP_SCALARS  # noqa: E402  (per-step scalars: replicated [T] xs)
 
 
 def step_unroll() -> int:
@@ -213,7 +213,7 @@ def _fold_forcing_seq(sf_seq):
         if getattr(sf_seq, name) is None:                  # an optional field that is off (press_air): no leaf
             data[name], spec[name] = None, None
             continue
-        if name in _STEP_SCALARS:                          # [T] per-step scalars (REcoM calendar): replicated
+        if name in _STEP_SCALARS:                          # [T] per-step scalars: replicated
             data[name], spec[name] = np.asarray(getattr(sf_seq, name)), _R
             continue
         arr = np.asarray(getattr(sf_seq, name))            # [P, T, Lmax, …]
