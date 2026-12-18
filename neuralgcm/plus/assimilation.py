@@ -139,8 +139,9 @@ class AssimilationCorrectionConfig:
         reads_state=False,
     )
     model_levels = context.grids.levels
-    split_axes: dict[str, cx.Coordinate] = {_SURFACE_PRESSURE: cx.Scalar()} | {
-        k: model_levels for k in ('temperature', *_WINDS, *context.tracers)
+    split_axes: dict[str, cx.Coordinate] = {
+        _SURFACE_PRESSURE: cx.Scalar(),
+        **{k: model_levels for k in ('temperature', *_WINDS, *context.tracers)},
     }
     return components_lib.column_network(
         features=component_features,

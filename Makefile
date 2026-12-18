@@ -33,9 +33,9 @@ IMAGE_BUILD_DIR := build/deps-only-image
 PRE_COMMIT ?= uvx pre-commit@4.7.0
 LINT_ARGS ?=
 
-# `make typecheck` reports pyrefly errors that are new since the merge base
-# with TYPECHECK_BASE.
-TYPECHECK_BASE ?= origin/main
+# pyrefly, run by `make typecheck`: the version upstream runs, which its
+# settings in pyproject.toml are aligned with.
+PYREFLY ?= uvx pyrefly@1.4.0
 
 .PHONY: submodules venv lock test test_ai2 test_coordax test_dinosaur test_terrax test_fesom_jax test_deps test_all export_upstream lint typecheck \
 	sync_directory export_directory check_directories build_deps_only_image check_deps_only_image
@@ -110,10 +110,15 @@ test_all: test test_ai2 test_deps
 lint:
 	$(PRE_COMMIT) run --all-files $(LINT_ARGS)
 
-# Fail on pyrefly type errors that aren't present at the merge base with
-# TYPECHECK_BASE (see ai2/scripts/typecheck.sh). Needs .venv.
+# Fail on any pyrefly type error, under upstream's settings in pyproject.toml
+# (see ai2/README.md). Needs .venv. The dependency submodules are editable
+# installs, which pyrefly doesn't resolve through site-packages, so they are
+# passed as search paths.
 typecheck:
-	ai2/scripts/typecheck.sh $(TYPECHECK_BASE)
+	@test -x .venv/bin/python || { echo ".venv not found; run 'make venv' first (or skip this check once with 'SKIP=pyrefly git commit ...')." >&2; exit 1; }
+	$(PYREFLY) check --python-interpreter-path .venv/bin/python \
+	  --search-path . --search-path external/coordax \
+	  --search-path external/dinosaur --search-path external/terrax
 
 # Build export/<BRANCH> for an upstream PR from fork branch BRANCH.
 # See ai2/README.md. Add EXPORT_ARGS=--push to push it to origin.

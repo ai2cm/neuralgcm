@@ -80,7 +80,7 @@ load.
 
 [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) formats Python with
 [pyink](https://github.com/google/pyink) (Google's fork of black), runs some
-basic file checks, and checks for new pyrefly errors (see
+basic file checks, and checks for pyrefly errors (see
 [Type checking](#type-checking)). pyink reads upstream's settings from
 `[tool.pyink]` in [`pyproject.toml`](../pyproject.toml), which match the
 formatter upstream uses internally; don't pass it other settings here.
@@ -114,42 +114,36 @@ upstream: `project-excludes` covers all of `neuralgcm/legacy/`, where upstream
 excludes only its `reference_code`, because the rest has about 160 errors in
 our environment. There is no `pyrefly.toml` here, because pyrefly would use it
 instead of `pyproject.toml`. What the fork needs on top is passed on the
-command line by
-[`ai2/scripts/typecheck.sh`](scripts/typecheck.sh):
+command line by `make typecheck` (see the [`Makefile`](../Makefile)):
 
-- the version, pyrefly 1.4.0, which is the one upstream runs;
+- the version, pyrefly 1.4.0, which is the one upstream runs (`PYREFLY`
+  overrides the command);
 - `.venv`'s interpreter and the submodule sources as search paths.
 
-A few errors remain in our environment under those settings, so we only fail
-on new ones:
+Any error fails the check:
 
 ```bash
-make typecheck   # pyrefly errors not present at the merge base with origin/main
+make typecheck
 ```
 
-The script checks out the merge base in a temporary worktree, records its
-errors as a baseline (using the current `pyproject.toml`), and checks your
-working tree against it.
-Baseline matching ignores line numbers, so moving code doesn't count as a new
-error; but nor does a copy of an existing error (same file, column, code and
-message), e.g. a duplicated block of code. It needs `.venv` (`make venv`). Set
-`TYPECHECK_BASE` to compare against another ref.
+It needs `.venv` (`make venv`), because pyrefly resolves imports against the
+locked environment. Fix an error in fork-only code. In upstream files, where
+edits conflict with upstream merges, or where the error comes from a
+dependency's annotations, suppress it on the reported line with
+`# pyrefly: ignore[<code>]`, as upstream does. Warnings are printed but do not
+fail the check.
 
-The `pyrefly-new-errors` pre-commit hook runs `make typecheck` (in `make lint`,
-and at each commit if you ran `pre-commit install`) when a Python file,
-`pyproject.toml` or the script changes, other than the excluded files listed
-in `.pre-commit-config.yaml`; it takes a few seconds. (CI still catches errors in
+The `pyrefly` pre-commit hook runs `make typecheck` (in `make lint`, and at
+each commit if you ran `pre-commit install`) when a Python file or
+`pyproject.toml` changes, other than the excluded files listed in
+`.pre-commit-config.yaml`; it takes a few seconds. (CI still catches errors in
 those files, or from changes that don't trigger the hook, such as a lockfile
 change.) At commit time pre-commit stashes unstaged changes first, so it checks
 what you are committing, but untracked Python files under `neuralgcm/` are
-checked too. On a branch stacked
-on another PR, errors from the PRs below yours also count as new unless you set
-`TYPECHECK_BASE` to the branch you are stacked on, e.g.
-`export TYPECHECK_BASE=origin/<parent-branch>`. To skip it for one commit, use
-`SKIP=pyrefly-new-errors git commit ...`.
+checked too. To skip it for one commit, use `SKIP=pyrefly git commit ...`.
 
-CI (`ai2-pre-commit`) runs it on each PR against the PR's base branch, except
-on upstream sync PRs.
+CI (`ai2-pre-commit`) runs the check on each PR, including upstream sync PRs.
+If a sync brings in code that fails, fix or suppress the errors in the sync PR.
 
 ## Running on Beaker
 

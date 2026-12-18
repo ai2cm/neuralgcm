@@ -720,7 +720,7 @@ def construct_model(
                   [latent_axis, grid]
               )
           },
-          param_type=nnx.Param,
+          param_type=nnx.Param,  # pyrefly: ignore[bad-argument-type]
           initializer=nnx.initializers.truncated_normal(stddev=1.0),
           rngs=rngs,
       ),
