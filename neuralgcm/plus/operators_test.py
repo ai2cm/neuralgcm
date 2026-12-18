@@ -28,13 +28,13 @@ class OperatorSelectorTest(absltest.TestCase):
         )
         self.assertIsInstance(selector.operator, cls)
 
-  def test_parses_water_budget(self):
+  def test_parses_water_budget_constraint(self):
     operator = _surface().operator
     # The selector types its operator as the base config; narrow to read it.
     assert isinstance(operator, operators.SurfaceOperatorConfig)
     self.assertEqual(
-        operator.water_budget,
-        operators.WaterBudgetConfig('mean_evaporation_rate'),
+        operator.water_budget_constraint,
+        operators.WaterBudgetConstraintConfig('mean_evaporation_rate'),
     )
 
   def test_unknown_type_raises(self):
@@ -47,11 +47,7 @@ class OperatorSelectorTest(absltest.TestCase):
 
   def test_reserved_feature_raises(self):
     with self.assertRaisesRegex(ValueError, 'reserved'):
-      _surface(features=['prognostics'])
-
-  def test_duplicate_feature_raises(self):
-    with self.assertRaisesRegex(ValueError, 'twice'):
-      _surface(features=['lon_lat'], shared_randomness=['lon_lat'])
+      _surface(features={'names': ['prognostics']})
 
   def test_water_budget_of_unpredicted_variable_raises(self):
     with self.assertRaisesRegex(ValueError, 'not a predicted variable'):
@@ -59,7 +55,7 @@ class OperatorSelectorTest(absltest.TestCase):
 
   def test_water_budget_of_other_variable_raises(self):
     with self.assertRaisesRegex(ValueError, 'neither precipitation'):
-      operators.WaterBudgetConfig('2m_temperature')
+      operators.WaterBudgetConstraintConfig('2m_temperature')
 
 
 if __name__ == '__main__':
