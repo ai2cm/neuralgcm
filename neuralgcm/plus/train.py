@@ -56,6 +56,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 from neuralgcm.plus import checkpointing
+from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
@@ -502,6 +503,7 @@ class LossConfig:
                 mesh=mesh,
                 radius=scales.RADIUS.m,
                 basis_as_jax_arrays=True,
+                fourier_method=grids_lib.FOURIER_METHOD,
             )
         ),
         transforms.ShardFields(mesh=mesh, schema='horizontal'),
