@@ -11,12 +11,23 @@ the same for every variable and the members' signs alternate. Every score follow
   bias map             (1 + h / 24) * BIAS
 
 since sin(longitude) averages 0, and its square 1/2, over the grid's longitudes, and the area weights average 1.
+
+For the check of a fallback model config, `trainer_fiddle_config` prints a model's config inside a trainer's, as a
+training run saves it on wandb, and `wandb_api` stands in for `wandb.Api`, giving that file.
 """
 
+import dataclasses
+import pathlib
+from typing import Any
+from unittest import mock
+
+import fiddle as fdl
+from fiddle import printing
 import numpy as np
 import pandas as pd
 import xarray
 
+from ngcm_tools import tracking
 from ngcm_tools.scoring import fields
 
 LONGITUDES = np.arange(0.0, 360.0, 45.0)
@@ -104,3 +115,42 @@ def expected_crps() -> xarray.DataArray:
 
 def expected_global_mean_bias() -> xarray.DataArray:
   return lead_factor() * OFFSET
+
+
+@dataclasses.dataclass
+class _Trainer:
+  """A trainer's config's shape, as `ngcm_tools.tracking` saves it: settings before and after the model."""
+
+  experiment_dir: str
+  model: Any
+  num_steps: int
+
+
+def trainer_fiddle_config(model_config: fdl.Buildable) -> str:
+  """The fiddle config a training run of `model_config` saves on wandb (`tracking.FIDDLE_CONFIG_FILE`)."""
+  trainer = fdl.Config(
+      _Trainer,
+      experiment_dir='gs://bucket/run',
+      model=model_config,
+      num_steps=25000,
+  )
+  return printing.as_str_flattened(trainer)
+
+
+def wandb_api(trainer_fiddle_config_text: str) -> mock.Mock:
+  """A stand-in for `wandb.Api` whose every run's `tracking.FIDDLE_CONFIG_FILE` holds `trainer_fiddle_config_text`."""
+
+  def download(root: str, replace: bool = False) -> None:
+    del replace  # unused
+    pathlib.Path(root, tracking.FIDDLE_CONFIG_FILE).write_text(
+        trainer_fiddle_config_text
+    )
+
+  def file(name: str) -> mock.Mock:
+    if name != tracking.FIDDLE_CONFIG_FILE:
+      raise ValueError(f'the run has no file {name}')
+    return mock.Mock(download=mock.Mock(side_effect=download))
+
+  api = mock.Mock()
+  api.return_value.run.return_value.file.side_effect = file
+  return api
