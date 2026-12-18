@@ -12,11 +12,14 @@ from flax import nnx
 from neuralgcm.base import operator_utils
 from neuralgcm.base import time_utils
 from neuralgcm.plus import assimilation as assimilation_lib
+from neuralgcm.plus import build_context
+from neuralgcm.plus import components as components_lib
 from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import forcings as forcings_lib
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import model_units
-from neuralgcm.plus import nnx_adapter
-from neuralgcm.plus import physics_step as physics_step_lib
+from neuralgcm.plus import prognostics as prognostics_lib
+from neuralgcm.plus import random_fields as random_fields_lib
 import numpy as np
 from terrax.atmosphere import state_conversion
 from terrax.atmosphere import transforms as atm_transforms
@@ -27,7 +30,8 @@ from terrax.core import parallelism
 from terrax.core import transforms
 
 State = dict[str, cx.Field]
-Forcings = nnx_adapter.Forcings
+Forcings = forcings_lib.Forcings
+Samples = random_fields_lib.Samples
 InputsSpec = dict[str, dict[str, data_specs.CoordSpec]]
 
 
@@ -50,16 +54,31 @@ class Initializer(nnx.Module, abc.ABC):
   def inputs_spec(self) -> InputsSpec:
     """Specs of the variables read from each dataset in `selected_by`."""
 
+  @property
+  @abc.abstractmethod
+  def forcing_reads(self) -> tuple[forcings_lib.ForcingRead, ...]:
+    """The forcing variables that learned components read."""
+
+  @property
+  @abc.abstractmethod
+  def random_fields(self) -> tuple[str, ...]:
+    """Names of the random fields whose samples learned components read."""
+
   @abc.abstractmethod
   def __call__(
-      self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
+      self,
+      inputs: dict[str, State],
+      forcings: Forcings,
+      samples: Samples,
   ) -> State:
     """Returns nondimensional prognostics, including `time`.
 
     Args:
       inputs: Input datasets.
-      forcings: Dynamic inputs read by learned components.
-      rng: Key for random processes of learned components.
+      forcings: Forcing datasets read by learned components. The
+        initializer slices them, since the time of the initial state is
+        read from `inputs`.
+      samples: Samples of `random_fields`, by name.
     """
 
 
@@ -98,6 +117,14 @@ class PrognosticsInitializer(Initializer):
     return (self.data_key, model_units.NONDIM_PREFIX + self.data_key)
 
   @property
+  def forcing_reads(self) -> tuple[forcings_lib.ForcingRead, ...]:
+    return ()
+
+  @property
+  def random_fields(self) -> tuple[str, ...]:
+    return ()
+
+  @property
   def inputs_spec(self) -> InputsSpec:
     spec = {
         k: data_specs.CoordSpec.with_any_timedelta(c, optional_timedelta=True)
@@ -106,9 +133,12 @@ class PrognosticsInitializer(Initializer):
     return {k: spec | {'time': _time_spec()} for k in self.selected_by}
 
   def __call__(
-      self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
+      self,
+      inputs: dict[str, State],
+      forcings: Forcings,
+      samples: Samples,
   ) -> State:
-    del forcings, rng  # Unused.
+    del forcings, samples  # Unused.
     keys = [k for k in self.selected_by if k in inputs]
     if len(keys) != 1:
       raise ValueError(
@@ -129,7 +159,7 @@ class PrognosticsInitializer(Initializer):
     time = prognostics.pop('time')
     if key == self.data_key:
       prognostics = self.units.nondimensionalize(prognostics)
-    physics_step_lib.check_coordinates(
+    prognostics_lib.check_coordinates(
         prognostics, self.template, 'Prognostic variable'
     )
     prognostics = self.mesh.with_sharding_constraint(prognostics, 'vertical')
@@ -157,7 +187,7 @@ class AssimilationInitializer(Initializer):
       grids: grids_lib.ModelGrids,
       orography: orographies.ModalOrography,
       units: model_units.ModelUnits,
-      correction: nnx_adapter.NnxAdapter | None,
+      correction: components_lib.Component | None,
       correction_timedelta: coordinates.TimeDelta | None,
   ):
     """Initializes the initializer.
@@ -169,8 +199,9 @@ class AssimilationInitializer(Initializer):
       grids: Grids of the model, whose lon-lat grid the data must be on.
       orography: Orography of the model grid.
       units: Units of the model.
-      correction: Maps nondimensional inputs on `levels`, plus `time`, to
-        nodal corrections keyed by model state variables, except that wind
+      correction: Maps nondimensional inputs on `levels`, plus `time`, the
+        forcing values it reads and samples of its random fields to nodal
+        corrections keyed by model state variables, except that wind
         corrections are given as `u_component_of_wind` and
         `v_component_of_wind` and converted to divergence and vorticity.
       correction_timedelta: Timedeltas of the inputs passed to `correction`,
@@ -232,6 +263,14 @@ class AssimilationInitializer(Initializer):
     return {self.data_key: specs | {'time': _time_spec()}}
 
   @property
+  def forcing_reads(self) -> tuple[forcings_lib.ForcingRead, ...]:
+    return () if self.correction is None else self.correction.forcing_reads
+
+  @property
+  def random_fields(self) -> tuple[str, ...]:
+    return () if self.correction is None else self.correction.random_fields
+
+  @property
   def _mesh(self) -> parallelism.Mesh:
     return self.grids.model.mesh
 
@@ -246,7 +285,10 @@ class AssimilationInitializer(Initializer):
     return {k: dataset[k] for k in names}
 
   def __call__(
-      self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
+      self,
+      inputs: dict[str, State],
+      forcings: Forcings,
+      samples: Samples,
   ) -> State:
     fields = self._read(inputs)
     time = time_utils.select_zero_timedelta(fields.pop('time'))
@@ -284,7 +326,7 @@ class AssimilationInitializer(Initializer):
             fields, 'horizontal'
         )
       state = self._correct(
-          state, correction_inputs | {'time': time}, forcings, rng
+          state, correction_inputs | {'time': time}, forcings, samples
       )
     state = self._mesh.with_sharding_constraint(self.clip(state), 'vertical')
     return state | {'time': time}
@@ -294,13 +336,16 @@ class AssimilationInitializer(Initializer):
       state: State,
       correction_inputs: State,
       forcings: Forcings,
-      rng: cx.Field,
+      samples: Samples,
   ) -> State:
     """Returns `state` plus the correction computed from `correction_inputs`."""
     assert self.correction is not None
-    context = self.correction.init_context(rng)
-    correction, _ = self.correction.apply(
-        context, forcings, lambda m: m(correction_inputs)
+    correction = self.correction(
+        correction_inputs,
+        forcings_lib.sliced_forcings(
+            self.correction.forcing_reads, forcings, correction_inputs['time']
+        ),
+        samples,
     )
     correction = self._mesh.with_sharding_constraint(
         dict(correction), 'vertical'
@@ -328,7 +373,7 @@ class AssimilationInitializer(Initializer):
           f'Correction keys {sorted(unknown)} are not in the model state with'
           f' keys {sorted(state)}.'
       )
-    physics_step_lib.check_coordinates(
+    prognostics_lib.check_coordinates(
         correction,
         {k: v.coordinate for k, v in state.items()},
         'Correction of',
@@ -360,17 +405,29 @@ class FirstSelectedInitializer(Initializer):
     return tuple(k for init in self.initializers for k in init.selected_by)
 
   @property
+  def forcing_reads(self) -> tuple[forcings_lib.ForcingRead, ...]:
+    return tuple(r for init in self.initializers for r in init.forcing_reads)
+
+  @property
+  def random_fields(self) -> tuple[str, ...]:
+    names = [n for init in self.initializers for n in init.random_fields]
+    return tuple(dict.fromkeys(names))
+
+  @property
   def inputs_spec(self) -> InputsSpec:
     return operator_utils.merge_inputs_specs(
         *(init.inputs_spec for init in self.initializers)
     )
 
   def __call__(
-      self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
+      self,
+      inputs: dict[str, State],
+      forcings: Forcings,
+      samples: Samples,
   ) -> State:
     for initializer in self.initializers:
       if any(k in inputs for k in initializer.selected_by):
-        return initializer(inputs, forcings, rng)
+        return initializer(inputs, forcings, samples)
     raise ValueError(
         f'No initialization dataset found in inputs with keys {list(inputs)},'
         ' expected one of'
@@ -387,7 +444,7 @@ class AssimilationCorrection:
     timedelta: Timedeltas of the inputs passed to `module`, if any.
   """
 
-  module: nnx.Module
+  module: components_lib.Component
   timedelta: coordinates.TimeDelta | None
 
 
@@ -422,16 +479,41 @@ class AssimilationSourceConfig:
       return coordinates.PressureLevels.with_era5_levels()
     return coordinates.PressureLevels(self.pressure_levels)
 
+  @property
+  def random_fields(self) -> list[str]:
+    """Names of the model's random fields the correction reads."""
+    if self.correction is None:
+      return []
+    return self.correction.features.random_fields
+
+  def feature_names(
+      self, name: str, feature_groups: Mapping[str, Sequence[str]]
+  ) -> list[str]:
+    """Names of the model features the correction reads.
+
+    Args:
+      name: Name of the source in the model, for error messages.
+      feature_groups: Names of the features of each of the model's feature
+        groups.
+
+    Raises:
+      ValueError: If the correction reads a group that is not defined, a
+        feature twice or a feature named like its own inputs.
+    """
+    if self.correction is None:
+      return []
+    return self.correction.feature_names(name, feature_groups)
+
   def build_correction(
       self,
       features: dict[str, features_lib.Feature],
-      parts: features_lib.FeatureParts,
+      context: build_context.BuildContext,
   ) -> AssimilationCorrection | None:
     """Builds the configured correction, if any."""
     if self.correction is None:
       return None
     return AssimilationCorrection(
-        self.correction.build(features, parts, self.levels()),
+        self.correction.build(features, context, self.levels()),
         self.correction.timedelta_coord(),
     )
 
@@ -463,11 +545,7 @@ class AssimilationSourceConfig:
         grids=grids,
         orography=orography,
         units=units,
-        correction=(
-            None
-            if correction is None
-            else nnx_adapter.NnxAdapter(correction.module)
-        ),
+        correction=None if correction is None else correction.module,
         correction_timedelta=(
             None if correction is None else correction.timedelta
         ),

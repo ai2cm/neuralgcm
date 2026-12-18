@@ -2,15 +2,14 @@
 
 from absl.testing import absltest
 import dacite
-import coordax as cx
 from flax import nnx
 import numpy as np
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import features
+from neuralgcm.plus import forcings as forcings_lib
 from neuralgcm.plus import test_utils
 from terrax.core import module_utils
 from terrax.core import orographies
-from terrax.core import transforms
 
 
 class FeatureSelectorTest(absltest.TestCase):
@@ -28,35 +27,20 @@ class FeatureSelectorTest(absltest.TestCase):
       features.FeatureSelector('learned', {'size': 0})
 
 
-class RandomFieldConfigTest(absltest.TestCase):
-
-  def test_reversed_time_range_raises(self):
-    with self.assertRaisesRegex(ValueError, 'exceeds max_time_hours'):
-      features.RandomFieldConfig(min_time_hours=10, max_time_hours=1)
-
-  def test_reversed_length_range_raises(self):
-    with self.assertRaisesRegex(ValueError, 'exceeds max_length_km'):
-      features.RandomFieldConfig(min_length_km=10, max_length_km=1)
-
-  def test_no_fields_raises(self):
-    with self.assertRaisesRegex(ValueError, r"'n_fields': 0"):
-      features.RandomFieldConfig(n_fields=0)
-
-
 class FeaturesTest(absltest.TestCase):
 
   @classmethod
   def setUpClass(cls):
     super().setUpClass()
-    cls.parts = demo_test_utils.feature_parts()
+    cls.context = demo_test_utils.build_context()
     cls.features = features.build_features(
-        demo_test_utils.feature_configs(), cls.parts
+        demo_test_utils.feature_configs(), cls.context
     )
 
   def test_output_keys_follow_names(self):
-    shapes = self.parts.state_shapes
+    shapes = self.context.state_shapes
     keys = {
-        name: set(f.transform.output_shapes(shapes))
+        name: set(_output_shapes(f, shapes))
         for name, f in self.features.items()
     }
     self.assertEqual(
@@ -67,25 +51,10 @@ class FeaturesTest(absltest.TestCase):
         keys['cnn_embedding'], {f'cnn_embedding_{i}' for i in range(32)}
     )
 
-  def test_normalized_keys(self):
-    shapes = self.parts.state_shapes
-    grf = features.RandomFieldConfig().build_feature('grf', self.parts)
-    selected = {'grf': grf, 'cnn_embedding': self.features['cnn_embedding']}
-    selected['lon_lat'] = self.features['lon_lat']
-    keys = features.normalized_keys(selected, shapes)
-    self.assertIn('grf', keys)
-    self.assertTrue(
-        set(self.features['cnn_embedding'].transform.output_shapes(shapes))
-        <= keys
-    )
-    self.assertFalse(
-        set(self.features['lon_lat'].transform.output_shapes(shapes)) & keys
-    )
-
   def test_land_sea_mask_from_data(self):
     data = demo_test_utils.model_data()
-    out = self.features['surface_covariates'].transform(
-        demo_test_utils.prognostics()
+    out = self.features['surface_covariates'].compute(
+        demo_test_utils.prognostics(), {}, {}
     )
     expected = data.surface['land_sea_mask'].transpose('longitude', 'latitude')
     np.testing.assert_allclose(
@@ -105,89 +74,54 @@ class FeaturesTest(absltest.TestCase):
         ),
         sim_units=test_utils.SIM_UNITS,
     )
-    actual = self.parts.nodal_orography.orography.get_value()
+    actual = self.context.nodal_orography.orography.get_value()
     self.assertTrue(np.any(actual != 0))
     np.testing.assert_array_equal(actual, reference.orography.get_value())
 
   def test_features_match_demo(self):
     reference = demo_test_utils.reference_model().learned_physics
     reference = reference.features_transform.transforms[0].feature_modules
-    demo_names = {v: k for k, v in demo_test_utils.FEATURE_RENAMES.items()}
+    plus_names = demo_test_utils.FEATURE_RENAMES
+    demo_names = {plus_names[k]: k for k in reference if k in plus_names}
     built = features.build_features(
-        demo_test_utils.feature_configs(), demo_test_utils.feature_parts(seed=1)
+        demo_test_utils.feature_configs(), demo_test_utils.build_context(seed=1)
     )
     inputs = demo_test_utils.prognostics()
+    forcings = demo_test_utils.forcings()
     for name, feature in built.items():
       with self.subTest(name):
         expected_module = nnx.clone(reference[demo_names.get(name, name)])
         demo_test_utils.randomize_statistics(expected_module)
-        demo_test_utils.copy_state(expected_module, feature.transform)
-        demo_test_utils.set_forcings(expected_module)
-        demo_test_utils.set_forcings(feature.transform)
+        demo_test_utils.copy_state(
+            expected_module, feature.compute, lambda p: ('transform', *p)
+        )
+        demo_test_utils.set_forcings(expected_module, forcings)
         expected = expected_module(inputs)
-        actual = feature.transform(inputs)
+        forcing_values = forcings_lib.sliced_forcings(
+            feature.forcing_reads, forcings, inputs['time']
+        )
+        actual = feature.compute(inputs, forcing_values, {})
         self.assertEqual(set(actual), set(expected))
         for k in expected:
           np.testing.assert_array_equal(
               actual[k].data, expected[k].data, err_msg=k
           )
 
-  def test_select_duplicate_raises(self):
-    with self.assertRaisesRegex(ValueError, r"lists features \['lon_lat'\]"):
-      features.select(
-          self.features, ['lon_lat', 'lon_lat'], 'Physics', reads_state=True
-      )
-
   def test_shared_module_is_built_once(self):
-    surface_embedding = self.features['surface_embedding'].transform
+    # Typed as computes and transforms; here they are an inputs feature of
+    # a terrax embedding transform, and an inputs feature.
+    surface_embedding = self.features['surface_embedding'].compute.transform  # pyrefly: ignore[missing-attribute]
     self.assertIs(
-        # Typed as a Transform; here it is a terrax embedding transform.
-        surface_embedding.land_sea_mask_transform,  # pyrefly: ignore[missing-attribute]
-        self.features['surface_covariates'].transform,
+        surface_embedding.land_sea_mask_transform,
+        self.features['surface_covariates'].compute.transform,  # pyrefly: ignore[missing-attribute]
     )
 
-  def test_select_unknown_raises(self):
-    with self.assertRaisesRegex(ValueError, r"Physics reads features \['x'\]"):
-      features.select(self.features, ['x'], 'Physics', reads_state=True)
 
-  def test_select_state_feature_without_state_raises(self):
-    with self.assertRaisesRegex(ValueError, 'cnn_embedding'):
-      features.select(
-          self.features, ['lon_lat', 'cnn_embedding'], 'Corr', reads_state=False
-      )
-
-  def test_select_without_state(self):
-    selected = features.select(
-        self.features, ['lon_lat'], 'Corr', reads_state=False
-    )
-    self.assertEqual(list(selected), ['lon_lat'])
-
-
-class DerivedSettingsTest(absltest.TestCase):
-
-  def test_concat_dims(self):
-    grids = demo_test_utils.grids()
-    grid, levels = grids.model.lon_lat_grid, grids.levels
-    sized = cx.SizedAxis('channel_axis', 3)
-    shapes = {
-        'a': cx.shape_struct_field(cx.coords.compose(levels, grid)),
-        'b': cx.shape_struct_field(cx.coords.compose(sized, grid)),
-        'c': cx.shape_struct_field(grid),
-    }
-    self.assertEqual(
-        features.concat_dims(shapes),
-        tuple(sorted(levels.dims + ('channel_axis',))),
-    )
-    self.assertEqual(features.concat_dims(shapes, levels), ('channel_axis',))
-
-  def test_stream_norm_skips_exact_keys(self):
-    grid = demo_test_utils.grids().model.lon_lat_grid
-    shapes = {k: cx.shape_struct_field(grid) for k in ('grf', 'grf_extra', 'x')}
-    norm = features.stream_norm(shapes, (), skip={'grf'})
-    self.assertIsInstance(norm, transforms.StreamNorm)
-    self.assertEqual(
-        set(norm.stream_norm.means.get_value()), {'grf_extra', 'x'}
-    )
+def _output_shapes(feature: features.Feature, shapes):
+  """Shapes of the fields of `feature` for inputs of `shapes`."""
+  call = lambda module, *args: module(*args)
+  forcing_shapes = forcings_lib.forcing_shapes(feature.forcing_reads)
+  return nnx.eval_shape(call, feature.compute, shapes, forcing_shapes, {})
 
 
 if __name__ == '__main__':

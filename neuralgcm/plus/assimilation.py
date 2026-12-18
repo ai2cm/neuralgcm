@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 
 import coordax as cx
+from neuralgcm.plus import build_context
+from neuralgcm.plus import components as components_lib
 from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import networks
@@ -13,10 +15,9 @@ from neuralgcm.plus import timesteps as timesteps_lib
 import numpy as np
 from terrax.atmosphere import transforms as atm_transforms
 from terrax.core import coordinates
-from terrax.core import learned_transforms
 from terrax.core import transforms
 
-_COMPONENT = 'Assimilation correction'
+COMPONENT = 'Assimilation correction'
 _INPUT_STATE = 'input_state'
 _GEOPOTENTIAL = 'geopotential'
 _SURFACE_PRESSURE = 'log_surface_pressure'
@@ -41,36 +42,23 @@ class AssimilationCorrectionConfig:
     network: Network of each column.
     correction_scales: Name of the model data scale table giving the scale of
       each corrected variable.
-    features: Names of model features read besides the data. Features of the
-      model state, such as embeddings of it, cannot be read.
-    randomness: Random fields only this component reads, as features named
-      by the keys.
-    shared_randomness: Names of random processes shared with other
-      components, read as features.
+    features: Model features and random fields read besides the data.
+      Features of the model state, such as embeddings of it, cannot be
+      read. Random fields are sampled once, for the initial state.
     timedelta: Timedeltas of the data read, such as `['-6h', '0h']`. Must
       include zero. If None, only data at zero timedelta, without a
       `timedelta` axis.
-    input_clip: Normalized features are clipped smoothly to this magnitude.
   """
 
   network: networks.NetworkSelector
   correction_scales: str
-  features: list[str] = dataclasses.field(default_factory=list)
-  randomness: dict[str, features_lib.RandomFieldConfig] = dataclasses.field(
-      default_factory=dict
+  features: components_lib.ComponentFeaturesConfig = dataclasses.field(
+      default_factory=components_lib.ComponentFeaturesConfig
   )
-  shared_randomness: list[str] = dataclasses.field(default_factory=list)
   timedelta: list[str] | None = None
-  input_clip: float = features_lib.DEFAULT_INPUT_CLIP
 
   def __post_init__(self):
-    features_lib.check_input_names(
-        _COMPONENT,
-        self.features,
-        self.randomness,
-        self.shared_randomness,
-        reserved=(_INPUT_STATE,),
-    )
+    self.features.check_reserved(COMPONENT, (_INPUT_STATE,))
     timedelta = self.timedelta_coord()
     if timedelta is not None and np.timedelta64(0, 's') not in list(
         timedelta.deltas
@@ -78,6 +66,24 @@ class AssimilationCorrectionConfig:
       raise ValueError(
           f'Correction timedelta must include zero, got {self.timedelta}.'
       )
+
+  def feature_names(
+      self, name: str, feature_groups: Mapping[str, Sequence[str]]
+  ) -> list[str]:
+    """Names of the model features read.
+
+    Args:
+      name: Name of the correction's source in the model, for error messages.
+      feature_groups: Names of the features of each of the model's feature
+        groups.
+
+    Raises:
+      ValueError: If a group read is not defined, a feature is read twice or
+        a feature has the name of the correction's own inputs.
+    """
+    return self.features.feature_names(
+        f'{COMPONENT} {name!r}', feature_groups, (_INPUT_STATE,)
+    )
 
   def timedelta_coord(self) -> coordinates.TimeDelta | None:
     """Timedeltas of the data read, if any."""
@@ -89,69 +95,66 @@ class AssimilationCorrectionConfig:
   def build(
       self,
       features: dict[str, features_lib.Feature],
-      parts: features_lib.FeatureParts,
+      context: build_context.BuildContext,
       levels: coordinates.PressureLevels,
-  ) -> learned_transforms.ForwardTowerTransform:
+  ) -> components_lib.ColumnNetwork:
     """Builds the correction.
 
     Args:
       features: Features of the model, by name.
-      parts: Parts that the features of the model are built from.
+      context: What the model's components are built from.
       levels: Pressure levels of the data.
 
     Returns:
-      Correction mapping nondimensional data on `levels`, with `time`, to
-      nodal corrections keyed by model state variables, with winds as
+      Correction mapping nondimensional data on `levels`, with `time`, the
+      forcing values it reads and samples of random fields to nodal
+      corrections keyed by model state variables, with winds as
       `u_component_of_wind` and `v_component_of_wind`.
     """
-    selected = features_lib.component_features(
-        component=_COMPONENT,
-        features=features,
-        names=self.features,
-        randomness=self.randomness,
-        shared_randomness=self.shared_randomness,
-        parts=parts,
-        reads_state=False,
-    )
     timedelta = self.timedelta_coord()
     data_coord = cx.coords.compose(
-        *([timedelta] if timedelta is not None else []), levels, parts.grid
+        *([timedelta] if timedelta is not None else []), levels, context.grid
     )
-    time_shape = parts.state_shapes['time']
+    time_shape = context.state_shapes['time']
     input_shapes = {
         k: cx.shape_struct_field(data_coord)
-        for k in source_variables(parts.tracers)
+        for k in source_variables(context.tracers)
     } | {'time': time_shape}
     input_state = transforms.Sequential([
         transforms.SelectKeys(
             [_GEOPOTENTIAL, 'time'], invert=True, strict=False
         ),
         atm_transforms.PrognosticsWithVelocityAndGrads(
-            ylm_map=parts.grids.model,
-            compute_grads_transform=parts.gradients,
+            ylm_map=context.grids.model,
+            compute_grads_transform=context.gradients,
         ),
     ])
-    raw_features = transforms.Merge(
-        {k: f.transform for k, f in selected.items()}
-        | {_INPUT_STATE: input_state}
+    component_features = components_lib.component_features(
+        component=COMPONENT,
+        config=self.features,
+        features=features,
+        context=context,
+        own_key=_INPUT_STATE,
+        own_inputs=input_state,
+        reads_state=False,
     )
-    model_levels = parts.grids.levels
+    model_levels = context.grids.levels
     split_axes: dict[str, cx.Coordinate] = {_SURFACE_PRESSURE: cx.Scalar()} | {
-        k: model_levels for k in ('temperature', *_WINDS, *parts.tracers)
+        k: model_levels for k in ('temperature', *_WINDS, *context.tracers)
     }
-    return features_lib.normalized_column_network(
+    return components_lib.column_network(
+        features=component_features,
         input_shapes=input_shapes,
-        raw_features=raw_features,
         target_split_axes=split_axes,
         network_factory=self.network.column_network_factory(),
-        mesh=parts.mesh,
-        rngs=parts.rngs,
-        skip_normalization=features_lib.normalized_keys(selected, input_shapes),
+        mesh=context.mesh,
+        rngs=context.rngs,
         independent_axes=(levels,),
-        post_norm_transforms=(transforms.TanhClip(self.input_clip),),
+        input_clip=self.features.input_clip,
         out_transform=model_data_lib.standardize_from_normalized(
-            parts.data.scale_table(self.correction_scales),
+            context.data.scale_table(self.correction_scales),
             tuple(split_axes),
             model_levels,
         ),
+        result_sharding_schema='vertical',
     )
