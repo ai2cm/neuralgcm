@@ -86,6 +86,22 @@ def _upgrade_grids(grids: dict) -> dict:
   return upgraded
 
 
+def _upgrade_time_slices(config):
+  """`config` with every `time_slice` written as a `[start, end]` list, as runs before 56530cb wrote them, written as
+  `{start, end}`, as `train.TimeSlice` reads it since."""
+  if isinstance(config, list):
+    return [_upgrade_time_slices(value) for value in config]
+  if not isinstance(config, dict):
+    return config
+  upgraded = {}
+  for key, value in config.items():
+    if key == 'time_slice' and isinstance(value, list) and len(value) == 2:
+      upgraded[key] = {'start': value[0], 'end': value[1]}
+    else:
+      upgraded[key] = _upgrade_time_slices(value)
+  return upgraded
+
+
 def _upgrade_checkpoints(config: dict) -> dict:
   """`config`, with checkpoint settings in the schema of `train.CheckpointConfig` if written in the one before it.
 
@@ -116,15 +132,17 @@ def _upgrade_checkpoints(config: dict) -> dict:
 def run_config(checkpoints_dir: str) -> train.TrainConfig:
   """The config of the plus training run whose `checkpoints` directory is `checkpoints_dir`.
 
-  A config written before the grids' schema (`_upgrade_grids`) or the checkpoint settings' (`_upgrade_checkpoints`)
-  changed is read in the current one.
+  A config written before the grids' schema (`_upgrade_grids`), the time slices' (`_upgrade_time_slices`) or the
+  checkpoint settings' (`_upgrade_checkpoints`) changed is read in the current one.
   """
   path = epath.Path(checkpoints_dir.rstrip('/')).parent / CONFIG_FILE
   if not path.exists():
     raise FileNotFoundError(
         f'no {CONFIG_FILE} beside {checkpoints_dir}: not a plus training run'
     )
-  config = _upgrade_checkpoints(yaml.safe_load(path.read_text()))
+  config = _upgrade_checkpoints(
+      _upgrade_time_slices(yaml.safe_load(path.read_text()))
+  )
   config['model']['grids'] = _upgrade_grids(config['model']['grids'])
   return train.TrainConfig.from_dict(config)
 
@@ -165,6 +183,36 @@ def model_from_plus_checkpoint(
   nnx.update(model, state.ema_params)
   nnx.update(model, statistics)
   return model
+
+
+def restore(
+    checkpoints_dir: str, step: int
+) -> tuple[train.TrainConfig, model_lib.Model, dict[str, xarray.Dataset]]:
+  """The config, the model restored at `step` (`model_from_plus_checkpoint`) and the opened ERA5 datasets of the plus
+  training run whose `checkpoints` directory is `checkpoints_dir`.
+
+  Raises:
+    ValueError: the run's ERA5 stores are not the scorer's (`ngcm_tools.era5.STORES`).
+  """
+  config = run_config(checkpoints_dir)
+  stores = config.data.datasets
+  for key, scored in _DATA_KEYS.items():
+    if stores.get(key) != era5.STORES[scored]:
+      raise ValueError(
+          f"the run's {key} is {stores.get(key)}, not the scorer's"
+          f' {era5.STORES[scored]}'
+      )
+  model = model_from_plus_checkpoint(checkpoints_dir, step, config)
+  return config, model, config.data.open()
+
+
+def data_loader(datasets: dict[str, xarray.Dataset]) -> data_loading.DataLoader:
+  """terrax's data loader of `datasets`, unsharded, as the trainer's free run reads its inputs and forcings."""
+  return data_loading.DataLoader(
+      datasets,
+      parallelism_mesh=parallelism.Mesh(),
+      loading_partition_schema='horizontal',
+  )
 
 
 def _rollout(
@@ -213,22 +261,9 @@ class PlusCheckpointForecaster(forecasts.Forecaster):
     Raises:
       ValueError: the run's ERA5 stores are not the scorer's (`ngcm_tools.era5.STORES`).
     """
-    self.config = run_config(checkpoints_dir)
-    stores = self.config.data.datasets
-    for key, scored in _DATA_KEYS.items():
-      if stores.get(key) != era5.STORES[scored]:
-        raise ValueError(
-            f"the run's {key} is {stores.get(key)}, not the scorer's"
-            f' {era5.STORES[scored]}'
-        )
+    self.config, self._model, datasets = restore(checkpoints_dir, step)
     self._data = data
-    self._model = model_from_plus_checkpoint(checkpoints_dir, step, self.config)
-    datasets = self.config.data.open()
-    self._loader = data_loading.DataLoader(
-        datasets,
-        parallelism_mesh=parallelism.Mesh(),
-        loading_partition_schema='horizontal',
-    )
+    self._loader = data_loader(datasets)
     self._timedelta = coordinates.TimeDelta(
         _SIX_HOURS * np.arange(len(fields.LEAD_HOURS))
     )

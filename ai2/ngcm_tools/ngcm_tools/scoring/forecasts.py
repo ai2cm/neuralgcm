@@ -33,7 +33,8 @@ import xarray
 
 _SIX_HOURS = np.timedelta64(6, 'h')
 _STEPS = len(fields.LEAD_HOURS) - 1
-_SEA_SURFACE_VARIABLES = ('sea_surface_temperature', 'sea_ice_cover')
+# ERA5's ocean surface, which every model takes as dynamic inputs (forcings)
+SEA_SURFACE_VARIABLES = ('sea_surface_temperature', 'sea_ice_cover')
 
 # where terrax's trainer keeps the model's config in a run's root checkpoint metadata
 # (`terrax.training.checkpointing._MODEL_CONFIG_KEY`)
@@ -281,7 +282,7 @@ class TrainingCheckpointForecaster(Forecaster):
     )
     # as the trainer reads them, NaN over land: the model fills them itself
     sea_surface = (
-        self._data.surface[list(_SEA_SURFACE_VARIABLES)]
+        self._data.surface[list(SEA_SURFACE_VARIABLES)]
         .sel(time=_window(start))
         .compute()
     )
@@ -305,6 +306,35 @@ class TrainingCheckpointForecaster(Forecaster):
     return scored_layout(forecast, start, self._data)
 
 
+# the float32 matmul algorithm of dinosaur's spectral transforms on GPUs for Google's released models. dinosaur's GPU
+# default (`BF16_BF16_F32_X6`) is too coarse for them, since they were trained on TPUs: their lead-0 Z500 RMSE is about
+# 166 m2 s-2 with it, against about 24 on a CPU. Set for the whole process before the model is built; our own
+# checkpoints, trained on GPUs with dinosaur's default, keep it.
+RELEASED_FLOAT32_DOT_ALGORITHM = jax.lax.Precision.HIGHEST
+
+
+def load_released_model(checkpoint_path: str) -> neuralgcm.PressureLevelModel:
+  """Google's released NeuralGCM from a checkpoint pickled as Google publishes them (gs://neuralgcm/models/).
+
+  Sets dinosaur's float32 matmul algorithm to `RELEASED_FLOAT32_DOT_ALGORITHM` for the whole process first.
+  """
+  dinosaur_jax_numpy_utils.FLOAT32_DOT_ALGORITHM = (
+      RELEASED_FLOAT32_DOT_ALGORITHM
+  )
+  with epath.Path(checkpoint_path).open('rb') as file:
+    return neuralgcm.PressureLevelModel.from_checkpoint(pickle.load(file))
+
+
+def released_forcings(
+    model: neuralgcm.PressureLevelModel, sea_surface: xarray.Dataset
+) -> dict[str, np.ndarray]:
+  """`sea_surface` (ERA5's `SEA_SURFACE_VARIABLES`) as a released model's forcings, as Google's inference demo gives
+  them: land NaNs filled from the nearest sea point."""
+  return model.forcings_from_xarray(
+      dinosaur_xarray_utils.fill_nan_with_nearest(sea_surface.compute())
+  )
+
+
 class ReleasedModelForecaster(Forecaster):
   """Google's released NeuralGCM, from a checkpoint pickled as Google publishes them (gs://neuralgcm/models/).
 
@@ -315,18 +345,9 @@ class ReleasedModelForecaster(Forecaster):
   """
 
   _CUMULATIVE_PRECIPITATION = 'precipitation_cumulative_mean'
-  # the float32 matmul algorithm of dinosaur's spectral transforms on GPUs. dinosaur's GPU default
-  # (`BF16_BF16_F32_X6`) is too coarse for the released models, which were trained on TPUs: their lead-0 Z500 RMSE
-  # is about 166 m2 s-2 with it, against about 24 on a CPU. Set for the whole process before the model is built; our
-  # own checkpoints, trained on GPUs with dinosaur's default, keep it.
-  FLOAT32_DOT_ALGORITHM = jax.lax.Precision.HIGHEST
 
   def __init__(self, checkpoint_path: str, data: Era5):
-    dinosaur_jax_numpy_utils.FLOAT32_DOT_ALGORITHM = self.FLOAT32_DOT_ALGORITHM
-    with epath.Path(checkpoint_path).open('rb') as file:
-      self._model = neuralgcm.PressureLevelModel.from_checkpoint(
-          pickle.load(file)
-      )
+    self._model = load_released_model(checkpoint_path)
     self._data = data
 
   @property
@@ -335,9 +356,7 @@ class ReleasedModelForecaster(Forecaster):
     return fields.PRESSURE_VARIABLES + (fields.PRECIPITATION,)
 
   def _forcings(self, sea_surface: xarray.Dataset):
-    return self._model.forcings_from_xarray(
-        dinosaur_xarray_utils.fill_nan_with_nearest(sea_surface.compute())
-    )
+    return released_forcings(self._model, sea_surface)
 
   def forecast(self, start: pd.Timestamp, seed: int) -> xarray.Dataset:
     window = _window(start)
@@ -345,7 +364,7 @@ class ReleasedModelForecaster(Forecaster):
     inputs = model.inputs_from_xarray(
         self._data.pressure[model.input_variables].sel(time=start).compute()
     )
-    sea_surface = self._data.surface[list(_SEA_SURFACE_VARIABLES)]
+    sea_surface = self._data.surface[list(SEA_SURFACE_VARIABLES)]
     state = model.encode(
         inputs,
         self._forcings(sea_surface.sel(time=start)),

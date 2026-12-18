@@ -139,6 +139,21 @@ class ModelFromPlusCheckpointTest(absltest.TestCase):
       with self.assertRaisesRegex(ValueError, 'not that of any dealiasing'):
         plus_forecasts.run_config(os.path.join(directory, 'checkpoints'))
 
+  def test_reads_time_slices_written_as_lists(self):
+    with open(
+        os.path.join(
+            os.path.dirname(self.checkpoints), plus_forecasts.CONFIG_FILE
+        )
+    ) as f:
+      config = yaml.safe_load(f)
+    # as runs before 56530cb wrote them
+    config['data']['time_slice'] = ['1979', '2023']
+    with tempfile.TemporaryDirectory() as directory:
+      with open(os.path.join(directory, plus_forecasts.CONFIG_FILE), 'w') as f:
+        yaml.safe_dump(config, f)
+      read = plus_forecasts.run_config(os.path.join(directory, 'checkpoints'))
+    self.assertEqual(read.data.time_slice, train.TimeSlice('1979', '2023'))
+
   def test_rollout_observes_the_start_and_each_output_as_stepping_does(self):
     config = plus_forecasts.run_config(self.checkpoints)
     model = plus_forecasts.model_from_plus_checkpoint(
