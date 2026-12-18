@@ -28,7 +28,8 @@ class ModelABC(nnx.Module, abc.ABC, Generic[StateT]):
     observations = model.observe(state, queries, forcings)
 
   A state is a pytree of arrays that only its model reads. No method changes
-  the model or a state it is given.
+  a state it is given, or the model, except where a model documents that it
+  does, as `Model` does for normalization statistics during calibration.
   """
 
   @property
