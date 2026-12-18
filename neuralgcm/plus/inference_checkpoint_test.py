@@ -14,7 +14,6 @@ from neuralgcm.plus import inference_checkpoint
 from neuralgcm.plus import inference_checkpoint_test_utils as test_utils
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import train
 from neuralgcm.plus import training_test_utils
 from neuralgcm.plus.scripts import make_demo_model_data
@@ -79,7 +78,7 @@ def _arrays(tree) -> list[np.ndarray]:
 
 def _constants(model: model_lib.Model) -> list:
   """Returns the arrays of the constants of `model`, in traversal order."""
-  return jax.tree.leaves(nnx.state(model, nnx_adapter.CONSTANTS))
+  return jax.tree.leaves(nnx.state(model))
 
 
 def _edit_config_item(path: str, edit) -> None:
@@ -98,10 +97,13 @@ class InferenceCheckpointTest(absltest.TestCase):
     return os.path.join(self.create_tempdir().full_path, 'checkpoint')
 
   def assert_outputs_equal(self, actual, expected):
-    """Asserts that outputs of `_step_and_observe` are bitwise equal."""
+    """Asserts that step outputs are finite and bitwise equal."""
     actual_arrays, expected_arrays = _arrays(actual), _arrays(expected)
     self.assertEqual(jax.tree.structure(actual), jax.tree.structure(expected))
     for a, b in zip(actual_arrays, expected_arrays, strict=True):
+      # `assert_array_equal` takes NaNs as equal, so two models that both
+      # gave NaN would otherwise compare equal.
+      self.assertTrue(np.isfinite(a).all())
       np.testing.assert_array_equal(a, b)
 
   def assert_constants_equal(self, actual, expected):
@@ -156,7 +158,7 @@ class InferenceCheckpointTest(absltest.TestCase):
     model, average = test_utils.trained_model()
     nnx.update(model, average)
     built_dtypes = [a.dtype for a in _constants(model)]
-    constants = nnx.state(model, nnx_adapter.CONSTANTS)
+    constants = nnx.state(model)
     nnx.update(model, jax.jit(lambda state: state)(constants))
     self.assertNotEqual([a.dtype for a in _constants(model)], built_dtypes)
     inference_checkpoint.save(
@@ -181,8 +183,8 @@ class InferenceCheckpointTest(absltest.TestCase):
     path = self._path()
     saved_config = dataclasses.replace(test_utils.config(), remat='timestep')
     _save(path, config=saved_config)
-    loaded = inference_checkpoint.load(path, 'physics_step')
-    self.assertEqual(loaded.remat, 'physics_step')
+    loaded = inference_checkpoint.load(path, 'atmosphere_step')
+    self.assertEqual(loaded.remat, 'atmosphere_step')
 
   def test_parameters_not_of_the_model_raise(self):
     model, average = test_utils.trained_model()

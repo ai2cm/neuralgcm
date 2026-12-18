@@ -31,7 +31,6 @@ from etils import epath
 from flax import nnx
 from neuralgcm.plus import checkpointing
 from neuralgcm.plus import inference_checkpoint
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import train
 from terrax.core import parallelism
 import yaml
@@ -97,7 +96,7 @@ def export(experiment_dir: str, step: int | None, output: str | None) -> str:
         checkpoints,
         step,
         nnx.state(model, nnx.Param),
-        nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS),
+        nnx.state(model, train.NORMALIZATION_STATISTICS),
     )
   nnx.update(model, statistics)
   inference_checkpoint.save(output, model_config, model_data, model, ema_params)

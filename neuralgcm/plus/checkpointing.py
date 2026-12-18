@@ -14,6 +14,8 @@ A training checkpoint is an orbax checkpoint of the items
 - `params`: the parameters being optimized, as `nnx.State`;
 - `ema_params`: the moving average of the parameters, as `nnx.State`;
 - `opt_state`: the optimizer state;
+- `skipped_steps`: the number of steps skipped as not finite, see
+  `training.TrainState.skipped_steps`;
 - `normalization_statistics`: the model's normalization statistics, as
   `nnx.State`;
 - `model_config`: JSON of the model config, as
@@ -23,8 +25,9 @@ A training checkpoint is an orbax checkpoint of the items
 Arrays of each item are stored under their pytree paths, so that one item,
 such as `ema_params`, can be read without the others. Checkpoints written
 before items were named hold one item, `default`, of the leaves of the
-training state and normalization statistics in order, with no model config;
-`restore` reads both.
+training state and normalization statistics in order, with no model config,
+and those from before `training.TrainState.skipped_steps` lack that leaf;
+`restore` reads them all.
 """
 
 from __future__ import annotations
@@ -60,6 +63,7 @@ _OLD_TRAIN_CHECKPOINTS = 'checkpoints'
 _PARAMS = 'params'
 _EMA_PARAMS = 'ema_params'
 _OPT_STATE = 'opt_state'
+_SKIPPED_STEPS = 'skipped_steps'
 _STATISTICS = 'normalization_statistics'
 _MODEL_CONFIG = 'model_config'
 # The one item of checkpoints from before items were named, orbax's name for
@@ -185,7 +189,14 @@ def _item_handlers() -> dict[str, ocp.CheckpointHandler]:
   """Returns handlers of the items of both layouts of training checkpoints."""
   handlers: dict[str, ocp.CheckpointHandler] = {
       name: ocp.StandardCheckpointHandler()
-      for name in (_PARAMS, _EMA_PARAMS, _OPT_STATE, _STATISTICS, _FLAT)
+      for name in (
+          _PARAMS,
+          _EMA_PARAMS,
+          _OPT_STATE,
+          _SKIPPED_STEPS,
+          _STATISTICS,
+          _FLAT,
+      )
   }
   handlers[_MODEL_CONFIG] = ocp.JsonCheckpointHandler()
   return handlers
@@ -292,6 +303,7 @@ def save_args(
       _PARAMS: ocp.args.StandardSave(state.params),
       _EMA_PARAMS: ocp.args.StandardSave(state.ema_params),
       _OPT_STATE: ocp.args.StandardSave(state.opt_state),
+      _SKIPPED_STEPS: ocp.args.StandardSave(state.skipped_steps),
       _STATISTICS: ocp.args.StandardSave(statistics),
       _MODEL_CONFIG: ocp.args.JsonSave(
           inference_checkpoint.model_config_record(model_config)
@@ -318,23 +330,14 @@ def restore(
       restored.
   """
   if _FLAT in checkpoints.item_metadata(step).keys():
-    tree = (state, statistics)
-    leaves = jax.tree.leaves(tree)
-    saved = _flat_metadata(checkpoints, step)
-    _check_flat_shapes(
-        saved, leaves, checkpoints, step, 'the training state and statistics'
-    )
-    restored = checkpoints.restore(
-        step,
-        args=ocp.args.Composite(**{_FLAT: ocp.args.StandardRestore(leaves)}),
-    )
-    return jax.tree.unflatten(jax.tree.structure(tree), restored[_FLAT])
+    return _restore_flat(checkpoints, step, state, statistics)
   restored = checkpoints.restore(
       step,
       args=ocp.args.Composite(**{
           _PARAMS: ocp.args.StandardRestore(state.params),
           _EMA_PARAMS: ocp.args.StandardRestore(state.ema_params),
           _OPT_STATE: ocp.args.StandardRestore(state.opt_state),
+          _SKIPPED_STEPS: ocp.args.StandardRestore(state.skipped_steps),
           _STATISTICS: ocp.args.StandardRestore(statistics),
       }),
   )
@@ -343,6 +346,7 @@ def restore(
           params=restored[_PARAMS],
           opt_state=restored[_OPT_STATE],
           ema_params=restored[_EMA_PARAMS],
+          skipped_steps=restored[_SKIPPED_STEPS],
       ),
       restored[_STATISTICS],
   )
@@ -378,6 +382,46 @@ def _check_flat_shapes(
           f'Array {i} of the training checkpoint {path} has shape'
           f' {tuple(metadata.shape)}, not the {tuple(leaf.shape)} of {what}.'
       )
+
+
+def _restore_flat(
+    checkpoints: ocp.CheckpointManager,
+    step: int,
+    state: training.TrainState,
+    statistics: nnx.State,
+) -> tuple[training.TrainState, nnx.State]:
+  """Returns the training state and statistics of a flat-layout checkpoint.
+
+  The checkpoint holds the leaves of the training state and of the
+  normalization statistics, restored into the structure of `state` and
+  `statistics`. Checkpoints from before `TrainState.skipped_steps` restore
+  with none skipped.
+  """
+  saved = _flat_metadata(checkpoints, step)
+  current = (state, statistics)
+  without_skipped = (
+      (state.params, state.opt_state, state.ema_params),
+      statistics,
+  )
+  has_skipped = len(saved) != len(jax.tree.leaves(without_skipped))
+  tree = current if has_skipped else without_skipped
+  leaves = jax.tree.leaves(tree)
+  _check_flat_shapes(
+      saved, leaves, checkpoints, step, 'the training state and statistics'
+  )
+  arrays = checkpoints.restore(
+      step,
+      args=ocp.args.Composite(**{_FLAT: ocp.args.StandardRestore(leaves)}),
+  )[_FLAT]
+  if has_skipped:
+    return jax.tree.unflatten(jax.tree.structure(current), arrays)
+  (params, opt_state, ema_params), statistics = jax.tree.unflatten(
+      jax.tree.structure(without_skipped), arrays
+  )
+  return (
+      training.TrainState(params, opt_state, ema_params, state.skipped_steps),
+      statistics,
+  )
 
 
 def restore_ema_params(

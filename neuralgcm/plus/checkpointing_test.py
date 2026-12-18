@@ -239,7 +239,9 @@ def _state(value: float) -> tuple[training.TrainState, nnx.State]:
   def tree(size, offset=0.0):
     return nnx.State({'a': np.full(size, value + offset, np.float32)})
 
-  state = training.TrainState(tree(2), (tree(3), tree(4)), tree(2, 0.5))
+  state = training.TrainState(
+      tree(2), (tree(3), tree(4)), tree(2, 0.5), np.asarray(value, np.int32)
+  )
   return state, tree(6)
 
 
@@ -248,7 +250,7 @@ def _save_flat(
     step: int,
     state: training.TrainState,
     statistics: nnx.State,
-    skipped_steps: int | None = None,
+    counts_skipped_steps: bool = True,
 ) -> None:
   """Saves a checkpoint as runs from before items were named did.
 
@@ -257,13 +259,12 @@ def _save_flat(
     step: Step of the checkpoint.
     state: The training state.
     statistics: The normalization statistics.
-    skipped_steps: Count of skipped steps, which runs that count them saved
-      as the last array of the training state. None for a run without it.
+    counts_skipped_steps: Whether the run counted skipped steps, which it
+      saved as the last array of the training state.
   """
-  counts = (
-      [] if skipped_steps is None else [np.asarray(skipped_steps, np.int32)]
-  )
-  leaves = [*jax.tree.leaves(state), *counts, *jax.tree.leaves(statistics)]
+  if not counts_skipped_steps:
+    state = (state.params, state.opt_state, state.ema_params)
+  leaves = jax.tree.leaves((state, statistics))
   with ocp.CheckpointManager(directory) as checkpoints:
     checkpoints.save(step, args=ocp.args.StandardSave(leaves))
     checkpoints.wait_until_finished()
@@ -303,6 +304,21 @@ class LayoutTest(absltest.TestCase):
             ),
         )['ema_params']
       jax.tree.map(np.testing.assert_array_equal, ema_params, state.ema_params)
+
+  def test_restores_the_flat_layout_of_runs_without_skipped_steps(self):
+    directory = self.create_tempdir().full_path
+    state, statistics = _state(1.0)
+    _save_flat(directory, 1, state, statistics, counts_skipped_steps=False)
+    template = _state(0.0)
+    with checkpointing.read_only_manager(directory) as checkpoints:
+      restored = checkpointing.restore(checkpoints, 1, *template)
+    # The run resumes with the count of the template.
+    expected = dataclasses.replace(
+        state, skipped_steps=template[0].skipped_steps
+    )
+    jax.tree.map(
+        np.testing.assert_array_equal, restored, (expected, statistics)
+    )
 
   def test_restores_the_flat_layout_of_older_runs(self):
     directory = self.create_tempdir().full_path
@@ -360,18 +376,18 @@ class LayoutTest(absltest.TestCase):
       restored = checkpointing.restore_ema_params(
           checkpoints, 1, template.ema_params, template_statistics
       )
-      with self.assertRaisesRegex(ValueError, '6 arrays.*the 5'):
+      with self.assertRaisesRegex(ValueError, '7 arrays.*the 6'):
         checkpointing.restore(checkpoints, 1, template, template_statistics)
     jax.tree.map(
         np.testing.assert_array_equal, restored, (state.ema_params, statistics)
     )
 
-  def test_restores_the_moving_average_of_a_flat_layout_with_skipped_steps(
+  def test_restores_the_moving_average_of_a_flat_layout_without_skipped_steps(
       self,
   ):
     directory = self.create_tempdir().full_path
     state, statistics = _state(1.0)
-    _save_flat(directory, 1, state, statistics, skipped_steps=3)
+    _save_flat(directory, 1, state, statistics, counts_skipped_steps=False)
     template, template_statistics = _state(0.0)
     with checkpointing.read_only_manager(directory) as checkpoints:
       restored = checkpointing.restore_ema_params(
@@ -402,9 +418,10 @@ class LayoutTest(absltest.TestCase):
         with self.assertRaisesRegex(ValueError, r'shape \(7,\), not .*\(2,\)'):
           restore()
       # Three arrays of parameters, twice, and the statistics are more than
-      # the checkpoint's five arrays.
+      # the checkpoint's six arrays, of which one is the count of skipped
+      # steps.
       more = nnx.State({k: np.ones(2, np.float32) for k in 'abc'})
-      with self.assertRaisesRegex(ValueError, '5 arrays, fewer than the 7'):
+      with self.assertRaisesRegex(ValueError, '6 arrays, fewer than the 7'):
         checkpointing.restore_ema_params(
             checkpoints, 1, more, template_statistics
         )
@@ -445,7 +462,7 @@ class CheckModelConfigTest(absltest.TestCase):
 
   def test_passes_another_rematerialization(self):
     record = inference_checkpoint.model_config_record(_tiny_model_config())
-    self._check(record, _tiny_model_config(remat='physics_step'))
+    self._check(record, _tiny_model_config(remat='atmosphere_step'))
 
   def test_passes_a_record_without_a_field_at_its_default(self):
     # As a record written before the field was added would be.
