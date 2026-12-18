@@ -461,7 +461,7 @@ def check_interval_contract(
         not np.array_equal(
             np.asarray(one[name].data), np.asarray(other[name].data)
         )
-        for name in (names or one)
+        for name in names or one
     )
 
   for name in tendencies:

@@ -69,9 +69,24 @@ test_dinosaur:
 test_terrax:
 	cd external/terrax && uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) terrax
 
-# fesom-jax's `ci` group (the tests its own CI runs), minus tests that cannot
-# pass here: the tke tests pinned to jax 0.10.1, and the restart and snapshot
-# tests, which need zarr 2 (see ai2/pyproject.toml).
+# fesom-jax's `ci` group (the tests its own CI runs), plus the tests our changes
+# to the copy add to its other groups, minus tests that cannot pass here: the
+# tke tests pinned to jax 0.10.1, the restart and snapshot tests, which need
+# zarr 2 (see ai2/pyproject.toml), and two tests that compare differently
+# compiled programs for exact equality, whose results differ in the last bits
+# (relative differences of 1e-14 and below) since jax 0.12.
+FESOM_JAX_ADDED_TESTS := \
+	fesom_jax/tests/test_traced_first_step.py \
+	fesom_jax/tests/test_precision.py::test_run_config_precision \
+	fesom_jax/tests/test_precision.py::test_accepted_single_step_has_no_implicit_promotion \
+	fesom_jax/tests/test_precision.py::test_accepted_single_step_dtypes_and_finite \
+	fesom_jax/tests/test_precision.py::test_single_step_refuses_kpp \
+	fesom_jax/tests/test_iteration_barriers.py \
+	fesom_jax/tests/test_uv_tendency.py \
+	fesom_jax/tests/test_ts_tendency.py \
+	fesom_jax/tests/test_ice_tendency.py \
+	fesom_jax/tests/test_prescribed_fluxes.py \
+	fesom_jax/tests/test_air_heights.py
 FESOM_JAX_DESELECT := \
 	fesom_jax/tests/test_tke_cuts.py::test_no_cuts_traces_the_pinned_core_program \
 	fesom_jax/tests/test_tke_cuts_pi.py::test_no_cuts_traces_the_pinned_mixing_tke_program \
@@ -80,10 +95,12 @@ FESOM_JAX_DESELECT := \
 	fesom_jax/tests/test_restart.py::test_full_state_roundtrip_same_P \
 	fesom_jax/tests/test_restart.py::test_no_leaf_dropped \
 	fesom_jax/tests/test_restart.py::test_restart_folded_layout_roundtrip \
-	fesom_jax/tests/test_stream_output.py::test_write_snapshot_writes_when_due
+	fesom_jax/tests/test_stream_output.py::test_write_snapshot_writes_when_due \
+	fesom_jax/tests/test_tke_candidates.py::test_n2_cut_limits \
+	'fesom_jax/tests/test_iteration_barriers.py::test_the_switch_adds_barriers_and_keeps_the_values[FESOM_BULK_ITER_BARRIER]'
 test_fesom_jax:
 	cd external/fesom_jax && FILES=$$(awk 'NF && $$1 !~ /^#/ && $$1=="ci" {print $$2}' scripts/runs/suite_groups.txt) && \
-		uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) $(addprefix --deselect ,$(FESOM_JAX_DESELECT)) $$FILES
+		uv run $(UV_PROJECT) --locked pytest $(PYTEST_ARGS) $(addprefix --deselect ,$(FESOM_JAX_DESELECT)) $$FILES $(FESOM_JAX_ADDED_TESTS)
 
 test_deps: test_coordax test_dinosaur test_terrax test_fesom_jax
 

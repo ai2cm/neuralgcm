@@ -145,8 +145,8 @@ def pressure_level_dataset(
   values = {
       'geopotential': 287.0 * 260.0 * np.log(1013.0 / p) * ones,
       'temperature': (
-          288.0 * (p / 1000.0) ** 0.19 - 30.0 * np.sin(lat) ** 2
-      ) * ones,
+          (288.0 * (p / 1000.0) ** 0.19 - 30.0 * np.sin(lat) ** 2) * ones
+      ),
       'u_component_of_wind': 20.0 * np.cos(lat) * (p / 1000.0) * ones,
       'v_component_of_wind': 3.0 * np.sin(2 * lon) * np.cos(lat) * ones,
       'specific_humidity': 0.01 * (p / 1000.0) ** 3 * np.cos(lat) ** 2 * ones,

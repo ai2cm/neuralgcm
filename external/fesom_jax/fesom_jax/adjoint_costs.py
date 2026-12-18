@@ -165,11 +165,12 @@ def south_vector(mesh):
     """``(sx, sy)`` per node: the geographic SOUTHWARD unit vector in the model's rotated frame (``jra55._vector_g2r``
     of (0, -1), the forcing's wind rotation, with jnp trig so a sharded run builds it from its local lanes inside
     the shard_map)."""
-    from .jra55 import _rotation_matrix, _vector_g2r
+    from .jra55 import _vector_g2r
+    from .rotation import rotation_matrix
     glon, glat = mesh.geo_coord_nod2D[:, 0], mesh.geo_coord_nod2D[:, 1]
     rlon, rlat = mesh.coord_nod2D[:, 0], mesh.coord_nod2D[:, 1]
     trig = tuple(f(x) for x in (glat, glon, rlat, rlon) for f in (jnp.sin, jnp.cos))    # jra55._g2r_trig's order
-    return _vector_g2r(0.0, -1.0, glon, glat, rlon, rlat, _rotation_matrix(), trig=trig)
+    return _vector_g2r(0.0, -1.0, glon, glat, rlon, rlat, rotation_matrix(), trig=trig)
 
 
 def band_flux_weights(mesh, *, lat, lon, width):
