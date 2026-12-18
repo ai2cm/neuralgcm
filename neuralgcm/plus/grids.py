@@ -11,7 +11,6 @@ from terrax.core import parallelism
 from terrax.core import scales
 from terrax.core import spherical_harmonics
 
-
 # How spherical harmonic transforms compute their Fourier transforms. Dinosaur
 # defaults to FFTs on GPUs when no spatial dimension is sharded, but XLA cannot
 # partition an FFT over devices: with batches or ensembles sharded, it gathers
