@@ -25,47 +25,65 @@ def _leaves(tree) -> list[np.ndarray]:
   return jax.device_get(jax.tree.leaves(tree))
 
 
+def _train_run(test_class, **overrides) -> None:
+  """Trains a tiny plus run with the config overrides `overrides` in a temporary directory, as `TrainConfig.run`
+  would, keeping on `test_class` its directory (`root`), final training state (`trained`), statistics, checkpoints
+  directory and last step."""
+  directory = tempfile.TemporaryDirectory()
+  test_class.addClassCleanup(directory.cleanup)
+  test_class.root = directory.name
+  with open(train_test._write_config(test_class.root)) as f:  # pylint: disable=protected-access
+    config = yaml.safe_load(f)
+  config |= {
+      'evals': [],
+      'wandb': None,
+      'experiment_dir': os.path.join(test_class.root, 'run'),
+      # an average over enough steps that it differs from the parameters
+      'ema_num_steps': 10,
+      **overrides,
+  }
+  train_config = train.TrainConfig.from_dict(config)
+  # `TrainConfig.run` writes its config.yaml, then runs as here, keeping the statistics this test needs
+  os.makedirs(train_config.experiment_dir)
+  with open(
+      os.path.join(train_config.experiment_dir, plus_forecasts.CONFIG_FILE),
+      'w',
+  ) as f:
+    yaml.safe_dump(dataclasses.asdict(train_config), f, sort_keys=False)
+  run = train_config.build()
+  test_class.trained = run.run()
+  test_class.statistics = run.statistics()
+  test_class.checkpoints = os.path.join(config['experiment_dir'], 'checkpoints')
+  test_class.step = max(
+      int(name) for name in os.listdir(test_class.checkpoints)
+  )
+
+
+def _assert_restores_the_moving_average(test) -> nnx.Module:
+  """Asserts that `test`'s checkpoint restores into a model of its moving average of parameters; returns the model."""
+  config = plus_forecasts.run_config(test.checkpoints)
+  model = plus_forecasts.model_from_plus_checkpoint(
+      test.checkpoints, test.step, config
+  )
+  for actual, expected in zip(
+      _leaves(nnx.state(model, nnx.Param)),
+      _leaves(test.trained.ema_params),
+      strict=True,
+  ):
+    np.testing.assert_array_equal(actual, expected)
+  return model
+
+
 class ModelFromPlusCheckpointTest(absltest.TestCase):
 
   @classmethod
   def setUpClass(cls):
     super().setUpClass()
-    directory = tempfile.TemporaryDirectory()
-    cls.addClassCleanup(directory.cleanup)
-    cls.root = directory.name
-    with open(train_test._write_config(cls.root)) as f:  # pylint: disable=protected-access
-      config = yaml.safe_load(f)
-    config |= {
-        'evals': [],
-        'wandb': None,
-        'experiment_dir': os.path.join(cls.root, 'run'),
-        # an average over enough steps that it differs from the parameters
-        'ema_num_steps': 10,
-    }
-    train_config = train.TrainConfig.from_dict(config)
-    # `TrainConfig.run` writes its config.yaml, then runs as here, keeping the statistics this test needs
-    os.makedirs(train_config.experiment_dir)
-    with open(
-        os.path.join(train_config.experiment_dir, plus_forecasts.CONFIG_FILE),
-        'w',
-    ) as f:
-      yaml.safe_dump(dataclasses.asdict(train_config), f, sort_keys=False)
-    run = train_config.build()
-    cls.trained = run.run()
-    cls.statistics = run.statistics()
-    cls.checkpoints = os.path.join(config['experiment_dir'], 'checkpoints')
-    cls.step = max(int(name) for name in os.listdir(cls.checkpoints))
+    _train_run(cls)
 
   def test_restores_the_moving_average_and_the_statistics(self):
-    config = plus_forecasts.run_config(self.checkpoints)
-    model = plus_forecasts.model_from_plus_checkpoint(
-        self.checkpoints, self.step, config
-    )
+    model = _assert_restores_the_moving_average(self)
     restored = _leaves(nnx.state(model, nnx.Param))
-    for actual, expected in zip(
-        restored, _leaves(self.trained.ema_params), strict=True
-    ):
-      np.testing.assert_array_equal(actual, expected)
     self.assertFalse(
         all(
             np.array_equal(actual, trained)
@@ -224,6 +242,19 @@ class ModelFromPlusCheckpointTest(absltest.TestCase):
     with tempfile.TemporaryDirectory() as directory:
       with self.assertRaisesRegex(FileNotFoundError, 'not a plus training run'):
         plus_forecasts.run_config(os.path.join(directory, 'checkpoints'))
+
+
+class ModelFromPartlyTrainedCheckpointTest(absltest.TestCase):
+  """A run that trains only some parameters (`train.TrainConfig.trainable_parameters`), whose checkpoints hold the
+  optimizer state of those alone."""
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    _train_run(cls, trainable_parameters={'include': ['operators/*']})
+
+  def test_restores_the_moving_average(self):
+    _assert_restores_the_moving_average(self)
 
 
 if __name__ == '__main__':

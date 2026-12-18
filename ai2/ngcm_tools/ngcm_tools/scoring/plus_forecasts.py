@@ -28,15 +28,12 @@ import jax
 import jax.numpy as jnp
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import model as model_lib
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import train
-from neuralgcm.plus import training
 from ngcm_tools import era5
 from ngcm_tools import fourier_matmul
 from ngcm_tools.scoring import fields
 from ngcm_tools.scoring import forecasts
 import numpy as np
-import orbax.checkpoint as ocp
 import pandas as pd
 from terrax.core import coordinates
 from terrax.core import parallelism
@@ -127,33 +124,15 @@ def model_from_plus_checkpoint(
 ) -> model_lib.Model:
   """The model of `config` with the moving average of parameters and the normalization statistics of `step`.
 
-  The checkpoint is restored as the trainer resumes from one (`train._restore`), into a training state of the
-  model's parameters and `config`'s optimizer, which raises if the checkpoint's arrays do not fit it.
+  The checkpoint is restored as the trainer resumes from one (`train.TrainConfig.restore_moving_average`), into a
+  training state of the model's parameters and `config`'s optimizer of the parameters it trains, which raises if the
+  checkpoint's arrays do not fit it.
   """
   model = config.model.build(
       parallelism.Mesh(), config.model_data.load(), nnx.Rngs(config.seed)
   )
-  params = nnx.state(model, nnx.Param)
-  state = training.TrainState(
-      params,
-      config.optimizer.build().init(params),
-      params,
-      jnp.zeros((), jnp.int32),
-  )
-  statistics = nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS)
-  with ocp.CheckpointManager(
-      checkpoints_dir,
-      options=ocp.CheckpointManagerOptions(read_only=True),
-  ) as manager:
-    if step not in manager.all_steps():
-      raise ValueError(
-          f'{checkpoints_dir} has no checkpoint of step {step}; it has'
-          f' {sorted(manager.all_steps())}'
-      )
-    state, statistics = train._restore(  # pylint: disable=protected-access
-        manager, step, state, statistics
-    )
-  nnx.update(model, state.ema_params)
+  ema_params, statistics = config.restore_moving_average(checkpoints_dir, step)
+  nnx.update(model, ema_params)
   nnx.update(model, statistics)
   return model
 
