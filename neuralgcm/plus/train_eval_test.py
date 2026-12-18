@@ -61,6 +61,7 @@ class EvaluationTest(absltest.TestCase):
         stage,
         training_test_utils.DEMO_OPTIMIZER,
         ema_num_steps=training_test_utils.EMA_NUM_STEPS,
+        trainable_parameters=nnx.Param,
         mesh=loader.parallelism_mesh,
     )
     state = plus_trainer.init(model)

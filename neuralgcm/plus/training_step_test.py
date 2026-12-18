@@ -1,6 +1,7 @@
 """Tests of `Trainer` steps whose loss or gradient is not finite."""
 
 from absl.testing import absltest
+from flax import nnx
 import jax
 import numpy as np
 from neuralgcm.plus import train
@@ -75,6 +76,7 @@ def _trainer(
       queries_spec=train._queries_spec(train._target_coords(datasets, TARGETS)),  # pylint: disable=protected-access
       ensemble_axis=training_test_utils.ENSEMBLE,
       ema_num_steps=10,
+      trainable_parameters=nnx.Param,
       skip_non_finite=skip_non_finite,
   )
 

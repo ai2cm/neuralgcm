@@ -30,6 +30,7 @@ class RematTest(absltest.TestCase):
           # Plain gradient descent, so that updates are gradients.
           optax.sgd(1.0),
           ema_num_steps=training_test_utils.EMA_NUM_STEPS,
+          trainable_parameters=nnx.Param,
           remat=remat,
       )
       initial = trainer.init(model)

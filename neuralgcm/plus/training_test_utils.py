@@ -73,8 +73,17 @@ def rollout_trainer(
     model: api.Model,
     experiment_dir: str,
     optimizer: optax.GradientTransformation = DEMO_OPTIMIZER,
+    trainable_parameters_filter: nnx.filterlib.Filter = nnx.Param,
 ) -> trainer.RolloutTrainer:
-  """A trainer with one stage of two-step rollouts, scored by CRPS."""
+  """A trainer with one stage of two-step rollouts, scored by CRPS.
+
+  Args:
+    model: The model to train.
+    experiment_dir: Directory of the trainer's checkpoints.
+    optimizer: Optimizer of the model's parameters.
+    trainable_parameters_filter: Filter of the trainable parameters, by their
+      paths in the trainer, which prefix those in `model` with 'model'.
+  """
   grid = demo_test_utils.grids().model.lon_lat_grid
   pressure_volume = cx.coords.compose(
       coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS), grid
@@ -149,6 +158,7 @@ def rollout_trainer(
       remat_config=trainer.RematConfig(),
       ensemble_axis=ENSEMBLE,
       online_metrics_saver=_NoMetricsSaver(),
+      trainable_parameters_filter=trainable_parameters_filter,
   )
 
 
