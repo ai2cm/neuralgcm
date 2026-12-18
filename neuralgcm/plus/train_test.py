@@ -426,6 +426,42 @@ class ConfigTest(absltest.TestCase):
         ({'steps': 0, 'rollout': '2h'}, 'at least one step'),
         ({'steps': 1, 'rollout': '3h', 'target_interval': '2h'}, 'multiple'),
         ({'steps': 1, 'rollout': '2h', 'target_interval': '0h'}, 'positive'),
+        (
+            {
+                'steps': 1,
+                'rollout': '6h',
+                'target_interval': '2h',
+                'target_intervals': {'era5:pressure': '4h'},
+            },
+            r'not a positive multiple of target_intervals\[era5:pressure\]',
+        ),
+        (
+            {
+                'steps': 1,
+                'rollout': '6h',
+                'target_interval': '2h',
+                'target_intervals': {'era5:pressure': '3h'},
+            },
+            'must nest',
+        ),
+        (
+            # Forcings are loaded every `target_interval`, here the rollout.
+            {
+                'steps': 1,
+                'rollout': '6h',
+                'target_intervals': {'era5:pressure': '2h'},
+            },
+            'target_interval must be the shortest',
+        ),
+        (
+            {
+                'steps': 1,
+                'rollout': '6h',
+                'target_interval': '2h',
+                'target_intervals': {'era5:other': '6h'},
+            },
+            r"target_intervals of \['era5:other'\] in a stage are not loss",
+        ),
     ]:
       with self.subTest(stage=stage):
         self._assert_raises(regex, stages=[stage])
@@ -606,7 +642,7 @@ class DemoParityTest(absltest.TestCase):
     for i, (stage, demo_stage) in enumerate(zip(stages, demo_stages)):
       with self.subTest(stage=i):
         inputs_spec, forcings_spec = train.rollout_specs(
-            stage.build().timedelta,
+            stage.build().times,
             model.inputs_spec,
             model.forcings_spec,
             variables,
@@ -669,7 +705,7 @@ class DemoParityTest(absltest.TestCase):
         demo.OCEAN_VARS + demo.ICE_VARS, _GRID
     )
     inputs_spec, forcings_spec = train.rollout_specs(
-        eval_config.timedelta(),
+        eval_config.times(),
         model.inputs_spec,
         model.forcings_spec,
         variables,
@@ -799,7 +835,7 @@ class DemoCalibrationTest(absltest.TestCase):
         loader,
         datasets,
         {k: list(v) for k, v in _DEMO_TARGETS.items()},
-        stage.timedelta,
+        stage.times,
         timesteps.parse_timedelta(data.time_sample_offset),
     )
 
@@ -899,6 +935,46 @@ class ParallelismTest(absltest.TestCase):
       train.TrainConfig.from_dict(config).build()
 
 
+class RolloutSpecsTest(absltest.TestCase):
+
+  def _specs(self, target_intervals, forcings_spec):
+    times = (
+        train.StageConfig(1, '12h', '6h', target_intervals=target_intervals)
+        .build()
+        .times
+    )
+    datasets = {
+        key: _dataset(['x'], _GRID) for key in ('fast', 'slow', 'forcing')
+    }
+    return train.rollout_specs(
+        times,
+        {'fast': {'x': _GRID, 'time': cx.Scalar()}},
+        forcings_spec,
+        {'fast': ['x'], 'slow': ['x']},
+        datasets,
+    )
+
+  def test_datasets_have_their_own_target_times(self):
+    inputs_spec, forcings_spec = self._specs(
+        {'slow': '12h'}, {'forcing': {'x': _GRID}}
+    )
+    hours = np.timedelta64(1, 'h')
+    six_hourly = coordinates.TimeDelta(np.array([0, 6, 12]) * hours)
+    twelve_hourly = coordinates.TimeDelta(np.array([0, 12]) * hours)
+
+    def spec(timedelta):
+      return {'x': cx.coords.compose(timedelta, _GRID), 'time': timedelta}
+
+    self.assertEqual(
+        inputs_spec, {'fast': spec(six_hourly), 'slow': spec(twelve_hourly)}
+    )
+    self.assertEqual(forcings_spec, {'forcing': spec(six_hourly)})
+
+  def test_forcing_with_own_target_interval_raises(self):
+    with self.assertRaisesRegex(ValueError, "'slow' is a forcing"):
+      self._specs({'slow': '12h'}, {'slow': {'x': _GRID}})
+
+
 class EvalConfigTest(absltest.TestCase):
 
   def _config(self, **overrides):
@@ -918,10 +994,14 @@ class EvalConfigTest(absltest.TestCase):
     )
     return train.EvalConfig(**(kwargs | overrides))
 
-  def test_timedelta(self):
+  def test_times(self):
+    times = self._config(target_intervals={'era5:pressure': '12h'}).times()
+    hour = np.timedelta64(1, 'h')
     np.testing.assert_array_equal(
-        self._config().timedelta().deltas,
-        np.arange(0, 30, 6) * np.timedelta64(1, 'h'),
+        times.of('era5:surface').deltas, np.arange(0, 30, 6) * hour
+    )
+    np.testing.assert_array_equal(
+        times.of('era5:pressure').deltas, np.arange(0, 36, 12) * hour
     )
 
   def test_invalid_configs_raise(self):
@@ -943,6 +1023,22 @@ class EvalConfigTest(absltest.TestCase):
         ),
         r'\[9\] of era5:pressure are not target times': dict(metrics=leads(9)),
         r'\[0\] of era5:pressure are not target times': dict(metrics=leads(0)),
+        # 12h is a target time every 6h, but not every 24h.
+        r'\[12\] of era5:pressure are not target times': dict(
+            target_intervals={'era5:pressure': '24h'}
+        ),
+        r"target_intervals of \['era5:surface'\] have no metrics": dict(
+            target_intervals={'era5:surface': '12h'}
+        ),
+        'target_interval must be the shortest': dict(
+            target_intervals={'era5:pressure': '3h'}
+        ),
+        'must nest': dict(
+            rollout='48h',
+            target_interval='6h',
+            metrics=leads(48),
+            target_intervals={'era5:pressure': '16h'},
+        ),
     }
     for message, overrides in cases.items():
       with self.subTest(message):

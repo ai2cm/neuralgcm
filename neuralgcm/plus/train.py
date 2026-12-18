@@ -580,16 +580,88 @@ class OptimizerConfig:
 
 
 @dataclasses.dataclass(frozen=True)
+class RolloutTimes:
+  """Initial time and target times of rollouts, for each dataset of targets.
+
+  Attributes:
+    default: Times of datasets that are not in `by_key`, and of forcings.
+    by_key: Times of other datasets, by data key.
+  """
+
+  default: coordinates.TimeDelta
+  by_key: Mapping[str, coordinates.TimeDelta] = dataclasses.field(
+      default_factory=dict
+  )
+
+  def of(self, key: str) -> coordinates.TimeDelta:
+    """Returns the initial time and target times of dataset `key`."""
+    return self.by_key.get(key, self.default)
+
+
+def _rollout_times(
+    rollout: str, target_interval: str, target_intervals: Mapping[str, str]
+) -> RolloutTimes:
+  """Returns the times of rollouts of length `rollout`.
+
+  Args:
+    rollout: Length of rollouts.
+    target_interval: Interval between target times of datasets.
+    target_intervals: Intervals of datasets with their own, by data key.
+
+  Raises:
+    ValueError: If `rollout` is not a positive multiple of an interval, the
+      intervals do not nest, each a multiple of the next shorter one, or
+      `target_interval` is not the shortest.
+  """
+  length = timesteps_lib.parse_timedelta(rollout)
+
+  def timedelta(name: str, interval_str: str) -> coordinates.TimeDelta:
+    interval = timesteps_lib.parse_timedelta(interval_str)
+    if interval <= np.timedelta64(0, 's'):
+      raise ValueError(f'{name} must be positive, got {interval_str}.')
+    count, remainder = divmod(length, interval)
+    if remainder or count < 1:
+      raise ValueError(
+          f'rollout {rollout} is not a positive multiple of {name}'
+          f' {interval_str}.'
+      )
+    return coordinates.TimeDelta(interval * np.arange(int(count) + 1))
+
+  times = RolloutTimes(
+      timedelta('target_interval', target_interval),
+      {
+          key: timedelta(f'target_intervals[{key}]', interval)
+          for key, interval in target_intervals.items()
+      },
+  )
+  intervals = sorted(
+      {t.deltas[1] for t in [times.default, *times.by_key.values()]}
+  )
+  if any(b % a for a, b in zip(intervals, intervals[1:])):
+    raise ValueError(
+        'Target intervals must nest, each a multiple of the next shorter one,'
+        f' got {target_interval} and {dict(target_intervals)}.'
+    )
+  if intervals[0] != times.default.deltas[1]:
+    raise ValueError(
+        'target_interval must be the shortest target interval, since forcings'
+        f' are loaded at it, got {target_interval} and'
+        f' {dict(target_intervals)}.'
+    )
+  return times
+
+
+@dataclasses.dataclass(frozen=True)
 class Stage:
-  """A stage of training: `steps` optimizer steps on rollouts over `timedelta`.
+  """A stage of training: `steps` optimizer steps on rollouts over `times`.
 
   Attributes:
     steps: Number of optimizer steps.
-    timedelta: Initial time and target times of rollouts.
+    times: Initial time and target times of rollouts.
   """
 
   steps: int
-  timedelta: coordinates.TimeDelta
+  times: RolloutTimes
 
 
 @dataclasses.dataclass
@@ -601,34 +673,32 @@ class StageConfig:
     rollout: Length of rollouts, a multiple of `target_interval`.
     target_interval: Interval between target times, a multiple of the model
       timestep. Defaults to `rollout`.
+    target_intervals: Intervals between target times of datasets that differ
+      from `target_interval`, by data key, e.g. of a dataset of daily means
+      among six-hourly ones. The intervals and `target_interval` must nest,
+      each a multiple of the next shorter one, and `target_interval` must be
+      the shortest, since forcings are loaded every `target_interval`.
   """
 
   steps: int
   rollout: str
   target_interval: str | None = None
+  target_intervals: dict[str, str] = dataclasses.field(default_factory=dict)
 
   def __post_init__(self):
     if self.steps < 1:
       raise ValueError(f'A stage needs at least one step, got {self.steps}.')
-    self._timedelta()
+    self._times()
 
-  def _timedelta(self) -> coordinates.TimeDelta:
-    """Returns the initial time and target times of rollouts."""
-    rollout = timesteps_lib.parse_timedelta(self.rollout)
-    interval_str = self.target_interval or self.rollout
-    interval = timesteps_lib.parse_timedelta(interval_str)
-    if interval <= np.timedelta64(0, 's'):
-      raise ValueError(f'target_interval must be positive, got {interval_str}.')
-    count, remainder = divmod(rollout, interval)
-    if remainder or count < 1:
-      raise ValueError(
-          f'rollout {self.rollout} is not a positive multiple of'
-          f' target_interval {interval_str}.'
-      )
-    return coordinates.TimeDelta(interval * np.arange(int(count) + 1))
+  def _times(self) -> RolloutTimes:
+    return _rollout_times(
+        self.rollout,
+        self.target_interval or self.rollout,
+        self.target_intervals,
+    )
 
   def build(self) -> Stage:
-    return Stage(self.steps, self._timedelta())
+    return Stage(self.steps, self._times())
 
 
 @dataclasses.dataclass
@@ -660,7 +730,7 @@ class CalibrationConfig:
       loader: data_loading.DataLoader,
       datasets: Mapping[str, xarray.Dataset],
       targets: Mapping[str, Sequence[str]],
-      timedelta: coordinates.TimeDelta,
+      times: RolloutTimes,
       time_sample_offset: np.timedelta64,
   ) -> None:
     """Sets the statistics of `model` from samples of `loader`.
@@ -671,11 +741,11 @@ class CalibrationConfig:
       datasets: Datasets by data key.
       targets: Names of target variables, by data key, observed after the
         step.
-      timedelta: Initial time and target times of the first stage's rollouts.
+      times: Initial time and target times of the first stage's rollouts.
       time_sample_offset: Interval between the initial times of samples.
     """
     inputs_spec, forcings_spec = rollout_specs(
-        timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
+        times, model.inputs_spec, model.forcings_spec, targets, datasets
     )
     stage = terrax_trainer.TrainStage(
         duration=0,
@@ -884,6 +954,8 @@ class EvalConfig:
     batch_size: Number of samples in a batch, over all devices. A multiple
       of the size of the batch axis of the parallelism mesh, see
       `Parallelism`.
+    target_intervals: Intervals between target times of datasets that differ
+      from `target_interval`, by data key, as for `StageConfig`.
   """
 
   name: str
@@ -894,6 +966,7 @@ class EvalConfig:
   metrics: dict[str, EvalMetricsConfig]
   batches: int = 1
   batch_size: int = 1
+  target_intervals: dict[str, str] = dataclasses.field(default_factory=dict)
 
   def __post_init__(self):
     if self.name == 'loss':
@@ -902,9 +975,15 @@ class EvalConfig:
       raise ValueError('cadence, batches and batch_size must be positive.')
     if not self.metrics:
       raise ValueError('An evaluation needs metrics of at least one dataset.')
-    # A lead time that is not a target time would weight no observation.
-    target_times = list(self.timedelta().deltas[1:])
+    if unknown := sorted(set(self.target_intervals) - set(self.metrics)):
+      raise ValueError(
+          f'target_intervals of {unknown} have no metrics in evaluation'
+          f' {self.name}.'
+      )
+    times = self.times()
     for key, metrics in self.metrics.items():
+      # A lead time that is not a target time would weight no observation.
+      target_times = list(times.of(key).deltas[1:])
       if missing := [
           hours
           for hours in metrics.lead_times_in_hours
@@ -912,12 +991,15 @@ class EvalConfig:
       ]:
         raise ValueError(
             f'Lead times {missing} of {key} are not target times of rollouts'
-            f' of {self.rollout} every {self.target_interval}.'
+            f' of {self.rollout} every'
+            f' {self.target_intervals.get(key, self.target_interval)}.'
         )
 
-  def timedelta(self) -> coordinates.TimeDelta:
+  def times(self) -> RolloutTimes:
     """Returns the initial time and target times of rollouts."""
-    return StageConfig(1, self.rollout, self.target_interval).build().timedelta
+    return _rollout_times(
+        self.rollout, self.target_interval, self.target_intervals
+    )
 
   def build(self) -> evaluators.NestedEvaluators:
     """Returns the evaluator of the metrics."""
@@ -1037,6 +1119,13 @@ class TrainConfig:
         raise ValueError(f'{name} must be positive, got {getattr(self, name)}.')
     if missing := sorted(set(self.loss.targets) - set(self.data.datasets)):
       raise ValueError(f'Loss targets {missing} have no dataset in data.')
+    for stage in self.stages:
+      if unknown := sorted(
+          set(stage.target_intervals) - set(self.loss.targets)
+      ):
+        raise ValueError(
+            f'target_intervals of {unknown} in a stage are not loss targets.'
+        )
     names = [e.name for e in self.evals]
     if len(set(names)) != len(names):
       raise ValueError(f'Evaluations must have unique names, got {names}.')
@@ -1094,34 +1183,34 @@ class TrainConfig:
         self.data.time_sample_offset
     )
 
-    def batches(timedelta):
+    def batches(times):
       inputs_spec, forcings_spec = rollout_specs(
-          timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
+          times, model.inputs_spec, model.forcings_spec, targets, datasets
       )
       return self.data.batches(loader, inputs_spec, forcings_spec)
 
     def evaluation(
         name: str,
         cadence: int,
-        timedelta: coordinates.TimeDelta,
+        times: RolloutTimes,
         targets: Mapping[str, Sequence[str]],
         samples: EvalConfig,
         metrics: evaluators.NestedEvaluators | None,
         loss: training.LossEvaluator | None,
     ) -> _Evaluation:
-      """Returns an evaluation of rollouts over `timedelta`.
+      """Returns an evaluation of rollouts over `times`.
 
       Args:
         name: Name of the evaluation.
         cadence: Interval in steps between evaluations.
-        timedelta: Initial time and target times of rollouts.
+        times: Initial time and target times of rollouts.
         targets: Names of target variables, by data key.
         samples: Evaluation whose batches of samples are evaluated.
         metrics: Evaluator of metrics, if any.
         loss: Evaluator of a loss, if any.
       """
       inputs_spec, forcings_spec = rollout_specs(
-          timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
+          times, model.inputs_spec, model.forcings_spec, targets, datasets
       )
       evaluated = [e for e in (metrics, loss) if e is not None]
 
@@ -1155,7 +1244,7 @@ class TrainConfig:
           evaluation(
               e.name,
               e.cadence,
-              e.timedelta(),
+              e.times(),
               {key: m.variables for key, m in e.metrics.items()},
               e,
               metrics=e.build(),
@@ -1170,11 +1259,11 @@ class TrainConfig:
       # of the most frequent evaluation, at its cadence.
       frequent = min(self.evals, key=lambda e: e.cadence)
 
-      def loss_evaluation(timedelta):
+      def loss_evaluation(times):
         return evaluation(
             'loss',
             frequent.cadence,
-            timedelta,
+            times,
             targets,
             frequent,
             metrics=None,
@@ -1190,7 +1279,7 @@ class TrainConfig:
             loader,
             datasets,
             targets,
-            stages[0].timedelta,
+            stages[0].times,
             time_sample_offset,
         )
 
@@ -1252,7 +1341,7 @@ class TrainConfig:
 
 
 def rollout_specs(
-    timedelta: coordinates.TimeDelta,
+    times: RolloutTimes,
     model_inputs_spec: Mapping[str, Mapping[str, object]],
     model_forcings_spec: Mapping[str, Mapping[str, object]],
     targets: Mapping[str, Sequence[str]],
@@ -1260,30 +1349,43 @@ def rollout_specs(
 ) -> tuple[Specs, Specs]:
   """Returns the data-loader specs of inputs and forcings of rollouts.
 
-  Inputs are the model's inputs at the first timedelta, for the datasets it
-  reads that are in `datasets`, and the targets at every timedelta. Forcings
-  are the model's forcings at every timedelta. Coordinates of variables are
-  those in `datasets`.
+  Inputs are the model's inputs at the initial time, for the datasets it
+  reads that are in `datasets`, and the targets at the times of their
+  dataset. Forcings are the model's forcings at the default times. Coordinates
+  of variables are those in `datasets`.
 
   Args:
-    timedelta: Initial time and target times of rollouts.
+    times: Initial time and target times of rollouts.
     model_inputs_spec: The model's `inputs_spec`.
     model_forcings_spec: The model's `forcings_spec`.
     targets: Names of target variables, by data key.
     datasets: Datasets by data key.
+
+  Raises:
+    ValueError: If a dataset is not in `datasets`, or is both a forcing and a
+      target with times other than the default.
   """
-  initial = coordinates.TimeDelta(timedelta.deltas[:1])
+  initial = coordinates.TimeDelta(times.default.deltas[:1])
   inputs = {}
   for key, spec in model_inputs_spec.items():
     if key in datasets:
       inputs[key] = ([k for k in spec if k != 'time'], initial)
   for key, names in targets.items():
     initial_names = inputs.get(key, ([], None))[0]
-    inputs[key] = (list(dict.fromkeys([*initial_names, *names])), timedelta)
+    inputs[key] = (list(dict.fromkeys([*initial_names, *names])), times.of(key))
   forcings = {
-      key: ([k for k in spec if k != 'time'], timedelta)
+      key: ([k for k in spec if k != 'time'], times.default)
       for key, spec in model_forcings_spec.items()
   }
+
+  for key in forcings:
+    if key in targets and times.of(key) != times.default:
+      # The data loader loads a dataset at the times of one axis. Configs
+      # cannot check this, since forcings are known once the model is built.
+      raise ValueError(
+          f'Dataset {key!r} is a forcing of the model, loaded at the default'
+          ' target interval, so it cannot have its own target interval.'
+      )
 
   def timed(variables):
     specs = {}
@@ -1300,7 +1402,7 @@ def rollout_specs(
 
 
 Batches = Callable[
-    [coordinates.TimeDelta],
+    [RolloutTimes],
     Iterator[tuple[training.Datasets, training.Datasets]],
 ]
 
@@ -1451,7 +1553,7 @@ class Training:
     trainer: Trainer of the model's parameters.
     stages: Stages of training, run in order.
     batches: Returns batches of inputs and forcings of rollouts over a stage's
-      timedelta.
+      times.
     calibrate: Sets the model's normalization statistics before the first
       step, unless resuming. Needed if the model has `StreamNorm` modules.
     checkpoint_dir: Directory of checkpoints of the training state and the
@@ -1466,7 +1568,7 @@ class Training:
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
     loss_evaluation: Returns the evaluation of the loss of rollouts over a
-      stage's timedelta, run alongside `evaluations`, if any.
+      stage's times, run alongside `evaluations`, if any.
     savers: Returns savers of the metrics of evaluations, and the saver
       logging losses to wandb if any. Called once at the start of the run.
   """
@@ -1481,7 +1583,7 @@ class Training:
   checkpoint_schedule: checkpointing.CheckpointSchedule
   code_version: provenance.CodeVersion
   evaluations: Callable[[], Sequence[_Evaluation]] = list
-  loss_evaluation: Callable[[coordinates.TimeDelta], _Evaluation] | None = None
+  loss_evaluation: Callable[[RolloutTimes], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
 
   def statistics(self) -> nnx.State:
@@ -1588,9 +1690,9 @@ class Training:
         if start < stage_end:
           stage_evaluations = list(evaluations)
           if self.loss_evaluation is not None:
-            stage_evaluations.insert(0, self.loss_evaluation(stage.timedelta))
+            stage_evaluations.insert(0, self.loss_evaluation(stage.times))
           min_cadence = min((e.cadence for e in stage_evaluations), default=0)
-          batches = self.batches(stage.timedelta)
+          batches = self.batches(stage.times)
           for step in range(max(start, stage_start), stage_end):
             # `state` is the state after `step` training steps.
             if due := [

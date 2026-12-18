@@ -46,8 +46,8 @@ def _run(
   } | changes
   run = train.TrainConfig.from_dict(config).build()
 
-  def batches(timedelta):
-    for step, (inputs, forcings) in enumerate(run.batches(timedelta)):
+  def batches(times):
+    for step, (inputs, forcings) in enumerate(run.batches(times)):
       if step == nan_step:
         inputs = training_test_utils.with_nan(
             inputs, ['era5:pressure'], initial

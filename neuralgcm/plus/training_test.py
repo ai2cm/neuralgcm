@@ -4,13 +4,18 @@ from absl.testing import absltest
 import coordax as cx
 from flax import nnx
 import jax
+import jax.numpy as jnp
 import numpy as np
 import optax
+from neuralgcm.plus import model_api
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 import pytest
 from terrax.core import coordinates
+from terrax.metrics import aggregation
+from terrax.metrics import deterministic_losses
+from terrax.metrics import evaluators
 
 
 def _flat(
@@ -118,30 +123,144 @@ class TrainerTest(absltest.TestCase):
     self.assertEqual(has_ensemble, {True, False})
 
 
-class TargetTimedeltaTest(absltest.TestCase):
+class _Clock(model_api.ModelABC[cx.Field]):
+  """A model whose state and observations are the hours since initialization."""
 
-  def _targets(self, hours):
-    timedelta = coordinates.TimeDelta(np.array(hours) * np.timedelta64(1, 'h'))
-    return {'data': {'x': cx.field(np.zeros(len(hours)), timedelta)}}, timedelta
+  def __init__(self, timestep_hours: int = 1):
+    self.timestep_hours = timestep_hours
 
-  def test_steps_between_targets(self):
-    targets, timedelta = self._targets([2, 4, 6])
-    actual = training._target_timedelta(targets, np.timedelta64(1, 'h'))  # pylint: disable=protected-access
-    self.assertEqual(actual, (timedelta, 2))
+  @property
+  def timestep(self):
+    return np.timedelta64(self.timestep_hours, 'h')
+
+  @property
+  def inputs_spec(self):
+    return {}
+
+  @property
+  def forcings_spec(self):
+    return {}
+
+  def initial_state(self, inputs, forcings, rng):
+    return cx.field(jnp.zeros(()))
+
+  def step(self, state, forcings):
+    return state + self.timestep_hours
+
+  def observe(self, state, queries, forcings):
+    return {
+        key: {name: state for name in query} for key, query in queries.items()
+    }
+
+  def shard_state(self, state, mesh):
+    return state
+
+
+def _clock_mean_squared_hours(
+    hours_by_key: dict[str, list[int]], timestep_hours: int = 1
+):
+  """Returns the mean squared error of `_Clock` against twice the target hour.
+
+  A target is twice its hour, so an observation at the hour of its target has
+  that hour as its error, and one paired with the target of another hour does
+  not.
+
+  Args:
+    hours_by_key: Target times of each dataset, in hours.
+    timestep_hours: Timestep of the model, in hours.
+  """
+  batch = cx.SizedAxis('batch', 1)
+  inputs = {}
+  for key, hours in hours_by_key.items():
+    timedelta = coordinates.TimeDelta(
+        np.array([0, *hours]) * np.timedelta64(1, 'h')
+    )
+    values = 2 * np.array([[0, *hours]], np.float32)
+    inputs[key] = {'x': cx.field(values, batch, timedelta)}
+  evaluator = evaluators.Evaluator(
+      metrics={'mse': deterministic_losses.MSE()},
+      aggregators={
+          'mse': aggregation.Aggregator(
+              dims_to_reduce=('ensemble', 'batch'), weight_by=[], scale_by=[]
+          )
+      },
+  )
+  evaluation = evaluators.NestedEvaluators(
+      {key: evaluator for key in hours_by_key}
+  )
+  ensemble = training_test_utils.ENSEMBLE
+  rng = cx.field(
+      jax.random.split(jax.random.key(0), (1, ensemble.size)), batch, ensemble
+  )
+  (agg_states,) = training.rollout_aggregations(
+      _Clock(timestep_hours),
+      inputs,
+      {},
+      rng,
+      [evaluation],
+      {key: {'x': cx.Scalar()} for key in hours_by_key},
+  )
+  return {
+      key: float(state['mse'].mean_statistics()['SquaredError']['x'].data)
+      for key, state in agg_states.items()
+  }
+
+
+class RolloutTargetTimesTest(absltest.TestCase):
+
+  def _assert_close(self, actual, expected):
+    self.assertEqual(actual.keys(), expected.keys())
+    for key, value in expected.items():
+      # Means are float32, of integers that float32 represents exactly.
+      np.testing.assert_allclose(actual[key], value, rtol=1e-6, err_msg=key)
+
+  def test_observes_at_target_times(self):
+    actual = _clock_mean_squared_hours({'data': [2, 4, 6]})
+    self._assert_close(actual, {'data': (4 + 16 + 36) / 3})
+
+  def test_observes_each_dataset_at_its_target_times(self):
+    actual = _clock_mean_squared_hours({
+        'hourly': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        'six_hourly': [6, 12],
+        'three_hourly': [3, 6, 9, 12],
+    })
+    # Levels of 3, 2 and 2 target times each, so that no order of nesting
+    # them but the right one pairs observations with their targets.
+    expected = {
+        'hourly': sum(h**2 for h in range(1, 13)) / 12,
+        'three_hourly': (9 + 36 + 81 + 144) / 4,
+        'six_hourly': (36 + 144) / 2,
+    }
+    self._assert_close(actual, expected)
+
+  def test_datasets_sharing_target_times(self):
+    actual = _clock_mean_squared_hours({'a': [3, 6], 'b': [3, 6], 'c': [6]})
+    self._assert_close(actual, {'a': 22.5, 'b': 22.5, 'c': 36.0})
+
+  def _raises(self, regex, hours_by_key):
+    with self.assertRaisesRegex(ValueError, regex):
+      _clock_mean_squared_hours(hours_by_key)
 
   def test_uneven_targets_raise(self):
-    for hours in ([1, 3], [2, 3], [3, 6]):
+    for hours in ([1, 3], [2, 3], [3, 6, 12]):
       with self.subTest(hours=hours):
-        targets, _ = self._targets(hours)
-        with self.assertRaisesRegex(ValueError, 'evenly spaced'):
-          training._target_timedelta(targets, np.timedelta64(2, 'h'))  # pylint: disable=protected-access
+        self._raises('evenly spaced', {'data': hours})
+
+  def test_targets_between_model_steps_raise(self):
+    with self.assertRaisesRegex(ValueError, 'multiple of the model timestep'):
+      _clock_mean_squared_hours({'data': [3, 6]}, timestep_hours=2)
+
+  def test_target_times_that_do_not_nest_raise(self):
+    for name, hours_by_key in [
+        ('spacing not a multiple', {'a': [2, 4, 6], 'b': [3, 6]}),
+        ('different ends', {'a': [1, 2], 'b': [2, 4]}),
+        ('same spacing, different ends', {'a': [1, 2], 'b': [1, 2, 3]}),
+    ]:
+      with self.subTest(name):
+        self._raises('must nest', hours_by_key)
 
   def test_no_targets_raise(self):
-    empty, _ = self._targets([])
-    for targets in ({}, {'data': {}}, empty):
-      with self.subTest(targets=targets):
-        with self.assertRaisesRegex(ValueError, 'no targets'):
-          training._target_timedelta(targets, np.timedelta64(1, 'h'))  # pylint: disable=protected-access
+    self._raises('no targets', {})
 
 
 class TrainerConfigTest(absltest.TestCase):

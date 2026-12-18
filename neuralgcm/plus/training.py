@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import dataclasses
+import functools
 from typing import Any, Literal, get_args
 
 import coordax as cx
@@ -174,57 +175,115 @@ def _vectorized(
   )
 
 
-def _target_timedelta(
-    targets: Datasets, timestep: np.timedelta64
-) -> tuple[coordinates.TimeDelta, int]:
-  """Returns the timedeltas of `targets` and model steps between them.
+@dataclasses.dataclass(frozen=True)
+class _Level:
+  """Datasets of targets that share target times, a level of nested scans.
+
+  Attributes:
+    timedelta: Target times of the datasets.
+    keys: Data keys of the datasets.
+    repeats: Number of target times per target time of the next coarser level,
+      or over the rollout for the coarsest level.
+  """
+
+  timedelta: coordinates.TimeDelta
+  keys: tuple[str, ...]
+  repeats: int
+
+
+def _rollout_levels(
+    targets: Datasets,
+    queries_spec: data_specs.QueriesSpec,
+    timestep: np.timedelta64,
+) -> tuple[tuple[_Level, ...], int]:
+  """Returns the levels of target times of `targets`, finest first.
+
+  Datasets may have different target times, as long as they nest: the spacing
+  of each is a multiple of the next finer spacing, and all end at the same
+  timedelta. A rollout then observes each dataset at its own times in nested
+  scans, as terrax's `RolloutTrainer` does. terrax's `scan_utils` groups the
+  variables of a flat spec and adds a level for the model timestep, whereas
+  the levels here are of datasets, which evaluators are keyed by, and the
+  finest level takes the model steps between its target times.
 
   Args:
-    targets: Datasets of targets, with a shared `TimeDelta` axis.
+    targets: Datasets of targets, each with one `TimeDelta` axis.
+    queries_spec: Queries of the targets. Datasets queried without data are
+      observed at the finest level.
     timestep: The model's timestep.
 
   Returns:
-    The shared `TimeDelta` axis and the number of model steps between targets.
+    The levels, and the number of model steps between target times of the
+    finest level.
 
   Raises:
-    ValueError: If there are no targets, targets do not share one `TimeDelta`
-      axis, or targets are
-      not evenly spaced by a multiple of `timestep` starting one spacing after
-      the initial time.
+    ValueError: If there are no targets, the variables of a dataset do not
+      share one `TimeDelta` axis, target times are not evenly spaced by a
+      multiple of `timestep` starting one spacing after the initial time, or
+      the target times of datasets do not nest.
   """
-  fields = jax.tree.leaves(targets, is_leaf=cx.is_field)
-  if not fields:
+  keys_by_axis: dict[coordinates.TimeDelta, list[str]] = {}
+  for key, dataset in targets.items():
+    axes = {
+        cx.coords.extract(f.coordinate, coordinates.TimeDelta)
+        for f in dataset.values()
+    }
+    if len(axes) > 1:
+      raise ValueError(
+          f'Targets of {key} must share one TimeDelta axis, got {axes}.'
+      )
+    for axis in axes:
+      keys_by_axis.setdefault(axis, []).append(key)
+  if not keys_by_axis:
     raise ValueError(
         'There are no targets: the queries select no variables of the inputs.'
     )
-  axes = {
-      cx.coords.extract(f.coordinate, coordinates.TimeDelta) for f in fields
-  }
-  if len(axes) != 1:
-    raise ValueError(f'Targets must share one TimeDelta axis, got {axes}.')
-  (timedelta,) = axes
-  deltas = timedelta.deltas
-  if not deltas.size:
-    raise ValueError('There are no targets: the inputs end at timedelta 0.')
-  spacing = deltas[0]
-  steps, remainder = divmod(spacing, timestep)
-  expected = spacing * np.arange(1, deltas.size + 1)
-  if remainder or not np.array_equal(deltas, expected):
+  for axis in keys_by_axis:
+    deltas = axis.deltas
+    if not deltas.size:
+      raise ValueError('There are no targets: the inputs end at timedelta 0.')
+    expected = deltas[0] * np.arange(1, deltas.size + 1)
+    if deltas[0] % timestep or not np.array_equal(deltas, expected):
+      raise ValueError(
+          'Targets must be evenly spaced by a multiple of the model timestep'
+          f' {timestep}, starting one spacing after the initial time, got'
+          f' {deltas}.'
+      )
+  axes = sorted(keys_by_axis, key=lambda axis: axis.deltas[0])
+  spacings = [axis.deltas[0] for axis in axes]
+  ends = {axis.deltas[-1] for axis in axes}
+  nest = all(not b % a for a, b in zip(spacings, spacings[1:]))
+  if len(ends) > 1 or not nest:
     raise ValueError(
-        'Targets must be evenly spaced by a multiple of the model timestep'
-        f' {timestep}, starting one spacing after the initial time, got'
-        f' {deltas}.'
+        'Target times of datasets must nest: each spacing a multiple of the'
+        ' next finer one, all ending at the same timedelta. Got'
+        f' {[axis.deltas for axis in axes]}.'
     )
-  return timedelta, int(steps)
-
-
-def _leading(
-    tree: Datasets, axis: coordinates.TimeDelta
-) -> dict[str, dict[str, cx.Field]]:
-  """Returns fields of `tree` with `axis` untagged as their leading axis."""
-  return jax.tree.map(
-      lambda f: f.order_as(axis, ...).untag(axis), tree, is_leaf=cx.is_field
+  (end,) = ends
+  repeats = [int(b // a) for a, b in zip(spacings, [*spacings[1:], end])]
+  observed = {k for keys in keys_by_axis.values() for k in keys}
+  unobserved = [k for k in queries_spec if k not in observed]
+  levels = tuple(
+      _Level(
+          axis, tuple(keys_by_axis[axis] + (unobserved if i == 0 else [])), r
+      )
+      for i, (axis, r) in enumerate(zip(axes, repeats))
   )
+  return levels, int(spacings[0] // timestep)
+
+
+def _nested(tree: Any, axis: coordinates.TimeDelta, shape: tuple[int, ...]):
+  """Returns fields of `tree` with `axis` as leading axes of `shape`.
+
+  Nested scans over those axes, outermost first, slice the fields in the order
+  of `axis`.
+  """
+
+  def nest(field: cx.Field) -> cx.Field:
+    reshape = lambda data: jax.tree.map(lambda x: x.reshape(shape), data)
+    return cx.cpmap(reshape)(field.order_as(axis, ...).untag(axis))
+
+  return jax.tree.map(nest, tree, is_leaf=cx.is_field)
 
 
 def rollout_aggregations(
@@ -245,6 +304,10 @@ def rollout_aggregations(
   timedelta 0 described by `queries_spec`. Each evaluator evaluates each
   observation, and its aggregations of all observations are summed.
 
+  Datasets of targets may have different timedeltas that nest, see
+  `_rollout_levels`. Each dataset is then observed at its own timedeltas, and
+  datasets with the same timedeltas are observed and evaluated together.
+
   States are sharded by `mesh` as the model's `shard_state` constrains them,
   and predictions and targets by the 'horizontal' schema of `mesh`.
 
@@ -254,8 +317,8 @@ def rollout_aggregations(
     forcings: Forcings over the rollout, with the batch axis of `rng`.
     rng: Keys of the ensemble members, with batch and ensemble axes.
     evaluations: Evaluators of each observation, given a `timedelta` context
-      of the observation's timedelta and a `times` context of all target
-      timedeltas.
+      of the observation's timedelta and a `times` context of all timedeltas
+      of the observed datasets.
     queries_spec: Queries of the targets.
     process_observations: Transform of predictions and targets before they are
       evaluated, e.g. adding spectral copies of datasets. Defaults to none.
@@ -273,8 +336,7 @@ def rollout_aggregations(
   targets = data_loading.select_query_data(
       data_loading.sel_target_fields(inputs), queries_spec
   )
-  timedelta, steps = _target_timedelta(targets, model.timestep)
-  context = {'times': timedelta.fields['timedelta']}
+  levels, steps = _rollout_levels(targets, queries_spec, model.timestep)
 
   initial_state = _vectorized(
       lambda m, *args: m.initial_state(*args), axes, mesh
@@ -295,54 +357,104 @@ def rollout_aggregations(
       lambda p, datasets: p(datasets), remat.process_policy, 'processed'
   )
 
-  def observe_step(model, process_observations, state, targets_slice):
-    for _ in range(steps):
-      state = step(model, state, forcings)
-    queries = data_specs.construct_query(targets_slice, queries_spec)
+  def level_targets(level):
+    return {k: targets[k] for k in level.keys if k in targets}
+
+  def observe_level(level, model, process_observations, state, targets_slice):
+    """Returns the prediction and target of the datasets of `level`."""
+    level_queries_spec = {k: queries_spec[k] for k in level.keys}
+    queries = data_specs.construct_query(targets_slice, level_queries_spec)
     prediction = process(
         process_observations, observe(model, state, queries, forcings)
     )
     target = process(
         process_observations,
-        data_loading.select_targets(targets_slice, queries_spec),
+        data_loading.select_targets(targets_slice, level_queries_spec),
     )
     prediction = mesh.with_sharding_constraint(prediction, 'horizontal')
     target = mesh.with_sharding_constraint(target, 'horizontal')
-    return state, prediction, target
+    return prediction, target
 
-  def scan_body(model, process_observations, carry, xs):
-    state, agg_states = carry
-    targets_slice, timedelta_slice = xs
-    state, prediction, target = observe_step(
-        model, process_observations, state, targets_slice
-    )
-    step_context = context | {'timedelta': timedelta_slice}
-    agg_states = tuple(
-        terrax_trainer._combine_agg_states(  # pylint: disable=protected-access
-            agg, e.with_context(step_context).evaluate(prediction, target)
+  def scan_level(index):
+    """Returns a scan over the target times of level `index` in a coarser one.
+
+    The scan takes the model, the processing of observations, a carry of the
+    state and the aggregations of each level, and the targets and timedeltas
+    of the levels up to `index`. Between target times of level `index`, it
+    scans the next finer level, or steps the model if there is none.
+    """
+    level = levels[index]
+    context = {'times': level.timedelta.fields['timedelta']}
+    scan_finer = scan_level(index - 1) if index else None
+
+    def body(model, process_observations, carry, xs):
+      if scan_finer is None:
+        state, agg_states = carry
+        for _ in range(steps):
+          state = step(model, state, forcings)
+      else:
+        state, agg_states = scan_finer(
+            model, process_observations, carry, xs[:index]
         )
-        for agg, e in zip(agg_states, evaluations, strict=True)
-    )
-    return (state, agg_states), None
+      targets_slice, timedelta_slice = xs[index]
+      prediction, target = observe_level(
+          level, model, process_observations, state, targets_slice
+      )
+      step_context = context | {'timedelta': timedelta_slice}
+      level_agg_states = tuple(
+          terrax_trainer._combine_agg_states(  # pylint: disable=protected-access
+              agg, e.with_context(step_context).evaluate(prediction, target)
+          )
+          for agg, e in zip(agg_states[index], evaluations, strict=True)
+      )
+      agg_states = (
+          *agg_states[:index],
+          level_agg_states,
+          *agg_states[index + 1 :],
+      )
+      return (state, agg_states), None
+
+    def scan(model, process_observations, carry, xs):
+      carry, _ = nnx.scan(
+          body, in_axes=(None, None, nnx.Carry, 0), out_axes=(nnx.Carry, 0)
+      )(model, process_observations, carry, xs)
+      return carry
+
+    return scan
 
   state = initial_state(model, init, forcings, rng)
-  first_targets = jax.tree.map(
-      lambda f: f.isel({'timedelta': 0}), targets, is_leaf=cx.is_field
+  agg_states = []
+  xs = []
+  for index, level in enumerate(levels):
+    first_targets = jax.tree.map(
+        lambda f: f.isel({'timedelta': 0}),
+        level_targets(level),
+        is_leaf=cx.is_field,
+    )
+    prediction, target = nnx.eval_shape(
+        lambda *args, level=level: observe_level(level, *args),
+        model,
+        process_observations,
+        state,
+        first_targets,
+    )
+    agg_states.append(
+        tuple(
+            e.zeros_aggregation_states(prediction, target) for e in evaluations
+        )
+    )
+    # Leading axes of the scans of this level and of each coarser one.
+    shape = tuple(l.repeats for l in levels[index:])[::-1]
+    times = level.timedelta.fields['timedelta']
+    xs.append(_nested((level_targets(level), times), level.timedelta, shape))
+  _, agg_states = scan_level(len(levels) - 1)(
+      model, process_observations, (state, tuple(agg_states)), tuple(xs)
   )
-  _, prediction, target = nnx.eval_shape(
-      observe_step, model, process_observations, state, first_targets
+  # Levels evaluate different datasets, whose aggregations are merged.
+  return tuple(
+      functools.reduce(terrax_trainer._merge_agg_states, level_agg_states)  # pylint: disable=protected-access
+      for level_agg_states in zip(*agg_states, strict=True)
   )
-  agg_states = tuple(
-      e.zeros_aggregation_states(prediction, target) for e in evaluations
-  )
-  xs = (
-      _leading(targets, timedelta),
-      context['times'].order_as(timedelta).untag(timedelta),
-  )
-  (_, agg_states), _ = nnx.scan(
-      scan_body, in_axes=(None, None, nnx.Carry, 0), out_axes=(nnx.Carry, 0)
-  )(model, process_observations, (state, agg_states), xs)
-  return agg_states
 
 
 def rollout_loss(
