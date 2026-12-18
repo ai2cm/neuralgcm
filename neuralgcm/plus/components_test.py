@@ -128,6 +128,30 @@ class ComponentFeaturesTest(absltest.TestCase):
           out[name].data, samples[name].data, err_msg=name
       )
 
+  def test_merge_order_is_kept_after_clone(self):
+    # Two features give a field `x`. The first listed keeps the name and the
+    # second is prefixed. nnx sorts the keys of a module's dicts when it
+    # clones or jits it, which must not change which feature is first.
+    def constant(value):
+      field = cx.field(np.float32(value))
+      return features._feature_of_inputs(
+          components.as_transform(lambda inputs: {'x': field}),
+          normalized=False,
+          reads_state=False,
+      )
+
+    component = components.ComponentFeatures(
+        features={'b': constant(1.0), 'a': constant(2.0)},
+        sample_coords={},
+        own_key='own',
+        own_inputs=components.as_transform(lambda inputs: {}),
+    )
+    for module in (component, nnx.clone(component)):
+      out = module({}, {}, {})
+      self.assertEqual(
+          {k: float(v.data) for k, v in out.items()}, {'x': 1.0, 'a_x': 2.0}
+      )
+
   def test_unknown_random_field_raises(self):
     with self.assertRaisesRegex(
         ValueError, r"Test reads random fields \['x'\] that are not"

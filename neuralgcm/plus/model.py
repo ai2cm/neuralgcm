@@ -148,7 +148,8 @@ class Model(nnx.Module):
       operators: Observation operators evaluated on nondimensional
         prognostics, keyed by dataset name.
       random_fields: The random fields whose samples components read, by
-        name. Their order determines their random keys.
+        name. Their order determines their random keys, so it is part of
+        what makes a run reproducible.
       timesteps: Model timesteps.
       units: Units of the model.
       mesh: Mesh constraining the sharding of prognostics passed to
@@ -168,6 +169,9 @@ class Model(nnx.Module):
     self.atmosphere_step = atmosphere_step
     self.operators = nnx.data(dict(operators))
     self.random_fields = nnx.data(dict(random_fields))
+    # nnx sorts the keys of a module's dicts when it clones or jits it, so
+    # the order that assigns random keys is kept apart from the dict.
+    self._random_field_names = tuple(random_fields)
     self.timesteps = timesteps
     self.units = units
     self.mesh = mesh
@@ -243,7 +247,7 @@ class Model(nnx.Module):
       taken.
     """
     random_states = random_fields_lib.initial_random_states(
-        self.random_fields, rng
+        self._fields(self._random_field_names), rng
     )
     prognostics = self.initializer(
         inputs,

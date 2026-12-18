@@ -1017,6 +1017,24 @@ class AssimilationTest(parameterized.TestCase):
     state = model.step(state, _forcings(grids))
     self.assertEqual(set(state.random_states), {_PHYSICS_GRF})
 
+  def test_random_keys_follow_declared_order_after_clone(self):
+    # nnx sorts the keys of a module's dicts when it clones or jits it, and
+    # the declared order here, physics then correction, is not sorted. The
+    # key of a random field must not change with it, or a jitted model would
+    # sample its fields differently from the model that was built.
+    source = _source()
+    model = _build(False, source=source)
+    self.assertNotEqual(list(model.random_fields), sorted(model.random_fields))
+    grids = test_utils.small_grids(False)
+    args = (
+        _source_inputs(grids, source),
+        _forcings(grids),
+        cx.field(jax.random.key(0)),
+    )
+    _assert_trees_equal(
+        nnx.clone(model).initial_state(*args), model.initial_state(*args)
+    )
+
   def test_correction_changes_state(self):
     source = _source()
     grids = test_utils.small_grids(False)

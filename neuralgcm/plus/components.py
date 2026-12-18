@@ -151,6 +151,9 @@ class ComponentFeatures(nnx.Module):
     computes |= {k: features_lib.SampleFeature(k) for k in sample_coords}
     computes[own_key] = features_lib.InputsFeature(own_inputs)
     self.computes = nnx.data(computes)
+    # nnx sorts the keys of a module's dicts when it clones or jits it, so
+    # the order in which fields are merged is kept apart from the dict.
+    self._merge_order = tuple(computes)
     self.forcing_reads = tuple(
         read for f in features.values() for read in f.forcing_reads
     )
@@ -173,7 +176,9 @@ class ComponentFeatures(nnx.Module):
     """
     # terrax's Merge names the fields; it takes transforms of the inputs.
     bound = lambda c: as_transform(lambda x: c(x, forcing_values, samples))
-    merge = transforms.Merge({k: bound(c) for k, c in self.computes.items()})
+    merge = transforms.Merge(
+        {k: bound(self.computes[k]) for k in self._merge_order}
+    )
     return merge(inputs)
 
   def _side_input_shapes(self) -> tuple[ForcingValues, Samples]:
