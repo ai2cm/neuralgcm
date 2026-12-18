@@ -20,7 +20,7 @@ import jax.numpy as jnp
 import jax_datetime as jdt
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import metrics as metrics_lib
-from neuralgcm.plus import nnx_adapter
+from neuralgcm.plus import provenance
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
 from neuralgcm.plus import train
@@ -256,12 +256,21 @@ class TrainTest(absltest.TestCase):
         'checkpoints': {'save_every': 2, 'preserve_every': 4},
     }
     config = train.TrainConfig.from_dict(config)
-    config.build().run()
+    version = provenance.CodeVersion(commit='abc123', dirty=True)
+    run = dataclasses.replace(config.build(), code_version=version)
+    run.run()
     checkpoints = os.path.join(config.experiment_dir, 'checkpoints')
     # Checkpoints are saved every 2 steps and at the ends of stages, steps 3
     # and 8. Preserved are those of the ends of stages, of step 4 and the two
     # latest, of steps 6 and 8.
     self.assertCountEqual(os.listdir(checkpoints), ['3', '4', '6', '8'])
+    with self.subTest('checkpoints_record_the_code_version'):
+      with run.checkpoint_schedule.manager(checkpoints) as manager:
+        for step in (3, 4, 6, 8):
+          self.assertEqual(
+              manager.metadata(step).custom_metadata,
+              {'git_commit': 'abc123', 'git_dirty': True},
+          )
 
   @pytest.mark.slow
   def test_trains_and_resumes(self):
@@ -814,14 +823,12 @@ class DemoCalibrationTest(absltest.TestCase):
         nnx.to_flat_state(
             nnx.state(
                 demo_test_utils.plus_model(reference),
-                nnx_adapter.NORMALIZATION_STATISTICS,
+                train.NORMALIZATION_STATISTICS,
             )
         )
     )
     actual = dict(
-        nnx.to_flat_state(
-            nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS)
-        )
+        nnx.to_flat_state(nnx.state(model, train.NORMALIZATION_STATISTICS))
     )
     self.assertEqual(set(actual), set(expected))
     for path, variable in actual.items():
