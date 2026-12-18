@@ -1,9 +1,10 @@
-"""Fixers that adjust the tendencies or state of every physics step, by type.
+"""Fixers that adjust the tendencies or state of every atmosphere step, by type.
 
-A tendency fixer adjusts the tendencies of learned physics after the tendency
-diagnostics, from their values, such as removing an energy imbalance. A state
-fixer restores a global quantity of the prognostics, such as dry air mass,
-that the step should conserve but does not exactly. It runs after the
+A tendency fixer adjusts the tendencies of learned physics before the
+dynamical core, such as removing the energy imbalance of each column, from
+values it computes from them and the prognostics at the start of the step. A
+state fixer restores a global quantity of the prognostics, such as dry air
+mass, that the step should conserve but does not exactly. It runs after the
 dynamical core, on the model grid, and compares the state at the end of the
 step with a value computed from the prognostics at its start.
 """
@@ -17,57 +18,255 @@ from typing import Any, final
 
 import coordax as cx
 from flax import nnx
-from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import build_context as build_context_lib
+from neuralgcm.plus import forcings as forcings_lib
 from neuralgcm.plus import model_summary
+from neuralgcm.plus import operators as operators_lib
+from neuralgcm.plus import prognostics as prognostics_lib
+from neuralgcm.plus import random_fields as random_fields_lib
 from neuralgcm.plus import registry
-from neuralgcm.plus import tendency_diagnostics as tendency_diagnostics_lib
 from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.atmosphere import fixers as atm_fixers
 from terrax.core import coordinates
+from terrax.core import observation_operators
+from terrax.core import orographies
 from terrax.core import spherical_harmonics
-from terrax.core import typing
 from terrax.core import units
 
-State = dict[str, cx.Field]
+State = prognostics_lib.State
+
+
+IMBALANCE_KEY = 'imbalance'
+_CLOUD_ICE = 'specific_cloud_ice_water_content'
+
+
+def energy_flux_names(
+    use_evaporation_for_latent_heat: bool,
+    use_liquid_ice_moist_static_energy: bool,
+) -> tuple[str, ...]:
+  """Names of the energy fluxes terrax's energy residuals and budget read.
+
+  These are the fields `ExtractEnergyResiduals` and
+  `ExtractColumnEnergyBudget` of `terrax.atmosphere.diagnostics` require of
+  their observation operator.
+
+  Args:
+    use_evaporation_for_latent_heat: Whether latent heat flux is derived from
+      `mean_evaporation_rate` rather than read as `surface_latent_heat_flux`.
+    use_liquid_ice_moist_static_energy: Whether column energy includes the
+      latent heat of fusion of cloud ice, which needs `snowfall`.
+
+  Returns:
+    The flux names.
+  """
+  names = (
+      'top_net_thermal_radiation',
+      'top_net_solar_radiation',
+      'surface_sensible_heat_flux',
+      'surface_net_solar_radiation',
+      'surface_net_thermal_radiation',
+  )
+  if use_evaporation_for_latent_heat:
+    names += ('mean_evaporation_rate',)
+  else:
+    names += ('surface_latent_heat_flux',)
+  if use_liquid_ice_moist_static_energy:
+    names += ('snowfall',)
+  return names
+
+
+def check_energy_fluxes(
+    component: str,
+    operator: str,
+    use_evaporation_for_latent_heat: bool,
+    use_liquid_ice_moist_static_energy: bool,
+    summary: model_summary.ModelSummary,
+) -> None:
+  """Raises if the model cannot provide what an energy budget reads.
+
+  Args:
+    component: Description of the reading component used in errors.
+    operator: Key of the operator predicting the energy fluxes.
+    use_evaporation_for_latent_heat: See `energy_flux_names`.
+    use_liquid_ice_moist_static_energy: See `energy_flux_names`.
+    summary: Summary of the model config.
+  """
+  operators_lib.check_operator_variables(
+      component,
+      operator,
+      energy_flux_names(
+          use_evaporation_for_latent_heat, use_liquid_ice_moist_static_energy
+      ),
+      summary.operator_variables,
+  )
+  tracers = ['specific_humidity']
+  if use_liquid_ice_moist_static_energy:
+    tracers.append(_CLOUD_ICE)
+  if missing := [k for k in tracers if k not in summary.tracers]:
+    raise ValueError(
+        f'{component} reads tracers {missing}, which are not among the'
+        f' model tracers {list(summary.tracers)}.'
+    )
+
+
+@final
+class EnergyImbalance(nnx.Module):
+  """The energy imbalance of each column given the tendencies of a step.
+
+  The net energy flux into each column, top of atmosphere minus surface, as
+  an operator predicts it from the prognostics at the start of the step,
+  less the rate of change of column energy implied by the tendencies, see
+  `ExtractEnergyResiduals` of `terrax.atmosphere.diagnostics`.
+  """
+
+  def __init__(
+      self,
+      *,
+      operator: operators_lib.Operator,
+      grid: coordinates.LonLatGrid,
+      ylm_map: spherical_harmonics.FixedYlmMapping,
+      levels: coordinates.SigmaLevels | coordinates.HybridLevels,
+      sim_units: units.SimUnits,
+      model_orography: orographies.ModalOrography,
+      use_evaporation_for_latent_heat: bool,
+      use_liquid_ice_moist_static_energy: bool,
+  ):
+    """Initializes the imbalance.
+
+    Args:
+      operator: Predicts the energy fluxes, see `energy_flux_names`.
+      grid: Grid of the fluxes and of the imbalance.
+      ylm_map: Spherical harmonic mapping of the model grid.
+      levels: Vertical levels of the model.
+      sim_units: Simulation units.
+      model_orography: Orography on the model grid.
+      use_evaporation_for_latent_heat: See `energy_flux_names`.
+      use_liquid_ice_moist_static_energy: See `energy_flux_names`.
+    """
+    self.operator = operator
+    self.query: dict[str, cx.Coordinate] = {
+        k: grid
+        for k in energy_flux_names(
+            use_evaporation_for_latent_heat, use_liquid_ice_moist_static_energy
+        )
+    }
+    self.ylm_map = ylm_map
+    self.levels = levels
+    self.sim_units = sim_units
+    self.model_orography = model_orography
+    self.use_evaporation_for_latent_heat = use_evaporation_for_latent_heat
+    self.use_liquid_ice_moist_static_energy = use_liquid_ice_moist_static_energy
+
+  @property
+  def forcing_reads(self) -> tuple[forcings_lib.ForcingRead, ...]:
+    """The forcing variables the operator reads."""
+    return self.operator.forcing_reads
+
+  @property
+  def random_fields(self) -> tuple[str, ...]:
+    """Names of the random fields whose samples the operator reads."""
+    return self.operator.random_fields
+
+  def __call__(
+      self,
+      tendencies: State,
+      prognostics: State,
+      forcing_values: forcings_lib.ForcingValues,
+      samples: random_fields_lib.Samples,
+      diagnostics: State,
+  ) -> State:
+    """Returns `imbalance` of each column, by name.
+
+    Args:
+      tendencies: Nondimensional tendencies of learned physics.
+      prognostics: Prognostics at the start of the step, including `time`.
+      forcing_values: Variables of `forcing_reads` at the start of the step.
+      samples: Samples of `random_fields` at the start of the step.
+      diagnostics: Diagnostic values the operator may read.
+    """
+    fluxes = self.operator.observe(
+        prognostics, forcing_values, samples, diagnostics, self.query
+    )
+    # terrax's diagnostic calls a terrax operator with the prognostics alone,
+    # so it is given the fluxes observed above.
+    extract = atm_diagnostics.ExtractEnergyResiduals(
+        ylm_map=self.ylm_map,
+        levels=self.levels,
+        sim_units=self.sim_units,
+        model_orography=self.model_orography,
+        observation_operator=observation_operators.DataObservationOperator(
+            fluxes
+        ),
+        energy_fluxes_query=self.query,
+        prognostics_arg_key='prognostics',
+        use_evaporation_for_latent_heat=self.use_evaporation_for_latent_heat,
+        use_liquid_ice_moist_static_energy=(
+            self.use_liquid_ice_moist_static_energy
+        ),
+    )
+    return extract(tendencies, prognostics=prognostics)
 
 
 @final
 class TendencyFixer(nnx.Module):
-  """Adjusts the tendencies of a physics step.
+  """Adjusts the tendencies of an atmosphere step.
 
-  `fixer` reads values of the tendency diagnostics of the step, keyed as in
-  its `diagnostics_query`, from the shared values.
+  `diagnose` computes values from the tendencies of learned physics and the
+  prognostics and side inputs at the start of the step, such as the energy
+  imbalance of each column, and `fixer` adjusts the tendencies given them.
   """
 
-  def __init__(self, *, fixer: atm_fixers.FixerModule):
+  def __init__(
+      self,
+      *,
+      diagnose: EnergyImbalance,
+      fixer: atm_fixers.FixerModule,
+  ):
     """Initializes the fixer.
 
     Args:
-      fixer: Adjusts tendencies given diagnostic values and `prognostics=`
-        the prognostics at the start of the step.
+      diagnose: Computes the values `fixer` reads, keyed as in its
+        `diagnostics_query`.
+      fixer: Adjusts tendencies given those values and `prognostics=` the
+        prognostics at the start of the step.
     """
+    self.diagnose = diagnose
     self.fixer = fixer
 
   @property
-  def shared_keys(self) -> tuple[str, ...]:
-    """Names of the shared values read."""
-    return tuple(self.fixer.diagnostics_query)
+  def forcing_reads(self) -> tuple[forcings_lib.ForcingRead, ...]:
+    """The forcing variables the fixer reads."""
+    return self.diagnose.forcing_reads
+
+  @property
+  def random_fields(self) -> tuple[str, ...]:
+    """Names of the random fields whose samples the fixer reads."""
+    return self.diagnose.random_fields
 
   def __call__(
-      self, tendencies: State, prognostics: State, shared: State
+      self,
+      tendencies: State,
+      prognostics: State,
+      forcing_values: forcings_lib.ForcingValues,
+      samples: random_fields_lib.Samples,
+      diagnostics: State,
   ) -> State:
     """Returns `tendencies` adjusted.
 
     Args:
       tendencies: Nondimensional tendencies of learned physics.
       prognostics: Prognostics at the start of the step, including `time`.
-      shared: Shared values, including those of every tendency diagnostic of
-        the step.
+      forcing_values: Variables of `forcing_reads` at the start of the step.
+      samples: Samples of `random_fields` at the start of the step.
+      diagnostics: Diagnostic values of the step so far, such as those of
+        the water budget, which an operator may read.
 
     Returns:
       The adjusted tendencies.
     """
-    values = {k: shared[k] for k in self.shared_keys}
+    values = self.diagnose(
+        tendencies, prognostics, forcing_values, samples, diagnostics
+    )
     return self.fixer(values, tendencies, prognostics=prognostics)
 
 
@@ -84,8 +283,17 @@ class TendencyFixerConfig(abc.ABC):
     """Raises if the model config lacks a component the fixer reads."""
 
   @abc.abstractmethod
-  def build(self, parts: features_lib.FeatureParts) -> TendencyFixer:
-    """Builds the fixer from parts of the model."""
+  def build(
+      self,
+      context: build_context_lib.BuildContext,
+      operators: Mapping[str, operators_lib.Operator],
+  ) -> TendencyFixer:
+    """Builds the fixer.
+
+    Args:
+      context: What the components of the model are built from.
+      operators: Observation operators of the model, by key.
+    """
 
 
 TENDENCY_FIXERS: registry.Registry[TendencyFixerConfig] = registry.Registry(
@@ -98,44 +306,79 @@ TENDENCY_FIXERS: registry.Registry[TendencyFixerConfig] = registry.Registry(
 class TemperatureEnergyBalanceConfig(TendencyFixerConfig):
   """Removes the energy imbalance of each column by heating it uniformly.
 
-  Adds a temperature tendency, uniform in the vertical, whose column energy
-  rate (heat capacity times the tendency, integrated over pressure and
-  divided by gravity) equals the `imbalance` of an `energy_residuals`
-  tendency diagnostic, see `TemperatureAdjustmentForEnergyBalance` of
-  `terrax.atmosphere.fixers`. The dynamical core must not also hold the
-  global mean of `temperature` fixed, see `DycoreConfig.conserve_global_mean`.
+  The imbalance is the net energy flux into each column, top of atmosphere
+  minus surface, less the rate of change of column energy implied by the
+  tendencies of learned physics, see `ExtractEnergyResiduals` of
+  `terrax.atmosphere.diagnostics`. A temperature tendency, uniform in the
+  vertical, is added whose column energy rate (heat capacity times the
+  tendency, integrated over pressure and divided by gravity) equals it, see
+  `TemperatureAdjustmentForEnergyBalance` of `terrax.atmosphere.fixers`.
+
+  The fluxes are predicted by an operator from the prognostics at the start
+  of the step, see `energy_flux_names` for their names. terrax reads
+  radiative, sensible and latent heat fluxes and snowfall as accumulations
+  over one hour (J m-2, and m of water for snowfall), the units of ERA5's
+  hourly data, and evaporation as a rate. The operator reads the diagnostic
+  values of the step's water budget, if any, which see the tendencies before
+  the fixer. The dynamical core must not also hold the global mean of
+  `temperature` fixed, see `DycoreConfig.conserve_global_mean`.
 
   Parameters:
-    diagnostic: Name of the model's `energy_residuals` tendency diagnostic,
-      whose imbalance is removed. A model has at most one, since its value
-      is shared by the name `imbalance`.
+    operator: Key of the operator predicting the energy fluxes.
+    use_evaporation_for_latent_heat: Whether the latent heat flux is
+      derived from `mean_evaporation_rate` rather than read as
+      `surface_latent_heat_flux`.
+    use_liquid_ice_moist_static_energy: Whether column energy includes the
+      latent heat of fusion of cloud ice, which also reads `snowfall`. Needs
+      a `specific_cloud_ice_water_content` tracer.
   """
 
-  diagnostic: str
+  operator: str
+  use_evaporation_for_latent_heat: bool = False
+  use_liquid_ice_moist_static_energy: bool = False
 
   @property
   def adjusted_prognostics(self) -> frozenset[str]:
     return frozenset({'temperature'})
 
   def check(self, summary):
-    found = summary.tendency_diagnostic_types.get(self.diagnostic)
-    expected = tendency_diagnostics_lib.ENERGY_RESIDUALS
-    if found != expected:
-      raise ValueError(
-          'Temperature energy balance reads tendency diagnostic'
-          f' {self.diagnostic!r}, which must be of type {expected!r}; the'
-          ' tendency diagnostics are'
-          f' {dict(summary.tendency_diagnostic_types)}.'
-      )
+    check_energy_fluxes(
+        'Temperature energy balance',
+        self.operator,
+        self.use_evaporation_for_latent_heat,
+        self.use_liquid_ice_moist_static_energy,
+        summary,
+    )
 
-  def build(self, parts):
+  def build(self, context, operators):
+    # `check` rejects an unknown operator in a config; this guards components
+    # built otherwise, as in tests.
+    if self.operator not in operators:
+      raise ValueError(
+          f'Temperature energy balance reads operator {self.operator!r},'
+          f' available: {sorted(operators)}.'
+      )
     return TendencyFixer(
+        diagnose=EnergyImbalance(
+            operator=operators[self.operator],
+            grid=context.grid,
+            ylm_map=context.grids.model,
+            levels=context.grids.levels,
+            sim_units=context.sim_units,
+            model_orography=context.orography.model,
+            use_evaporation_for_latent_heat=(
+                self.use_evaporation_for_latent_heat
+            ),
+            use_liquid_ice_moist_static_energy=(
+                self.use_liquid_ice_moist_static_energy
+            ),
+        ),
         fixer=atm_fixers.TemperatureAdjustmentForEnergyBalance(
-            ylm_map=parts.grids.model,
-            levels=parts.grids.levels,
-            sim_units=parts.sim_units,
-            imbalance_diagnostic_key=tendency_diagnostics_lib.IMBALANCE_KEY,
-        )
+            ylm_map=context.grids.model,
+            levels=context.grids.levels,
+            sim_units=context.sim_units,
+            imbalance_diagnostic_key=IMBALANCE_KEY,
+        ),
     )
 
 
@@ -163,14 +406,18 @@ class TendencyFixerSelector:
     """Raises if the model config lacks a component the fixer reads."""
     self._fixer.check(summary)
 
-  def build(self, parts: features_lib.FeatureParts) -> TendencyFixer:
-    """Builds the fixer from parts of the model."""
-    return self._fixer.build(parts)
+  def build(
+      self,
+      context: build_context_lib.BuildContext,
+      operators: Mapping[str, operators_lib.Operator],
+  ) -> TendencyFixer:
+    """Builds the fixer from the build context and operators of the model."""
+    return self._fixer.build(context, operators)
 
 
 @final
 class StateFixer(nnx.Module):
-  """Adjusts the state at the end of a physics step.
+  """Adjusts the state at the end of an atmosphere step.
 
   `diagnose_start` computes values from the prognostics at the start of the
   step, such as column dry air mass, and `fixer` adjusts the state at the end
@@ -218,13 +465,13 @@ class StateFixerConfig(abc.ABC):
   @abc.abstractmethod
   def build(
       self,
-      parts: features_lib.FeatureParts,
-      operators: Mapping[str, typing.ObservationOperator],
+      context: build_context_lib.BuildContext,
+      operators: Mapping[str, operators_lib.Operator],
   ) -> StateFixer:
     """Builds the fixer.
 
     Args:
-      parts: Parts that the features of the model are built from.
+      context: What the components of the model are built from.
       operators: Observation operators of the model, by key.
     """
 
@@ -259,7 +506,7 @@ def _terrax_dry_air_mass_fixer(
 @STATE_FIXERS.register('global_dry_air_mass')
 @dataclasses.dataclass
 class GlobalDryAirMassConfig(StateFixerConfig):
-  """Restores the global dry air mass of the start of every physics step.
+  """Restores the global dry air mass of the start of every atmosphere step.
 
   Surface pressure is scaled by the same factor everywhere. The mass of every
   tracer of the model is excluded from dry air, so the tracers should be
@@ -273,16 +520,16 @@ class GlobalDryAirMassConfig(StateFixerConfig):
 
   def build(
       self,
-      parts: features_lib.FeatureParts,
-      operators: Mapping[str, typing.ObservationOperator],
+      context: build_context_lib.BuildContext,
+      operators: Mapping[str, operators_lib.Operator],
   ) -> StateFixer:
     del operators  # unused
-    args = (parts.grids.model, parts.grids.levels, parts.sim_units)
+    args = (context.grids.model, context.grids.levels, context.sim_units)
     return StateFixer(
         diagnose_start=atm_diagnostics.ExtractColumnDryAirMass(
-            *args, moisture_species=parts.tracers
+            *args, moisture_species=context.tracers
         ),
-        fixer=_terrax_dry_air_mass_fixer(*args, parts.tracers),
+        fixer=_terrax_dry_air_mass_fixer(*args, context.tracers),
     )
 
 
@@ -308,7 +555,7 @@ class StateFixerSelector:
 
   def build(
       self,
-      parts: features_lib.FeatureParts,
-      operators: Mapping[str, typing.ObservationOperator],
+      context: build_context_lib.BuildContext,
+      operators: Mapping[str, operators_lib.Operator],
   ) -> StateFixer:
-    return self._fixer.build(parts, operators)
+    return self._fixer.build(context, operators)

@@ -647,9 +647,12 @@ def partition_step_forcing(sf, partition: Partition):
     """Gather a :class:`~fesom_jax.surface_forcing.StepForcing` to per-device padded
     form, handling both a single step (``[nod2D]`` fields → ``[P, Lmax_nod]``) and a
     scanned stack (``[n_steps, nod2D]`` → ``[P, n_steps, Lmax_nod]``): the node axis
-    is detected by size and sharded, the ``n_steps`` axis is preserved."""
+    is detected by size and sharded, the ``n_steps`` axis is preserved. Checks the air's heights
+    (:func:`fesom_jax.forcing.check_air_heights`)."""
+    from .forcing import check_air_heights
     from .surface_forcing import STEP_SCALARS, StepForcing
 
+    check_air_heights(sf)
     _, Lmax = local_sizes(partition)
     out = {}
     for name in sf._fields:
@@ -657,7 +660,7 @@ def partition_step_forcing(sf, partition: Partition):
             out[name] = None
             continue
         arr = np.asarray(getattr(sf, name))
-        if name in STEP_SCALARS:                              # per-step scalars (REcoM calendar): replicated
+        if name in STEP_SCALARS:                              # per-step scalars: replicated
             out[name] = arr
             continue
         ax = _node_axis(arr.shape, partition.nod2D)
