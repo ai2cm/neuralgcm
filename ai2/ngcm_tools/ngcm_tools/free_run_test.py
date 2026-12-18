@@ -1,8 +1,13 @@
-"""A free run's stop at the first output that is not finite, its summary, and its area means, with a fake model."""
+"""A free run's stop at the first output that is not finite, resuming it, its summary, and its area means, with a
+fake model."""
 
 import json
+import os
+import tempfile
 
 from absl.testing import absltest
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 
@@ -56,6 +61,44 @@ class _FakeRunner(free_run.FreeRunner):
 
 def _diagnostics(names=tuple(free_run.FIELDS)) -> free_run.Diagnostics:
   return free_run.Diagnostics(_LONGITUDES, _LATITUDES, names)
+
+
+class _RandomRunner(free_run.FreeRunner):
+  """A model whose state is a jax PRNG key and an array: each output is the last one plus a uniform random number
+  drawn from the key, everywhere, so a run's outputs depend on its whole state. Raises at its `stop_after`th chunk,
+  as a preempted job stops."""
+
+  def __init__(self, stop_after: int | None = None):
+    self.stop_after = stop_after
+    self.chunks = []
+
+  @property
+  def names(self) -> tuple[str, ...]:
+    return free_run.ATMOSPHERE_FIELDS
+
+  def initialize(self, start, seed):
+    return {'key': jax.random.key(seed), 'value': jnp.zeros(())}
+
+  def advance(self, state, chunk_start, steps):
+    if self.stop_after is not None and len(self.chunks) == self.stop_after:
+      raise _Stopped()
+    self.chunks.append((chunk_start, steps))
+    key, draw = jax.random.split(state['key'])
+    values = state['value'] + jnp.cumsum(jax.random.uniform(draw, (steps,)))
+    maps = np.asarray(values)[:, None, None] * np.ones(
+        (steps, len(_LONGITUDES), len(_LATITUDES))
+    )
+    return {'key': key, 'value': values[-1]}, free_run.Chunk(
+        np.ones(steps, bool), {name: maps for name in self.names}
+    )
+
+
+class _Stopped(Exception):
+  pass
+
+
+def _checkpoints(directory: str, **run_key) -> free_run.SeedCheckpoints:
+  return free_run.SeedCheckpoints(directory, {'start': str(_START), **run_key})
 
 
 class RunSeedTest(absltest.TestCase):
@@ -116,6 +159,174 @@ class RunSeedTest(absltest.TestCase):
         on_chunk=lambda count, seconds: sizes.append(count),
     )
     self.assertEqual(sizes, [2, 2, 1])
+
+
+class ResumeTest(absltest.TestCase):
+
+  def _run(self, runner, diagnostics, checkpoints, steps=10):
+    return free_run.run_seed(
+        runner,
+        _START,
+        seed=4,
+        steps=steps,
+        chunk_steps=3,
+        diagnostics=diagnostics,
+        checkpoints=checkpoints,
+    )
+
+  def test_a_stopped_run_carries_on_as_if_it_had_not_stopped(self):
+    names = free_run.ATMOSPHERE_FIELDS
+    whole = _diagnostics(names)
+    expected = self._run(_RandomRunner(), whole, None)
+    with tempfile.TemporaryDirectory() as directory:
+      with self.assertRaises(_Stopped):
+        self._run(
+            _RandomRunner(stop_after=2),
+            _diagnostics(names),
+            _checkpoints(directory),
+        )
+      resumed_runner, resumed = _RandomRunner(), _diagnostics(names)
+      outcome = self._run(resumed_runner, resumed, _checkpoints(directory))
+    self.assertEqual(outcome, expected)
+    # it ran only the chunks after the two it had saved
+    self.assertEqual(
+        resumed_runner.chunks,
+        [
+            (_START + pd.Timedelta(hours=36), 3),
+            (_START + pd.Timedelta(hours=54), 1),
+        ],
+    )
+    xarray_equal = whole.series().identical(resumed.series())
+    self.assertTrue(xarray_equal, (whole.series(), resumed.series()))
+    self.assertTrue(whole.monthly_maps().identical(resumed.monthly_maps()))
+
+  def test_an_ended_run_is_not_run_again(self):
+    names = free_run.ATMOSPHERE_FIELDS
+    with tempfile.TemporaryDirectory() as directory:
+      first = _diagnostics(names)
+      expected = self._run(_RandomRunner(), first, _checkpoints(directory))
+      runner, again = _RandomRunner(), _diagnostics(names)
+      outcome = self._run(runner, again, _checkpoints(directory))
+      saved = _checkpoints(directory).load(4)
+    self.assertEqual(outcome, expected)
+    self.assertEqual(runner.chunks, [])
+    self.assertTrue(first.series().identical(again.series()))
+    # an ended run keeps no model state
+    self.assertIsNone(saved.state)
+
+  def test_an_ended_run_that_was_not_finite_is_not_run_again(self):
+    with tempfile.TemporaryDirectory() as directory:
+      expected = free_run.run_seed(
+          _FakeRunner(fail_hour=30),
+          _START,
+          0,
+          40,
+          4,
+          _diagnostics(),
+          checkpoints=_checkpoints(directory),
+      )
+      runner = _FakeRunner()
+      outcome = free_run.run_seed(
+          runner,
+          _START,
+          0,
+          40,
+          4,
+          _diagnostics(),
+          checkpoints=_checkpoints(directory),
+      )
+    self.assertEqual(outcome, free_run.SeedOutcome(0, 30, 30))
+    self.assertEqual(outcome, expected)
+    self.assertEqual(runner.chunks, [])
+
+  def test_refuses_progress_saved_by_another_run(self):
+    with tempfile.TemporaryDirectory() as directory:
+      self._run(
+          _RandomRunner(),
+          _diagnostics(free_run.ATMOSPHERE_FIELDS),
+          _checkpoints(directory, days=1),
+      )
+      with self.assertRaisesRegex(ValueError, 'saved by another run'):
+        self._run(
+            _RandomRunner(),
+            _diagnostics(free_run.ATMOSPHERE_FIELDS),
+            _checkpoints(directory, days=2),
+        )
+
+  def test_saves_progress_in_each_seeds_directory(self):
+    with tempfile.TemporaryDirectory() as directory:
+      self._run(
+          _RandomRunner(),
+          _diagnostics(free_run.ATMOSPHERE_FIELDS),
+          _checkpoints(directory),
+          steps=2,
+      )
+      self.assertEqual(
+          os.listdir(os.path.join(directory, 'seed4')),
+          [free_run.SeedCheckpoints.FILE],
+      )
+
+
+def _band_areas(latitudes: np.ndarray) -> np.ndarray:
+  """The area of each latitude's band on the unit sphere, over 2 pi: bands run midway to the neighboring latitudes,
+  and to the poles at the ends."""
+  order = np.argsort(latitudes)
+  radians = np.deg2rad(latitudes[order])
+  bounds = np.concatenate(
+      [[-np.pi / 2], (radians[:-1] + radians[1:]) / 2, [np.pi / 2]]
+  )
+  return np.diff(np.sin(bounds))[np.argsort(order)]
+
+
+class OceanSeriesTest(absltest.TestCase):
+
+  def test_sea_surface_temperature_is_averaged_over_the_ocean(self):
+    diagnostics = _diagnostics()
+    maps = {
+        name: np.zeros((1, len(_LONGITUDES), len(_LATITUDES)))
+        for name in free_run.FIELDS
+    }
+    sst = np.full((len(_LONGITUDES), len(_LATITUDES)), np.nan)
+    # ocean only at 60S (290 K) and 2N (300 K)
+    sst[:, 0], sst[:, 2] = 290.0, 300.0
+    maps['sst'] = sst[None]
+    diagnostics.add(
+        free_run.output_times(_START, 1), free_run.Chunk(np.array([True]), maps)
+    )
+    weights = _band_areas(_LATITUDES)[[0, 2]]
+    expected = (290 * weights[0] + 300 * weights[1]) / weights.sum()
+    self.assertAlmostEqual(float(diagnostics.series().sst.values[0]), expected)
+    monthly = diagnostics.monthly_maps().sst.values[0]
+    np.testing.assert_array_equal(np.isnan(monthly), np.isnan(sst))
+
+  def test_sea_ice_area_and_extent_of_each_hemisphere(self):
+    cover = np.full((1, len(_LONGITUDES), len(_LATITUDES)), np.nan)
+    cover[0, :, 0] = 0.1  # 60S: below the extent threshold
+    cover[0, :, 1] = 0.0  # 2S
+    cover[0, :6, 3] = 1.0  # 60N, half the longitudes
+    cover[0, 6:, 3] = 0.5
+    series = free_run.sea_ice_series(cover, _LONGITUDES, _LATITUDES)
+    # Earth's area shared out by latitude band area: a 60-degree cell's share is its band's over 12 longitudes
+    earth = 4 * np.pi * 6371.0**2 / 1e6
+    bands = _band_areas(_LATITUDES)
+    cell_60 = earth * bands[0] / (12 * bands.sum())
+    np.testing.assert_allclose(series['sea_ice_area_sh'], [12 * 0.1 * cell_60])
+    np.testing.assert_allclose(series['sea_ice_extent_sh'], [0.0])
+    np.testing.assert_allclose(
+        series['sea_ice_area_nh'], [(6 * 1.0 + 6 * 0.5) * cell_60]
+    )
+    np.testing.assert_allclose(series['sea_ice_extent_nh'], [12 * cell_60])
+
+  def test_the_cells_cover_the_earth(self):
+    areas = free_run.cell_areas(_LONGITUDES, _LATITUDES)
+    self.assertAlmostEqual(areas.sum(), 4 * np.pi * 6371.0**2 / 1e6)
+
+  def test_only_a_model_with_an_ocean_has_ocean_series(self):
+    self.assertNotIn(
+        'sea_ice_area_nh',
+        _diagnostics(free_run.ATMOSPHERE_FIELDS).series(),
+    )
+    self.assertIn('sea_ice_extent_sh', _diagnostics().series())
 
 
 class MonthlyMapsTest(absltest.TestCase):

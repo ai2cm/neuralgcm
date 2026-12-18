@@ -42,6 +42,31 @@ def _train_run(root: str) -> str:
   return os.path.join(train_config.experiment_dir, 'checkpoints')
 
 
+class _Stopped(Exception):
+  pass
+
+
+class _StopAfter(free_run.FreeRunner):
+  """`runner`, raising instead of running a chunk after its first `chunks`, as a preempted job stops."""
+
+  def __init__(self, runner: free_run.FreeRunner, chunks: int):
+    self._runner = runner
+    self._chunks_left = chunks
+
+  @property
+  def names(self) -> tuple[str, ...]:
+    return self._runner.names
+
+  def initialize(self, start, seed):
+    return self._runner.initialize(start, seed)
+
+  def advance(self, state, chunk_start, steps):
+    if not self._chunks_left:
+      raise _Stopped()
+    self._chunks_left -= 1
+    return self._runner.advance(state, chunk_start, steps)
+
+
 class PlusCheckpointRunnerTest(absltest.TestCase):
 
   @classmethod
@@ -129,6 +154,39 @@ class PlusCheckpointRunnerTest(absltest.TestCase):
     for actual, wanted in zip(maps, expected, strict=True):
       self.assertEqual(actual.shape, wanted.shape)
       np.testing.assert_allclose(actual, wanted, rtol=1e-4, atol=1e-3)
+
+  def test_a_stopped_run_carries_on_from_its_saved_state(self):
+    pressure = self.datasets['era5:pressure']
+    latitudes = pressure.latitude.values
+
+    def diagnostics():
+      return free_run.Diagnostics(
+          pressure.longitude.values, latitudes, ('t850',)
+      )
+
+    with tempfile.TemporaryDirectory() as directory:
+      checkpoints = free_run.SeedCheckpoints(directory, {'test': 1})
+      with self.assertRaises(_Stopped):
+        free_run.run_seed(
+            _StopAfter(self._runner(), chunks=1),
+            self.start,
+            3,
+            2,
+            1,
+            diagnostics(),
+            checkpoints=checkpoints,
+        )
+      resumed = diagnostics()
+      outcome = free_run.run_seed(
+          self._runner(), self.start, 3, 2, 1, resumed, checkpoints=checkpoints
+      )
+    self.assertIsNone(outcome.first_non_finite_hour)
+    # the same compiled chunks from the same state give the same outputs
+    whole = diagnostics()
+    free_run.run_seed(self._runner(), self.start, 3, 2, 1, whole)
+    np.testing.assert_array_equal(
+        resumed.series().t850.values, whole.series().t850.values
+    )
 
   def test_an_output_is_not_finite_if_a_field_observed_is_not(self):
     runner = self._runner()

@@ -34,6 +34,11 @@ PRESSURE_VARIABLES = (
 TEMPERATURE_2M = '2m_temperature'
 PRECIPITATION = 'total_precipitation_6hr'
 SURFACE_VARIABLES = (TEMPERATURE_2M, PRECIPITATION)
+# the ocean surface: forcings of most models, and prognostics of a coupled one (`released_v2`), NaN over land in ERA5.
+# They are not scored, but a coupled model's free run is read by them.
+SEA_SURFACE_TEMPERATURE = 'sea_surface_temperature'
+SEA_ICE_COVER = 'sea_ice_cover'
+OCEAN_VARIABLES = (SEA_SURFACE_TEMPERATURE, SEA_ICE_COVER)
 # accumulated over the 6 h ending at each lead, so undefined at lead 0
 ACCUMULATED_VARIABLES = (PRECIPITATION,)
 
@@ -45,6 +50,8 @@ _UNITS = {
     SPECIFIC_HUMIDITY: 'kg kg-1',
     TEMPERATURE_2M: 'K',
     PRECIPITATION: 'm',
+    SEA_SURFACE_TEMPERATURE: 'K',
+    SEA_ICE_COVER: '1',
 }
 _SHORT_NAMES = {
     GEOPOTENTIAL: 'z',
@@ -80,10 +87,15 @@ class Field:
 
   @property
   def name(self) -> str:
-    """Its short name, as logged: `z500`, `t850`, `t2m`, `tp6h`."""
+    """Its short name, as logged: `z500`, `t850`, `t2m`, `tp6h`, `sst`, `siconc`."""
     if self.level is not None:
       return f'{_SHORT_NAMES[self.variable]}{self.level}'
-    return {TEMPERATURE_2M: 't2m', PRECIPITATION: 'tp6h'}[self.variable]
+    return {
+        TEMPERATURE_2M: 't2m',
+        PRECIPITATION: 'tp6h',
+        SEA_SURFACE_TEMPERATURE: 'sst',
+        SEA_ICE_COVER: 'siconc',
+    }[self.variable]
 
   @property
   def units(self) -> str:

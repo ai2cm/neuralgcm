@@ -1,16 +1,20 @@
-"""Year-long free runs of an atmosphere model from ERA5, forced by ERA5's observed sea surface, to test its stability.
+"""Free runs of an atmosphere model from ERA5, forced by ERA5's observed sea surface or with its own ocean, to test
+its stability.
 
 A run (`run_seed`) assimilates ERA5 at a start time and advances the model 6 h at a time, given ERA5's 6-hourly sea
-surface temperature and sea ice as its dynamic inputs, until a given number of days or the first 6-hourly output
-that is not finite, whichever comes first. A `FreeRunner` advances a model several days per jitted call (a chunk),
-carrying its state from chunk to chunk: `TrainingCheckpointRunner` a demo-config training checkpoint, through terrax's
-inference API; `PlusCheckpointRunner` a neuralgcm.plus training checkpoint, through plus's own API;
-`ReleasedRunner` Google's released NeuralGCM, through neuralgcm's legacy API. Each gives at every
-6-hourly output whether every field it observed is finite, and the maps of `FIELDS` it has.
+surface temperature and sea ice as its dynamic inputs unless it predicts them, until a given number of days or the
+first 6-hourly output that is not finite, whichever comes first. A `FreeRunner` advances a model several days per
+jitted call (a chunk), carrying its state from chunk to chunk: `TrainingCheckpointRunner` a demo-config training
+checkpoint, through terrax's inference API; `PlusCheckpointRunner` a neuralgcm.plus training checkpoint, through
+plus's own API; `ReleasedRunner` Google's released NeuralGCM, through neuralgcm's legacy API; `CoupledV2Runner`
+Google's released v2 coupled ocean-atmosphere NeuralGCM, through terrax's inference API, its ocean running freely.
+Each gives at every 6-hourly output whether every field it observed is finite, and the maps of `FIELDS` it has. A
+run's progress can be saved after each chunk and carried on from (`SeedCheckpoints`), so a stopped job resumes.
 
-`Diagnostics` reduces those maps to the run's time series, area-weighted global means of `SERIES_FIELDS` and the
-mean 850 hPa zonal wind over `TRADE_WIND_BOX`, and to monthly-mean maps of `MAP_FIELDS`. `era5_diagnostics` gives
-the same of ERA5 over the same times, to read the run's drift against.
+`Diagnostics` reduces those maps to the run's time series, area-weighted global means of `SERIES_FIELDS`, the
+mean 850 hPa zonal wind over `TRADE_WIND_BOX` and, for a model with an ocean, each hemisphere's sea ice area and
+extent, and to monthly-mean maps of `MAP_FIELDS`. `era5_diagnostics` gives the same of ERA5 over the same times, to
+read the run's drift against.
 """
 
 import abc
@@ -18,10 +22,12 @@ from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import functools
 import logging
+import pickle
 import time
 from typing import Any
 
 import coordax
+from etils import epath
 from flax import nnx
 import jax
 import jax.numpy as jnp
@@ -32,11 +38,13 @@ from ngcm_tools.scoring import fields
 from ngcm_tools.scoring import forecasts
 from ngcm_tools.scoring import metrics
 from ngcm_tools.scoring import plus_forecasts
+from ngcm_tools.scoring import released_v2
 from ngcm_tools.scoring import wandb_logging
 import numpy as np
 import pandas as pd
 from terrax.core import api
 from terrax.core import coordinates
+from terrax.core import interpolators
 from terrax.core import xarray_utils
 from terrax.training import data_loading
 import xarray
@@ -46,7 +54,9 @@ _OUTPUT_INTERVAL = np.timedelta64(OUTPUT_HOURS, 'h')
 TIME_DIM = 'time'
 MONTH_DIM = 'month'
 FINITE = 'finite'
-# the fields a run is read by, by their logged names (`fields.Field.name`)
+# the fields a run is read by, by their logged names (`fields.Field.name`): the atmosphere's, which every model has
+# (but the released v1 model, which has no 2 m temperature), and the ocean's, which only a coupled model predicts (a
+# forced model's are ERA5's)
 FIELDS = {
     field.name: field
     for field in (
@@ -55,12 +65,28 @@ FIELDS = {
         fields.Field(fields.U_WIND, 850),
         fields.Field(fields.PRECIPITATION),
         fields.Field(fields.TEMPERATURE_2M),
+        fields.Field(fields.SEA_SURFACE_TEMPERATURE),
+        fields.Field(fields.SEA_ICE_COVER),
     )
 }
-# the fields whose area-weighted global mean is in the time series, where the model has them
-SERIES_FIELDS = ('t850', 'z500', 'tp6h', 't2m')
-# the fields whose monthly-mean maps are written
-MAP_FIELDS = ('t850', 'z500', 'u850', 'tp6h')
+OCEAN_FIELDS = ('sst', 'siconc')
+ATMOSPHERE_FIELDS = tuple(name for name in FIELDS if name not in OCEAN_FIELDS)
+# the fields whose area-weighted global mean is in the time series, where the model has them; sea surface temperature's
+# is over the ocean (where it is finite)
+SERIES_FIELDS = ('t850', 'z500', 'tp6h', 't2m', 'sst')
+# the fields whose monthly-mean maps are written, where the model has them
+MAP_FIELDS = ('t850', 'z500', 'u850', 'tp6h', 'sst', 'siconc')
+# sea ice area (the area-weighted sum of sea ice cover) and extent (the area where the cover is at least
+# `SEA_ICE_EXTENT_THRESHOLD`) of each hemisphere, from 'siconc', in 1e6 km2
+SEA_ICE_FIELD = 'siconc'
+SEA_ICE_SERIES = (
+    'sea_ice_area_nh',
+    'sea_ice_area_sh',
+    'sea_ice_extent_nh',
+    'sea_ice_extent_sh',
+)
+SEA_ICE_EXTENT_THRESHOLD = 0.15
+_EARTH_RADIUS_KM = 6371.0
 # the equatorial Pacific trade winds: 850 hPa zonal wind averaged over 5S-5N, 160-250E
 TRADE_WIND_FIELD = 'u850'
 TRADE_WIND_BOX = {'latitude': (-5.0, 5.0), 'longitude': (160.0, 250.0)}
@@ -150,6 +176,51 @@ def area_mean(
   )
 
 
+def ocean_mean(values: np.ndarray, latitude: np.ndarray) -> np.ndarray:
+  """The mean of `values`, (time, longitude, latitude), over the points where it is finite, weighted by the area of
+  each latitude's band, as `area_mean` is."""
+  weights = metrics.area_weights(xarray.DataArray(latitude)).values
+  weights = np.where(np.isfinite(values), weights[None, None, :], 0.0)
+  return np.nansum(values * weights, axis=(1, 2)) / weights.sum(axis=(1, 2))
+
+
+def cell_areas(longitude: np.ndarray, latitude: np.ndarray) -> np.ndarray:
+  """The area of each grid cell, (longitude, latitude), in 1e6 km2: Earth's surface area shared out by the weights of
+  `area_mean`, the area of each latitude's band."""
+  weights = metrics.area_weights(xarray.DataArray(latitude)).values
+  total = 4 * np.pi * _EARTH_RADIUS_KM**2 / 1e6
+  return np.full(
+      (len(longitude), len(latitude)),
+      total * weights / (len(longitude) * weights.sum()),
+  )
+
+
+def sea_ice_series(
+    cover: np.ndarray, longitude: np.ndarray, latitude: np.ndarray
+) -> dict[str, np.ndarray]:
+  """`SEA_ICE_SERIES` of sea ice cover `cover`, (time, longitude, latitude), NaN over land.
+
+  Each ocean cell counts whole, coastal ones too: on TL63, whose coastal cells are partly land, the totals are well
+  above observed ones (ERA5's Northern Hemisphere extent on 2016-01-01 is about 20e6 km2 here, against about 13.5e6
+  observed). They compare a model with ERA5 on the same cells, not with other estimates.
+  """
+  areas = cell_areas(longitude, latitude)
+  cover = np.nan_to_num(cover, nan=0.0)
+  series = {}
+  for hemisphere, in_hemisphere in (
+      ('nh', latitude > 0),
+      ('sh', latitude < 0),
+  ):
+    hemisphere_areas = areas * in_hemisphere[None, :]
+    series[f'sea_ice_area_{hemisphere}'] = (cover * hemisphere_areas).sum(
+        axis=(1, 2)
+    )
+    series[f'sea_ice_extent_{hemisphere}'] = (
+        (cover >= SEA_ICE_EXTENT_THRESHOLD) * hemisphere_areas
+    ).sum(axis=(1, 2))
+  return series
+
+
 def _box(coordinate: np.ndarray, bounds: tuple[float, float]) -> np.ndarray:
   low, high = bounds
   return (coordinate >= low) & (coordinate <= high)
@@ -190,6 +261,8 @@ class Diagnostics:
     names = [name for name in SERIES_FIELDS if name in self.names]
     if TRADE_WIND_FIELD in self.names:
       names.append(TRADE_WIND_SERIES)
+    if SEA_ICE_FIELD in self.names:
+      names.extend(SEA_ICE_SERIES)
     return tuple(names)
 
   def _trade_wind(self, u850: np.ndarray) -> np.ndarray:
@@ -206,9 +279,18 @@ class Diagnostics:
       raise ValueError(f'the chunk has no {sorted(missing)}')
     self._times.append(np.asarray(times.values))
     self._finite.append(np.asarray(chunk.finite, dtype=bool))
+    ice = (
+        sea_ice_series(chunk.maps[SEA_ICE_FIELD], self.longitude, self.latitude)
+        if SEA_ICE_FIELD in self.names
+        else {}
+    )
     for name in self._series_names:
       if name == TRADE_WIND_SERIES:
         values = self._trade_wind(chunk.maps[TRADE_WIND_FIELD])
+      elif name in ice:
+        values = ice[name]
+      elif name in OCEAN_FIELDS:
+        values = ocean_mean(chunk.maps[name], self.latitude)
       else:
         values = area_mean(chunk.maps[name], self.latitude)
       self._series[name].append(values)
@@ -256,12 +338,55 @@ class Diagnostics:
             units=FIELDS[name].units,
             long_name=f'area-weighted global mean {name}',
         )
+    if 'sst' in dataset:
+      dataset['sst'].attrs[
+          'long_name'
+      ] = 'area-weighted mean sea surface temperature over the ocean'
     if TRADE_WIND_SERIES in dataset:
       dataset[TRADE_WIND_SERIES].attrs.update(
           units='m s-1',
           long_name='area-weighted mean 850 hPa zonal wind, 5S-5N, 160-250E',
       )
+    for name in SEA_ICE_SERIES:
+      if name in dataset:
+        quantity, _, hemisphere = name.removeprefix('sea_ice_').partition('_')
+        dataset[name].attrs.update(
+            units='1e6 km2',
+            long_name=(
+                f'sea ice {quantity}, {hemisphere.upper()}'
+                + (
+                    f' (cover >= {SEA_ICE_EXTENT_THRESHOLD})'
+                    if quantity == 'extent'
+                    else ''
+                )
+            ),
+        )
     return dataset
+
+  def state(self) -> dict[str, Any]:
+    """What has been added so far, to resume from (`load_state`)."""
+    return {
+        'names': self.names,
+        'times': list(self._times),
+        'finite': list(self._finite),
+        'series': {name: list(values) for name, values in self._series.items()},
+        'sums': {month: dict(sums) for month, sums in self._sums.items()},
+        'counts': dict(self._counts),
+    }
+
+  def load_state(self, state: Mapping[str, Any]) -> None:
+    """Replaces what has been added with `state` (`state`), which must be of the same fields."""
+    if tuple(state['names']) != self.names:
+      raise ValueError(
+          f'the saved diagnostics are of {state["names"]}, not {self.names}'
+      )
+    self._times = list(state['times'])
+    self._finite = list(state['finite'])
+    self._series = {
+        name: list(values) for name, values in state['series'].items()
+    }
+    self._sums = {month: dict(sums) for month, sums in state['sums'].items()}
+    self._counts = dict(state['counts'])
 
   def monthly_maps(self) -> xarray.Dataset:
     """The monthly mean maps of `MAP_FIELDS` over the finite outputs, with each month's count of them."""
@@ -302,6 +427,111 @@ def output_times(chunk_start: pd.Timestamp, steps: int) -> pd.DatetimeIndex:
   )
 
 
+def _is_key(leaf: Any) -> bool:
+  return isinstance(leaf, jax.Array) and jax.dtypes.issubdtype(
+      leaf.dtype, jax.dtypes.prng_key
+  )
+
+
+def _state_to_saved(state: Any) -> list[Any]:
+  """The leaves of `state`, jax arrays as host arrays and typed PRNG keys as their key data."""
+  saved = []
+  for leaf in jax.tree.leaves(state):
+    if _is_key(leaf):
+      leaf = jax.random.key_data(leaf)
+    if isinstance(leaf, jax.Array):
+      leaf = np.asarray(jax.device_get(leaf))
+    saved.append(leaf)
+  return saved
+
+
+def _state_from_saved(template: Any, saved: Sequence[Any]) -> Any:
+  """`template`'s tree with the leaves `saved` (`_state_to_saved`), its jax arrays' put on the device and checked
+  against its own."""
+  leaves, treedef = jax.tree.flatten(template)
+  if len(leaves) != len(saved):
+    raise ValueError(
+        f'the saved state has {len(saved)} leaves, the model {len(leaves)}'
+    )
+  restored = []
+  for leaf, value in zip(leaves, saved):
+    if _is_key(leaf):
+      value = jax.random.wrap_key_data(
+          jnp.asarray(value), impl=jax.random.key_impl(leaf)
+      )
+    elif isinstance(leaf, jax.Array):
+      if leaf.shape != np.shape(value):
+        raise ValueError(
+            f'a saved leaf of shape {np.shape(value)} is {leaf.shape} in the'
+            ' model'
+        )
+      value = jnp.asarray(value, dtype=leaf.dtype)
+    restored.append(value)
+  return jax.tree.unflatten(treedef, restored)
+
+
+@dataclasses.dataclass(frozen=True)
+class SeedProgress:
+  """How far a seed's run has got, saved after each chunk (`SeedCheckpoints`).
+
+  Attributes:
+    done: the 6-hourly outputs run.
+    diagnostics: `Diagnostics.state` after them.
+    state: the model's state after them (`_state_to_saved`), or None once the run has ended.
+    outcome: the run's outcome once it has ended, else None.
+  """
+
+  done: int
+  diagnostics: Mapping[str, Any]
+  state: list[Any] | None
+  outcome: SeedOutcome | None
+
+
+class SeedCheckpoints:
+  """Each seed's `SeedProgress`, pickled to `{directory}/seed{N}/progress.pkl`, so a run stopped (a preempted job)
+  carries on from its last chunk when started again with the same `run_key`."""
+
+  FILE = 'progress.pkl'
+
+  def __init__(self, directory: str, run_key: Mapping[str, Any]):
+    """`run_key` identifies the run (its model, start, length, chunks); progress saved under another key is refused
+    rather than carried on from."""
+    self._directory = directory.rstrip('/')
+    self._run_key = dict(run_key)
+
+  def path(self, seed: int) -> epath.Path:
+    return epath.Path(f'{self._directory}/seed{seed}/{self.FILE}')
+
+  def load(self, seed: int) -> SeedProgress | None:
+    """The seed's saved progress, or None if there is none.
+
+    Raises:
+      ValueError: it was saved by another run.
+    """
+    path = self.path(seed)
+    if not path.exists():
+      return None
+    saved = pickle.loads(path.read_bytes())
+    if saved['run_key'] != self._run_key:
+      raise ValueError(
+          f'{path} was saved by another run, {saved["run_key"]}, not'
+          f' {self._run_key}: give a new output directory, or delete it to'
+          ' start again'
+      )
+    return saved['progress']
+
+  def save(self, seed: int, progress: SeedProgress) -> None:
+    """Saves the seed's progress, replacing what was saved (through a temporary file, so a stop mid-write leaves the
+    last progress whole)."""
+    path = self.path(seed)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.parent / f'{self.FILE}.tmp'
+    temporary.write_bytes(
+        pickle.dumps({'run_key': self._run_key, 'progress': progress})
+    )
+    temporary.replace(path)
+
+
 def run_seed(
     runner: FreeRunner,
     start: pd.Timestamp,
@@ -310,6 +540,7 @@ def run_seed(
     chunk_steps: int,
     diagnostics: Diagnostics,
     on_chunk: Callable[[int, float], None] | None = None,
+    checkpoints: SeedCheckpoints | None = None,
 ) -> SeedOutcome:
   """Runs `runner` from ERA5 at `start` for `steps` outputs of 6 h, or to the first that is not finite.
 
@@ -321,6 +552,9 @@ def run_seed(
     chunk_steps: the outputs per chunk, each one jitted call.
     diagnostics: what the outputs are added to, up to and including the first that is not finite.
     on_chunk: called after each chunk with its number of outputs and its wall time, in seconds.
+    checkpoints: where the run's progress is saved after each chunk and carried on from: a run that has ended is not
+      run again, its diagnostics restored from it; one that has not continues from its last saved chunk, from the
+      saved state, put into the tree of the state `runner.initialize` gives.
 
   Returns:
     How far the run got.
@@ -329,8 +563,33 @@ def run_seed(
     raise ValueError(
         f'steps and chunk_steps must be at least 1, got {steps}, {chunk_steps}'
     )
+  progress = checkpoints.load(seed) if checkpoints is not None else None
+  if progress is not None:
+    diagnostics.load_state(progress.diagnostics)
+    if progress.outcome is not None:
+      logging.info('seed %d: ended before, %s', seed, progress.outcome)
+      return progress.outcome
+    logging.info(
+        'seed %d: carrying on from %d h', seed, OUTPUT_HOURS * progress.done
+    )
   state = runner.initialize(start, seed)
   done = 0
+  if progress is not None:
+    state = _state_from_saved(state, progress.state)
+    done = progress.done
+
+  def save(outcome: SeedOutcome | None) -> None:
+    if checkpoints is not None:
+      checkpoints.save(
+          seed,
+          SeedProgress(
+              done,
+              diagnostics.state(),
+              None if outcome else _state_to_saved(state),
+              outcome,
+          ),
+      )
+
   while done < steps:
     count = min(chunk_steps, steps - done)
     chunk_start = start + pd.Timedelta(hours=OUTPUT_HOURS * done)
@@ -349,10 +608,14 @@ def run_seed(
               {name: values[:kept] for name, values in chunk.maps.items()},
           ),
       )
-      hour = OUTPUT_HOURS * (done + kept)
-      return SeedOutcome(seed, hours_run=hour, first_non_finite_hour=hour)
+      done += kept
+      hour = OUTPUT_HOURS * done
+      outcome = SeedOutcome(seed, hours_run=hour, first_non_finite_hour=hour)
+      save(outcome)
+      return outcome
     diagnostics.add(times, chunk)
     done += count
+    save(None if done < steps else SeedOutcome(seed, OUTPUT_HOURS * done, None))
   return SeedOutcome(
       seed, hours_run=OUTPUT_HOURS * steps, first_non_finite_hour=None
   )
@@ -427,6 +690,34 @@ def _reduce_observation(
   return outputs
 
 
+def _inference_unroll(
+    model: api.InferenceModel,
+    queries: Mapping[str, Mapping[str, coordax.Coordinate]],
+    reduce: Callable[[Any], dict[str, jax.Array]],
+):
+  """A jitted unroll of `model` through terrax's inference API: `(model, state, dynamic_inputs, steps)` gives the
+  state advanced `steps` outputs of 6 h and `reduce` of the observation by `queries` at each.
+  """
+  substeps = _OUTPUT_INTERVAL / np.timedelta64(model.timestep)
+  if substeps != int(substeps) or substeps < 1:
+    raise ValueError(
+        f'the model step {model.timestep} does not divide {OUTPUT_HOURS} h'
+    )
+
+  def unroll(model, state, dynamic_inputs, steps):
+    def output_step(state, _):
+      def substep(state, _):
+        return model.advance(state, dynamic_inputs), None
+
+      state, _ = jax.lax.scan(substep, state, length=int(substeps))
+      observation = model.observe(state, queries, dynamic_inputs)
+      return state, reduce(observation)
+
+    return jax.lax.scan(output_step, state, length=steps)
+
+  return jax.jit(unroll, static_argnames='steps')
+
+
 class TrainingCheckpointRunner(FreeRunner):
   """A demo-config model (`forecasts.model_from_training_checkpoint`) run through terrax's inference API.
 
@@ -445,34 +736,18 @@ class TrainingCheckpointRunner(FreeRunner):
     self._model = model
     self._data = data
     self._surface = surface
-    substeps = _OUTPUT_INTERVAL / np.timedelta64(model.timestep)
-    if substeps != int(substeps) or substeps < 1:
-      raise ValueError(
-          f'the model step {model.timestep} does not divide {OUTPUT_HOURS} h'
-      )
-    self._substeps = int(substeps)
-    queries = forecasts.observation_queries()
     levels = coordinates.PressureLevels.with_era5_levels().centers
 
     def reduce(observation) -> dict[str, jax.Array]:
       return _reduce_observation(observation, self.names, levels)
 
-    def unroll(model, state, dynamic_inputs, steps):
-      def output_step(state, _):
-        def substep(state, _):
-          return model.advance(state, dynamic_inputs), None
-
-        state, _ = jax.lax.scan(substep, state, length=self._substeps)
-        observation = model.observe(state, queries, dynamic_inputs)
-        return state, reduce(observation)
-
-      return jax.lax.scan(output_step, state, length=steps)
-
-    self._unroll = jax.jit(unroll, static_argnames='steps')
+    self._unroll = _inference_unroll(
+        model, forecasts.observation_queries(), reduce
+    )
 
   @property
   def names(self) -> tuple[str, ...]:
-    return tuple(FIELDS)
+    return ATMOSPHERE_FIELDS
 
   def _dynamic_inputs(self, chunk_start: pd.Timestamp, steps: int):
     return xarray_utils.model_dynamic_inputs_from_xarray(
@@ -510,6 +785,7 @@ class TrainingCheckpointRunner(FreeRunner):
     )
 
 
+@jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class _ReleasedState:
   """A released model's state, and its cumulative precipitation then (m), which its 6 h precipitation is the
@@ -563,7 +839,7 @@ class ReleasedRunner(FreeRunner):
   @property
   def names(self) -> tuple[str, ...]:
     # it predicts no 2 m temperature
-    return tuple(name for name in FIELDS if name != 't2m')
+    return tuple(name for name in ATMOSPHERE_FIELDS if name != 't2m')
 
   def _forcings(self, surface: xarray.Dataset):
     return forecasts.released_forcings(self._model, surface)
@@ -645,7 +921,7 @@ class PlusCheckpointRunner(FreeRunner):
       model: plus_model.Model,
       datasets: Mapping[str, xarray.Dataset],
       queries: Mapping[str, Mapping[str, coordax.Coordinate]] | None = None,
-      names: Sequence[str] = tuple(FIELDS),
+      names: Sequence[str] = ATMOSPHERE_FIELDS,
       interval: np.timedelta64 = _OUTPUT_INTERVAL,
   ):
     """`datasets` are the run's opened ERA5 datasets. `queries` (default `forecasts.observation_queries()`), the
@@ -728,18 +1004,161 @@ class PlusCheckpointRunner(FreeRunner):
     )
 
 
-def era5_chunk(data: forecasts.Era5, times: pd.DatetimeIndex) -> Chunk:
-  """ERA5's maps of `FIELDS` at `times`, as a chunk of a run."""
+class CoupledV2Runner(FreeRunner):
+  """Google's released v2 NeuralGCM (`released_v2.load_model`), a coupled ocean-atmosphere model, run through terrax's
+  inference API without forcings: it assimilates ERA5 at the start (`released_v2.InitialConditions`), then its ocean
+  runs freely. It is observed every 6 h by `released_v2.observation_queries`: its atmosphere on TL63 by its own
+  operators, as `TrainingCheckpointRunner` observes our checkpoints, and its ocean on its own grid. Its ocean is NaN off
+  its own ocean points (`model_ocean`), which are fewer than ERA5's; it is regridded conservatively to TL63 over them,
+  and kept only on `ocean`, the TL63 points that are ERA5's ocean and have some of the model's. An output is finite if
+  every field observed is, the ocean's on the model's ocean points. Each chunk is one jitted scan of `advance` and
+  `observe`.
+  """
+
+  def __init__(
+      self,
+      model: api.InferenceModel,
+      initial_conditions: Callable[[pd.Timestamp], xarray.Dataset],
+      era5_ocean: np.ndarray,
+  ):
+    """`initial_conditions` gives the ERA5 it assimilates at a time (`released_v2.InitialConditions`); `era5_ocean`
+    is ERA5's ocean points, (longitude, latitude) on TL63."""
+    self._model = model
+    self._initial_conditions = initial_conditions
+    self._era5_ocean = np.asarray(era5_ocean, bool)
+    self._queries = released_v2.observation_queries(ocean=True)
+    self._levels = coordinates.PressureLevels.with_era5_levels().centers
+    self._regrid = interpolators.ConservativeRegridder(
+        coordinates.LonLatGrid.TL63(), skipna=True
+    )
+    # the model's ocean points, by start; and the unroll, built for those at the last start
+    self._model_ocean: dict[pd.Timestamp, np.ndarray] = {}
+    self._unroll = None
+    self._unroll_start = None
+
+  @property
+  def names(self) -> tuple[str, ...]:
+    return tuple(FIELDS)
+
+  def _to_tl63(self, values: jax.Array, model_ocean: np.ndarray) -> jax.Array:
+    """`values`, (longitude, latitude) on the model's grid, regridded to TL63 over `model_ocean`."""
+    on_ocean = coordax.field(
+        jnp.where(model_ocean, values, jnp.nan), released_v2.model_grid()
+    )
+    return self._regrid(on_ocean).order_as('longitude', 'latitude').data
+
+  def model_ocean(self, start: pd.Timestamp) -> np.ndarray:
+    """The model's ocean points, (longitude, latitude) on its grid: where its sea surface temperature is finite once
+    it has assimilated ERA5 at `start` (it keeps them NaN elsewhere, by its own land-sea mask).
+    """
+    if start not in self._model_ocean:
+      initial = self._initial_conditions(start)
+      state = self._model.assimilate(
+          released_v2.model_inputs(self._model, initial),
+          None,
+          jax.random.key(0),
+      )
+      query = {
+          released_v2.OCEAN_OPERATOR: {
+              fields.SEA_SURFACE_TEMPERATURE: released_v2.model_grid()
+          }
+      }
+      sst = self._model.observe(state, query, None)[released_v2.OCEAN_OPERATOR][
+          fields.SEA_SURFACE_TEMPERATURE
+      ]
+      self._model_ocean[start] = np.isfinite(
+          np.asarray(sst.order_as('longitude', 'latitude').data)
+      )
+    return self._model_ocean[start]
+
+  def ocean(self, start: pd.Timestamp) -> np.ndarray:
+    """The TL63 points its ocean is kept on, (longitude, latitude): ERA5's ocean points that hold some of the
+    model's (`model_ocean` at `start`). Compare ERA5's ocean with it on these points.
+    """
+    model_ocean = self.model_ocean(start)
+    covered = np.isfinite(
+        np.asarray(self._to_tl63(jnp.ones(model_ocean.shape), model_ocean))
+    )
+    return self._era5_ocean & covered
+
+  def _reduce(self, model_ocean: np.ndarray, ocean: np.ndarray):
+    def reduce(observation) -> dict[str, jax.Array]:
+      observation = dict(observation)
+      model_fields = observation.pop(released_v2.OCEAN_OPERATOR)
+      outputs = _reduce_observation(
+          observation, ATMOSPHERE_FIELDS, self._levels
+      )
+      finite = outputs[FINITE]
+      for name in OCEAN_FIELDS:
+        values = (
+            model_fields[FIELDS[name].variable]
+            .order_as('longitude', 'latitude')
+            .data
+        )
+        finite &= jnp.all(jnp.isfinite(values) | ~model_ocean)
+        outputs[name] = jnp.where(
+            ocean, self._to_tl63(values, model_ocean), jnp.nan
+        )
+      outputs[FINITE] = finite
+      return outputs
+
+    return reduce
+
+  def initialize(self, start: pd.Timestamp, seed: int) -> Any:
+    if self._unroll_start != start:
+      self._unroll = _inference_unroll(
+          self._model,
+          self._queries,
+          self._reduce(self.model_ocean(start), self.ocean(start)),
+      )
+      self._unroll_start = start
+    return self._model.assimilate(
+        released_v2.model_inputs(self._model, self._initial_conditions(start)),
+        None,
+        jax.random.key(seed),
+    )
+
+  def advance(
+      self, state: Any, chunk_start: pd.Timestamp, steps: int
+  ) -> tuple[Any, Chunk]:
+    state, outputs = self._unroll(self._model, state, None, steps)
+    outputs = jax.device_get(outputs)
+    return state, Chunk(
+        np.asarray(outputs.pop(FINITE)),
+        {name: np.asarray(values) for name, values in outputs.items()},
+    )
+
+
+def era5_chunk(
+    data: forecasts.Era5,
+    times: pd.DatetimeIndex,
+    names: Sequence[str] = tuple(FIELDS),
+    ocean: np.ndarray | None = None,
+) -> Chunk:
+  """ERA5's maps of the fields of `FIELDS` named `names` at `times`, consecutive 6-hourly times, as a chunk of a
+  run; its ocean's NaN off `ocean`, (longitude, latitude), if given."""
   maps = {}
-  for name, field in FIELDS.items():
+  window = slice(times[0], times[-1])
+  for name in names:
+    field = FIELDS[name]
     store = {
         fields.PRECIPITATION: data.precipitation,
         fields.TEMPERATURE_2M: data.surface,
+        fields.SEA_SURFACE_TEMPERATURE: data.surface,
+        fields.SEA_ICE_COVER: data.surface,
     }.get(field.variable, data.pressure)
-    values = store[field.variable].sel(time=times)
+    # a slice, not the list of times, so each store chunk is read once
+    values = store[field.variable].sel(time=window)
     if field.level is not None:
       values = values.sel(level=field.level)
+    if values.sizes['time'] != len(times):
+      raise ValueError(
+          f'ERA5 has {values.sizes["time"]} times of {name} from {times[0]}'
+          f' to {times[-1]}, not {len(times)}'
+      )
     maps[name] = values.transpose('time', 'longitude', 'latitude').values
+    if ocean is not None and name in OCEAN_FIELDS:
+      maps[name] = np.where(ocean[None], maps[name], np.nan)
   return Chunk(np.ones(len(times), bool), maps)
 
 
@@ -748,17 +1167,20 @@ def era5_diagnostics(
     start: pd.Timestamp,
     steps: int,
     chunk_steps: int,
+    names: Sequence[str] = tuple(FIELDS),
+    ocean: np.ndarray | None = None,
 ) -> Diagnostics:
-  """`Diagnostics` of ERA5 at the outputs of a run from `start` of `steps` outputs."""
+  """`Diagnostics` of ERA5's fields named `names` at the outputs of a run from `start` of `steps` outputs, its ocean's
+  on `ocean` (`era5_chunk`)."""
   diagnostics = Diagnostics(
       data.pressure.longitude.values,
       data.pressure.latitude.values,
-      tuple(FIELDS),
+      names,
   )
   for done in range(0, steps, chunk_steps):
     count = min(chunk_steps, steps - done)
     times = output_times(start + pd.Timedelta(hours=OUTPUT_HOURS * done), count)
-    diagnostics.add(times, era5_chunk(data, times))
+    diagnostics.add(times, era5_chunk(data, times, names, ocean))
   return diagnostics
 
 
@@ -811,6 +1233,31 @@ def plus_runner(
   return PlusCheckpointRunner(model, datasets), config
 
 
+def era5_ocean(data: forecasts.Era5, time: pd.Timestamp) -> np.ndarray:
+  """ERA5's ocean points on TL63, (longitude, latitude): where its sea surface temperature at `time` is finite (the
+  same points at every time)."""
+  return np.isfinite(
+      data.surface[fields.SEA_SURFACE_TEMPERATURE]
+      .sel(time=time)
+      .transpose('longitude', 'latitude')
+      .values
+  )
+
+
+def v2_runner(
+    model: api.InferenceModel,
+    data: forecasts.Era5,
+    initial_conditions: Callable[[pd.Timestamp], xarray.Dataset],
+    start: pd.Timestamp,
+) -> CoupledV2Runner:
+  """A `CoupledV2Runner` of `model`, observed on ERA5's grid, with ERA5's ocean points at `start`."""
+  grid = coordinates.LonLatGrid.TL63()
+  check_grid(
+      (grid.fields['longitude'].data, grid.fields['latitude'].data), data
+  )
+  return CoupledV2Runner(model, initial_conditions, era5_ocean(data, start))
+
+
 def log_seed_progress(seed: int) -> Callable[[int, float], None]:
   """An `on_chunk` for `run_seed` that logs each chunk's wall time per 6-hourly output."""
   outputs_so_far = [0]
@@ -818,12 +1265,14 @@ def log_seed_progress(seed: int) -> Callable[[int, float], None]:
   def on_chunk(count: int, seconds: float) -> None:
     outputs_so_far[0] += count
     logging.info(
-        'seed %d: %d h run; this chunk %d outputs in %.1f s, %.3f s per 6 h',
+        'seed %d: %d h run in this job; this chunk %d outputs in %.1f s, %.3f'
+        ' s per 6 h, %.2f s per simulated day',
         seed,
         OUTPUT_HOURS * outputs_so_far[0],
         count,
         seconds,
         seconds / count,
+        seconds / count * 24 / OUTPUT_HOURS,
     )
 
   return on_chunk

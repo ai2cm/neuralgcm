@@ -34,7 +34,7 @@ import xarray
 _SIX_HOURS = np.timedelta64(6, 'h')
 _STEPS = len(fields.LEAD_HOURS) - 1
 # ERA5's ocean surface, which every model takes as dynamic inputs (forcings)
-SEA_SURFACE_VARIABLES = ('sea_surface_temperature', 'sea_ice_cover')
+SEA_SURFACE_VARIABLES = fields.OCEAN_VARIABLES
 
 # where terrax's trainer keeps the model's config in a run's root checkpoint metadata
 # (`terrax.training.checkpointing._MODEL_CONFIG_KEY`)

@@ -7,6 +7,7 @@
 #   DRY_RUN=1 ...                                     print gantry's spec without submitting
 #   PRIORITY=normal MIN_RUNTIME=4h ...                beaker priority (default low) and the runtime guaranteed
 #                                                     before preemption (default 2h)
+#   CLUSTERS=ai2/cm-nimbus ...                        the clusters it may run on (default ai2/cm-droplet ai2/cm-nimbus)
 #
 # NAME names the beaker experiment and the wandb run (ai2cm/ngcm-era5, or WANDB_ENTITY/WANDB_PROJECT); WANDB_USERNAME
 # attributes the run to you, since the key (wandb-api-key-ai2cm-sa) is a service account's. OUTPUT_DIR receives the
@@ -20,6 +21,8 @@
 #       --plus-checkpoints-dir gs://ngcm-intermediate/plus/runs/plus-muon5e-4-pf0-clipramp/checkpoints --step 25000
 #   ... google-stochastic_precip_2_8_deg gs://ngcm-intermediate/baseline/scoring/google-stochastic_precip_2_8_deg -- \
 #       --released gs://neuralgcm/models/v1_precip/stochastic_precip_2_8_deg.pkl
+#   ... google-v2.0_coupled_atm_ocean_1_4_deg gs://ngcm-intermediate/baseline/scoring/google-v2.0_coupled_atm_ocean_1_4_deg -- \
+#       --released-v2 gs://neuralgcm/models/v2.0_coupled_atm_ocean_1_4_deg
 #
 # Always ai2/cm-droplet (L4) or ai2/cm-nimbus (H100), the former ai2/cm-cloud; workspace ai2/ngcm, one GPU.
 set -euo pipefail
@@ -46,8 +49,6 @@ args=(
   --description "NeuralGCM checkpoint scoring: $NAME (commit $(git rev-parse --short HEAD))"
   --beaker-image "$(cat "$ROOT/ai2/latest_deps_only_image.txt")"
   --workspace ai2/ngcm
-  --cluster ai2/cm-droplet
-  --cluster ai2/cm-nimbus
   --priority "${PRIORITY:-low}"
   --min-runtime "${MIN_RUNTIME:-2h}"
   --budget ai2/atec-climate
@@ -62,6 +63,7 @@ args=(
   --install "bash ai2/scripts/gantry_install.sh"  # a command: gantry sources a bare script path, breaking its $0
   --yes
 )
+for cluster in ${CLUSTERS:-ai2/cm-droplet ai2/cm-nimbus}; do args+=(--cluster "$cluster"); done
 if [[ -n "${DRY_RUN:-}" ]]; then args+=(--dry-run); fi
 gantry run "${args[@]}" -- \
   python ai2/scripts/evaluation/score_checkpoint.py "$OUTPUT_DIR" \

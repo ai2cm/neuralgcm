@@ -1,9 +1,11 @@
-"""Scores a demo-config or neuralgcm.plus training checkpoint (EMA weights), or Google's released NeuralGCM, on 7-day
-forecasts against ERA5, and logs the scores to Weights & Biases as an inference run.
+"""Scores a demo-config or neuralgcm.plus training checkpoint (EMA weights), or Google's released NeuralGCM (v1, or
+the v2 coupled model), on 7-day forecasts against ERA5, and logs the scores to Weights & Biases as an inference run.
 
   python ai2/scripts/evaluation/score_checkpoint.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
   python ai2/scripts/evaluation/score_checkpoint.py OUTPUT_DIR --plus-checkpoints-dir DIR --step STEP [--group NAME]
   python ai2/scripts/evaluation/score_checkpoint.py OUTPUT_DIR --released CKPT.pkl
+  python ai2/scripts/evaluation/score_checkpoint.py OUTPUT_DIR --released-v2 CKPT_DIR
+      [--initial-conditions-cache DIR|none] [--v2-spectral-precision highest|dinosaur_default]
       [--name NAME] [--n-starts 64] [--members 2] [--first K] [--start-dates ISO,ISO,...]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
 
@@ -13,15 +15,20 @@ The forecasts (`ngcm_tools.scoring.forecasts`) run from `--n-starts` start dates
 `--first K` scores only the first K start dates, for a quick check. A training checkpoint's model is built from
 the config its run keeps beside its checkpoints (`metadata/_ROOT_METADATA`); a run that has lost it, as a run resumed
 on gs:// does, is refused. A plus training checkpoint's model is built from the `config.yaml` its run keeps beside its
-checkpoints (`ngcm_tools.scoring.plus_forecasts`). The scores
+checkpoints (`ngcm_tools.scoring.plus_forecasts`). Google's released v2 model (an Orbax checkpoint directory such as
+gs://neuralgcm/models/v2.0_coupled_atm_ocean_1_4_deg; `ngcm_tools.scoring.released_v2`) runs on TL127 without
+forcings, its ocean predicted: it assimilates ARCO ERA5 regridded to TL127, each start's cached in
+`--initial-conditions-cache` and read ahead while earlier starts run, and is observed on TL63 by its own operators,
+so scored against the same ERA5 as every other model; its spectral transforms run at `--v2-spectral-precision` on
+GPUs (default highest, as Google's v1 models need). The scores
 (`ngcm_tools.scoring.metrics`) are written to OUTPUT_DIR (local or gs://): `skill.nc` (RMSE, ensemble-mean
 RMSE, CRPS and global-mean bias by field and lead), `scores_per_start.nc` (the area means of each start date)
 and `bias_maps.nc` (forecast minus ERA5 at days 1, 3 and 7).
 
 The wandb run (`ngcm_tools.scoring.wandb_logging`, keyed as ACE's inference runs) is named NAME (default: the group and the step, or the
 released checkpoint's file name) and grouped under the training run's name: `--group`, or else the name of the wandb
-run whose id the training run directory (the parent of DIR) keeps, or for a plus run the wandb name in its config. Google's released model is grouped as
-`google-released` and tagged `reference`. It refuses to start from uncommitted or unpushed source, or submodules off their pins
+run whose id the training run directory (the parent of DIR) keeps, or for a plus run the wandb name in its config.
+Google's released models (v1 and v2) are grouped as `google-released` and tagged `reference`. It refuses to start from uncommitted or unpushed source, or submodules off their pins
 (`ngcm_tools.provenance`), unless --allow-unreproducible. The entity and project default to
 WANDB_ENTITY and WANDB_PROJECT. --no-wandb writes only the files.
 """
@@ -43,6 +50,7 @@ from ngcm_tools.scoring import fields
 from ngcm_tools.scoring import forecasts
 from ngcm_tools.scoring import metrics
 from ngcm_tools.scoring import plus_forecasts
+from ngcm_tools.scoring import released_v2
 from ngcm_tools.scoring import wandb_logging
 import pandas as pd
 import wandb
@@ -94,7 +102,7 @@ def _group(
 ) -> str:
   if args.group:
     return args.group
-  if args.released:
+  if args.released or args.released_v2:
     return RELEASED_GROUP
   if args.plus_checkpoints_dir:
     wandb_config = plus_forecasts.run_config(args.plus_checkpoints_dir).wandb
@@ -137,6 +145,13 @@ def main() -> None:
   model.add_argument(
       '--released', help="a pickled checkpoint of Google's released NeuralGCM"
   )
+  model.add_argument(
+      '--released-v2',
+      help=(
+          "an Orbax checkpoint directory of Google's released v2 coupled"
+          f' NeuralGCM, e.g. {released_v2.DEFAULT_CHECKPOINT}'
+      ),
+  )
   parser.add_argument(
       '--step',
       type=int,
@@ -164,6 +179,23 @@ def main() -> None:
       type=int,
       default=None,
       help='score only the first K start dates',
+  )
+  parser.add_argument(
+      '--initial-conditions-cache',
+      default=released_v2.INITIAL_CONDITIONS_CACHE,
+      help=(
+          "where the v2 model's TL127 initial conditions are cached, local or"
+          " gs://; 'none' for no cache (with --released-v2)"
+      ),
+  )
+  parser.add_argument(
+      '--v2-spectral-precision',
+      default='highest',
+      choices=tuple(released_v2.SPECTRAL_PRECISIONS),
+      help=(
+          "dinosaur's float32 matmul algorithm for the v2 model's spectral"
+          ' transforms (with --released-v2)'
+      ),
   )
   parser.add_argument(
       '--matmul-precision',
@@ -194,7 +226,8 @@ def main() -> None:
   training_checkpoints = args.checkpoints_dir or args.plus_checkpoints_dir
   if training_checkpoints and args.step is None:
     parser.error('--checkpoints-dir and --plus-checkpoints-dir need --step')
-  if args.released and args.step is not None:
+  released = args.released or args.released_v2
+  if released and args.step is not None:
     parser.error('--step is for --checkpoints-dir or --plus-checkpoints-dir')
 
   _log_progress()
@@ -218,7 +251,24 @@ def main() -> None:
   output_dir = args.output_dir.rstrip('/')
 
   data = forecasts.Era5()
-  if args.released:
+  if args.released_v2:
+    initial_conditions = released_v2.InitialConditions(
+        None
+        if args.initial_conditions_cache == 'none'
+        else args.initial_conditions_cache
+    )
+    initial_conditions.prefetch(starts)
+    forecaster = released_v2.V2Forecaster(
+        released_v2.load_model(args.released_v2, args.v2_spectral_precision),
+        data,
+        initial_conditions,
+    )
+    name = (
+        args.name
+        or 'google-' + pathlib.PurePath(args.released_v2.rstrip('/')).name
+    )
+    model_kind = 'released_v2'
+  elif args.released:
     forecaster = forecasts.ReleasedModelForecaster(args.released, data)
     name = args.name or 'google-' + pathlib.PurePath(args.released).stem
     model_kind = 'released'
@@ -262,9 +312,15 @@ def main() -> None:
   }
   config = {
       'model': model_kind,
-      'checkpoint_path': args.released or training_checkpoints,
+      'checkpoint_path': released or training_checkpoints,
       'step': args.step,
-      'use_ema': not args.released,
+      'use_ema': not released,
+      'v2_spectral_precision': (
+          args.v2_spectral_precision if args.released_v2 else None
+      ),
+      'initial_conditions_cache': (
+          args.initial_conditions_cache if args.released_v2 else None
+      ),
       'training_run_id': training_run_id,
       'start_dates': [start.isoformat() for start in starts],
       'n_ensemble_members': args.members,
@@ -322,7 +378,7 @@ def main() -> None:
       group=group,
       config=config,
       output_dir=output_dir,
-      reference=bool(args.released),
+      reference=bool(released),
       source_problems=source_problems,
   ) as run:
     wandb_logging.log_scores(run, skill, bias_maps)

@@ -1,11 +1,13 @@
 """Runs a demo-config or neuralgcm.plus training checkpoint (EMA weights), or Google's released NeuralGCM, freely for a
-year from ERA5, forced by ERA5's observed sea surface, to test its stability; and logs it to Weights & Biases as an
-inference run.
+year from ERA5, forced by ERA5's observed sea surface, or Google's released v2 coupled NeuralGCM with its own ocean,
+to test its stability; and logs it to Weights & Biases as an inference run.
 
   python ai2/scripts/evaluation/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
   python ai2/scripts/evaluation/free_run.py OUTPUT_DIR --plus-checkpoints-dir DIR --step STEP [--group NAME]
   python ai2/scripts/evaluation/free_run.py OUTPUT_DIR --released CKPT.pkl
-      [--name NAME] [--start 2020-01-01T00] [--days 366] [--seeds 0,1,2,3,4,5] [--chunk-days 61]
+  python ai2/scripts/evaluation/free_run.py OUTPUT_DIR --released-v2 CKPT_DIR [--initial-conditions-cache DIR|none]
+      [--v2-spectral-precision highest|dinosaur_default]
+      [--name NAME] [--start 2020-01-01T00] [--days 366] [--seeds 0,1,2,3,4,5] [--chunk-days 61] [--no-resume]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
 
 Each seed's run (`ngcm_tools.free_run`) assimilates ERA5 at `--start` and advances 6 h at a time, given ERA5's 6-hourly
@@ -18,11 +20,26 @@ The model is built as score_checkpoint.py builds it. A plus checkpoint is restor
 queries, with its inputs and forcings read from the run's ERA5 stores, which must be the scorer's; its wandb group
 defaults to the run's wandb name in its config.
 
+Google's released v2 model (`--released-v2`, an Orbax checkpoint directory such as
+gs://neuralgcm/models/v2.0_coupled_atm_ocean_1_4_deg; `ngcm_tools.scoring.released_v2`) is a coupled
+ocean-atmosphere model on TL127 that takes no forcings: it assimilates ARCO ERA5 regridded to TL127 at `--start`
+(cached per time in `--initial-conditions-cache`), its ocean predicts sea surface temperature and sea ice, and it is
+observed on TL63 by its own operators (`free_run.CoupledV2Runner`). Its spectral transforms run at
+`--v2-spectral-precision` on GPUs (default highest, as Google's v1 models need).
+
+Each seed's progress (the model's state after each chunk, and its diagnostics so far) is saved to
+OUTPUT_DIR/seed{N}/progress.pkl (`free_run.SeedCheckpoints`): run again with the same arguments, as a preempted beaker
+job is, the script carries each seed on from its last chunk, and does not rerun seeds that have ended or ERA5's
+diagnostics once written; arguments that change the run (model, start, days, chunk days) are refused against saved
+progress. --no-resume neither saves nor reads it.
+
 Written to OUTPUT_DIR (local or gs://): `seed{N}/timeseries.nc` (6-hourly area-weighted global means of T850, Z500,
 6 h precipitation and, where the model has it, 2 m temperature; the mean 850 hPa zonal wind over 5S-5N, 160-250E;
-and whether each output was finite), `seed{N}/monthly_maps.nc` (monthly means of T850, Z500, U850 and precipitation
-over the finite outputs), the same of ERA5 at the same times in `era5/`, and `summary.json` (per seed, the hours run
-and the first hour not finite, null if none), rewritten as each seed ends.
+whether each output was finite; and for the v2 model the mean sea surface temperature over the ocean and each
+hemisphere's sea ice area and extent, on the TL63 points that are ocean in both ERA5 and the model),
+`seed{N}/monthly_maps.nc` (monthly means of T850, Z500, U850 and precipitation, and for the v2 model sea surface
+temperature and sea ice cover, over the finite outputs), the same of ERA5 at the same times in `era5/`, and
+`summary.json` (per seed, the hours run and the first hour not finite, null if none), rewritten as each seed ends.
 
 The wandb run (job type inference; in a beaker job, noted with the experiment's page) is named and grouped as
 score_checkpoint.py's, keeps each seed's `days_finite/seed{N}` and their `min_days_finite` in its summary, and logs
@@ -37,14 +54,18 @@ import logging
 import os
 import pathlib
 
+from etils import epath
 import jax
+import numpy as np
 from ngcm_tools import free_run
 from ngcm_tools import jobs
 from ngcm_tools import provenance
 from ngcm_tools.scoring import forecasts
 from ngcm_tools.scoring import plus_forecasts
+from ngcm_tools.scoring import released_v2
 from ngcm_tools.scoring import wandb_logging
 import pandas as pd
+import xarray
 
 
 def _seeds(text: str) -> list[int]:
@@ -67,6 +88,26 @@ def _plus_group(checkpoints_dir: str) -> str:
   return wandb_config.name
 
 
+def _written_era5_series(
+    path: str,
+    start: pd.Timestamp,
+    steps: int,
+    names: tuple[str, ...],
+    resume: bool,
+) -> xarray.Dataset | None:
+  """ERA5's time series as an earlier job of this run wrote it to `path`, if `resume` and it has the run's times and
+  fields."""
+  if not resume or not epath.Path(path).exists():
+    return None
+  written = jobs.read_netcdf(path)
+  times = free_run.output_times(start, steps)
+  if not np.array_equal(written.time.values, times.values) or not all(
+      name in written for name in names if name in free_run.SERIES_FIELDS
+  ):
+    return None
+  return written
+
+
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
   parser.add_argument(
@@ -83,6 +124,13 @@ def main() -> None:
   )
   model.add_argument(
       '--released', help="a pickled checkpoint of Google's released NeuralGCM"
+  )
+  model.add_argument(
+      '--released-v2',
+      help=(
+          "an Orbax checkpoint directory of Google's released v2 coupled"
+          f' NeuralGCM, e.g. {released_v2.DEFAULT_CHECKPOINT}'
+      ),
   )
   parser.add_argument(
       '--step',
@@ -118,6 +166,28 @@ def main() -> None:
       help='the days run per jitted call',
   )
   parser.add_argument(
+      '--initial-conditions-cache',
+      default=released_v2.INITIAL_CONDITIONS_CACHE,
+      help=(
+          "where the v2 model's TL127 initial conditions are cached, local or"
+          " gs://; 'none' for no cache (with --released-v2)"
+      ),
+  )
+  parser.add_argument(
+      '--v2-spectral-precision',
+      default='highest',
+      choices=tuple(released_v2.SPECTRAL_PRECISIONS),
+      help=(
+          "dinosaur's float32 matmul algorithm for the v2 model's spectral"
+          ' transforms (with --released-v2)'
+      ),
+  )
+  parser.add_argument(
+      '--no-resume',
+      action='store_true',
+      help="neither save each seed's progress nor carry on from it",
+  )
+  parser.add_argument(
       '--matmul-precision',
       default='highest',
       choices=('default', 'high', 'highest'),
@@ -142,7 +212,8 @@ def main() -> None:
   args = parser.parse_args()
   if (args.checkpoints_dir or args.plus_checkpoints_dir) and args.step is None:
     parser.error('--checkpoints-dir and --plus-checkpoints-dir need --step')
-  if args.released and args.step is not None:
+  released = args.released or args.released_v2
+  if released and args.step is not None:
     parser.error('--step is for --checkpoints-dir and --plus-checkpoints-dir')
   if args.days < 1 or args.chunk_days < 1:
     parser.error('--days and --chunk-days must be at least 1')
@@ -170,7 +241,25 @@ def main() -> None:
   chunk_steps = args.chunk_days * 24 // free_run.OUTPUT_HOURS
 
   data = forecasts.Era5()
-  if args.released:
+  ocean = None
+  if args.released_v2:
+    runner = free_run.v2_runner(
+        released_v2.load_model(args.released_v2, args.v2_spectral_precision),
+        data,
+        released_v2.InitialConditions(
+            None
+            if args.initial_conditions_cache == 'none'
+            else args.initial_conditions_cache
+        ),
+        start,
+    )
+    # ERA5's ocean is compared with the model's on the points both have
+    ocean = runner.ocean(start)
+    name = (
+        args.name
+        or 'google-' + pathlib.PurePath(args.released_v2.rstrip('/')).name
+    )
+  elif args.released:
     runner = free_run.released_runner(
         forecasts.load_released_model(args.released),
         data,
@@ -193,21 +282,30 @@ def main() -> None:
     )
   config = {
       'model': (
-          'released'
+          'released_v2'
+          if args.released_v2
+          else 'released'
           if args.released
           else 'plus_checkpoint'
           if args.plus_checkpoints_dir
           else 'training_checkpoint'
       ),
-      'checkpoint_path': args.released or checkpoints_dir,
+      'checkpoint_path': released or checkpoints_dir,
       'step': args.step,
-      'use_ema': not args.released,
+      'use_ema': not released,
       'training_run_id': training_run_id,
       'start': start.isoformat(),
       'days': args.days,
       'seeds': args.seeds,
       'chunk_days': args.chunk_days,
       'matmul_precision': args.matmul_precision,
+      'v2_spectral_precision': (
+          args.v2_spectral_precision if args.released_v2 else None
+      ),
+      'initial_conditions_cache': (
+          args.initial_conditions_cache if args.released_v2 else None
+      ),
+      'resume': not args.no_resume,
       'fields': list(runner.names),
       'experiment_dir': output_dir,
       'sources': sources,
@@ -219,6 +317,24 @@ def main() -> None:
       flush=True,
   )
 
+  checkpoints = (
+      None
+      if args.no_resume
+      else free_run.SeedCheckpoints(
+          output_dir,
+          {
+              key: config[key]
+              for key in (
+                  'model',
+                  'checkpoint_path',
+                  'step',
+                  'start',
+                  'days',
+                  'chunk_days',
+              )
+          },
+      )
+  )
   outcomes, series = [], {}
   longitude, latitude = (
       data.pressure.longitude.values,
@@ -234,6 +350,7 @@ def main() -> None:
         chunk_steps,
         diagnostics,
         on_chunk=free_run.log_seed_progress(seed),
+        checkpoints=checkpoints,
     )
     outcomes.append(outcome)
     series[f'seed{seed}'] = diagnostics.series()
@@ -249,10 +366,25 @@ def main() -> None:
     )
     logging.info('seed %d: %s', seed, outcome)
 
-  era5 = free_run.era5_diagnostics(data, start, steps, chunk_steps)
-  series['era5'] = era5.series()
-  jobs.write_netcdf(series['era5'], f'{output_dir}/era5/timeseries.nc')
-  jobs.write_netcdf(era5.monthly_maps(), f'{output_dir}/era5/monthly_maps.nc')
+  # ERA5's fields where the model has them, its atmosphere's in any case
+  era5_names = free_run.ATMOSPHERE_FIELDS + tuple(
+      name for name in runner.names if name in free_run.OCEAN_FIELDS
+  )
+  era5_series_path = f'{output_dir}/era5/timeseries.nc'
+  written = _written_era5_series(
+      era5_series_path, start, steps, era5_names, checkpoints is not None
+  )
+  if written is not None:
+    logging.info('ERA5 diagnostics already written to %s', era5_series_path)
+    series['era5'] = written
+  else:
+    era5 = free_run.era5_diagnostics(
+        data, start, steps, chunk_steps, era5_names, ocean
+    )
+    series['era5'] = era5.series()
+    # the maps first: the series' presence marks both written
+    jobs.write_netcdf(era5.monthly_maps(), f'{output_dir}/era5/monthly_maps.nc')
+    jobs.write_netcdf(series['era5'], era5_series_path)
   logging.info('wrote %s', output_dir)
   if args.no_wandb:
     return
@@ -263,7 +395,7 @@ def main() -> None:
       group=group,
       config=config,
       output_dir=output_dir,
-      reference=bool(args.released),
+      reference=bool(released),
       source_problems=source_problems,
   ) as run:
     free_run.log_to_wandb(run, outcomes, series)
