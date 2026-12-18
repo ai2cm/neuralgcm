@@ -2,12 +2,12 @@
 
 An inference checkpoint is a directory holding a model's configuration, its
 constants (the moving average of its parameters over training, normalization
-statistics and every other variable that is not simulation state or a dynamic
-input) and the model data it was built from. `load` builds the model from the
-checkpoint alone, without the training configuration or the files the model
-data was read from. It does not hold the parameters being optimized or the
-optimizer state, so training cannot resume from it: that is what training
-checkpoints are for.
+statistics and every other variable of the model, whose modules hold no
+simulation state) and the model data it was built from. `load` builds the
+model from the checkpoint alone, without the training configuration or the
+files the model data was read from. It does not hold the parameters being
+optimized or the optimizer state, so training cannot resume from it: that is
+what training checkpoints are for.
 
 Layout
 ------
@@ -27,7 +27,7 @@ The directory is an orbax checkpoint of two items:
     dimension names of the coordax `Field` whose data it is, or null if the
     variable holds a plain array.
 - `arrays`: arrays, nested by the `/`-separated parts of their names:
-  - `variables/<name>`: the model's constants, `nnx_adapter.CONSTANTS`, with
+  - `variables/<name>`: the model's constants, all of its variables, with
     the parameters among them replaced by those given to `save`;
   - `model_data/surface/<variable>` and
     `model_data/scales/<table>/<variable>`: the model data.
@@ -38,7 +38,7 @@ Names of variables
 A variable is named by its path in the model: the attribute names of the
 modules it is in and its own, with the key or position of each module or
 variable held in a dict or list, joined by `/`, such as
-`physics_step/learned_physics/module/nodal_tendency_transform/tower/neural_net/encode/kernel`.
+`atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/decode/kernel`.
 A variable whose value is an array or a coordax `Field` is stored as one array
 under its name: of a field, its `data`, whose coordinates at load are those of
 the model built from the config, checked against the stored dimension names. A
@@ -93,7 +93,6 @@ from flax import nnx
 import jax
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
-from neuralgcm.plus import nnx_adapter
 import numpy as np
 import orbax.checkpoint as ocp
 from terrax.core import parallelism
@@ -126,8 +125,9 @@ _Entry = Any
 # terrax's checkpoints (`terrax.core.checkpointing`) are not used: its
 # `save_checkpoint` takes an `api.Model` with the Fiddle config it rebuilds
 # the model from, so it cannot hold a dacite `ModelConfig`. Its state
-# handling would not fit either. It saves the same variables,
-# `nnx_adapter.CONSTANTS`, as the pytree of an `nnx.State` with orbax's
+# handling would not fit either. It saves the model's variables other than
+# simulation state and dynamic inputs, which a plus model's modules do not
+# hold, so the same variables as here, as the pytree of an `nnx.State` with orbax's
 # `PyTreeSave`, and restores into that pytree with `construct_restore_args`.
 # Its keys are pytree paths, which for a field-valued variable end in the
 # indices of coordax's flattening of `Field`, and the restore casts to the
@@ -317,7 +317,7 @@ def _set_constants(
     dims: The `variables` entry of the checkpoint's `config` item.
     saved: The arrays of the checkpoint's `variables`, nested by name.
   """
-  state = nnx.state(model, nnx_adapter.CONSTANTS)
+  state = nnx.state(model)
   flat_saved = _flat(saved)
   _check_arrays(_variable_entries(state), dims, flat_saved)
   updates = []
@@ -367,9 +367,7 @@ _LAUNCH_FIELDS = ('remat',)
 def _stored_config(config: model_lib.ModelConfig) -> dict[str, Any]:
   """Returns the fields of `config` an inference checkpoint stores."""
   stored = dataclasses.asdict(config)
-  for name in _LAUNCH_FIELDS:
-    del stored[name]
-  return stored
+  return {k: v for k, v in stored.items() if k not in _LAUNCH_FIELDS}
 
 
 def save(
@@ -404,7 +402,7 @@ def save(
         f' {sorted(map(_name, expected - given))}, unexpected'
         f' {sorted(map(_name, given - expected))}.'
     )
-  state = nnx.merge_state(nnx.state(model, nnx_adapter.CONSTANTS), parameters)
+  state = nnx.merge_state(nnx.state(model), parameters)
   variables, dims = {}, {}
   for name, entry in _variable_entries(state).items():
     array, dims[name] = _array_and_dims(entry, name)

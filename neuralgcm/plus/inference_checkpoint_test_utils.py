@@ -31,8 +31,8 @@ from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import inference_checkpoint
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import test_utils
+from neuralgcm.plus import train
 from neuralgcm.plus import training_test_utils
 from neuralgcm.plus.scripts import make_demo_model_data
 import numpy as np
@@ -64,9 +64,7 @@ _FORCING_HOURS = 2
 # Constants other than parameters and normalization statistics, which are
 # otherwise built from the config and model data.
 _OTHER_CONSTANTS = nnx.All(
-    nnx_adapter.CONSTANTS,
-    nnx.Not(nnx.Param),
-    nnx.Not(nnx_adapter.NORMALIZATION_STATISTICS),
+    nnx.Not(nnx.Param), nnx.Not(train.NORMALIZATION_STATISTICS)
 )
 
 
@@ -261,9 +259,7 @@ def digests(model: model_lib.Model) -> dict[str, dict[str, Any]]:
   dict-valued variable; a field's digest is that of its data.
   """
   result = {}
-  for path, variable in nnx.to_flat_state(
-      nnx.state(model, nnx_adapter.CONSTANTS)
-  ):
+  for path, variable in nnx.to_flat_state(nnx.state(model)):
     value = variable.get_value()
     # Values are arrays, fields or dicts of them.
     entries = value.items() if isinstance(value, dict) else [(None, value)]
@@ -275,9 +271,9 @@ def digests(model: model_lib.Model) -> dict[str, dict[str, Any]]:
       result[name] = {
           'shape': list(data.shape),
           'dtype': str(data.dtype),
-          'sha256': hashlib.sha256(
-              np.ascontiguousarray(data).tobytes()
-          ).hexdigest(),
+          'sha256': (
+              hashlib.sha256(np.ascontiguousarray(data).tobytes()).hexdigest()
+          ),
       }
   return result
 
