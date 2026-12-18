@@ -1,4 +1,4 @@
-"""What the inference scripts of ai2/scripts/atmosphere share: their logging, writing files locally or to gs://, and
+"""What the inference scripts of ai2/scripts/evaluation share: their logging, writing files locally or to gs://, and
 naming the training run a checkpoint's wandb run is grouped under."""
 
 import argparse
