@@ -140,11 +140,14 @@ class TrainState:
     opt_state: State of the optimizer, of the trainable parameters only.
     ema_params: Exponential moving average of `params` over training steps.
       That of a frozen parameter is the parameter.
+    skipped_steps: Number of training steps skipped because their loss,
+      gradient or update was not finite, see `Trainer.skip_non_finite`.
   """
 
   params: nnx.State
   opt_state: optax.OptState
   ema_params: nnx.State
+  skipped_steps: jax.Array
 
 
 def variable_name(path: tuple[Any, ...]) -> str:
@@ -152,7 +155,7 @@ def variable_name(path: tuple[Any, ...]) -> str:
 
   A variable is named by its path: module and variable attribute names, with
   dict keys and list positions, joined by `/`, e.g.
-  `physics_step/learned_physics/module/nodal_tendency_transform/tower/neural_net/encode/kernel`.
+  `atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/encode/kernel`.
   """
   return '/'.join(map(str, path))
 
@@ -174,8 +177,15 @@ def parameter_names(model: nnx.Module) -> list[str]:
 
 TrainStepFn = Callable[
     [TrainState, int | jax.Array, Datasets, Datasets],
-    tuple[TrainState, jax.Array],
+    tuple[TrainState, jax.Array, jax.Array, jax.Array],
 ]
+
+
+def _all_finite(tree) -> jax.Array:
+  """Returns whether every element of the arrays of `tree` is finite."""
+  return jnp.all(
+      jnp.asarray([jnp.isfinite(x).all() for x in jax.tree.leaves(tree)])
+  )
 
 
 def _vectorized(
@@ -432,6 +442,11 @@ class Trainer:
       `create_training_mesh` makes. Parameters are replicated over its
       devices. Defaults to an unsharded mesh.
     remat: Rematerialization of rollouts.
+    skip_non_finite: Whether a step whose loss or gradient global norm is not
+      finite, or whose update leaves the parameters, the optimizer state or
+      the moving average with a non-finite value (e.g. by overflowing), leaves
+      them all unchanged, counting the step in `TrainState.skipped_steps`.
+      Otherwise such a step is applied like any other.
   """
 
   optimizer: optax.GradientTransformation
@@ -446,6 +461,7 @@ class Trainer:
   )
   mesh: parallelism.Mesh = dataclasses.field(default_factory=parallelism.Mesh)
   remat: RematConfig = dataclasses.field(default_factory=RematConfig)
+  skip_non_finite: bool = dataclasses.field(kw_only=True)
 
   def __post_init__(self):
     if self.ema_num_steps < 1:
@@ -517,7 +533,12 @@ class Trainer:
           'trainable_parameters matches no parameter of the model.'
       )
     return self._replicated(
-        TrainState(params, self.optimizer.init(trainable), params)
+        TrainState(
+            params,
+            self.optimizer.init(trainable),
+            params,
+            jnp.zeros((), jnp.int32),
+        )
     )
 
   def _rng(
@@ -538,7 +559,10 @@ class Trainer:
     The function takes the training state, the index of the step, from which
     the keys of the ensemble are drawn, and the inputs and forcings of a batch,
     see `rollout_loss`, with a batch axis named `batch`. It returns the
-    training state after the step and the loss before it.
+    training state after the step, the loss before it, the global norm of the
+    gradient of that loss and whether the parameters, optimizer state and
+    moving average that the step's update makes are all finite, whether or not
+    the step is skipped, see `skip_non_finite`.
 
     Args:
       model: Model whose parameters are trained. Its parameters are replaced by
@@ -581,11 +605,30 @@ class Trainer:
       ema_trainable = jax.tree.map(
           lambda e, p: decay * e + (1 - decay) * p, ema_trainable, trainable
       )
+      grad_norm = optax.global_norm(grads)
       # optax types the updated params as a generic pytree, not a state.
       params = nnx.merge_state(trainable, frozen)  # pyrefly: ignore[bad-argument-type]
       ema_params = nnx.merge_state(ema_trainable, frozen)
-      state = TrainState(params, opt_state, ema_params)
-      return self._replicated(state), loss
+      new_state = TrainState(params, opt_state, ema_params, state.skipped_steps)
+      # A finite loss and gradient can still make a non-finite update, e.g.
+      # by overflowing.
+      updated_finite = _all_finite((params, opt_state, ema_params))
+      if self.skip_non_finite:
+        # optax.apply_if_finite is not used: it checks only the gradient, not
+        # the loss or the update, it cannot keep the moving average from
+        # moving, and after `max_consecutive_errors` non-finite gradients it
+        # applies them rather than skipping.
+        # A NaN loss can have a finite gradient, e.g. from NaN targets.
+        finite = jnp.isfinite(grad_norm) & jnp.isfinite(loss) & updated_finite
+        new_state = jax.tree.map(
+            lambda new, old: jnp.where(finite, new, old), new_state, state
+        )
+        new_state = dataclasses.replace(
+            new_state,
+            skipped_steps=state.skipped_steps
+            + jnp.logical_not(finite).astype(jnp.int32),
+        )
+      return self._replicated(new_state), loss, grad_norm, updated_finite
 
     def train_step(state, step, inputs, forcings):
       return jitted_step(state, step, inputs, forcings, states)

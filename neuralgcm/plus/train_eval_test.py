@@ -7,7 +7,6 @@ from flax import nnx
 import numpy as np
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import train
-from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 import pytest
 
@@ -58,14 +57,11 @@ class EvaluationTest(absltest.TestCase):
 
     loader = reference.data_loader
     assert loader.parallelism_mesh is not None
-    plus_trainer = training.Trainer(
-        optimizer=training_test_utils.DEMO_OPTIMIZER,
-        loss=stage.loss,
-        queries_spec=stage.queries_spec,
-        ensemble_axis=training_test_utils.ENSEMBLE,
+    plus_trainer = training_test_utils.plus_trainer(
+        stage,
+        training_test_utils.DEMO_OPTIMIZER,
         ema_num_steps=training_test_utils.EMA_NUM_STEPS,
         trainable_parameters=nnx.Param,
-        random_process_rng_seed=stage.random_process_rng_seed,
         mesh=loader.parallelism_mesh,
     )
     state = plus_trainer.init(model)
