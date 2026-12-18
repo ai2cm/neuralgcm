@@ -5,6 +5,7 @@ inference run.
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
       [--model-config CONFIG.json] [--allow-model-config-mismatch]
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --plus-checkpoints-dir DIR --step STEP [--group NAME]
+      [--fluxes FLUX_STORE [--daily-flux-maps SEEDS]]
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --released CKPT.pkl
       [--name NAME] [--start 2020-01-01T00] [--days 366] [--seeds 0,1,2,3,4,5] [--chunk-days 61]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
@@ -25,6 +26,19 @@ Written to OUTPUT_DIR (local or gs://): `seed{N}/timeseries.nc` (6-hourly area-w
 and whether each output was finite), `seed{N}/monthly_maps.nc` (monthly means of T850, Z500, U850 and precipitation
 over the finite outputs), the same of ERA5 at the same times in `era5/`, and `summary.json` (per seed, the hours run
 and the first hour not finite, null if none), rewritten as each seed ends.
+
+With --fluxes FLUX_STORE (plus checkpoints of a model with a surface and top-of-atmosphere flux operator,
+`era5:surface_and_toa_fluxes`, only), the run also observes the model's 6-hour-mean fluxes and saves them as the
+flux-diagnostics demo models' free runs do (PR #69), under ACE2-ERA5's names and signs: DSWRFsfc and DLWRFsfc (ERA5's
+surface solar and thermal radiation downwards), USWRFsfc and ULWRFsfc (downwards minus net), USWRFtoa (FLUX_STORE's
+TOA incident solar radiation minus the predicted TOA net solar radiation), ULWRFtoa (minus the TOA net thermal
+radiation), LHTFLsfc and SHTFLsfc (minus ERA5's latent and sensible heat fluxes); W m-2, each the mean over the 6 h
+ending at its output, positive downward for the D* fluxes and upward for the rest. They go into `timeseries.nc`
+(global means) and `monthly_maps.nc`, of each seed and of ERA5, ERA5's derived the same way from FLUX_STORE, which
+must be the store the operator trained on. The fluxes do not count towards a seed's survival, which is judged on the
+same fields as without them. With --daily-flux-maps SEEDS, those seeds also write `seed{N}/daily_flux_maps.nc`, and
+ERA5 `era5/daily_flux_maps.nc`: the fluxes' daily-mean maps, each day from its 06 UTC output to the next day's 00 UTC
+one, about 100 MB per year.
 
 The wandb run (job type inference; in a beaker job, noted with the experiment's page) is named and grouped as
 score_checkpoint.py's, keeps each seed's `days_finite/seed{N}` and their `min_days_finite` in its summary, and logs
@@ -142,6 +156,25 @@ def main() -> None:
       help="jax's float32 matmul precision (jax_default_matmul_precision)",
   )
   parser.add_argument(
+      '--fluxes',
+      metavar='FLUX_STORE',
+      help=(
+          "observe the model's surface and top-of-atmosphere fluxes and write"
+          " them, with ERA5's from this 6-hour-mean flux store (the one the"
+          ' flux operator trained on; with --plus-checkpoints-dir)'
+      ),
+  )
+  parser.add_argument(
+      '--daily-flux-maps',
+      type=_seeds,
+      default=[],
+      metavar='SEEDS',
+      help=(
+          'comma-separated seeds whose daily-mean flux maps are written, with'
+          " ERA5's (with --fluxes)"
+      ),
+  )
+  parser.add_argument(
       '--wandb-entity', help='wandb user or team; default WANDB_ENTITY'
   )
   parser.add_argument(
@@ -171,6 +204,12 @@ def main() -> None:
     )
   if args.days < 1 or args.chunk_days < 1:
     parser.error('--days and --chunk-days must be at least 1')
+  if args.fluxes and not args.plus_checkpoints_dir:
+    parser.error('--fluxes is for --plus-checkpoints-dir')
+  if args.daily_flux_maps and not args.fluxes:
+    parser.error('--daily-flux-maps needs --fluxes')
+  if set(args.daily_flux_maps) - set(args.seeds):
+    parser.error('--daily-flux-maps must be among --seeds')
 
   jobs.log_progress()
   jax.config.update('jax_default_matmul_precision', args.matmul_precision)
@@ -204,7 +243,9 @@ def main() -> None:
     name = args.name or 'google-' + pathlib.PurePath(args.released).stem
     model_config_source = model_config_outcome = None
   elif args.plus_checkpoints_dir:
-    runner, _ = free_run.plus_runner(args.plus_checkpoints_dir, args.step, data)
+    runner, _ = free_run.plus_runner(
+        args.plus_checkpoints_dir, args.step, data, flux_store=args.fluxes
+    )
     name = args.name or f'{group}-step{args.step}'
     model_config_source = plus_forecasts.CONFIG_FILE
     model_config_outcome = None
@@ -246,6 +287,8 @@ def main() -> None:
       'seeds': args.seeds,
       'chunk_days': args.chunk_days,
       'matmul_precision': args.matmul_precision,
+      'flux_store': args.fluxes,
+      'daily_flux_map_seeds': args.daily_flux_maps,
       'fields': list(runner.names),
       'experiment_dir': output_dir,
       'sources': sources,
@@ -263,7 +306,14 @@ def main() -> None:
       data.pressure.latitude.values,
   )
   for seed in args.seeds:
-    diagnostics = free_run.Diagnostics(longitude, latitude, runner.names)
+    diagnostics = free_run.Diagnostics(
+        longitude,
+        latitude,
+        runner.names,
+        daily_names=(
+            free_run.FLUX_FIELDS if seed in args.daily_flux_maps else ()
+        ),
+    )
     outcome = free_run.run_seed(
         runner,
         start,
@@ -281,16 +331,36 @@ def main() -> None:
     jobs.write_netcdf(
         diagnostics.monthly_maps(), f'{output_dir}/seed{seed}/monthly_maps.nc'
     )
+    if diagnostics.daily_names:
+      jobs.write_netcdf(
+          diagnostics.daily_maps(),
+          f'{output_dir}/seed{seed}/daily_flux_maps.nc',
+      )
     jobs.write_text(
         json.dumps(free_run.summary(config, outcomes), indent=1, default=str),
         f'{output_dir}/summary.json',
     )
     logging.info('seed %d: %s', seed, outcome)
 
-  era5 = free_run.era5_diagnostics(data, start, steps, chunk_steps)
+  era5 = free_run.era5_diagnostics(
+      data,
+      start,
+      steps,
+      chunk_steps,
+      fluxes=(
+          free_run.era5_fluxes(free_run.open_flux_store(args.fluxes, data))
+          if args.fluxes
+          else None
+      ),
+      daily_fluxes=bool(args.daily_flux_maps),
+  )
   series['era5'] = era5.series()
   jobs.write_netcdf(series['era5'], f'{output_dir}/era5/timeseries.nc')
   jobs.write_netcdf(era5.monthly_maps(), f'{output_dir}/era5/monthly_maps.nc')
+  if args.daily_flux_maps:
+    jobs.write_netcdf(
+        era5.daily_maps(), f'{output_dir}/era5/daily_flux_maps.nc'
+    )
   logging.info('wrote %s', output_dir)
   if args.no_wandb:
     return
