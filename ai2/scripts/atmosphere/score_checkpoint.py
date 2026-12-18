@@ -2,7 +2,6 @@
 ERA5, and logs the scores to Weights & Biases as an inference run.
 
   python ai2/scripts/atmosphere/score_checkpoint.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
-      [--model-config CONFIG.json] [--allow-model-config-mismatch]
   python ai2/scripts/atmosphere/score_checkpoint.py OUTPUT_DIR --released CKPT.pkl
       [--name NAME] [--n-starts 64] [--members 2] [--first K] [--start-dates ISO,ISO,...]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
@@ -11,14 +10,8 @@ The forecasts (`ngcm_tools.scoring.forecasts`) run from `--n-starts` start dates
 2024-01-03 alternating 00 and 12 UTC (`forecasts.eval_start_dates`), or from the `--start-dates` given, with
 `--members` members each, with float32 matmuls at `--matmul-precision` (default highest: no TF32 on GPUs);
 `--first K` scores only the first K start dates, for a quick check. A training checkpoint's model is built from
-the config its run keeps beside its checkpoints; a run resumed on gs:// loses it, and its model is then built, with a
-warning, from `--model-config` (a serialized fiddle model config, as in a run's `metadata/_ROOT_METADATA` under
-`custom_metadata.fiddle_model_config`) or else from the demo config stored in the package
-(`forecasts.model_config_source`). A config whose parameters do not fit the checkpoint's is refused. A fallback
-config must also match the model the training run trained, as the run's record on wandb gives it (the trainer's fiddle
-config, `ngcm_tools.scoring.model_config_check`): on a mismatch, or if the run keeps no wandb id or wandb cannot
-give its record, scoring stops unless --allow-model-config-mismatch, and the outcome is recorded as the wandb
-config's `model_config_check`. The scores
+the config its run keeps beside its checkpoints (`metadata/_ROOT_METADATA`); a run that has lost it, as a run resumed
+on gs:// does, is refused. The scores
 (`ngcm_tools.scoring.metrics`) are written to OUTPUT_DIR (local or gs://): `skill.nc` (RMSE, ensemble-mean
 RMSE, CRPS and global-mean bias by field and lead), `scores_per_start.nc` (the area means of each start date)
 and `bias_maps.nc` (forecast minus ERA5 at days 1, 3 and 7).
@@ -45,7 +38,6 @@ from ngcm_tools import provenance
 from ngcm_tools.scoring import fields
 from ngcm_tools.scoring import forecasts
 from ngcm_tools.scoring import metrics
-from ngcm_tools.scoring import model_config_check
 from ngcm_tools.scoring import wandb_logging
 import pandas as pd
 
@@ -75,21 +67,6 @@ def main() -> None:
       '--step',
       type=int,
       help='the training step to score (with --checkpoints-dir)',
-  )
-  parser.add_argument(
-      '--model-config',
-      help=(
-          'a JSON model config to restore into if the run has lost its own'
-          ' (with --checkpoints-dir); default the stored demo config'
-      ),
-  )
-  parser.add_argument(
-      '--allow-model-config-mismatch',
-      action='store_true',
-      help=(
-          'restore into the fallback model config even if it differs from the'
-          " training run's model on wandb, or that cannot be checked"
-      ),
   )
   parser.add_argument(
       '--group', help="the wandb group: the training run's name"
@@ -139,15 +116,8 @@ def main() -> None:
   args = parser.parse_args()
   if args.checkpoints_dir and args.step is None:
     parser.error('--checkpoints-dir needs --step')
-  if args.released and (
-      args.step is not None
-      or args.model_config
-      or args.allow_model_config_mismatch
-  ):
-    parser.error(
-        '--step, --model-config and --allow-model-config-mismatch are for'
-        ' --checkpoints-dir'
-    )
+  if args.released and args.step is not None:
+    parser.error('--step is for --checkpoints-dir')
 
   jobs.log_progress()
   # On GPUs jax's default lets float32 matmuls run in TF32, which adds a lead-independent error to the released
@@ -176,14 +146,8 @@ def main() -> None:
     forecaster = forecasts.ReleasedModelForecaster(args.released, data)
     name = args.name or 'google-' + pathlib.PurePath(args.released).stem
   else:
-    check_fallback = model_config_check.FallbackCheck(
-        entity,
-        project,
-        training_run_id,
-        allow_mismatch=args.allow_model_config_mismatch,
-    )
     forecaster = forecasts.TrainingCheckpointForecaster(
-        args.checkpoints_dir, args.step, data, check_fallback, args.model_config
+        args.checkpoints_dir, args.step, data
     )
     name = (
         args.name
@@ -216,14 +180,6 @@ def main() -> None:
       'model': 'released' if args.released else 'training_checkpoint',
       'checkpoint_path': args.released or args.checkpoints_dir,
       'step': args.step,
-      # the config the model was built from: the run's own ('checkpoint'), 'stored_demo', or a --model-config file
-      'model_config_source': (
-          None if args.released else forecaster.model_config_source
-      ),
-      # whether a fallback config matched the training run's model on wandb (`model_config_check`)
-      'model_config_check': (
-          None if args.released else forecaster.model_config_check
-      ),
       'use_ema': not args.released,
       'training_run_id': training_run_id,
       'start_dates': [start.isoformat() for start in starts],
