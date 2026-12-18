@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Submits a checkpoint's free run (free_run.py) to beaker with gantry: the deps-only image in
 # ai2/latest_deps_only_image.txt, this repository cloned at the current commit (which must be pushed), and
-# gantry_install_scoring.sh installing it, its submodules and ai2/ngcm_tools onto the image.
+# ai2/scripts/gantry_install.sh installing it, its submodules and ai2/ngcm_tools onto the image.
 #
-#   WANDB_USERNAME=you ai2/scripts/atmosphere/gantry_free_run.sh NAME OUTPUT_DIR -- FREE_RUN_ARGS...
+#   WANDB_USERNAME=you ai2/scripts/evaluation/gantry_free_run.sh NAME OUTPUT_DIR -- FREE_RUN_ARGS...
 #   DRY_RUN=1 ...                                     print gantry's spec without submitting
 #   PRIORITY=normal MIN_RUNTIME=6h ...                beaker priority (default low) and the runtime guaranteed
 #                                                     before preemption (default 3h, MIN_RUNTIME_DEFAULT)
@@ -66,11 +66,11 @@ args=(
   --gpus 1
   --shared-memory 16GiB
   --system-python
-  --install "bash ai2/scripts/atmosphere/gantry_install_scoring.sh"  # a command: gantry sources a bare script path, breaking its $0
+  --install "bash ai2/scripts/gantry_install.sh"  # a command: gantry sources a bare script path, breaking its $0
   --yes
 )
 for cluster in ${CLUSTERS:-ai2/cm-droplet ai2/cm-nimbus}; do args+=(--cluster "$cluster"); done
 if [[ -n "${DRY_RUN:-}" ]]; then args+=(--dry-run); fi
 gantry run "${args[@]}" -- \
-  python ai2/scripts/atmosphere/free_run.py "$OUTPUT_DIR" \
+  python ai2/scripts/evaluation/free_run.py "$OUTPUT_DIR" \
     --wandb-entity "${WANDB_ENTITY:-ai2cm}" --wandb-project "${WANDB_PROJECT:-ngcm-era5}" --name "$NAME" "$@"

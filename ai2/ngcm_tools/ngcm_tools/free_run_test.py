@@ -267,6 +267,17 @@ class ResumeTest(absltest.TestCase):
       )
 
 
+def _band_areas(latitudes: np.ndarray) -> np.ndarray:
+  """The area of each latitude's band on the unit sphere, over 2 pi: bands run midway to the neighboring latitudes,
+  and to the poles at the ends."""
+  order = np.argsort(latitudes)
+  radians = np.deg2rad(latitudes[order])
+  bounds = np.concatenate(
+      [[-np.pi / 2], (radians[:-1] + radians[1:]) / 2, [np.pi / 2]]
+  )
+  return np.diff(np.sin(bounds))[np.argsort(order)]
+
+
 class OceanSeriesTest(absltest.TestCase):
 
   def test_sea_surface_temperature_is_averaged_over_the_ocean(self):
@@ -282,7 +293,7 @@ class OceanSeriesTest(absltest.TestCase):
     diagnostics.add(
         free_run.output_times(_START, 1), free_run.Chunk(np.array([True]), maps)
     )
-    weights = np.cos(np.deg2rad([-60.0, 2.0]))
+    weights = _band_areas(_LATITUDES)[[0, 2]]
     expected = (290 * weights[0] + 300 * weights[1]) / weights.sum()
     self.assertAlmostEqual(float(diagnostics.series().sst.values[0]), expected)
     monthly = diagnostics.monthly_maps().sst.values[0]
@@ -295,11 +306,10 @@ class OceanSeriesTest(absltest.TestCase):
     cover[0, :6, 3] = 1.0  # 60N, half the longitudes
     cover[0, 6:, 3] = 0.5
     series = free_run.sea_ice_series(cover, _LONGITUDES, _LATITUDES)
-    # Earth's area shared out by cos(latitude): a 60-degree cell's share is cos(60) / sum of cos(latitude), over 12
-    # longitudes
+    # Earth's area shared out by latitude band area: a 60-degree cell's share is its band's over 12 longitudes
     earth = 4 * np.pi * 6371.0**2 / 1e6
-    cos = np.cos(np.deg2rad(_LATITUDES))
-    cell_60 = earth * cos[0] / (12 * cos.sum())
+    bands = _band_areas(_LATITUDES)
+    cell_60 = earth * bands[0] / (12 * bands.sum())
     np.testing.assert_allclose(series['sea_ice_area_sh'], [12 * 0.1 * cell_60])
     np.testing.assert_allclose(series['sea_ice_extent_sh'], [0.0])
     np.testing.assert_allclose(
@@ -348,10 +358,15 @@ class MonthlyMapsTest(absltest.TestCase):
 
 class AreaMeanTest(absltest.TestCase):
 
-  def test_weights_by_cos_latitude(self):
+  def test_weights_by_latitude_band_area(self):
     values = np.ones((len(_LONGITUDES), len(_LATITUDES))) * _LATITUDES
     values = np.abs(values)
-    weights = np.cos(np.deg2rad(_LATITUDES))
+    # each latitude's band runs midway to its neighbors, and to the poles at the ends
+    radians = np.deg2rad(np.sort(_LATITUDES))
+    bounds = np.concatenate(
+        [[-np.pi / 2], (radians[:-1] + radians[1:]) / 2, [np.pi / 2]]
+    )
+    weights = np.diff(np.sin(bounds))[np.argsort(np.argsort(_LATITUDES))]
     expected = (np.abs(_LATITUDES) * weights).sum() / weights.sum()
     self.assertAlmostEqual(
         float(free_run.area_mean(values[None], _LATITUDES)[0]), expected

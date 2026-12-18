@@ -2,10 +2,10 @@
 year from ERA5, forced by ERA5's observed sea surface, or Google's released v2 coupled NeuralGCM with its own ocean,
 to test its stability; and logs it to Weights & Biases as an inference run.
 
-  python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
-  python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --plus-checkpoints-dir DIR --step STEP [--group NAME]
-  python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --released CKPT.pkl
-  python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --released-v2 CKPT_DIR [--initial-conditions-cache DIR|none]
+  python ai2/scripts/evaluation/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
+  python ai2/scripts/evaluation/free_run.py OUTPUT_DIR --plus-checkpoints-dir DIR --step STEP [--group NAME]
+  python ai2/scripts/evaluation/free_run.py OUTPUT_DIR --released CKPT.pkl
+  python ai2/scripts/evaluation/free_run.py OUTPUT_DIR --released-v2 CKPT_DIR [--initial-conditions-cache DIR|none]
       [--v2-spectral-precision highest|dinosaur_default]
       [--name NAME] [--start 2020-01-01T00] [--days 366] [--seeds 0,1,2,3,4,5] [--chunk-days 61] [--no-resume]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]

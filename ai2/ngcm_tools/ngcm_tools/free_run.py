@@ -165,8 +165,8 @@ class SeedOutcome:
 def area_mean(
     values: np.ndarray, latitude: np.ndarray, axes: tuple[int, int] = (-2, -1)
 ) -> np.ndarray:
-  """The mean of `values` over its longitude and latitude axes (`axes`, latitude last), weighted by cos(latitude)
-  as the scores are (`metrics.area_weights`)."""
+  """The mean of `values` over its longitude and latitude axes (`axes`, latitude last), weighted by the area of
+  each latitude's band, as the scores are (`metrics.area_weights`)."""
   weights = metrics.area_weights(xarray.DataArray(latitude)).values
   longitude_axis, latitude_axis = axes
   shape = [1] * values.ndim
@@ -177,17 +177,17 @@ def area_mean(
 
 
 def ocean_mean(values: np.ndarray, latitude: np.ndarray) -> np.ndarray:
-  """The mean of `values`, (time, longitude, latitude), over the points where it is finite, weighted by
-  cos(latitude) as `area_mean` is."""
+  """The mean of `values`, (time, longitude, latitude), over the points where it is finite, weighted by the area of
+  each latitude's band, as `area_mean` is."""
   weights = metrics.area_weights(xarray.DataArray(latitude)).values
   weights = np.where(np.isfinite(values), weights[None, None, :], 0.0)
   return np.nansum(values * weights, axis=(1, 2)) / weights.sum(axis=(1, 2))
 
 
 def cell_areas(longitude: np.ndarray, latitude: np.ndarray) -> np.ndarray:
-  """The area of each grid cell, (longitude, latitude), in 1e6 km2: Earth's surface area shared out by cos(latitude),
-  the weights of `area_mean`."""
-  weights = np.cos(np.deg2rad(latitude))
+  """The area of each grid cell, (longitude, latitude), in 1e6 km2: Earth's surface area shared out by the weights of
+  `area_mean`, the area of each latitude's band."""
+  weights = metrics.area_weights(xarray.DataArray(latitude)).values
   total = 4 * np.pi * _EARTH_RADIUS_KM**2 / 1e6
   return np.full(
       (len(longitude), len(latitude)),
