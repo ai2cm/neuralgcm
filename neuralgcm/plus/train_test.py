@@ -262,12 +262,15 @@ class TrainTest(absltest.TestCase):
     # The two latest checkpoints, and those every 2 steps.
     self.assertCountEqual(os.listdir(checkpoints), ['2', '3', '4'])
     with self.subTest('checkpoints_record_the_code_version'):
+      # They also record the trainable parameters, all of them here.
+      expected = {
+          'git_commit': 'abc123',
+          'git_dirty': True,
+          'trainable_parameters': sorted(training.parameter_names(run.model)),
+      }
       with run.checkpoint_schedule.manager(checkpoints) as manager:
         for step in (2, 3, 4):
-          self.assertEqual(
-              manager.metadata(step).custom_metadata,
-              {'git_commit': 'abc123', 'git_dirty': True},
-          )
+          self.assertEqual(manager.metadata(step).custom_metadata, expected)
 
   @pytest.mark.slow
   def test_trains_and_resumes(self):
