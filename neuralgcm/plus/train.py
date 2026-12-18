@@ -17,12 +17,16 @@ their size allows, and batches over the rest.
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
 to the experiment directory, and resumes
-from the latest checkpoint there if there is one. The two latest checkpoints
-are preserved, and those every ``checkpoints.preserve_every`` steps if that is
-set, for as long as runs in the experiment directory keep the same settings: a
-run resumed with different settings deletes the checkpoints they do not
-preserve, and warns which. A resumed stage draws batches from the start of its
-sample order, as terrax's `RolloutTrainer` does.
+from the latest checkpoint there if there is one. A checkpoint is saved every
+``checkpoints.save_every`` steps and at the end of every stage. The two latest
+checkpoints are preserved, those at the ends of stages, and those every
+``checkpoints.preserve_every`` steps if that is set, for as long as runs in the
+experiment directory keep the same stages and settings: a run resumed with
+different ones deletes the checkpoints they do not preserve, and warns of those
+older than the two latest. A resumed stage draws batches from the start of its
+sample order, as terrax's `RolloutTrainer` does. Set
+``checkpoints.preserve_stage_ends`` to false for no checkpoints at the ends of
+stages other than the last.
 
 Training stops with an error at a step whose loss, gradient or updated state is
 not finite, before saving a checkpoint of a state that step updated, unless
@@ -952,12 +956,16 @@ class CheckpointConfig:
     save_every: Interval in steps between checkpoints. A checkpoint is also
       saved after the last step.
     preserve_every: Interval in steps between checkpoints preserved besides
-      the two latest, a multiple of `save_every`, if any. If unset, only the
-      two latest are preserved.
+      the two latest and those at the ends of stages, a multiple of
+      `save_every`, if any.
+    preserve_stage_ends: Whether a checkpoint is also saved at the end of
+      every stage, and preserved. If false, stages before the last end
+      without one unless `save_every` falls there.
   """
 
   save_every: int = 1000
   preserve_every: int | None = None
+  preserve_stage_ends: bool = True
 
   def __post_init__(self):
     if self.save_every < 1:
@@ -969,10 +977,20 @@ class CheckpointConfig:
           f' {self.save_every}, got {preserve}.'
       )
 
-  def build(self) -> checkpointing.CheckpointSchedule:
-    """Returns the schedule of checkpoints this config describes."""
+  def build(
+      self, stage_ends: Sequence[int]
+  ) -> checkpointing.CheckpointSchedule:
+    """Returns the schedule of checkpoints this config describes.
+
+    Args:
+      stage_ends: Steps at which the stages of training end.
+    """
+    # The last step is saved either way, as the result of the run.
+    ends = stage_ends if self.preserve_stage_ends else stage_ends[-1:]
     return checkpointing.CheckpointSchedule(
-        save_every=self.save_every, preserve_every=self.preserve_every
+        save_every=self.save_every,
+        preserve_every=self.preserve_every,
+        boundaries=tuple(ends),
     )
 
 
@@ -1201,7 +1219,9 @@ class TrainConfig:
         calibrate=calibrate,
         checkpoint_dir=os.path.join(self.experiment_dir, 'checkpoints'),
         log_every=self.log_every,
-        checkpoint_schedule=self.checkpoints.build(),
+        checkpoint_schedule=self.checkpoints.build(
+            [int(end) for end in np.cumsum([s.steps for s in stages])]
+        ),
         code_version=provenance.this_code_version(),
         evaluations=evaluations,
         loss_evaluation=loss_evaluation,
@@ -1458,7 +1478,7 @@ class Training:
     log_every: Interval in steps between logs of the loss, the global norm of
       its gradient and the number of skipped steps.
     checkpoint_schedule: Steps at which checkpoints are saved, and which are
-      preserved. A checkpoint is also saved after the last step.
+      preserved. Its boundaries are ends of `stages`, the last among them.
     code_version: Version of the code of the run, recorded in the metadata of
       every checkpoint it saves.
     evaluations: Returns the evaluations of the training state during every
@@ -1552,13 +1572,12 @@ class Training:
       if start >= total_steps:
         return state
 
-      def save_checkpoint(step, force=False):
-        # Saves at the steps of the schedule only, unless forced.
+      def save_checkpoint(step):
+        # Saves at the steps of the schedule only.
         leaves = jax.tree.leaves((state, self.statistics()))
         checkpoints.save(
             step,
             args=ocp.args.StandardSave(leaves),
-            force=force,
             # Names the code that can restore the checkpoint.
             custom_metadata=self.code_version.metadata(),
         )
@@ -1639,8 +1658,7 @@ class Training:
       check_finite()
       train_seconds, train_steps = 0.0, 0
       evaluate(total_steps, stage_evaluations)
-      # The last step need not be one of the schedule's.
-      save_checkpoint(total_steps, force=True)
+      save_checkpoint(total_steps)
       checkpoints.wait_until_finished()
     return state
 

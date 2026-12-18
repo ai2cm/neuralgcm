@@ -9,11 +9,15 @@ import orbax.checkpoint as ocp
 
 
 def _schedule(
-    save_every: int, preserve_every: int | None = None
+    save_every: int,
+    preserve_every: int | None = None,
+    boundaries: tuple[int, ...] = (),
 ) -> checkpointing.CheckpointSchedule:
   """Returns a schedule saving every `save_every` steps."""
   return checkpointing.CheckpointSchedule(
-      save_every=save_every, preserve_every=preserve_every
+      save_every=save_every,
+      preserve_every=preserve_every,
+      boundaries=boundaries,
   )
 
 
@@ -52,6 +56,13 @@ class CheckpointScheduleTest(absltest.TestCase):
     # Those every 4 steps, and the two latest.
     self.assertEqual(steps, [4, 8, 12, 14])
 
+  def test_saves_and_preserves_checkpoints_at_boundaries(self):
+    schedule = _schedule(4, boundaries=(3, 9))
+    steps = _checkpoint_steps(self.create_tempdir().full_path, schedule, 13)
+    # The boundaries, and the two latest of the checkpoints of steps 3, 4, 8,
+    # 9 and 12.
+    self.assertEqual(steps, [3, 9, 12])
+
   def test_unpreserved_lists_the_checkpoints_a_changed_schedule_deletes(self):
     directory = self.create_tempdir().full_path
     preserved_every_4 = _schedule(2, preserve_every=4)
@@ -63,16 +74,6 @@ class CheckpointScheduleTest(absltest.TestCase):
     self.assertEqual(latest_only.unpreserved(steps), [4])
     steps = _checkpoint_steps(directory, latest_only, 10, start=9)
     self.assertEqual(steps, [8, 10])
-
-  def test_forced_save_is_off_schedule(self):
-    schedule = _schedule(2)
-    directory = self.create_tempdir().full_path
-    with schedule.manager(directory) as manager:
-      args = ocp.args.StandardSave([np.zeros(1)])
-      self.assertFalse(manager.save(3, args=args))
-      self.assertTrue(manager.save(3, args=args, force=True))
-      manager.wait_until_finished()
-    self.assertEqual(os.listdir(directory), ['3'])
 
 
 if __name__ == '__main__':

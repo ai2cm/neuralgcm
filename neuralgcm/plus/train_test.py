@@ -242,26 +242,31 @@ def _write_config(root: str) -> str:
 class TrainTest(absltest.TestCase):
 
   @pytest.mark.slow
-  def test_preserves_checkpoints_every_preserve_every(self):
+  def test_preserves_checkpoints_of_stages_and_every_preserve_every(self):
     path = _write_config(self.create_tempdir().full_path)
     with open(path) as f:
       config = yaml.safe_load(f)
     config |= {
-        'stages': [{'steps': 4, 'rollout': '2h'}],
+        'stages': [
+            {'steps': 3, 'rollout': '2h'},
+            {'steps': 5, 'rollout': '2h'},
+        ],
         'evals': [],
         'wandb': None,
-        'checkpoints': {'save_every': 1, 'preserve_every': 2},
+        'checkpoints': {'save_every': 2, 'preserve_every': 4},
     }
     config = train.TrainConfig.from_dict(config)
     version = provenance.CodeVersion(commit='abc123', dirty=True)
     run = dataclasses.replace(config.build(), code_version=version)
     run.run()
     checkpoints = os.path.join(config.experiment_dir, 'checkpoints')
-    # The two latest checkpoints, and those every 2 steps.
-    self.assertCountEqual(os.listdir(checkpoints), ['2', '3', '4'])
+    # Checkpoints are saved every 2 steps and at the ends of stages, steps 3
+    # and 8. Preserved are those of the ends of stages, of step 4 and the two
+    # latest, of steps 6 and 8.
+    self.assertCountEqual(os.listdir(checkpoints), ['3', '4', '6', '8'])
     with self.subTest('checkpoints_record_the_code_version'):
       with run.checkpoint_schedule.manager(checkpoints) as manager:
-        for step in (2, 3, 4):
+        for step in (3, 4, 6, 8):
           self.assertEqual(
               manager.metadata(step).custom_metadata,
               {'git_commit': 'abc123', 'git_dirty': True},
@@ -397,6 +402,17 @@ class ConfigTest(absltest.TestCase):
     self._assert_raises('preserve_every', checkpoints={'preserve_every': 0})
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
+
+  def test_preserve_stage_ends(self):
+    for preserve, boundaries in [(True, (3, 8)), (False, (8,))]:
+      with self.subTest(preserve_stage_ends=preserve):
+        checkpoints = {'save_every': 2, 'preserve_stage_ends': preserve}
+        config = train.TrainConfig.from_dict(
+            self.config | {'checkpoints': checkpoints}
+        )
+        # The last step is a boundary either way, so that it is saved.
+        schedule = config.checkpoints.build([3, 8])
+        self.assertEqual(schedule.boundaries, boundaries)
 
   def test_invalid_time_slice_raises(self):
     for name in ('start', 'end'):

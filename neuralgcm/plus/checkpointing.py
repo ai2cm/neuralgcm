@@ -27,16 +27,20 @@ class CheckpointSchedule:
   Attributes:
     save_every: Interval in steps between checkpoints.
     preserve_every: Interval in steps between checkpoints preserved besides
-      the two latest, if any. If unset, only the two latest are preserved.
+      the two latest and the boundaries, if any.
+    boundaries: Steps at which a checkpoint is also saved, and preserved: the
+      ends of the stages of training.
   """
 
   save_every: int
   preserve_every: int | None
+  boundaries: tuple[int, ...]
 
   def preservation_policy(self) -> ocp.checkpoint_managers.PreservationPolicy:
     """Returns the policy deciding which checkpoints are preserved."""
     policies: list[ocp.checkpoint_managers.PreservationPolicy] = [
-        ocp.checkpoint_managers.LatestN(_LATEST_PRESERVED)
+        ocp.checkpoint_managers.LatestN(_LATEST_PRESERVED),
+        ocp.checkpoint_managers.CustomSteps(list(self.boundaries)),
     ]
     if self.preserve_every is not None:
       policies.append(ocp.checkpoint_managers.EveryNSteps(self.preserve_every))
@@ -68,7 +72,7 @@ class CheckpointSchedule:
   def manager(self, directory: str) -> ocp.CheckpointManager:
     """Returns the manager of the checkpoints of this schedule in `directory`.
 
-    Its `save` skips the steps that are not the schedule's, unless forced.
+    Its `save` skips the steps that are not the schedule's.
     Checkpoints are saved and restored with `ocp.args.StandardSave` and
     `ocp.args.StandardRestore`.
     """
@@ -78,9 +82,12 @@ class CheckpointSchedule:
         # restored.
         item_handlers=ocp.StandardCheckpointHandler(),
         options=ocp.CheckpointManagerOptions(
-            save_decision_policy=ocp.checkpoint_managers.FixedIntervalPolicy(
-                self.save_every
-            ),
+            save_decision_policy=ocp.checkpoint_managers.AnySavePolicy([
+                ocp.checkpoint_managers.FixedIntervalPolicy(self.save_every),
+                ocp.checkpoint_managers.SpecificStepsPolicy(
+                    list(self.boundaries)
+                ),
+            ]),
             preservation_policy=self.preservation_policy(),
         ),
     )
