@@ -150,9 +150,9 @@ class WandbMetricsSaver(OnlineMetricsSaver):
   def save(self, step: int, online_metrics: OnlineEvalMetrics) -> None:
     self.run.log(_flat(online_metrics), step=step)
 
-  def log_loss(self, step: int, loss: float) -> None:
-    """Logs the loss of the training step that ends at `step`."""
-    self.run.log({'loss': loss}, step=step)
+  def log_train(self, step: int, values: Mapping[str, float]) -> None:
+    """Logs values, such as the loss, of the training step ending at `step`."""
+    self.run.log(dict(values), step=step)
 
   def finish(self) -> None:
     """Marks the wandb run as finished."""
