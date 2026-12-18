@@ -6,7 +6,7 @@
 # GCS_DIR/wandb_run_id); a later submission with the same GCS_DIR (after a preemption) resumes from GCS_DIR's latest
 # checkpoint and copies nothing.
 #
-#   WANDB_USERNAME=you ai2/scripts/atmosphere/resume_demo_config.sh NAME SOURCE STEP GCS_DIR [N_GPUS] [-- TRAIN_ARGS...]
+#   WANDB_USERNAME=you ai2/scripts/demo_config/resume_demo_config.sh NAME SOURCE STEP GCS_DIR [N_GPUS] [-- TRAIN_ARGS...]
 #   DRY_RUN=1 ...                    copy nothing and print gantry's spec without submitting
 #   RESTORE_METADATA_ONLY=1 ...      only restore and check GCS_DIR's checkpoints/metadata/_ROOT_METADATA
 #

@@ -1,6 +1,6 @@
 """Trains neuralgcm's TL63 demo atmosphere config on our copy of Google's ERA5 stores.
 
-  python ai2/scripts/atmosphere/train_demo_config.py EXPERIMENT_DIR [--overrides JSON] \
+  python ai2/scripts/demo_config/train_demo_config.py EXPERIMENT_DIR [--overrides JSON] \
       [--wandb-entity ENTITY --wandb-project PROJECT] [--wandb-name NAME] [--allow-unreproducible | --no-wandb]
 
 The config is `ngcm_tools.demo_config.build_config`: `--overrides` sets any of

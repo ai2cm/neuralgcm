@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Submits a demo-config training run (train_demo_config.py) to beaker with gantry: the deps-only image in
 # ai2/latest_deps_only_image.txt, this repository cloned at the current commit (which must be pushed), and
-# ai2/scripts/evaluation/gantry_install.sh installing it, its submodules and ai2/ngcm_tools onto the image. A change to this
+# ai2/scripts/gantry_install.sh installing it, its submodules and ai2/ngcm_tools onto the image. A change to this
 # repository's code needs only a push, not a new image.
 #
-#   WANDB_USERNAME=you ai2/scripts/atmosphere/gantry_train_demo_config.sh NAME GCS_DIR [N_GPUS] [-- TRAIN_ARGS...]
+#   WANDB_USERNAME=you ai2/scripts/demo_config/gantry_train_demo_config.sh NAME GCS_DIR [N_GPUS] [-- TRAIN_ARGS...]
 #   DRY_RUN=1 ...                                     print gantry's spec without submitting
 #   PRIORITY=normal MIN_RUNTIME=4h ...                beaker priority (default low) and the runtime guaranteed
 #                                                     before preemption (default 2h)
@@ -52,7 +52,7 @@ args=(
   --gpus "$N_GPUS"
   --shared-memory 64GiB
   --system-python
-  --install "bash ai2/scripts/evaluation/gantry_install.sh"  # a command: gantry sources a bare script path, breaking its $0
+  --install "bash ai2/scripts/gantry_install.sh"  # a command: gantry sources a bare script path, breaking its $0
   --yes
 )
 # gantry takes a node or a cluster, not both
@@ -64,5 +64,5 @@ else
 fi
 if [[ -n "${DRY_RUN:-}" ]]; then args+=(--dry-run); fi
 gantry run "${args[@]}" -- \
-  python ai2/scripts/atmosphere/train_demo_config.py "$GCS_DIR" \
+  python ai2/scripts/demo_config/train_demo_config.py "$GCS_DIR" \
     --wandb-entity "${WANDB_ENTITY:-ai2cm}" --wandb-project "${WANDB_PROJECT:-ngcm-era5}" --wandb-name "$NAME" "$@"
