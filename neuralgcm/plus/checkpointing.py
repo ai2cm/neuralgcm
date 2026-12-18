@@ -15,7 +15,7 @@ A training checkpoint is an orbax checkpoint of the items
 - `ema_params`: the moving average of the parameters, as `nnx.State`;
 - `opt_state`: the optimizer state;
 - `skipped_steps`: the number of steps skipped as not finite, see
-  `training.TrainState.skipped_steps`;
+  `training.TrainState.skipped_steps`, in a dict under the same key;
 - `normalization_statistics`: the model's normalization statistics, as
   `nnx.State`;
 - `model_config`: JSON of the model config, as
@@ -303,12 +303,21 @@ def save_args(
       _PARAMS: ocp.args.StandardSave(state.params),
       _EMA_PARAMS: ocp.args.StandardSave(state.ema_params),
       _OPT_STATE: ocp.args.StandardSave(state.opt_state),
-      _SKIPPED_STEPS: ocp.args.StandardSave(state.skipped_steps),
+      _SKIPPED_STEPS: ocp.args.StandardSave(_skipped_steps(state)),
       _STATISTICS: ocp.args.StandardSave(statistics),
       _MODEL_CONFIG: ocp.args.JsonSave(
           inference_checkpoint.model_config_record(model_config)
       ),
   })
+
+
+def _skipped_steps(state: training.TrainState) -> dict[str, Any]:
+  """Returns the item of the count of skipped steps of `state`.
+
+  The count is a scalar, which orbax saves as a standard item only within a
+  tree, so it is in a dict.
+  """
+  return {_SKIPPED_STEPS: state.skipped_steps}
 
 
 def restore(
@@ -337,7 +346,7 @@ def restore(
           _PARAMS: ocp.args.StandardRestore(state.params),
           _EMA_PARAMS: ocp.args.StandardRestore(state.ema_params),
           _OPT_STATE: ocp.args.StandardRestore(state.opt_state),
-          _SKIPPED_STEPS: ocp.args.StandardRestore(state.skipped_steps),
+          _SKIPPED_STEPS: ocp.args.StandardRestore(_skipped_steps(state)),
           _STATISTICS: ocp.args.StandardRestore(statistics),
       }),
   )
@@ -346,7 +355,7 @@ def restore(
           params=restored[_PARAMS],
           opt_state=restored[_OPT_STATE],
           ema_params=restored[_EMA_PARAMS],
-          skipped_steps=restored[_SKIPPED_STEPS],
+          skipped_steps=restored[_SKIPPED_STEPS][_SKIPPED_STEPS],
       ),
       restored[_STATISTICS],
   )
