@@ -9,10 +9,9 @@ levels, whose feature names give features the demo's output keys, and
 models' equivalence therefore check `configs/demo.yaml` at test resolution.
 """
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import copy
-import dataclasses
 import functools
 import os
 from typing import Any
@@ -24,11 +23,14 @@ from flax import nnx
 import jax
 import jax_datetime as jdt
 import numpy as np
+from neuralgcm.plus import build_context as build_context_lib
 from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import orography as orography_lib
+from neuralgcm.plus import random_fields as random_fields_lib
 from neuralgcm.plus import test_utils
+from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus.scripts import make_demo_model_data
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 from terrax.core import coordinates
@@ -48,12 +50,20 @@ DEMO_CONFIG_PATH = os.path.join(
     os.path.dirname(__file__), 'configs', 'demo.yaml'
 )
 
-# Reference feature keys of the demo's merged features, by plus feature name.
+# Feature names of the plus model, by the reference's feature module names.
 FEATURE_RENAMES = {
+    'radiation': 'toa_insolation',
     'learned_surface': 'learned_surface_features',
     'cnn_embeddings': 'cnn_embedding',
     'land_sea_ice_embedding': 'surface_embedding',
+    'sea_ice_embedding': 'surface_embedding',
 }
+# Variables the plus model keeps out of its modules: the simulation state is
+# explicit, and forcings are sliced by the caller.
+_STATE_VARIABLES = (
+    terrax_typing.SimulationVariable,
+    terrax_typing.DynamicInput,
+)
 
 
 def demo_training() -> dict[str, Any]:
@@ -79,11 +89,22 @@ def _at_test_resolution(model: dict[str, Any]) -> dict[str, Any]:
 # The demo model of `configs/demo.yaml` at test resolution, as read from YAML.
 MODEL_CONFIG = _at_test_resolution(demo_training()['model'])
 FEATURES = MODEL_CONFIG['features']
-# Features of the demo's assimilation correction, which the feature lists of its
-# other networks extend.
-DEFAULT_FEATURES = MODEL_CONFIG['assimilation_sources']['pressure'][
-    'correction'
-]['features']
+# Names of the features that every learned component of the demo reads.
+DEFAULT_FEATURE_NAMES = MODEL_CONFIG['feature_groups']['common']
+# The demo's random fields, in the order their keys are split in, and the module
+# of the reference model that holds the random process of each.
+RANDOM_FIELD_MODULES = {
+    'advance_grf': lambda reference: reference.learned_physics,
+    'observe_grf': lambda reference: reference.operators['era5:pressure'],
+    'assimilate_grf': lambda reference: (
+        reference.assimilation_sources['pressure'].correction
+    ),
+}
+if list(MODEL_CONFIG['random_fields']) != list(RANDOM_FIELD_MODULES):
+  raise AssertionError(
+      'RANDOM_FIELD_MODULES must list the random fields of configs/demo.yaml'
+      ' in order.'
+  )
 EPD_384 = MODEL_CONFIG['learned_physics']['network']
 
 
@@ -141,15 +162,33 @@ def orographies(data=None) -> orography_lib.Orographies:
   )
 
 
-def feature_parts(seed: int = 0) -> features_lib.FeatureParts:
+def build_context(
+    seed: int = 0,
+    random_fields: Mapping[str, random_fields_lib.RandomFieldConfig] | None = (
+        None
+    ),
+) -> build_context_lib.BuildContext:
+  """A build context on `grids()` with a one hour physics timestep.
+
+  Args:
+    seed: Seed of the parameter initialization.
+    random_fields: Configurations of the model's random fields, by default
+      none.
+  """
   data = model_data()
-  return features_lib.FeatureParts(
+  timesteps = timesteps_lib.TimestepsConfig(timestep='1h').build()
+  return build_context_lib.BuildContext(
       grids=grids(),
       orography=orographies(data),
       data=data,
       sim_units=test_utils.SIM_UNITS,
       tracers=test_utils.TRACER_NAMES,
-      physics_timestep=np.timedelta64(1, 'h'),
+      timesteps=timesteps,
+      random_fields={
+          k: c.build(grids(), timesteps.physics_timestep, test_utils.SIM_UNITS)
+          for k, c in (random_fields or {}).items()
+      },
+      feature_groups={},
       rngs=nnx.Rngs(seed),
   )
 
@@ -164,48 +203,30 @@ def feature_configs(names=None) -> dict[str, features_lib.FeatureSelector]:
   }
 
 
-def flat_state(module, renames: Mapping[Any, str] = FEATURE_RENAMES):
-  """State leaves keyed by path, with path keys renamed by `renames`."""
-  return {
-      tuple(renames.get(k, k) for k in path): value
-      for path, value in nnx.to_flat_state(nnx.state(module))
-  }
+Path = tuple[Any, ...]
 
 
-def copy_state(
-    source,
-    target,
-    renames: Mapping[str, str] = FEATURE_RENAMES,
-    aliases: Mapping[tuple[Any, ...], tuple[Any, ...]] | None = None,
-    ignore: Collection[str] = (),
-):
+def copy_state(source, target, rewrite: Callable[[Path], Path | None]):
   """Sets every variable of `target` to the value of `source`'s.
 
-  Raises if the two modules' variables differ in paths, after renaming, in
-  types or, except for dynamic inputs, in the shapes of their values.
+  Simulation state and dynamic inputs of `source` are skipped, since the plus
+  model holds neither. Raises unless the other variables of `source`, at the
+  paths `rewrite` gives them, are those of `target`, with the same types and
+  shapes.
 
   Args:
     source: Module whose values to copy.
-    target: Module with the same variables as `source`.
-    renames: Renames of `source`'s path keys to `target`'s.
-    aliases: Paths of `target` by renamed path of `source`, for variables
-      shared by several submodules, which nnx lists only under the path that
-      sorts first.
-    ignore: Path keys of variables of either module left uncompared, such as
-      those of submodules one module replaces by shared values.
+    target: Module with the variables of `source`.
+    rewrite: The path in `target` of a variable at a path of `source`, or None
+      for a variable not to copy.
   """
-  aliases = aliases or {}
-  kept = lambda path: not set(path) & set(ignore)
-  expected = {
-      aliases.get(path, path): value
-      for path, value in flat_state(source, renames).items()
-      if kept(path)
-  }
-  actual = {
-      path: value
-      for path, value in nnx.to_flat_state(nnx.state(target))
-      if kept(path)
-  }
+  expected = {}
+  for path, value in nnx.to_flat_state(nnx.state(source)):
+    if isinstance(value, _STATE_VARIABLES):
+      continue
+    if (new_path := rewrite(path)) is not None:
+      expected[new_path] = value
+  actual = dict(nnx.to_flat_state(nnx.state(target)))
   if set(expected) != set(actual):
     raise AssertionError(
         f'Only in source: {sorted(set(expected) - set(actual))}; only in'
@@ -217,10 +238,6 @@ def copy_state(
           f'{path}: {type(variable).__name__} !='
           f' {type(expected[path]).__name__}'
       )
-    # Dynamic inputs hold the last data loaded, whose times vary.
-    if isinstance(variable, terrax_typing.DynamicInput):
-      variable.set_value(expected[path].get_value())
-      continue
     shapes = [np.shape(x) for x in jax.tree.leaves(variable.get_value())]
     expected_shapes = [
         np.shape(x) for x in jax.tree.leaves(expected[path].get_value())
@@ -228,6 +245,78 @@ def copy_state(
     if shapes != expected_shapes:
       raise AssertionError(f'{path}: shapes {shapes} != {expected_shapes}')
     variable.set_value(expected[path].get_value())
+
+
+def feature_path(path: Path) -> Path | None:
+  """Path in `ComponentFeatures` of a path in a reference feature module dict.
+
+  The reference's random processes are skipped: the plus model holds them as
+  its random fields, outside the components that read them.
+
+  Args:
+    path: Path below the reference's `feature_modules`.
+  """
+  name, *rest = path
+  if name == 'randomness':
+    return None
+  # The demo shares one land/sea mask instance between the surface covariates
+  # and the surface embedding, which nnx lists only under the surface
+  # covariates of the plus model.
+  if rest[:1] == ['land_sea_mask_transform']:
+    return ('computes', 'surface_covariates', 'transform', *rest[1:])
+  return ('computes', FEATURE_RENAMES.get(name, name), 'transform', *rest)
+
+
+def column_network_path(path: Path) -> Path | None:
+  """Path in a `ColumnNetwork` of a path in a reference column network."""
+  if path[:4] == ('inputs_transform', 'transforms', 0, 'feature_modules'):
+    new_path = feature_path(path[4:])
+    return None if new_path is None else ('features', *new_path)
+  return ('tower', *path)
+
+
+def learned_physics_path(path: Path) -> Path | None:
+  """Path in `LearnedPhysics` of a path in the reference's learned physics."""
+  if path[:4] == ('features_transform', 'transforms', 0, 'feature_modules'):
+    new_path = feature_path(path[4:])
+    return None if new_path is None else ('features', *new_path)
+  if path[:3] == ('features_transform', 'transforms', 1):
+    return ('parameterization', 'features_transform', 'transforms', 0) + (
+        path[3:]
+    )
+  return ('parameterization', *path)
+
+
+def _pressure_operator_path(path: Path) -> Path | None:
+  prefix = ('observation_correction', 'transforms')
+  if path[:3] == prefix + (0,):
+    new_path = column_network_path(path[3:])
+    return None if new_path is None else ('correction', *new_path)
+  if path[:3] == prefix + (1,):
+    return ('correction_scaling', *path[3:])
+  raise ValueError(f'Unexpected path {path}')
+
+
+def _surface_operator_path(path: Path) -> Path | None:
+  prefix = ('transform', 'transforms', 0, 'transforms')
+  if path[:5] == prefix + (0,):
+    new_path = column_network_path(path[5:])
+    return None if new_path is None else ('network', *new_path)
+  if path[:5] == prefix + (1,):
+    return ('standardization', *path[5:])
+  raise ValueError(f'Unexpected path {path}')
+
+
+def _random_process_path(path: Path) -> Path | None:
+  """Path in a `RandomField` of the reference's random process, if any."""
+  if 'random_process' not in path:
+    return None
+  return ('process', *path[path.index('random_process') + 1 :])
+
+
+def copy_random_process(source, field: random_fields_lib.RandomField):
+  """Sets `field` to the one random process of the reference module `source`."""
+  copy_state(source, field, _random_process_path)
 
 
 def randomize_statistics(module, seed: int = 0):
@@ -257,12 +346,7 @@ def init_random_processes(module, seed: int = 0):
 
 
 def sample_random_processes(module, rng: cx.Field):
-  """Samples random processes of `module` as `NnxAdapter.init_context` does.
-
-  The reference model's `initialize_random_processes` samples all of its
-  processes from one key, while the plus model gives learned physics and each
-  initializer its own key, so the reference must be sampled per module.
-  """
+  """Samples random processes of `module` as `NnxAdapter.init_context` does."""
   processes = module_utils.retrieve_subclass_modules(
       module, random_processes.RandomProcessModule
   )
@@ -271,29 +355,32 @@ def sample_random_processes(module, rng: cx.Field):
     process.unconditional_sample(key)
 
 
-@dataclasses.dataclass(frozen=True)
-class ModelRngs:
-  physics: cx.Field
-  shared: cx.Field
-  initializer: cx.Field
+def sample_reference_process(module, rng: cx.Field):
+  """Samples the one random process of `module` as a random field given `rng`."""
+  [process] = module_utils.retrieve_subclass_modules(
+      module, random_processes.RandomProcessModule
+  )
+  process.unconditional_sample(rng)
 
 
-def model_rngs(rng: cx.Field) -> ModelRngs:
-  """Keys `Model.initial_state` derives from `rng`."""
-  split = lambda n: lambda k: tuple(jax.random.split(k, n))
-  physics, _, initializer, shared = cx.cmap(split(4))(rng)
-  return ModelRngs(physics, shared, initializer)
+def random_field_rngs(
+    rng: cx.Field, names: Sequence[str] = tuple(RANDOM_FIELD_MODULES)
+) -> dict[str, cx.Field]:
+  """Keys `Model.initial_state` gives random fields `names` from `rng`."""
+  split = lambda k: tuple(jax.random.split(k, len(names)))
+  return dict(zip(names, cx.cmap(split)(rng)))
 
 
 def init_reference_random_processes(reference, rng: cx.Field):
-  """Samples random processes of the reference as `plus_model` would."""
-  rngs = model_rngs(rng)
-  sample_random_processes(reference.learned_physics, rngs.physics)
-  sample_random_processes(
-      reference.assimilation_sources['pressure'].correction, rngs.initializer
-  )
-  [observe_rng] = cx.cmap(lambda k: tuple(jax.random.split(k, 1)))(rngs.shared)
-  sample_random_processes(reference.operators['era5:pressure'], observe_rng)
+  """Samples random processes of the reference as `plus_model` would.
+
+  The reference model's `initialize_random_processes` samples all of its
+  processes from one key in the order it finds them, while the plus model
+  splits its key between its random fields in their configured order, so
+  each process of the reference is given the key of its random field.
+  """
+  for name, key in random_field_rngs(rng).items():
+    sample_reference_process(RANDOM_FIELD_MODULES[name](reference), key)
 
 
 def calibrated_reference_model(random_statistics: bool = True):
@@ -332,23 +419,6 @@ def model_config(**overrides) -> model_lib.ModelConfig:
   )
 
 
-_FEATURE_MODULES = ('transforms', 0, 'feature_modules')
-
-
-def _land_sea_mask_alias(prefix):
-  """Alias of the demo's land/sea mask, shared by two of its features."""
-  features = prefix + _FEATURE_MODULES
-  return {
-      features
-      + (
-          'surface_embedding',
-          'land_sea_mask_transform',
-          'features',
-          'land_sea_mask',
-      ): features + ('surface_covariates', 'features', 'land_sea_mask')
-  }
-
-
 def plus_model(
     reference,
     config: model_lib.ModelConfig | None = None,
@@ -365,37 +435,32 @@ def plus_model(
     config = model_config()
   if data is None:
     data = model_data()
-  parts = config._build_parts(parallelism.Mesh(), data, nnx.Rngs(0))
-  components = config._build_components(parts)
-  renames = FEATURE_RENAMES
+  context = config.build_context(parallelism.Mesh(), data, nnx.Rngs(0))
+  components = config.build_components(context)
   copy_state(
       reference.learned_physics,
       components.learned_physics,
-      renames | {'randomness': 'advance_grf'},
-      aliases=_land_sea_mask_alias(('features_transform',)),
+      learned_physics_path,
   )
   copy_state(
       reference.assimilation_sources['pressure'].correction,
       components.assimilation_corrections['pressure'].module,
-      renames | {'randomness': 'assimilate_grf'},
+      column_network_path,
   )
-  # The demo's operators read their own instance of a random process and the
-  # diagnostic they are constrained by, which are shared values here.
-  observation_renames = renames | {'sea_ice_embedding': 'surface_embedding'}
-  ignore = ('randomness', 'observe_grf', 'p_plus_e_diagnostic')
-  operator_features = {
-      'era5:pressure': ('observation_correction', 'transforms', 0),
-      'era5:surface': ('transform',) + ('transforms', 0) * 2,
-  }
-  for key, prefix in operator_features.items():
-    copy_state(
-        reference.operators[key],
-        components.operators[key],
-        observation_renames,
-        aliases=_land_sea_mask_alias(prefix + ('inputs_transform',)),
-        ignore=ignore,
-    )
-  return config._assemble(parts, components)
+  copy_state(
+      reference.operators['era5:pressure'],
+      components.operators['era5:pressure'],
+      _pressure_operator_path,
+  )
+  copy_state(
+      reference.operators['era5:surface'],
+      components.operators['era5:surface'],
+      _surface_operator_path,
+  )
+  # The reference's random processes are the plus model's random fields.
+  for name, module in RANDOM_FIELD_MODULES.items():
+    copy_random_process(module(reference), components.random_fields[name])
+  return config.assemble(context, components)
 
 
 def forcings(hours: int = 8) -> dict[str, dict[str, cx.Field]]:

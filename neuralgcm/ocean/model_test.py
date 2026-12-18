@@ -259,9 +259,9 @@ class AdvanceTest(absltest.TestCase):
     record = testing.forcing_of_hour(stepper, 0)
     cases = {
         'serves no u_wind': {k: v for k, v in record.items() if k != 'u_wind'},
-        'serves u_wind on': record | {
-            'u_wind': cx.field(jnp.zeros(4), cx.SizedAxis('x', 4))
-        },
+        'serves u_wind on': (
+            record | {'u_wind': cx.field(jnp.zeros(4), cx.SizedAxis('x', 4))}
+        ),
     }
     for message, served in cases.items():
       with self.subTest(message):
