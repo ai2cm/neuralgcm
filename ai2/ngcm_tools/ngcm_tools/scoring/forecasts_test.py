@@ -1,4 +1,5 @@
-"""The eval start dates, the ensembles forecasters are run in, and the restoring of a training checkpoint."""
+"""The eval start dates, the ensembles forecasters are run in, and the config a training checkpoint is restored
+into."""
 
 import json
 import pathlib
@@ -12,17 +13,21 @@ from dinosaur import jax_numpy_utils as dinosaur_jax_numpy_utils
 from fiddle.experimental import serialization
 from flax import nnx
 import jax
+from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 import numpy as np
 import orbax.checkpoint as ocp
 import pandas as pd
 from terrax.core import api
 from terrax.core import checkpointing as model_checkpointing
+from terrax.core import parallelism
 from terrax.toy_model_examples import lorenz96_configurations
 from terrax.training import checkpointing
 import xarray
 
+from ngcm_tools import era5
 from ngcm_tools.scoring import fields
 from ngcm_tools.scoring import forecasts
+from ngcm_tools.scoring import model_config_check
 from ngcm_tools.scoring import scoring_testing as testing
 
 
@@ -99,6 +104,23 @@ def _toy_config(hidden_size: int = 8, dt: float = 0.05):
   return config
 
 
+def _unneeded_check(config) -> str:
+  raise AssertionError(f'checked {config} though the run keeps its own config')
+
+
+class _RecordingCheck:
+  """A fallback check that passes every config, recording each it is given."""
+
+  OUTCOME = 'passed'
+
+  def __init__(self):
+    self.configs = []
+
+  def __call__(self, config) -> str:
+    self.configs.append(config)
+    return self.OUTCOME
+
+
 def _serialized(config) -> str:
   """`config` serialized as terrax keeps a run's model config."""
   return json.dumps(
@@ -160,15 +182,86 @@ class ModelFromTrainingCheckpointTest(absltest.TestCase):
     self.addCleanup(temporary.cleanup)
     self.directory = pathlib.Path(temporary.name, 'checkpoints')
     self.ema_params = _save_training_run(self.directory, _toy_config())
+    self.config_file = pathlib.Path(temporary.name, 'model_config.json')
+    self.config_file.write_text(_serialized(_toy_config()))
 
-  def test_restores_the_ema_weights_into_the_runs_own_config(self):
-    model = forecasts.model_from_training_checkpoint(str(self.directory), _STEP)
+  def test_restores_the_ema_weights_into_the_runs_own_config_unchecked(self):
+    model, source, check = forecasts.model_from_training_checkpoint(
+        str(self.directory), _STEP, _unneeded_check
+    )
+    self.assertEqual(source, forecasts.CHECKPOINT_MODEL_CONFIG)
+    self.assertEqual(check, model_config_check.NOT_NEEDED)
     _assert_trees_equal(self, _params(model), self.ema_params)
 
-  def test_refuses_a_run_that_has_lost_its_config(self):
+  def test_prefers_the_runs_own_config_to_a_given_one(self):
+    with self.assertLogs(level='WARNING') as logs:
+      source = forecasts.model_config_source(
+          str(self.directory), str(self.config_file)
+      )
+    self.assertEqual(source, forecasts.CHECKPOINT_MODEL_CONFIG)
+    self.assertIn(str(self.config_file), '\n'.join(logs.output))
+
+  def test_restores_into_the_given_config_once_the_run_has_lost_its_own_and_it_is_checked(
+      self,
+  ):
     _lose_model_config(self.directory)
-    with self.assertRaisesRegex(FileNotFoundError, '_ROOT_METADATA'):
-      forecasts.model_from_training_checkpoint(str(self.directory), _STEP)
+    check = _RecordingCheck()
+    with self.assertLogs(level='WARNING') as logs:
+      model, source, outcome = forecasts.model_from_training_checkpoint(
+          str(self.directory), _STEP, check, str(self.config_file)
+      )
+    self.assertEqual(source, str(self.config_file))
+    self.assertIn(str(self.config_file), '\n'.join(logs.output))
+    self.assertEqual(outcome, _RecordingCheck.OUTCOME)
+    self.assertEqual(check.configs, [_toy_config()])
+    _assert_trees_equal(self, _params(model), self.ema_params)
+
+  def test_a_setting_without_parameters_restores_cleanly_but_fails_the_check(
+      self,
+  ):
+    _lose_model_config(self.directory)
+    self.config_file.write_text(_serialized(_toy_config(dt=0.1)))
+    # restores without error: orbax sees only the parameters
+    _, _, outcome = forecasts.model_from_training_checkpoint(
+        str(self.directory), _STEP, _RecordingCheck(), str(self.config_file)
+    )
+    self.assertEqual(outcome, _RecordingCheck.OUTCOME)
+    # the run's record on wandb holds the model it trained
+    check = model_config_check.FallbackCheck('entity', 'project', 'run-id')
+    api = testing.wandb_api(testing.trainer_fiddle_config(_toy_config()))
+    with mock.patch.object(model_config_check.wandb, 'Api', api):
+      with self.assertRaisesRegex(
+          model_config_check.ModelConfigMismatchError, 'model.dt'
+      ):
+        forecasts.model_from_training_checkpoint(
+            str(self.directory), _STEP, check, str(self.config_file)
+        )
+      self.config_file.write_text(_serialized(_toy_config()))
+      model, _, outcome = forecasts.model_from_training_checkpoint(
+          str(self.directory), _STEP, check, str(self.config_file)
+      )
+    self.assertEqual(outcome, model_config_check.MATCHED)
+    _assert_trees_equal(self, _params(model), self.ema_params)
+
+  def test_falls_back_to_the_stored_demo_config_without_a_given_one(self):
+    _lose_model_config(self.directory)
+    with self.assertLogs(level='WARNING') as logs:
+      source = forecasts.model_config_source(str(self.directory))
+    self.assertEqual(source, forecasts.STORED_DEMO_MODEL_CONFIG)
+    self.assertIn(str(forecasts.DEMO_MODEL_CONFIG), '\n'.join(logs.output))
+
+  def test_refuses_a_config_whose_parameters_do_not_fit_the_checkpoint(self):
+    _lose_model_config(self.directory)
+    self.config_file.write_text(_serialized(_toy_config(hidden_size=5)))
+    with self.assertRaisesRegex(ValueError, 'shape'):
+      forecasts.model_from_training_checkpoint(
+          str(self.directory), _STEP, _RecordingCheck(), str(self.config_file)
+      )
+
+  def test_refuses_a_missing_config_file(self):
+    missing = str(self.config_file.with_name('missing.json'))
+    with self.assertRaisesRegex(FileNotFoundError, missing):
+      forecasts.model_config_source(str(self.directory), missing)
 
 
 class Float32DotAlgorithmTest(absltest.TestCase):
@@ -215,10 +308,24 @@ class Float32DotAlgorithmTest(absltest.TestCase):
     directory = pathlib.Path(temporary.name, 'checkpoints')
     _save_training_run(directory, _toy_config())
     with mock.patch.object(forecasts.api.InferenceModel, 'from_model_api'):
-      forecasts.TrainingCheckpointForecaster(str(directory), _STEP, mock.Mock())
+      forecasts.TrainingCheckpointForecaster(
+          str(directory), _STEP, mock.Mock(), _unneeded_check
+      )
     self.assertEqual(
         dinosaur_jax_numpy_utils.FLOAT32_DOT_ALGORITHM, self.default
     )
+
+
+class StoredDemoModelConfigTest(absltest.TestCase):
+
+  def test_is_the_demo_configs_model_at_the_pinned_neuralgcm_commit(self):
+    # as neuralgcm's rollout_training serializes it for terrax's trainer, from the config run_demo_config.py trains
+    config = demo.get_config.as_buildable(
+        experiment_dir='unused', **era5.STORES
+    )
+    model_config = parallelism.update_mesh_properties(config.model, mesh=None)
+    stored = json.loads(forecasts.DEMO_MODEL_CONFIG.read_text())
+    self.assertEqual(json.loads(_serialized(model_config)), stored)
 
 
 if __name__ == '__main__':
