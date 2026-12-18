@@ -147,10 +147,15 @@ class MonthlyMapsTest(absltest.TestCase):
 
 class AreaMeanTest(absltest.TestCase):
 
-  def test_weights_by_cos_latitude(self):
+  def test_weights_by_latitude_band_area(self):
     values = np.ones((len(_LONGITUDES), len(_LATITUDES))) * _LATITUDES
     values = np.abs(values)
-    weights = np.cos(np.deg2rad(_LATITUDES))
+    # each latitude's band runs midway to its neighbors, and to the poles at the ends
+    radians = np.deg2rad(np.sort(_LATITUDES))
+    bounds = np.concatenate(
+        [[-np.pi / 2], (radians[:-1] + radians[1:]) / 2, [np.pi / 2]]
+    )
+    weights = np.diff(np.sin(bounds))[np.argsort(np.argsort(_LATITUDES))]
     expected = (np.abs(_LATITUDES) * weights).sum() / weights.sum()
     self.assertAlmostEqual(
         float(free_run.area_mean(values[None], _LATITUDES)[0]), expected
