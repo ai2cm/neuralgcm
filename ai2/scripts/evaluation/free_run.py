@@ -1,8 +1,8 @@
 """Runs a demo-config training checkpoint (EMA weights), or Google's released NeuralGCM, freely for a year from ERA5,
 forced by ERA5's observed sea surface, to test its stability; and logs it to Weights & Biases as an inference run.
 
-  python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
-  python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --released CKPT.pkl
+  python ai2/scripts/evaluation/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
+  python ai2/scripts/evaluation/free_run.py OUTPUT_DIR --released CKPT.pkl
       [--name NAME] [--start 2020-01-01T00] [--days 366] [--seeds 0,1,2,3,4,5] [--chunk-days 61]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
 
