@@ -27,6 +27,12 @@ sample order, as terrax's `RolloutTrainer` does.
 Training stops with an error at a step whose loss, gradient or updated state is
 not finite, before saving a checkpoint of a state that step updated, unless
 ``optimizer.skip_non_finite`` is set, which skips such steps. See `Training`.
+
+Each checkpoint records the git commit of the code that saved it, and whether
+that code had uncommitted changes, as ``git_commit`` and ``git_dirty`` in its
+custom metadata (``CheckpointManager.metadata(step).custom_metadata``). A
+checkpoint restores only into code with the same model and training state, so
+this is how to find the code for an old checkpoint.
 """
 
 from __future__ import annotations
@@ -53,7 +59,7 @@ from neuralgcm.plus import checkpointing
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
-from neuralgcm.plus import nnx_adapter
+from neuralgcm.plus import provenance
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus import training
@@ -65,6 +71,7 @@ from terrax.core import coordinates
 from terrax.core import data_specs
 from terrax.core import field_utils
 from terrax.core import module_utils
+from terrax.core import normalizations
 from terrax.core import parallelism
 from terrax.core import scales
 from terrax.core import spherical_harmonics
@@ -84,6 +91,13 @@ from terrax.training import trainer as terrax_trainer
 import wandb
 import xarray
 import yaml
+
+# Variable types of the normalization statistics `StreamNorm` modules collect
+# during calibration; they are weights the rest of the time.
+NORMALIZATION_STATISTICS = (
+    normalizations.StreamingCounter,
+    normalizations.StreamingValue,
+)
 
 _OVERRIDES = flags.DEFINE_multi_string(
     'override',
@@ -1188,6 +1202,7 @@ class TrainConfig:
         checkpoint_dir=os.path.join(self.experiment_dir, 'checkpoints'),
         log_every=self.log_every,
         checkpoint_schedule=self.checkpoints.build(),
+        code_version=provenance.this_code_version(),
         evaluations=evaluations,
         loss_evaluation=loss_evaluation,
         savers=functools.partial(self._savers, options),
@@ -1444,6 +1459,8 @@ class Training:
       its gradient and the number of skipped steps.
     checkpoint_schedule: Steps at which checkpoints are saved, and which are
       preserved. A checkpoint is also saved after the last step.
+    code_version: Version of the code of the run, recorded in the metadata of
+      every checkpoint it saves.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
@@ -1461,13 +1478,14 @@ class Training:
   checkpoint_dir: str
   log_every: int
   checkpoint_schedule: checkpointing.CheckpointSchedule
+  code_version: provenance.CodeVersion
   evaluations: Callable[[], Sequence[_Evaluation]] = list
   loss_evaluation: Callable[[coordinates.TimeDelta], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
 
   def statistics(self) -> nnx.State:
     """Returns the normalization statistics of the model."""
-    return nnx.state(self.model, nnx_adapter.NORMALIZATION_STATISTICS)
+    return nnx.state(self.model, NORMALIZATION_STATISTICS)
 
   def _start(self) -> None:
     """Prepares the model for a run that does not resume."""
@@ -1537,7 +1555,13 @@ class Training:
       def save_checkpoint(step, force=False):
         # Saves at the steps of the schedule only, unless forced.
         leaves = jax.tree.leaves((state, self.statistics()))
-        checkpoints.save(step, args=ocp.args.StandardSave(leaves), force=force)
+        checkpoints.save(
+            step,
+            args=ocp.args.StandardSave(leaves),
+            force=force,
+            # Names the code that can restore the checkpoint.
+            custom_metadata=self.code_version.metadata(),
+        )
 
       def evaluate(step, evaluations):
         nonlocal train_seconds, train_steps
