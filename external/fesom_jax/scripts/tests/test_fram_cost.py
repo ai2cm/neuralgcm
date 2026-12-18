@@ -35,8 +35,8 @@ import tke_diag as D  # noqa: E402
 
 from fesom_jax import adjoint_costs as AC  # noqa: E402
 from fesom_jax.config import RAD  # noqa: E402
-from fesom_jax.jra55 import _rotation_matrix  # noqa: E402
 from fesom_jax.mesh import load_mesh  # noqa: E402
+from fesom_jax.rotation import rotation_matrix  # noqa: E402
 
 MESH = ROOT / "data" / "mesh_core2"
 RESTART = C.RESTART_ARCHIVE / "fesom.2013.001.00000"
@@ -84,7 +84,7 @@ def test_band_nodes_length_and_south_vector(mesh):
     rl, ro, gl, go = rlat[band], rlon[band], glat[band], glon[band]
     e_r = np.stack([-np.sin(ro), np.cos(ro), np.zeros_like(ro)])
     n_r = np.stack([-np.sin(rl) * np.cos(ro), -np.sin(rl) * np.sin(ro), np.cos(rl)])
-    d_g = _rotation_matrix().reshape(3, 3).T @ (sx * e_r + sy * n_r)
+    d_g = rotation_matrix().reshape(3, 3).T @ (sx * e_r + sy * n_r)
     e_g = np.stack([-np.sin(go), np.cos(go), np.zeros_like(go)])
     n_g = np.stack([-np.sin(gl) * np.cos(go), -np.sin(gl) * np.sin(go), np.cos(gl)])
     south, east = -np.sum(d_g * n_g, axis=0), np.sum(d_g * e_g, axis=0)

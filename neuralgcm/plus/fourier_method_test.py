@@ -8,7 +8,6 @@ from flax import nnx
 import jax
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import train
-from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 import numpy as np
 import optax
@@ -45,14 +44,8 @@ class FourierMethodTest(absltest.TestCase):
       reference.initialize_experiment()
       train_iter, _, _ = reference.build_train_and_eval_iterators(0)
       inputs, forcings = next(train_iter)
-      stage = reference.train_schedule.stages[0]
-      trainer = training.Trainer(
-          optimizer=optax.sgd(1.0),
-          # Typed to allow nested evaluators; this stage's loss is not nested.
-          loss=stage.loss,  # pyrefly: ignore[bad-argument-type]
-          queries_spec=stage.queries_spec,
-          ensemble_axis=training_test_utils.ENSEMBLE,
-          ema_num_steps=1,
+      trainer = training_test_utils.plus_trainer(
+          reference.train_schedule.stages[0], optax.sgd(1.0), ema_num_steps=1
       )
       jaxpr = jax.make_jaxpr(trainer.train_step_fn(model))(
           trainer.init(model), 0, inputs, forcings
