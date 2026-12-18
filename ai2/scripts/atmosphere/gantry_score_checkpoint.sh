@@ -19,7 +19,7 @@
 #   ... google-stochastic_precip_2_8_deg gs://ngcm-intermediate/baseline/scoring/google-stochastic_precip_2_8_deg -- \
 #       --released gs://neuralgcm/models/v1_precip/stochastic_precip_2_8_deg.pkl
 #
-# Always ai2/cm-cloud (CUDA 12 image: its nodes run driver 570), workspace ai2/ngcm, one GPU.
+# Always ai2/cm-droplet (L4) or ai2/cm-nimbus (H100), the former ai2/cm-cloud; workspace ai2/ngcm, one GPU.
 set -euo pipefail
 USAGE="usage: gantry_score_checkpoint.sh NAME OUTPUT_DIR -- ARGS..."
 NAME="${1:?$USAGE}"
@@ -44,7 +44,8 @@ args=(
   --description "NeuralGCM checkpoint scoring: $NAME (commit $(git rev-parse --short HEAD))"
   --beaker-image "$(cat "$ROOT/ai2/latest_deps_only_image.txt")"
   --workspace ai2/ngcm
-  --cluster ai2/cm-cloud
+  --cluster ai2/cm-droplet
+  --cluster ai2/cm-nimbus
   --priority "${PRIORITY:-low}"
   --min-runtime "${MIN_RUNTIME:-2h}"
   --budget ai2/atec-climate
