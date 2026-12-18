@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Starts a new demo-config training run from another run's checkpoint: copies checkpoint STEP and the root checkpoint
-# metadata of SOURCE (a run's checkpoints/ directory) into GCS_DIR/checkpoints/, then submits GCS_DIR with
-# gantry_train_demo_config.sh, which resumes from that checkpoint: its parameters, optimizer state and data position.
+# Starts a new demo-config training run from another run's checkpoint: copies checkpoint STEP of SOURCE (a run's
+# checkpoints/ directory) into GCS_DIR/checkpoints/ and writes GCS_DIR's root checkpoint metadata, then submits GCS_DIR
+# with gantry_train_demo_config.sh, which resumes from that checkpoint: its parameters, optimizer state and data
+# position.
 # SOURCE is only read. GCS_DIR is a new directory, so the run is a new wandb run (the id is kept in
 # GCS_DIR/wandb_run_id); a later submission with the same GCS_DIR (after a preemption) resumes from GCS_DIR's latest
 # checkpoint and copies nothing.
 #
 #   WANDB_USERNAME=you ai2/scripts/atmosphere/resume_demo_config.sh NAME SOURCE STEP GCS_DIR [N_GPUS] [-- TRAIN_ARGS...]
-#   DRY_RUN=1 ...                    copy nothing and print gantry's spec without submitting
-#   RESTORE_METADATA_ONLY=1 ...      only restore and check GCS_DIR's checkpoints/metadata/_ROOT_METADATA
+#   DRY_RUN=1 ...                    copy and write nothing; print how the root metadata compares and gantry's spec
+#   RESTORE_METADATA_ONLY=1 ...      only rewrite and check GCS_DIR's checkpoints/metadata/_ROOT_METADATA
 #
 # e.g. the Muon run, resumed from step 20,000 with its learning rate decaying linearly to 0 by step 25,000:
 #
@@ -19,13 +20,17 @@
 #                     "lr_warmup_steps": 2000, "muon_learning_rate": 5e-4, "lr_final_decay_steps": [20000, 25000]}'
 #
 # STEP is the checkpoint's directory name (zero-padded, e.g. 020000). The overrides must give the source run's model
-# and optimizer, or the checkpoint will not restore.
+# parameters and optimizer, or the checkpoint will not restore; settings that hold no variables, such as
+# level_taper, may differ.
 #
-# Every start of a job deletes _ROOT_METADATA (the model config that scoring reads): terrax's CheckpointManager sets
-# cleanup_tmp_directories, and on gs:// orbax takes any folder in checkpoints/ without a commit_success.txt,
-# metadata/ included, for an unfinished checkpoint and removes it, while the manager, finding the file still there,
-# skips rewriting it. Run with RESTORE_METADATA_ONLY=1 once the run has ended, before scoring its checkpoints. The
-# model is the source run's, so its root metadata is this run's.
+# _ROOT_METADATA (the model config that scoring and free runs build the model from) is written by
+# write_root_metadata.py from this commit's demo config with the overrides in TRAIN_ARGS, not copied from SOURCE, so
+# that it records a model change such as level_taper; it prints how that config compares to SOURCE's. It needs this
+# repository's environment (PYTHON, default python; e.g. PYTHON=.venv/bin/python). Every start of a job deletes
+# _ROOT_METADATA: terrax's CheckpointManager sets cleanup_tmp_directories, and on gs:// orbax takes any folder in
+# checkpoints/ without a commit_success.txt, metadata/ included, for an unfinished checkpoint and removes it, while
+# the manager, finding the file still there, skips rewriting it. Run with RESTORE_METADATA_ONLY=1 and the same
+# arguments once the run has ended, before scoring its checkpoints.
 set -euo pipefail
 USAGE="usage: resume_demo_config.sh NAME SOURCE STEP GCS_DIR [N_GPUS] [-- ARGS...]"
 NAME="${1:?$USAGE}"
@@ -36,6 +41,10 @@ shift 4
 SOURCE="${SOURCE%/}"
 GCS_DIR="${GCS_DIR%/}"
 ROOT_METADATA=metadata/_ROOT_METADATA
+# the arguments for train_demo_config.py: those after [N_GPUS] --
+TRAIN_ARGS=("$@")
+if [[ ${#TRAIN_ARGS[@]} -gt 0 && "${TRAIN_ARGS[0]}" != -- ]]; then TRAIN_ARGS=("${TRAIN_ARGS[@]:1}"); fi
+if [[ ${#TRAIN_ARGS[@]} -gt 0 && "${TRAIN_ARGS[0]}" == -- ]]; then TRAIN_ARGS=("${TRAIN_ARGS[@]:1}"); fi
 
 if [[ "$GCS_DIR/checkpoints" == "$SOURCE" || "$GCS_DIR" == "$SOURCE" ]]; then
   echo "ERROR: GCS_DIR must be a new directory, not the source run's" >&2; exit 1
@@ -44,11 +53,10 @@ fi
 exists() { gcloud storage ls "$1" >/dev/null 2>&1; }
 
 restore_root_metadata() {
+  "${PYTHON:-python}" "$(dirname "$0")/write_root_metadata.py" "$GCS_DIR" --compare-to "$SOURCE/$ROOT_METADATA" \
+    ${TRAIN_ARGS[@]+"${TRAIN_ARGS[@]}"}
   if ! exists "$GCS_DIR/checkpoints/$ROOT_METADATA"; then
-    gcloud storage cp "$SOURCE/$ROOT_METADATA" "$GCS_DIR/checkpoints/$ROOT_METADATA"
-  fi
-  if ! exists "$GCS_DIR/checkpoints/$ROOT_METADATA"; then
-    echo "ERROR: $GCS_DIR/checkpoints/$ROOT_METADATA is missing after copying it" >&2; exit 1
+    echo "ERROR: $GCS_DIR/checkpoints/$ROOT_METADATA is missing after writing it" >&2; exit 1
   fi
   echo "found $GCS_DIR/checkpoints/$ROOT_METADATA"
 }
@@ -67,7 +75,9 @@ done
 
 if ! exists "$GCS_DIR/checkpoints/"; then
   if [[ -n "${DRY_RUN:-}" ]]; then
-    echo "would copy $SOURCE/$STEP and $SOURCE/$ROOT_METADATA to $GCS_DIR/checkpoints/"
+    echo "would copy $SOURCE/$STEP to $GCS_DIR/checkpoints/"
+    "${PYTHON:-python}" "$(dirname "$0")/write_root_metadata.py" "$GCS_DIR" --dry-run \
+      --compare-to "$SOURCE/$ROOT_METADATA" ${TRAIN_ARGS[@]+"${TRAIN_ARGS[@]}"}
   else
     gcloud storage cp -r "$SOURCE/$STEP" "$GCS_DIR/checkpoints/"
     restore_root_metadata
