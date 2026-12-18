@@ -24,7 +24,7 @@ State = prognostics_lib.State
 
 @final
 class AtmosphereStep(nnx.Module):
-  """Advances the prognostics by one physics timestep.
+  """Advances the prognostics by one atmosphere timestep.
 
   Given the prognostics at time T, a step:
 

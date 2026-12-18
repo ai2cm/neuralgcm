@@ -4,6 +4,10 @@ Terms used across NeuralGCM and its dependencies (coordax, terrax, dinosaur,
 fesom-jax) that have a specific meaning here. Code names are given where a term
 maps to one class or module.
 
+This file holds only jargon that would otherwise be unclear to a reader of the
+code. It is not an index of the concepts in the code: a term whose name, or the
+docstring of the class it names, already says what it is does not belong here.
+
 ## Model state
 
 **Prognostics** (prognostic variables): the variables a model steps forward in
@@ -138,31 +142,11 @@ creates the state and `Model.step` returns the next one. Code outside the
 model passes everything but the prognostics from one step to the next without
 reading it.
 
-**Atmosphere step** (`AtmosphereStep`): one evaluation of learned physics,
-then the water budget's update from its tendencies, then the dynamical core
-integrating over one physics timestep with those tendencies held fixed. It is
-not called a physics step because in atmospheric science "physics" means the
-subgrid-scale processes alone, and this step also integrates the resolved
-dynamics.
-
-**Time convention**: prognostics are snapshots, while tendencies and the
-water budget belong to a step. The step from T to T + timestep uses
-tendencies evaluated from the prognostics, forcings and random samples at T,
-and its diagnostics are stored in the model state at T + timestep. So the
-diagnostics of a model state at time T describe the step, or the accumulation
-interval, that ended at T, and are zero in an initial state.
-
-**Water budget** (`WaterBudget`): precipitation plus evaporation (P+E)
-diagnosed from the moisture tendencies of each atmosphere step, which
-constrains the surface operator's precipitation and evaporation, and
-optionally their accumulation over intervals, which an operator can observe.
-Fluxes are positive downward, as in ERA5: precipitation is positive and
-evaporation is negative, so P+E is their sum.
-
 **Side inputs**: what a component reads besides the prognostics, passed to it
-as arguments on every call: values of its forcing reads, samples of its
-random fields and diagnostics. The model gathers them, so a component holds
-weights and no simulation state.
+as arguments on every call: values of its forcing reads and samples of its
+random fields, and for an observation operator also the diagnostics of the
+state it observes. The model gathers them, so a component holds weights and
+no simulation state.
 
 **Forcing read** (`ForcingRead`): the forcing variables a component reads from
 one dataset of forcings. The model slices the forcings at the time of each
@@ -206,19 +190,12 @@ options. Each kind of config has a `registry.Registry` of its types.
 reads. A feature read by several components is one module, so its parameters
 are shared.
 
-**Build context** (`BuildContext`): what the components of one model are
-built from: grids, model data, units, timesteps, the model's random fields,
-and modules that several components share, such as the land/sea mask, each
-built once.
-
 **Learned component**: a part of a model with a column network that reads
 features: learned physics, assimilation corrections and the learned
 corrections of observation operators.
 
 **Random field** (`random_fields` in a model config): a Gaussian process in
-space and time, the model's source of stochasticity. A model declares its
-random fields once, by name, and each learned component lists the names of
-those it reads under its features. The model holds the state of each field
-in its model state and advances it once per atmosphere step; components read
-a sample, the field's values on the model grid. A field read by several
-components gives all of them the same sample.
+space and time, the model's source of stochasticity, declared once by name
+and read by the learned components that list it. Components read a sample,
+the field's values on the model grid; a field read by several components
+gives all of them the same sample.

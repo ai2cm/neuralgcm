@@ -2,10 +2,12 @@
 
 A model declares its random fields once, by name, and each learned component
 lists the names of those it reads, as features. A random field is a Gaussian
-process in space and time. It has a *state*, held in the model state and
-advanced once per atmosphere step, and a *sample*: the values of that state on
-the model grid, which is what components read. A field read by several
-components gives all of them the same sample.
+process in space and time. It has a *state* and a *sample*: the values of
+that state on the model grid, which is what components read. Every field is
+sampled when a forecast starts. The state of a field that the atmosphere step
+or an operator reads is held in the model state and advanced once per
+atmosphere step; a field read only when initializing is not kept. A field
+read by several components gives all of them the same sample.
 
 The modules here hold the parameters of the processes (their correlation
 lengths and times) and no simulation state.
