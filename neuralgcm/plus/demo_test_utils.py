@@ -52,6 +52,7 @@ DEMO_CONFIG_PATH = os.path.join(
 
 # Feature names of the plus model, by the reference's feature module names.
 FEATURE_RENAMES = {
+    'radiation': 'toa_insolation',
     'learned_surface': 'learned_surface_features',
     'cnn_embeddings': 'cnn_embedding',
     'land_sea_ice_embedding': 'surface_embedding',
