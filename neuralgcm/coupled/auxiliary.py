@@ -464,8 +464,8 @@ class WithObservedState(model.Model):
       update observation models, keyed by observation operator key. As for
       `observe`, a `'nondim_'` prefix on a key only determines the units of
       `Field` entries in its query (nondimensional in `sim_units` with the
-      prefix, physical per `units_mapping` without); exchanged values are
-      always nondimensional.
+      prefix, physical per `units_mapping` without); exchanged values are always
+      nondimensional.
     observation_query_forwarding: Forwarding rules applied in `observe`.
     coupling_query_forwarding: Forwarding rules applied in `advance` when
       observing `coupling_query`.

@@ -1,0 +1,92 @@
+name: ci
+
+# CI runs the **pi-mesh** gates ONLY.
+#
+# The pi mesh (3140 nodes) ships inside the package, so a bare checkout can run real physics — the
+# step, the tracers, the SSH solve, the gradients — with no data download. That is what this
+# workflow covers, and that is the point: a green tick here means someone who clones the repo can
+# actually run the model.
+#
+# CORE2 and larger are DELIBERATELY NOT RUN HERE. A GitHub runner is 2 cores; a 127k-node global
+# ocean would consume the whole allocation. Those gates (the Fortran-dump verification oracles, the
+# CORE2 forced/sharded runs, the multi-GPU adjoint) need the Levante data anyway, so they SKIP
+# cleanly here. Run the complete suite on a COMPUTE NODE instead — never on a login node:
+#
+#     sbatch scripts/runs/run_suite.sbatch          # complete suite
+#     sbatch scripts/runs/run_suite_shard.sbatch    # the sharded gates
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pi-gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install (CPU)
+        # jax is pinned to the version every result in this repository was validated with. Unpinned,
+        # the runner took jax 0.12 (2026-10-28 on): the model ran (645 tests passed), but the
+        # pinned-jaxpr gates in test_tke_cuts.py / test_tke_candidates.py are version-specific
+        # by design and failed. Moving to a newer jax means re-pinning those hashes and this line.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" "jax==0.10.1" "jaxlib==0.10.1"
+
+      - name: The pi mesh must ship with the package
+        # If this fails, a fresh `pip install` cannot run the model and the quick-start is fiction.
+        run: |
+          python - <<'PY'
+          from fesom_jax.mesh import load_mesh, DEFAULT_PI_MESH_DIR
+          m = load_mesh()                      # no argument => the packaged pi mesh
+          assert m.nod2D == 3140, m.nod2D
+          print(f"pi mesh ships: {DEFAULT_PI_MESH_DIR} ({m.nod2D} nodes, {m.nl} levels)")
+          PY
+
+      - name: Quick-start must work from a bare checkout
+        # Exactly the promise README + examples/01_pi_quickstart make: run the ocean, differentiate it.
+        run: |
+          python - <<'PY'
+          import jax, jax.numpy as jnp
+          from fesom_jax.mesh import load_mesh
+          from fesom_jax.ssh import build_ssh_operator
+          from fesom_jax.integrate import integrate
+          from fesom_jax.params import Params
+          from fesom_jax import ic
+
+          mesh   = load_mesh()
+          op     = build_ssh_operator(mesh, dt=100.0)
+          state0 = ic.initial_state(mesh)
+          stress = jnp.zeros((mesh.elem2D, 2))
+
+          s = integrate(state0, mesh, op, stress, n_steps=10, dt=100.0)
+          assert jnp.isfinite(s.T).all(), "forward produced non-finite temperature"
+
+          g = jax.grad(lambda p: jnp.mean(
+              integrate(state0, mesh, op, stress, n_steps=2, params=p, dt=100.0).T[:, 0]
+          ))(Params.defaults())
+          assert jnp.isfinite(g.k_ver), "gradient is not finite"
+          print(f"forward + gradient OK   d(meanT)/d(k_ver) = {float(g.k_ver):+.3e}")
+          PY
+
+      - name: the ci cost group, selected from the manifest
+        # ⚠️ The file list comes from scripts/runs/suite_groups.txt and MUST NOT be written out
+        # here. The previous version was a hand-maintained --ignore list naming three files;
+        # there are seven sharded suites, so four of them were running on a 2-core runner, and
+        # the whole selection cost 34 min 34 s against a 25-minute cap (job 26833068).
+        #
+        # The `ci` group is the measured one: every file at 30 s or less on an allocation shaped
+        # like this runner — 2 cores, 16 GB — which is 35 files and 320 s (job 26833514). What it
+        # excludes is not arbitrary either: test_adjoint_config.py alone was 1341 s.
+        #
+        # fesom_jax/tests/test_suite_groups.py fails if any test file is unclassified, so a new
+        # file cannot join or silently skip this run.
+        run: |
+          FILES=$(awk 'NF && $1 !~ /^#/ && $1=="ci" {print $2}' scripts/runs/suite_groups.txt)
+          echo "$FILES" | wc -l | xargs echo "ci group files:"
+          python -m pytest -q -p no:cacheprovider --durations=10 $FILES
