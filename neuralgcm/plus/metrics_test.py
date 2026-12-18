@@ -20,7 +20,7 @@ class WandbMetricsSaverTest(absltest.TestCase):
             seconds_per_evaluation=4.0,
         ),
     )
-    saver.log_loss(11, 5.0)
+    saver.log_train(11, {'loss': 5.0, 'grad_norm': 6.0})
     self.assertEqual(
         run.log.call_args_list,
         [
@@ -33,7 +33,7 @@ class WandbMetricsSaverTest(absltest.TestCase):
                 },
                 step=10,
             ),
-            mock.call({'loss': 5.0}, step=11),
+            mock.call({'loss': 5.0, 'grad_norm': 6.0}, step=11),
         ],
     )
     saver.finish()
