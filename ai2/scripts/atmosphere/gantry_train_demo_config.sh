@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Submits a demo-config training run (train_demo_config.py) to beaker with gantry: the deps-only image in
 # ai2/latest_deps_only_image.txt, this repository cloned at the current commit (which must be pushed), and
-# gantry_install_scoring.sh installing it, its submodules and ai2/ngcm_tools onto the image. A change to this
+# ai2/scripts/evaluation/gantry_install.sh installing it, its submodules and ai2/ngcm_tools onto the image. A change to this
 # repository's code needs only a push, not a new image.
 #
 #   WANDB_USERNAME=you ai2/scripts/atmosphere/gantry_train_demo_config.sh NAME GCS_DIR [N_GPUS] [-- TRAIN_ARGS...]
@@ -52,7 +52,7 @@ args=(
   --gpus "$N_GPUS"
   --shared-memory 64GiB
   --system-python
-  --install "bash ai2/scripts/atmosphere/gantry_install_scoring.sh"  # a command: gantry sources a bare script path, breaking its $0
+  --install "bash ai2/scripts/evaluation/gantry_install.sh"  # a command: gantry sources a bare script path, breaking its $0
   --yes
 )
 # gantry takes a node or a cluster, not both

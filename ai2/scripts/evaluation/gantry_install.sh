@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The install step of a scoring job (gantry_score_checkpoint.sh). Fetches the
+# The install step of an evaluation job (gantry_score_checkpoint.sh). Fetches the
 # job's branch, so the commit gantry checked out shows as pushed in the wandb
 # run's source record (ngcm_tools.provenance reads `git branch --remotes
 # --contains HEAD`, and gantry's checkout has no remote branches), then installs
