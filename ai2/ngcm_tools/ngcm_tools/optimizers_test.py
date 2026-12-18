@@ -8,6 +8,10 @@ import numpy as np
 import optax
 
 
+def _close_f32(actual, desired):
+  np.testing.assert_allclose(actual, desired, rtol=1e-6)
+
+
 class ScaleByAdamWithClippingTest(absltest.TestCase):
 
   def setUp(self):
@@ -35,8 +39,9 @@ class ScaleByAdamWithClippingTest(absltest.TestCase):
       reference_updates, reference_state = reference.update(
           grads, reference_state, self.params
       )
-      jax.tree.map(np.testing.assert_allclose, ours_updates, reference_updates)
-    jax.tree.map(np.testing.assert_allclose, ours_state, reference_state[1])
+      # float32: the fused clip may round differently from optax's chain.
+      jax.tree.map(_close_f32, ours_updates, reference_updates)
+    jax.tree.map(_close_f32, ours_state, reference_state[1])
 
   def test_leaves_small_gradients_alone(self):
     grads = {'w': jnp.full((3, 2), 0.1), 'b': jnp.array([0.1, -0.1])}
