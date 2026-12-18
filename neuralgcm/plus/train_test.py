@@ -430,6 +430,23 @@ class ConfigTest(absltest.TestCase):
       with self.subTest(stage=stage):
         self._assert_raises(regex, stages=[stage])
 
+  def test_config_without_initial_loss_options_loads(self):
+    # Configs from before the options were added leave them unset.
+    self.assertNotIn('include_initial_loss', self.config)
+    config = train.TrainConfig.from_dict(self.config)
+    self.assertFalse(config.include_initial_loss)
+    for targets in config.loss.targets.values():
+      self.assertEqual(targets.masked_at_initial_time, [])
+
+  def test_masked_variables_must_be_targets(self):
+    with self.assertRaisesRegex(
+        ValueError, r"masked_at_initial_time \['precipitation'\]"
+    ):
+      train.TargetsConfig(
+          variables={'temperature': 1.0},
+          masked_at_initial_time=['temperature', 'precipitation'],
+      )
+
   def test_min_level_without_levels_raises(self):
     model_data = demo_test_utils.model_data()
     targets = train.TargetsConfig(
@@ -543,18 +560,58 @@ class DemoParityTest(absltest.TestCase):
     times = coordinates.TimeDelta(
         np.arange(1, 5) * np.timedelta64(6, 'h')
     ).fields['timedelta']
-    context = {'times': times, 'timedelta': times.isel({'timedelta': 1})}
+    # A target time, and the initial time, at which the demo masks
+    # precipitation, as the trainer's `include_initial_loss` evaluates it.
+    contexts = {
+        'target_time': {
+            'times': times,
+            'timedelta': times.isel({'timedelta': 1}),
+        },
+        'initial_time': {
+            'times': times,
+            'timedelta': cx.field(np.timedelta64(0, 's')),
+        },
+    }
 
-    def total(loss, process):
+    def total(loss, process, context):
       evaluator = loss.with_context(context)
       agg = evaluator.evaluate(process(predictions), process(targets))
       return float(evaluator.evaluate_total({}, {}, agg).data)
 
-    expected = total(demo_loss, demo_process)
-    self.assertTrue(np.isfinite(expected))
-    # Both compute the same operations in the same order, and their totals
-    # were measured to be equal.
-    np.testing.assert_allclose(total(loss, process), expected, rtol=1e-6)
+    totals = {}
+    for name, context in contexts.items():
+      with self.subTest(name):
+        expected = total(demo_loss, demo_process, context)
+        self.assertTrue(np.isfinite(expected))
+        # Both compute the same operations in the same order, and their
+        # totals were measured to be equal.
+        np.testing.assert_allclose(
+            total(loss, process, context), expected, rtol=1e-6
+        )
+        totals[name] = expected
+    # Without the mask, precipitation adds to the loss at the initial time
+    # (its CRPS of two members is at least zero), so the comparison above
+    # covers the mask.
+    precip_loss = loss_config.targets['era5:precip']
+    unmasked = dataclasses.replace(precip_loss, masked_at_initial_time=[])
+    unmasked_config = dataclasses.replace(
+        loss_config, targets=loss_config.targets | {'era5:precip': unmasked}
+    )
+    unmasked_loss = unmasked_config.build(coords, demo_test_utils.model_data())
+    self.assertGreater(
+        total(unmasked_loss, process, contexts['initial_time']),
+        totals['initial_time'],
+    )
+
+  def test_include_initial_loss(self):
+    config = train.TrainConfig.from_dict(DEMO_TRAINING)
+    default = {
+        f.name: f.default for f in dataclasses.fields(trainer.RolloutTrainer)
+    }['include_initial_loss']
+    self.assertEqual(
+        config.include_initial_loss,
+        self.demo.get('include_initial_loss', default),
+    )
 
   def test_optimizer(self):
     optimizer = _parse(train.OptimizerConfig, 'optimizer').build()

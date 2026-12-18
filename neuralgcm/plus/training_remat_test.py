@@ -19,6 +19,7 @@ class RematTest(absltest.TestCase):
     reference = training_test_utils.rollout_trainer(
         terrax_model.TerraxModel(nnx.clone(model)),
         self.create_tempdir().full_path,
+        include_initial_loss=False,
     )
     train_iter, _, _ = reference.build_train_and_eval_iterators(0)
     inputs, forcings = next(train_iter)
@@ -30,6 +31,7 @@ class RematTest(absltest.TestCase):
           # Plain gradient descent, so that updates are gradients.
           optax.sgd(1.0),
           ema_num_steps=training_test_utils.EMA_NUM_STEPS,
+          include_initial_loss=False,
           remat=remat,
       )
       initial = trainer.init(model)

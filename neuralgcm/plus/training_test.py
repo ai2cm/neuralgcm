@@ -6,7 +6,9 @@ from flax import nnx
 import jax
 import numpy as np
 import optax
+from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import terrax_model
+from neuralgcm.plus import train
 from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 import pytest
@@ -28,12 +30,22 @@ class TrainerTest(absltest.TestCase):
 
   @pytest.mark.slow
   def test_matches_rollout_trainer(self):
+    self._assert_matches_rollout_trainer(include_initial_loss=False)
+
+  @pytest.mark.slow
+  def test_matches_rollout_trainer_with_initial_loss(self):
+    self._assert_matches_rollout_trainer(include_initial_loss=True)
+
+  def _assert_matches_rollout_trainer(self, include_initial_loss):
     model = training_test_utils.tiny_model()
     # Plain gradient descent, so that updates are proportional to gradients.
     optimizer = optax.sgd(1.0)
     adapter = terrax_model.TerraxModel(nnx.clone(model))
     reference = training_test_utils.rollout_trainer(
-        adapter, self.create_tempdir().full_path, optimizer
+        adapter,
+        self.create_tempdir().full_path,
+        include_initial_loss,
+        optimizer,
     )
     _, _, experiment_state = reference.initialize_experiment()
     train_iter, reference_step, _ = reference.build_train_and_eval_iterators(0)
@@ -49,7 +61,10 @@ class TrainerTest(absltest.TestCase):
     expected_ema = _flat(expected_ema['pytree_ema'].get_value(), ('model',))
 
     trainer = training_test_utils.plus_trainer(
-        stage, optimizer, ema_num_steps=training_test_utils.EMA_NUM_STEPS
+        stage,
+        optimizer,
+        ema_num_steps=training_test_utils.EMA_NUM_STEPS,
+        include_initial_loss=include_initial_loss,
     )
     initial_state = trainer.init(model)
     state, loss, *_ = trainer.train_step_fn(model)(
@@ -89,6 +104,7 @@ class TrainerTest(absltest.TestCase):
     reference = training_test_utils.rollout_trainer(
         terrax_model.TerraxModel(nnx.clone(model)),
         self.create_tempdir().full_path,
+        include_initial_loss=False,
     )
     reference.initialize_experiment()
     train_iter, _, _ = reference.build_train_and_eval_iterators(0)
@@ -101,7 +117,11 @@ class TrainerTest(absltest.TestCase):
       return datasets
 
     trainer = training_test_utils.plus_trainer(
-        stage, optax.sgd(1.0), ema_num_steps=1, process_observations=process
+        stage,
+        optax.sgd(1.0),
+        ema_num_steps=1,
+        include_initial_loss=False,
+        process_observations=process,
     )
     # Tracing the step, without compiling it, calls `process` on what is
     # scored: predictions, with an ensemble axis, and targets, without one.
@@ -116,6 +136,73 @@ class TrainerTest(absltest.TestCase):
         for datasets in processed
     }
     self.assertEqual(has_ensemble, {True, False})
+
+
+class InitialLossTest(absltest.TestCase):
+
+  @pytest.mark.slow
+  def test_scores_initial_states_with_mask(self):
+    model = training_test_utils.tiny_model()
+    reference = training_test_utils.rollout_trainer(
+        terrax_model.TerraxModel(nnx.clone(model)),
+        self.create_tempdir().full_path,
+        include_initial_loss=False,
+    )
+    train_iter, _, _ = reference.build_train_and_eval_iterators(0)
+    inputs, forcings = next(train_iter)
+    queries_spec = reference.train_schedule.stages[0].queries_spec
+    (key,) = queries_spec
+    variables = list(queries_spec[key])
+    # The coordinates of the queried variables.
+    coords = {
+        key: {
+            v: cx.coords.compose(
+                coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS),
+                demo_test_utils.grids().model.lon_lat_grid,
+            )
+            for v in variables
+        }
+    }
+    self.assertEqual(coords, queries_spec)
+    # Rollouts have one target time, which has the same weights as the
+    # initial time.
+    self.assertLen(training_test_utils.ROLLOUT.deltas, 2)
+
+    def loss(include_initial_loss, masked_at_initial_time):
+      evaluator = train.LossConfig(
+          targets={
+              key: train.TargetsConfig(
+                  variables={v: 1.0 for v in variables},
+                  masked_at_initial_time=masked_at_initial_time,
+              )
+          }
+      ).build(coords, demo_test_utils.model_data())
+      trainer = training.Trainer(
+          optimizer=optax.sgd(1.0),
+          loss=evaluator,
+          queries_spec=queries_spec,
+          ensemble_axis=training_test_utils.ENSEMBLE,
+          ema_num_steps=1,
+          include_initial_loss=include_initial_loss,
+          skip_non_finite=False,
+      )
+      eval_step = trainer.eval_step_fn(model, [evaluator], queries_spec)
+      (agg,) = eval_step(trainer.init(model).params, 0, inputs, forcings)
+      return float(np.asarray(evaluator.evaluate_total({}, {}, agg).data))
+
+    rollout = loss(False, [])
+    self.assertTrue(np.isfinite(rollout))
+    # Masked statistics are zero, but their weights count in the mean, so
+    # masking every variable at the initial time halves the loss. The
+    # rollouts are the same float32 operations, compiled with and without the
+    # initial observation, whose fusion changes the loss by rounding, about
+    # 1e-7 relatively; not masking, or not counting the weights of the
+    # initial time, changes it by a factor of order one.
+    np.testing.assert_allclose(loss(True, variables), rollout / 2, rtol=1e-5)
+    with self.subTest('unmasked'):
+      # The CRPS of two members is at least zero by the triangle inequality,
+      # and positive unless every target lies between the two members.
+      self.assertGreater(loss(True, []), rollout / 2 * (1 + 1e-5))
 
 
 class TargetTimedeltaTest(absltest.TestCase):
@@ -154,6 +241,7 @@ class TrainerConfigTest(absltest.TestCase):
           queries_spec={},
           ensemble_axis=training_test_utils.ENSEMBLE,
           ema_num_steps=0,
+          include_initial_loss=False,
           skip_non_finite=False,
       )
 

@@ -227,6 +227,12 @@ def _leading(
   )
 
 
+def _initial_entry(field: cx.Field) -> cx.Field:
+  """Returns the entry of `field` at timedelta 0, without a `TimeDelta` axis."""
+  initial = data_loading.sel_timedelta_fields(field, np.timedelta64(0, 's'))
+  return initial.isel({'timedelta': 0})
+
+
 def rollout_aggregations(
     model: model_lib.Model,
     inputs: Datasets,
@@ -234,6 +240,7 @@ def rollout_aggregations(
     rng: cx.Field,
     evaluations: Sequence[LossEvaluator],
     queries_spec: data_specs.QueriesSpec,
+    include_initial_loss: bool,
     process_observations: ProcessObservations | None = None,
     mesh: parallelism.Mesh | None = None,
     remat: RematConfig | None = None,
@@ -244,6 +251,12 @@ def rollout_aggregations(
   and observed at the timedeltas of the targets, the entries of `inputs` after
   timedelta 0 described by `queries_spec`. Each evaluator evaluates each
   observation, and its aggregations of all observations are summed.
+
+  With `include_initial_loss`, the initial model states are also observed and
+  evaluated against the targets' entries at timedelta 0, as terrax's
+  `RolloutTrainer` does with its `include_initial_loss`. Evaluators see a
+  `timedelta` context of 0 there, by which they can mask variables that have
+  no value at the initial time, such as accumulations.
 
   Prognostics, predictions and targets are sharded by the 'horizontal'
   schema of `mesh`. Terrax's `RolloutTrainer` also constrains the sharding of
@@ -258,6 +271,8 @@ def rollout_aggregations(
       of the observation's timedelta and a `times` context of all target
       timedeltas.
     queries_spec: Queries of the targets.
+    include_initial_loss: Whether to also evaluate the initial model states.
+      If so, `inputs` must hold every queried target at timedelta 0.
     process_observations: Transform of predictions and targets before they are
       evaluated, e.g. adding spectral copies of datasets. Defaults to none.
     mesh: Mesh sharding the rollout. Defaults to an unsharded mesh.
@@ -298,9 +313,7 @@ def rollout_aggregations(
       lambda p, datasets: p(datasets), remat.process_policy, 'processed'
   )
 
-  def observe_step(model, process_observations, state, targets_slice):
-    for _ in range(steps):
-      state = step(model, state, forcings)
+  def observe_targets(model, process_observations, state, targets_slice):
     queries = data_specs.construct_query(targets_slice, queries_spec)
     prediction = process(
         process_observations, observe(model, state, queries, forcings)
@@ -311,6 +324,14 @@ def rollout_aggregations(
     )
     prediction = mesh.with_sharding_constraint(prediction, 'horizontal')
     target = mesh.with_sharding_constraint(target, 'horizontal')
+    return prediction, target
+
+  def observe_step(model, process_observations, state, targets_slice):
+    for _ in range(steps):
+      state = step(model, state, forcings)
+    prediction, target = observe_targets(
+        model, process_observations, state, targets_slice
+    )
     return state, prediction, target
 
   def scan_body(model, process_observations, carry, xs):
@@ -338,6 +359,24 @@ def rollout_aggregations(
   agg_states = tuple(
       e.zeros_aggregation_states(prediction, target) for e in evaluations
   )
+  if include_initial_loss:
+    initial_targets = jax.tree.map(
+        _initial_entry,
+        data_loading.select_query_data(init, queries_spec),
+        is_leaf=cx.is_field,
+    )
+    prediction, target = observe_targets(
+        model, process_observations, state, initial_targets
+    )
+    initial_evaluations = terrax_trainer.create_initial_evaluators_from_nested(
+        tuple(e.with_context(context) for e in evaluations)
+    )
+    agg_states = tuple(
+        terrax_trainer._combine_agg_states(  # pylint: disable=protected-access
+            agg, e.evaluate(prediction, target)
+        )
+        for agg, e in zip(agg_states, initial_evaluations, strict=True)
+    )
   xs = (
       _leading(targets, timedelta),
       context['times'].order_as(timedelta).untag(timedelta),
@@ -355,6 +394,7 @@ def rollout_loss(
     rng: cx.Field,
     loss: LossEvaluator,
     queries_spec: data_specs.QueriesSpec,
+    include_initial_loss: bool,
     process_observations: ProcessObservations | None = None,
     mesh: parallelism.Mesh | None = None,
     remat: RematConfig | None = None,
@@ -372,6 +412,7 @@ def rollout_loss(
       rng,
       [loss],
       queries_spec,
+      include_initial_loss,
       process_observations,
       mesh,
       remat,
@@ -401,6 +442,9 @@ class Trainer:
     ensemble_axis: Axis of the ensemble members of each sample.
     ema_num_steps: Number of training steps the moving average of parameters
       is averaged over, as the span of an exponential moving average.
+    include_initial_loss: Whether the loss and evaluations also score the
+      initial model states against the targets at timedelta 0, see
+      `rollout_aggregations`.
     random_process_rng_seed: Seed of the keys of the ensemble members.
     process_observations: Transform of predictions and targets before the
       loss evaluates them, see `rollout_loss`. Defaults to none.
@@ -421,6 +465,7 @@ class Trainer:
   queries_spec: data_specs.QueriesSpec
   ensemble_axis: cx.SizedAxis
   ema_num_steps: int
+  include_initial_loss: bool
   random_process_rng_seed: int = 0
   process_observations: ProcessObservations = dataclasses.field(
       default_factory=transforms.Identity
@@ -525,6 +570,7 @@ class Trainer:
             rng,
             self.loss,
             self.queries_spec,
+            self.include_initial_loss,
             process_observations,
             self.mesh,
             self.remat,
@@ -577,7 +623,9 @@ class Trainer:
     The function takes parameters of the model, the index of the batch, from
     which the keys of the ensemble are drawn with seed 0 as in terrax's
     `RolloutTrainer`, and the inputs and forcings of a batch. It returns the
-    aggregations of each of `evaluations`, see `rollout_aggregations`.
+    aggregations of each of `evaluations`, see `rollout_aggregations`, which
+    score the initial model states too with `include_initial_loss`, as terrax's
+    `RolloutTrainer` evaluates.
 
     Args:
       model: Model whose parameters are replaced by those given.
@@ -598,6 +646,7 @@ class Trainer:
           rng,
           evaluations,
           queries_spec,
+          self.include_initial_loss,
           process_observations,
           self.mesh,
       )

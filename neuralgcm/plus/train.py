@@ -295,6 +295,12 @@ class TargetsConfig:
       the loss. Only for targets on vertical levels.
     skip_nan: Whether NaN values are left out of the loss. Their weights still
       count in its mean, so they count as zero loss.
+    masked_at_initial_time: Target variables left out of the loss at
+      timedelta 0, such as accumulations, which have no value at the initial
+      time. As for NaN values, their weights still count in the loss's mean.
+      The loss scores timedelta 0 only with
+      `TrainConfig.include_initial_loss`. Metric evaluations are not masked,
+      as in the demo.
   """
 
   variables: dict[str, float]
@@ -303,10 +309,17 @@ class TargetsConfig:
   scale_interpolation: Literal['linear', 'log'] = 'linear'
   min_level: float | None = None
   skip_nan: bool = False
+  masked_at_initial_time: list[str] = dataclasses.field(default_factory=list)
 
   def __post_init__(self):
     if not self.variables:
       raise ValueError('Targets need at least one variable.')
+    if unknown := sorted(
+        set(self.masked_at_initial_time) - set(self.variables)
+    ):
+      raise ValueError(
+          f'masked_at_initial_time {unknown} are not target variables.'
+      )
     if self.min_level is not None and self.scales is None:
       raise ValueError('min_level needs scales.')
 
@@ -344,6 +357,20 @@ class TargetsConfig:
       scale_by: Sequence[scaling.ScaleFactor],
   ) -> evaluators.Evaluator:
     """Returns the evaluator of the loss of targets on `coords`."""
+    if self.masked_at_initial_time:
+      # As the demo masks precipitation at the initial time.
+      initial_time = scaling.CoordinateMaskScaler(
+          mask_coord=coordinates.TimeDelta(np.array([np.timedelta64(0, 'h')])),
+          masked_value=0.0,
+          unmasked_value=1.0,
+      )
+      scale_by = [
+          *scale_by,
+          scaling.PerVariableScaler(
+              {name: initial_time for name in self.masked_at_initial_time},
+              default_scaler=scaling.ConstantScaler(cx.field(1.0)),
+          ),
+      ]
     getters: dict[str, typing.Transform] | None = None
     if self.scales is not None:
       getters = {
@@ -995,6 +1022,11 @@ class TrainConfig:
     wandb: Run that losses and evaluations are also logged to, if any.
     ensemble_size: Number of ensemble members of each sample.
     ema_num_steps: Number of steps the moving average of parameters spans.
+    include_initial_loss: Whether the loss and evaluations also score the
+      model's observations of its initial state, at timedelta 0, against the
+      targets there, as terrax's `RolloutTrainer` does with its
+      `include_initial_loss`. Targets' `masked_at_initial_time` leave
+      variables out of the loss there.
     seed: Seed of the model's initial parameters and ensemble keys.
     log_every: Interval in steps between logs of the loss, the global norm of
       its gradient and the number of skipped steps. Training takes fewer
@@ -1017,6 +1049,7 @@ class TrainConfig:
   wandb: WandbConfig | None = None
   ensemble_size: int = 2
   ema_num_steps: int = 100
+  include_initial_loss: bool = False
   seed: int = 0
   log_every: int = 10
   checkpoints: CheckpointConfig = dataclasses.field(
@@ -1079,6 +1112,7 @@ class TrainConfig:
         queries_spec=_queries_spec(coords),
         ensemble_axis=cx.SizedAxis('ensemble', self.ensemble_size),
         ema_num_steps=self.ema_num_steps,
+        include_initial_loss=self.include_initial_loss,
         random_process_rng_seed=self.seed,
         process_observations=self.loss.process_observations(mesh),
         mesh=mesh,
