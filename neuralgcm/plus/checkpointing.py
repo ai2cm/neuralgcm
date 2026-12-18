@@ -105,9 +105,14 @@ class CheckpointSchedule:
     """Returns the manager of the checkpoints of this schedule in `directory`.
 
     Its `save` skips the steps `save_policy` does not save, unless forced.
+    Checkpoints are saved and restored with `ocp.args.StandardSave` and
+    `ocp.args.StandardRestore`.
     """
     return ocp.CheckpointManager(
         directory,
+        # Registered so that a checkpoint's metadata can be read before it is
+        # restored.
+        item_handlers=ocp.StandardCheckpointHandler(),
         options=ocp.CheckpointManagerOptions(
             save_decision_policy=self.save_policy(),
             preservation_policy=self.preservation_policy(),
