@@ -29,9 +29,9 @@ from absl import flags
 from absl import logging
 from etils import epath
 from flax import nnx
+import jax.numpy as jnp
 from neuralgcm.plus import checkpointing
 from neuralgcm.plus import inference_checkpoint
-from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import train
 from neuralgcm.plus import training
 from terrax.core import parallelism
@@ -108,9 +108,12 @@ def export(experiment_dir: str, step: int | None, output: str | None) -> str:
         checkpoints,
         step,
         params,
-        nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS),
+        nnx.state(model, train.NORMALIZATION_STATISTICS),
         lambda: training.TrainState(
-            params, config.optimizer.build().init(params), params
+            params,
+            config.optimizer.build().init(params),
+            params,
+            jnp.zeros((), jnp.int32),
         ),
     )
   nnx.update(model, statistics)

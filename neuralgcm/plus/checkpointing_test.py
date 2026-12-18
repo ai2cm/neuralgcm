@@ -234,7 +234,11 @@ def _state(value: float) -> tuple[training.TrainState, nnx.State]:
   def tree(size):
     return nnx.State({'a': np.full(size, value, np.float32)})
 
-  return training.TrainState(tree(2), (tree(3), tree(4)), tree(5)), tree(6)
+  skipped_steps = np.asarray(value, np.int32)
+  state = training.TrainState(
+      tree(2), (tree(3), tree(4)), tree(5), skipped_steps
+  )
+  return state, tree(6)
 
 
 def _tiny_model_config(**changes) -> model_lib.ModelConfig:
