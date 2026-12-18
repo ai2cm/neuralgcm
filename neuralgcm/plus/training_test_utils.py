@@ -8,15 +8,18 @@ terrax's `RolloutTrainer` on `training_data`, two-step rollouts scored by CRPS.
 import coordax as cx
 import dacite
 from flax import nnx
+import jax.numpy as jnp
 import jax_datetime as jdt
 import numpy as np
 import optax
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import test_utils
+from neuralgcm.plus import training
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 from terrax.core import api
 from terrax.core import coordinates
+from terrax.core import data_specs
 from terrax.core import parallelism
 from terrax.core import transforms
 from terrax.core import xarray_utils
@@ -47,7 +50,8 @@ def training_data():
   pressure = test_utils.pressure_level_dataset(
       grid,
       coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS),
-      cx.field(jdt.to_datetime(demo_test_utils.START)),
+      # coordax fields hold jax_datetime values, but its signature omits them.
+      cx.field(jdt.to_datetime(demo_test_utils.START)),  # pyrefly: ignore[bad-argument-type]
       DATA_TIMEDELTA,
   )
   fields = {'era5:pressure': pressure} | demo_test_utils.forcings(HOURS)
@@ -61,8 +65,8 @@ def _timed_spec(variables, coord, timedelta):
 
 class _NoMetricsSaver(trainer.OnlineMetricsSaver):
 
-  def save(self, step, metrics):
-    del step, metrics  # Unused.
+  def save(self, step, online_metrics):
+    del step, online_metrics  # Unused.
 
 
 def rollout_trainer(
@@ -87,6 +91,9 @@ def rollout_trainer(
           aggregators={'crps': aggregator},
       )
   )
+  queries_spec: data_specs.QueriesSpec = {
+      key: {k: coord for k in variables} for key, variables, coord in targets
+  }
   stage_kwargs = dict(
       inputs_spec={
           key: _timed_spec(variables, coord, ROLLOUT)
@@ -97,10 +104,7 @@ def rollout_trainer(
               demo.OCEAN_VARS + demo.ICE_VARS, grid, ROLLOUT
           )
       },
-      queries_spec={
-          key: {k: coord for k in variables}
-          for key, variables, coord in targets
-      },
+      queries_spec=queries_spec,
       time_sample_offset=np.timedelta64(1, 'h'),
       batch_size_per_device=1,
       train_time_slice=None,
@@ -155,6 +159,32 @@ TINY_NETWORK = {
 TINY_FEATURES = ['lon_lat', 'orography', 'surface_embedding']
 
 
+def plus_trainer(
+    stage: trainer.TrainStage,
+    optimizer: optax.GradientTransformation,
+    **kwargs,
+) -> training.Trainer:
+  """Returns a `Trainer` of `stage` of a `rollout_trainer`.
+
+  It does not skip non-finite steps, as `RolloutTrainer` does not.
+
+  Args:
+    stage: Stage whose loss, queries and ensemble seed the trainer uses.
+    optimizer: Optimizer of the trainer.
+    **kwargs: Other arguments of `Trainer`, which needs `ema_num_steps`.
+  """
+  return training.Trainer(
+      optimizer=optimizer,
+      # Typed to allow nested evaluators; this stage's loss is not nested.
+      loss=stage.loss,  # pyrefly: ignore[bad-argument-type]
+      queries_spec=stage.queries_spec,
+      ensemble_axis=ENSEMBLE,
+      random_process_rng_seed=stage.random_process_rng_seed,
+      skip_non_finite=False,
+      **kwargs,
+  )
+
+
 def tiny_model_config() -> dict:
   """Config of a small model that reads forcings and samples a random process.
 
@@ -199,3 +229,31 @@ def tiny_model() -> model_lib.Model:
       tiny_model_config(),
       config=dacite.Config(strict=True),
   ).build(parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0))
+
+
+def with_nan(inputs, keys, initial: bool):
+  """Returns `inputs` with NaN targets of the datasets `keys`.
+
+  NaN targets make the loss NaN, but not its gradient. With `initial`, values
+  at the initial time are NaN too, which makes the gradient NaN.
+  """
+
+  def replace(field):
+    deltas = cx.coords.extract(field.coordinate, coordinates.TimeDelta).deltas
+    shape = [1] * field.ndim
+    shape[list(field.dims).index('timedelta')] = -1
+    zero = np.timedelta64(0, 's')
+    masked = (deltas >= zero if initial else deltas > zero).reshape(shape)
+    return cx.field(jnp.where(masked, np.nan, field.data), field.coordinate)
+
+  return {
+      key: (
+          {
+              name: replace(f) if name != 'time' else f
+              for name, f in values.items()
+          }
+          if key in keys
+          else values
+      )
+      for key, values in inputs.items()
+  }

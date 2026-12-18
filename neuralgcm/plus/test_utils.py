@@ -64,8 +64,8 @@ def orography_dataset(lon_lat_grid: coordinates.LonLatGrid) -> xarray.Dataset:
 
 def land_sea_mask(lon_lat_grid: coordinates.LonLatGrid) -> xarray.DataArray:
   """Smooth land fraction between 0 and 1 on `lon_lat_grid`."""
-  lon = np.deg2rad(lon_lat_grid.fields['longitude'].data)
-  lat = np.deg2rad(lon_lat_grid.fields['latitude'].data)
+  lon = np.deg2rad(np.asarray(lon_lat_grid.fields['longitude'].data))
+  lat = np.deg2rad(np.asarray(lon_lat_grid.fields['latitude'].data))
   lon, lat = np.meshgrid(lon, lat, indexing='ij')
   values = 0.5 + 0.5 * np.sin(lon) * np.cos(2 * lat)
   mask = cx.field(values, lon_lat_grid).to_xarray()
@@ -136,15 +136,17 @@ def pressure_level_dataset(
   Returns:
     Fields keyed by ERA5 variable name, including `time`.
   """
-  lon = np.deg2rad(lon_lat_grid.fields['longitude'].data)[None, :, None]
-  lat = np.deg2rad(lon_lat_grid.fields['latitude'].data)[None, None, :]
+  lon = np.deg2rad(np.asarray(lon_lat_grid.fields['longitude'].data))
+  lon = lon[None, :, None]
+  lat = np.deg2rad(np.asarray(lon_lat_grid.fields['latitude'].data))
+  lat = lat[None, None, :]
   p = np.asarray(pressure_levels.centers, np.float64)[:, None, None]
   ones = np.ones((p.shape[0],) + lon_lat_grid.shape)
   values = {
       'geopotential': 287.0 * 260.0 * np.log(1013.0 / p) * ones,
       'temperature': (
-          288.0 * (p / 1000.0) ** 0.19 - 30.0 * np.sin(lat) ** 2
-      ) * ones,
+          (288.0 * (p / 1000.0) ** 0.19 - 30.0 * np.sin(lat) ** 2) * ones
+      ),
       'u_component_of_wind': 20.0 * np.cos(lat) * (p / 1000.0) * ones,
       'v_component_of_wind': 3.0 * np.sin(2 * lon) * np.cos(lat) * ones,
       'specific_humidity': 0.01 * (p / 1000.0) ** 3 * np.cos(lat) ** 2 * ones,
@@ -164,5 +166,9 @@ def pressure_level_dataset(
       )
       for k, v in values.items()
   }
-  times = cx.field(time.data + jdt.to_timedelta(timedelta.deltas), timedelta)
+  # time.data is a jax_datetime Datetime, which the Field.data type omits.
+  times = cx.field(
+      time.data + jdt.to_timedelta(timedelta.deltas),  # pyrefly: ignore[unsupported-operation]
+      timedelta,
+  )
   return fields | {'time': times}

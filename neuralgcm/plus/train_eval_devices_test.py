@@ -10,6 +10,7 @@ from neuralgcm.plus import train
 from neuralgcm.plus import train_free_run_test
 from neuralgcm.plus import train_test
 from neuralgcm.plus import training
+import pytest
 import yaml
 
 
@@ -28,6 +29,9 @@ def _sharded_eval_step_fn(self, *args):
 _EVAL_STEP_FN = training.Trainer.eval_step_fn
 
 
+# Each test compiles a training run's evaluation rollouts. The subclasses
+# inherit the mark.
+@pytest.mark.slow
 class EvaluationOn8DevicesTest(absltest.TestCase):
   """Evaluations on the 8 test devices, a batch axis of 4 by an ensemble of 2.
 
@@ -45,12 +49,12 @@ class EvaluationOn8DevicesTest(absltest.TestCase):
     cls._root = tempfile.TemporaryDirectory()
     config = _config(cls._root.name)
     cls.training = config.build()
-    cls.training.calibrate()
+    train_free_run_test._calibrate(cls.training)  # pylint: disable=protected-access
     with mock.patch.object(
         training.Trainer, 'eval_step_fn', _sharded_eval_step_fn
     ):
       cls.sharded = config.build()
-    cls.sharded.calibrate()
+    train_free_run_test._calibrate(cls.sharded)  # pylint: disable=protected-access
     cls.state = cls.training.trainer.init(cls.training.model)
 
   @classmethod
@@ -59,10 +63,16 @@ class EvaluationOn8DevicesTest(absltest.TestCase):
     cls._devices.close()
     super().tearDownClass()
 
-  def _evaluations(self, run: train.Training):
+  def _evaluations(self, run: train.Training) -> list[train._Evaluation]:  # pylint: disable=protected-access
     stage = run.stages[1]
     self.assertGreater(stage.pushforward, np.timedelta64(0, 's'))
-    return [run.loss_evaluation(stage), *run.evaluations()]
+    assert run.loss_evaluation is not None
+    evaluations = [run.loss_evaluation(stage)]
+    for evaluation in run.evaluations():
+      # The config has no free runs.
+      assert isinstance(evaluation, train._Evaluation)  # pylint: disable=protected-access
+      evaluations.append(evaluation)
+    return evaluations
 
   def test_matches_rollouts_sharded_by_xla(self):
     for evaluation, sharded in zip(
@@ -90,7 +100,9 @@ class EvaluationOn8DevicesTest(absltest.TestCase):
 
     def compile_and_record(fn, args, description):
       program = compile_without_collectives(fn, args, description)
-      compiled.append(program.as_text())
+      hlo = program.as_text()
+      assert hlo is not None
+      compiled.append(hlo)
       return program
 
     with mock.patch.object(
@@ -106,7 +118,7 @@ class EvaluationOn8DevicesTest(absltest.TestCase):
       self.assertEqual(sum(per_device.collective_counts(hlo).values()), 0)
 
   def test_collective_in_rollout_raises(self):
-    (evaluation, *_) = self._evaluations(self.training)
+    evaluation, *_ = self._evaluations(self.training)
     with mock.patch.object(
         per_device, 'collective_counts', return_value={'all-gather': 1}
     ):
@@ -144,6 +156,7 @@ class SpatialShardingTest(absltest.TestCase):
       with mock.patch.object(
           training.Trainer, 'eval_step_fn', autospec=True
       ) as eval_step_fn:
+        assert run.loss_evaluation is not None
         run.loss_evaluation(run.stages[0])
       self.assertIsNone(eval_step_fn.call_args.args[5])
 

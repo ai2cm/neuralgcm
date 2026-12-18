@@ -10,14 +10,22 @@ from neuralgcm.plus import train
 from neuralgcm.plus import train_test
 from neuralgcm.plus import training
 import orbax.checkpoint as ocp
+import pytest
 import yaml
 
 HOUR = np.timedelta64(1, 'h')
 
 
 def _config(root: str, **changes) -> dict:
-  """Returns the config of `train_test`, without evaluations or wandb."""
-  with open(train_test._write_config(root)) as f:  # pylint: disable=protected-access
+  """Returns the config of `train_test`, without evaluations or wandb.
+
+  The data and config are written to `root` once: with netCDF4, rewriting a
+  data file that an earlier run in the same test still holds open fails.
+  """
+  path = os.path.join(root, 'config.yaml')
+  if not os.path.exists(path):
+    path = train_test._write_config(root)  # pylint: disable=protected-access
+  with open(path) as f:
     config = yaml.safe_load(f)
   return config | {'evals': [], 'wandb': None} | changes
 
@@ -31,6 +39,8 @@ def _assert_equal(actual, expected):
     np.testing.assert_array_equal(a, e)
 
 
+# Each test trains.
+@pytest.mark.slow
 class InitFromTest(absltest.TestCase):
 
   def test_starts_from_another_runs_checkpoint(self):
@@ -101,6 +111,7 @@ class InitFromTest(absltest.TestCase):
         run('from_other', {'checkpoint_dir': other, 'step': 1})
 
 
+@pytest.mark.slow
 class RampTest(absltest.TestCase):
 
   def test_ramps_pushforward_on_cut_data(self):

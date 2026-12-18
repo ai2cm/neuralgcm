@@ -8,10 +8,12 @@ import optax
 from neuralgcm.plus import terrax_model
 from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
+import pytest
 
 
 class RematTest(absltest.TestCase):
 
+  @pytest.mark.slow
   def test_policies_keep_updates(self):
     model = training_test_utils.tiny_model()
     reference = training_test_utils.rollout_trainer(
@@ -23,18 +25,15 @@ class RematTest(absltest.TestCase):
     stage = reference.train_schedule.stages[0]
 
     def params_after_step(remat):
-      trainer = training.Trainer(
+      trainer = training_test_utils.plus_trainer(
+          stage,
           # Plain gradient descent, so that updates are gradients.
-          optimizer=optax.sgd(1.0),
-          loss=stage.loss,
-          queries_spec=stage.queries_spec,
-          ensemble_axis=training_test_utils.ENSEMBLE,
+          optax.sgd(1.0),
           ema_num_steps=training_test_utils.EMA_NUM_STEPS,
-          random_process_rng_seed=stage.random_process_rng_seed,
           remat=remat,
       )
       initial = trainer.init(model)
-      state, loss, _ = trainer.train_step_fn(model)(
+      state, loss, *_ = trainer.train_step_fn(model)(
           initial, 0, inputs, forcings
       )
       return jax.device_get((initial.params, state.params)), loss
@@ -59,7 +58,11 @@ class RematTest(absltest.TestCase):
           atol=1e-2 * np.abs(expected_update).max(),
       )
 
-    for policies in [('remat',) * 3, ('offload', 'remat', None)]:
+    cases: list[tuple[training.RematPolicy | None, ...]] = [
+        ('remat', 'remat', 'remat'),
+        ('offload', 'remat', None),
+    ]
+    for policies in cases:
       with self.subTest(policies=policies):
         (_, params), loss = params_after_step(training.RematConfig(*policies))
         # Losses differ by one float32 rounding, 1e-7 relatively.
@@ -68,7 +71,8 @@ class RematTest(absltest.TestCase):
 
   def test_invalid_policy_raises(self):
     with self.assertRaisesRegex(ValueError, 'step_policy must be one of'):
-      training.RematConfig(step_policy='recompute')
+      # An invalid policy, which its Literal annotation excludes.
+      training.RematConfig(step_policy='recompute')  # pyrefly: ignore[bad-argument-type]
 
 
 if __name__ == '__main__':

@@ -72,6 +72,20 @@ def env_switch(name: str) -> bool:
     return os.environ.get(name, "0").strip() not in ("", "0")
 
 
+def iteration_barrier(switch: str, *xs):
+    """``xs`` through an ``optimization_barrier`` if the trace-time switch ``switch`` is on (:func:`env_switch`),
+    else ``xs`` unchanged. Placed between the iterations of a loop unrolled in Python, it stops XLA fusing the whole
+    loop into one kernel.
+
+    Used in the bulk formulae's Monin-Obukhov loop (``FESOM_BULK_ITER_BARRIER``) and the sea ice's Newton loop
+    (``FESOM_ICE_NEWTON_BARRIER``). On an L4, the five bulk iterations fused into one kernel of 8.9 ms a launch, 26 %
+    of a training step on a 2-degree mesh; which fusions form differs by GPU, so both are off by default, like the
+    other fusion barriers. The values do not change; the bulk formulae's gradient changes by rounding."""
+    if not env_switch(switch):
+        return xs
+    return jax.lax.optimization_barrier(xs)
+
+
 def env_int(name: str, default: int = 0) -> int:
     """A trace-time integer environment switch (``gpu.*`` keys of :mod:`fesom_jax.run_config`)."""
     v = os.environ.get(name, "").strip()
@@ -251,6 +265,25 @@ def scatter_add_edges_to_elems(vals, edge_tri, num_elems: int, inv=None):
     ``vals``: ``[edge2D, 2, *rest]``  ``edge_tri``: ``[edge2D, 2]``.
     """
     return scatter_add(vals, edge_tri, num_elems, inv=inv)
+
+
+# --------------------------------------------------------------------------
+# AB2 first step
+# --------------------------------------------------------------------------
+def ab2_weight(is_first_step: bool | jax.Array, first_step: float, later_steps: float,
+               like: jax.Array) -> float | jax.Array:
+    """An Adams-Bashforth weight for this step: ``first_step`` on the bootstrap step, ``later_steps`` on every other.
+
+    A Python or NumPy bool (every existing caller) selects at trace time, so the traced
+    graph is exactly the one before the flag could be traced. A JAX boolean scalar selects
+    inside the program with ``jnp.where``, so one compiled step serves both phases (a
+    ``lax.scan`` can carry the flag, and a vmapped batch can mix phases); the selected value
+    is cast to ``like``'s dtype so the flag never promotes the arithmetic. The traced step
+    equals the bool's to round-off, not always bit for bit: XLA may contract arithmetic with
+    a run-time coefficient differently from a constant one."""
+    if isinstance(is_first_step, (bool, np.bool_)):
+        return first_step if is_first_step else later_steps
+    return jnp.where(is_first_step, first_step, later_steps).astype(like.dtype)
 
 
 # --------------------------------------------------------------------------

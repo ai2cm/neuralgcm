@@ -17,8 +17,16 @@ their size allows, and batches over the rest.
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
 to the experiment directory, and resumes
-from the latest checkpoint there if there is one. A resumed stage draws batches
-from the start of its sample order, as terrax's `RolloutTrainer` does.
+from the latest checkpoint there if there is one. The two latest checkpoints
+are preserved, and those every ``checkpoints.preserve_every`` steps if that is
+set, for as long as runs in the experiment directory keep the same settings: a
+run resumed with different settings deletes the checkpoints they do not
+preserve, and warns which. A resumed stage draws batches from the start of its
+sample order, as terrax's `RolloutTrainer` does.
+
+Training stops with an error at a step whose loss, gradient or updated state is
+not finite, before saving a checkpoint of a state that step updated, unless
+``optimizer.skip_non_finite`` is set, which skips such steps. See `Training`.
 """
 
 from __future__ import annotations
@@ -31,6 +39,7 @@ import functools
 import math
 import os
 import time
+import types
 from typing import Literal
 import uuid
 
@@ -42,6 +51,8 @@ import dacite
 from etils import epath
 from flax import nnx
 import jax
+import jax.numpy as jnp
+from neuralgcm.plus import checkpointing
 from neuralgcm.plus import free_run as free_run_lib
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import model as model_lib
@@ -56,12 +67,14 @@ import optax
 import orbax.checkpoint as ocp
 import pandas as pd
 from terrax.core import coordinates
+from terrax.core import data_specs
 from terrax.core import field_utils
 from terrax.core import module_utils
 from terrax.core import parallelism
 from terrax.core import scales
 from terrax.core import spherical_harmonics
 from terrax.core import transforms
+from terrax.core import typing
 from terrax.core import xarray_utils
 from terrax.metrics import aggregation
 from terrax.metrics import deterministic_metrics
@@ -166,6 +179,12 @@ def _target_coords(
       key: {name: _coordinate(datasets[key], name) for name in names}
       for key, names in targets.items()
   }
+
+
+def _queries_spec(coords: Specs) -> data_specs.QueriesSpec:
+  """Returns queries of target variables of coordinates `coords`."""
+  # Copies the dicts, which are invariant in their value types.
+  return {k: {n: c for n, c in v.items()} for k, v in coords.items()}
 
 
 def _levels(
@@ -298,14 +317,15 @@ class TargetsConfig:
 
   def _scales(
       self,
+      table_name: str,
       coords: dict[str, cx.Coordinate],
       model_data: model_data_lib.ModelData,
   ) -> dict[str, cx.Field]:
-    table = model_data.scale_table(self.scales)
+    table = model_data.scale_table(table_name)
     scales = {}
     for name in self.variables:
       if name not in table:
-        raise ValueError(f'Scale table {self.scales!r} has no {name!r}.')
+        raise ValueError(f'Scale table {table_name!r} has no {name!r}.')
       levels = _levels(coords[name])
       scale = model_data_lib.scale_field(
           table[name], levels, self.scale_interpolation
@@ -329,10 +349,12 @@ class TargetsConfig:
       scale_by: Sequence[scaling.ScaleFactor],
   ) -> evaluators.Evaluator:
     """Returns the evaluator of the loss of targets on `coords`."""
-    getters = None
+    getters: dict[str, typing.Transform] | None = None
     if self.scales is not None:
       getters = {
-          'crps': transforms.ScaleFields(self._scales(coords, model_data))
+          'crps': transforms.ScaleFields(
+              self._scales(self.scales, coords, model_data)
+          )
       }
     return evaluators.Evaluator(
         metrics={'crps': probabilistic_losses.CRPS(dict(self.variables))},
@@ -444,10 +466,10 @@ class LossConfig:
       self, coords: Specs, model_data: model_data_lib.ModelData
   ) -> evaluators.NestedEvaluators:
     """Returns the loss evaluator for targets on `coords`."""
-    weight_by = [weighting.GridAreaWeighting()]
+    weight_by: list[weighting.Weighting] = [weighting.GridAreaWeighting()]
     if self.wavenumber_weighting is not None:
       weight_by.append(self.wavenumber_weighting.build())
-    scale_by = []
+    scale_by: list[scaling.ScaleFactor] = []
     if self.wavenumber_scaling_power is not None:
       scale_by.append(scaling.WavenumberScaler(self.wavenumber_scaling_power))
     if self.lead_time_scaling is not None:
@@ -489,7 +511,9 @@ class LossConfig:
         ),
         transforms.ShardFields(mesh=mesh, schema='horizontal'),
     ])
-    process_map = {}
+    process_map: dict[
+        types.EllipsisType | str, transforms.TransformWithOptionalKey
+    ] = {}
     for key in self.targets:
       process_map[key] = (key, transforms.Identity())
       process_map[f'modal_{key}'] = (key, to_modal)
@@ -548,10 +572,12 @@ class OptimizerConfig:
       the gradient, so with Muon clipping limits the updates of the Adam
       group and the weight of one large gradient in Muon's momentum.
     skip_non_finite: Whether a step whose loss or gradient global norm is not
-      finite is skipped: the parameters, the optimizer state (and with it the
-      step count of the learning rate schedules) and the moving average of
-      parameters stay as they were. Skipped steps are counted and logged as
-      `skipped_steps`.
+      finite, or whose update makes a non-finite value in the parameters, the
+      optimizer state or the moving average of parameters, is skipped: they
+      all stay as they were (and with the optimizer state, the step count of
+      the learning rate schedules). Skipped steps are counted and logged as
+      `skipped_steps`. If unset, such a step stops training with a
+      `NonFiniteLossError`, see `Training`.
   """
 
   type: Literal['adam', 'muon'] = 'adam'
@@ -823,8 +849,9 @@ class CalibrationConfig:
         duration=0,
         inputs_spec=inputs_spec,
         dynamic_inputs_spec=forcings_spec,
-        queries_spec=_target_coords(datasets, targets),
-        loss=None,
+        queries_spec=_queries_spec(_target_coords(datasets, targets)),
+        # Calibration evaluates no loss; terrax's annotation omits `None`.
+        loss=None,  # pyrefly: ignore[bad-argument-type]
         time_sample_offset=time_sample_offset,
         train_time_slice=None,
         eval_time_slice=None,
@@ -917,15 +944,22 @@ class Parallelism:
     return terrax_trainer.create_training_mesh(spmd_mesh, self.field_partitions)
 
 
-def batch_size_per_device(batch_size: int, mesh: parallelism.Mesh) -> int:
+def _mesh_shape(mesh: parallelism.Mesh | None) -> Mapping[str, int]:
+  """Returns the number of devices of each axis of `mesh`, if any."""
+  spmd_mesh = mesh.spmd_mesh if mesh is not None else None
+  return spmd_mesh.shape if spmd_mesh is not None else {}
+
+
+def batch_size_per_device(
+    batch_size: int, mesh: parallelism.Mesh | None
+) -> int:
   """Returns the share of `batch_size` samples of each device of a batch axis.
 
   Args:
     batch_size: Number of samples in a batch, over all devices.
-    mesh: Mesh whose `batch` axis shards batches.
+    mesh: Mesh whose `batch` axis shards batches, if any.
   """
-  shape = mesh.spmd_mesh.shape if mesh.spmd_mesh is not None else {}
-  devices = shape.get('batch', 1)
+  devices = _mesh_shape(mesh).get('batch', 1)
   per_device, remainder = divmod(batch_size, devices)
   if remainder:
     raise ValueError(
@@ -978,7 +1012,7 @@ class EvalMetricsConfig:
     for level in self.levels:
       for hours in self.lead_times_in_hours:
         lead_time = weighting.CoordinateMaskWeighting(
-            coordinates.TimeDelta([np.timedelta64(hours, 'h')]),
+            coordinates.TimeDelta(np.array([np.timedelta64(hours, 'h')])),
             masked_value=1.0,
             unmasked_value=0.0,
         )
@@ -1096,18 +1130,18 @@ class FreeRunEvalConfig:
   Every `cadence` steps, an ensemble of `members` is initialized from the data
   at `start` and stepped forward for `duration`, given only the model's
   forcings (sea surface temperature and sea ice), and observed every
-  `output_interval`, as the offline one-year stability test runs a
-  checkpoint (`ai2/scripts/atmosphere/free_run.py`); `free_run` defines the
-  statistics as that test does. The run steps through `duration` in chunks
-  of `chunk`, loading only each chunk's forcings, and stops early once every
-  member has gone non-finite. Statistics of the data at the same outputs, the
-  reference, are computed once, when the evaluation is built.
+  `output_interval`, as an offline one-year stability test runs a saved
+  checkpoint; `free_run` defines the statistics as that test does. The run
+  steps through `duration` in chunks of `chunk`, loading only each chunk's
+  forcings, and stops early once every member has gone non-finite. Statistics
+  of the data at the same outputs, the reference, are computed once, when the
+  evaluation is built.
 
   Unlike `EvalConfig` evaluations, which evaluate the state after `step`
   training steps when the cadence divides `step + 1`, a free run evaluates
   the state after `step` steps when the cadence divides `step`: the state
   checkpointed at `step`, so a cadence that is a multiple of
-  `keep_checkpoint_every` scores only kept checkpoints. A run resumed at such
+  `checkpoints.preserve_every` scores only preserved checkpoints. A run resumed at such
   a step evaluates it again.
 
   Metrics are recorded for the moving average (`eval_ema`), keyed
@@ -1129,7 +1163,7 @@ class FreeRunEvalConfig:
   Parameters:
     name: Name of the evaluation, which prefixes the keys of its metrics.
     cadence: Interval in steps between free runs, a multiple of
-      `checkpoint_every` and of `keep_checkpoint_every` if set.
+      `checkpoints.save_every` and of `checkpoints.preserve_every` if set.
     start: Initial time, such as '2020-01-01T00' (quoted in YAML).
     duration: Length of the run, a multiple of `output_interval`.
     members: Number of ensemble members scored, each with its own key.
@@ -1277,6 +1311,41 @@ class InitConfig:
 
 
 @dataclasses.dataclass
+class CheckpointConfig:
+  """Configuration of when checkpoints are saved, and which are preserved.
+
+  A run resumed with different values deletes the checkpoints those values
+  do not preserve.
+
+  Parameters:
+    save_every: Interval in steps between checkpoints. A checkpoint is also
+      saved after the last step.
+    preserve_every: Interval in steps between checkpoints preserved besides
+      the two latest, a multiple of `save_every`, if any. If unset, only the
+      two latest are preserved.
+  """
+
+  save_every: int = 1000
+  preserve_every: int | None = None
+
+  def __post_init__(self):
+    if self.save_every < 1:
+      raise ValueError(f'save_every must be positive, got {self.save_every}.')
+    preserve = self.preserve_every
+    if preserve is not None and (preserve < 1 or preserve % self.save_every):
+      raise ValueError(
+          'preserve_every must be a positive multiple of save_every'
+          f' {self.save_every}, got {preserve}.'
+      )
+
+  def build(self) -> checkpointing.CheckpointSchedule:
+    """Returns the schedule of checkpoints this config describes."""
+    return checkpointing.CheckpointSchedule(
+        save_every=self.save_every, preserve_every=self.preserve_every
+    )
+
+
+@dataclasses.dataclass
 class TrainConfig:
   """Configuration of training a model.
 
@@ -1299,12 +1368,11 @@ class TrainConfig:
     ensemble_size: Number of ensemble members of each sample.
     ema_num_steps: Number of steps the moving average of parameters spans.
     seed: Seed of the model's initial parameters and ensemble keys.
-    log_every: Interval in steps between logs of the loss.
-    checkpoint_every: Interval in steps between checkpoints. A checkpoint is
-      also saved after the last step.
-    keep_checkpoint_every: Interval in steps between checkpoints kept for
-      good, a multiple of `checkpoint_every`. The two latest checkpoints are
-      always kept as well. Defaults to keeping only those.
+    log_every: Interval in steps between logs of the loss, the global norm of
+      its gradient and the number of skipped steps. Training takes fewer
+      further steps than this after a step whose loss, gradient or updated
+      state is not finite before it stops, see `Training`.
+    checkpoints: When checkpoints are saved, and which are preserved.
     init_from: Checkpoint of another run this run starts from, if any.
   """
 
@@ -1327,8 +1395,9 @@ class TrainConfig:
   ema_num_steps: int = 100
   seed: int = 0
   log_every: int = 10
-  checkpoint_every: int = 1000
-  keep_checkpoint_every: int | None = None
+  checkpoints: CheckpointConfig = dataclasses.field(
+      default_factory=CheckpointConfig
+  )
   init_from: InitConfig | None = None
 
   def __post_init__(self):
@@ -1339,15 +1408,9 @@ class TrainConfig:
       raise ValueError(
           f'ensemble_size must be at least 2, got {self.ensemble_size}.'
       )
-    for name in ('ema_num_steps', 'log_every', 'checkpoint_every'):
+    for name in ('ema_num_steps', 'log_every'):
       if getattr(self, name) < 1:
         raise ValueError(f'{name} must be positive, got {getattr(self, name)}.')
-    keep = self.keep_checkpoint_every
-    if keep is not None and (keep < 1 or keep % self.checkpoint_every):
-      raise ValueError(
-          'keep_checkpoint_every must be a positive multiple of'
-          f' checkpoint_every {self.checkpoint_every}, got {keep}.'
-      )
     if missing := sorted(set(self.loss.targets) - set(self.data.datasets)):
       raise ValueError(f'Loss targets {missing} have no dataset in data.')
     timestep = self.model.timesteps.build().timestep
@@ -1378,12 +1441,13 @@ class TrainConfig:
           f'output_interval {e.output_interval} of free run {e.name} is not a'
           f' multiple of the model timestep {timestep}.'
       )
-    for name in ('checkpoint_every', 'keep_checkpoint_every'):
-      every = getattr(self, name)
+    for name in ('save_every', 'preserve_every'):
+      every = getattr(self.checkpoints, name)
       if every is not None and e.cadence % every:
         raise ValueError(
             f'cadence {e.cadence} of free run {e.name} is not a multiple of'
-            f' {name} {every}, so the checkpoints it scores would not be kept.'
+            f' checkpoints.{name} {every}, so the checkpoints it scores would'
+            ' not be preserved.'
         )
     for field in e.fields.values():
       targets = self.loss.targets.get(field.data_key)
@@ -1424,7 +1488,7 @@ class TrainConfig:
     trainer = training.Trainer(
         optimizer=self.optimizer.build(),
         loss=self.loss.build(coords, model_data),
-        queries_spec=coords,
+        queries_spec=_queries_spec(coords),
         ensemble_axis=cx.SizedAxis('ensemble', self.ensemble_size),
         ema_num_steps=self.ema_num_steps,
         random_process_rng_seed=self.seed,
@@ -1437,7 +1501,7 @@ class TrainConfig:
         datasets, parallelism_mesh=mesh, loading_partition_schema='horizontal'
     )
     unsharded = None
-    if not any(mesh.spmd_mesh.shape.get(a, 1) > 1 for a in 'zxy'):
+    if not any(_mesh_shape(mesh).get(a, 1) > 1 for a in 'zxy'):
       # Rolls out each device's samples in evaluations and free runs.
       unsharded = training.Unsharded(
           model=self.model.build(
@@ -1505,7 +1569,7 @@ class TrainConfig:
           step_fn=trainer.eval_step_fn(
               model,
               evaluated,
-              _target_coords(datasets, targets),
+              _queries_spec(_target_coords(datasets, targets)),
               pushforward,
               unsharded,
           ),
@@ -1550,7 +1614,7 @@ class TrainConfig:
       )
       # Enough copies of the initial condition for `members` members, filling
       # every device of the batch axis.
-      batch_devices = mesh.spmd_mesh.shape.get('batch', 1)
+      batch_devices = _mesh_shape(mesh).get('batch', 1)
       per_device = math.ceil(e.members / (self.ensemble_size * batch_devices))
 
       def chunk_data(first, count):
@@ -1650,8 +1714,7 @@ class TrainConfig:
         calibrate=calibrate,
         checkpoint_dir=os.path.join(self.experiment_dir, 'checkpoints'),
         log_every=self.log_every,
-        checkpoint_every=self.checkpoint_every,
-        keep_checkpoint_every=self.keep_checkpoint_every,
+        checkpoint_schedule=self.checkpoints.build(),
         init_from=self.init_from,
         evaluations=evaluations,
         loss_evaluation=loss_evaluation,
@@ -1663,7 +1726,7 @@ class TrainConfig:
     # Only the first process saves metrics, as terrax's `RolloutTrainer` does.
     if jax.process_index() != 0:
       return [], None
-    savers = [
+    savers: list[metrics_lib.OnlineMetricsSaver] = [
         metrics_lib.JsonMetricsSaver(
             os.path.join(self.experiment_dir, 'metrics')
         )
@@ -1884,12 +1947,79 @@ class _FreeRunEvaluation:
     )
 
 
+class NonFiniteLossError(RuntimeError):
+  """A training step's loss, gradient or update was not finite."""
+
+
+@jax.jit
+def _first_non_finite(first, step, loss, grad_norm, updated_finite):
+  """Returns `first`, or this step's values if it is the first non-finite."""
+  found = first[0] >= 0
+  finite = jnp.isfinite(loss) & jnp.isfinite(grad_norm) & updated_finite
+  keep = found | finite
+  values = (jnp.asarray(step, jnp.int32), loss, grad_norm, updated_finite)
+  return tuple(jnp.where(keep, f, v) for f, v in zip(first, values))
+
+
+class _FiniteCheck:
+  """Finds the first training step whose loss, gradient or update is not finite.
+
+  Steps are recorded on the device without waiting for them, so that
+  recording does not slow training; `check` waits for the steps recorded.
+  """
+
+  def __init__(self):
+    self._first = (
+        jnp.asarray(-1, jnp.int32),
+        jnp.zeros(()),
+        jnp.zeros(()),
+        jnp.asarray(True),
+    )
+
+  def record(
+      self,
+      step: int,
+      loss: jax.Array,
+      grad_norm: jax.Array,
+      updated_finite: jax.Array,
+  ) -> None:
+    """Records the values of training step `step`, see `Trainer.train_step_fn`."""
+    self._first = _first_non_finite(
+        self._first, step, loss, grad_norm, updated_finite
+    )
+
+  def check(self) -> None:
+    """Raises `NonFiniteLossError` if a recorded step was not finite."""
+    step, loss, grad_norm, updated_finite = self._first
+    if int(step) >= 0:
+      updated = 'finite' if bool(updated_finite) else 'not finite'
+      raise NonFiniteLossError(
+          f'Training step {int(step)} (counting from 0, so logged to wandb as'
+          f' step {int(step) + 1}) has loss {float(loss)} and gradient global'
+          f' norm {float(grad_norm)}, and the state its update makes'
+          f' (parameters, optimizer state and moving average) is {updated}. No'
+          ' checkpoint has been saved since that step. Set'
+          ' optimizer.skip_non_finite to skip such steps instead.'
+      )
+
+
 @dataclasses.dataclass(frozen=True)
 class Training:
   """A run of training, through stages and resuming from a checkpoint if any.
 
   A stage resumed partway draws batches from the start of its sample order,
   as terrax's `RolloutTrainer` does.
+
+  Unless the trainer skips them, see `training.Trainer.skip_non_finite`, a
+  step whose loss or gradient global norm is not finite, or whose update makes
+  a non-finite value in the parameters, optimizer state or moving average,
+  stops the run with a `NonFiniteLossError` naming the step, as the demo
+  configuration stops `RolloutTrainer` on a NaN loss. Every step is checked, but training does not
+  wait for each step to learn whether it was finite: it finds out where it
+  already waits, which is when it logs the loss, before evaluations, before
+  saving a checkpoint and after the last step. So the run takes fewer than
+  `log_every` further steps before it stops, and never saves a checkpoint or
+  evaluates a state that the step, or a later one, updated.
 
   Attributes:
     model: The model, whose parameters are the initial ones. Its
@@ -1902,11 +2032,10 @@ class Training:
       step, unless resuming. Needed if the model has `StreamNorm` modules.
     checkpoint_dir: Directory of checkpoints of the training state and the
       normalization statistics.
-    log_every: Interval in steps between logs of the loss.
-    checkpoint_every: Interval in steps between checkpoints. A checkpoint is
-      also saved after the last step.
-    keep_checkpoint_every: Interval in steps between checkpoints kept besides
-      the two latest, if any.
+    log_every: Interval in steps between logs of the loss, the global norm of
+      its gradient and the number of skipped steps.
+    checkpoint_schedule: Steps at which checkpoints are saved, and which are
+      preserved. A checkpoint is also saved after the last step.
     init_from: Checkpoint of another run that a run without checkpoints of
       its own starts from, if any, see `InitConfig`.
     evaluations: Returns the evaluations of the training state during every
@@ -1925,8 +2054,7 @@ class Training:
   calibrate: Callable[[], None] | None
   checkpoint_dir: str
   log_every: int
-  checkpoint_every: int
-  keep_checkpoint_every: int | None = None
+  checkpoint_schedule: checkpointing.CheckpointSchedule
   init_from: InitConfig | None = None
   evaluations: Callable[[], Sequence[_Evaluation | _FreeRunEvaluation]] = list
   loss_evaluation: Callable[[Stage], _Evaluation] | None = None
@@ -1991,16 +2119,26 @@ class Training:
       wandb_saver: metrics_lib.WandbMetricsSaver | None,
   ) -> training.TrainState:
     state = self.trainer.init(self.model)
+    # Without skipping, the trainer applies non-finite steps, which the run
+    # stops on instead.
+    finite = None if self.trainer.skip_non_finite else _FiniteCheck()
+
+    def check_finite():
+      if finite is not None:
+        finite.check()
+
     total_steps = sum(stage.steps for stage in self.stages)
-    with ocp.CheckpointManager(
-        self.checkpoint_dir,
-        options=ocp.CheckpointManagerOptions(
-            max_to_keep=2, keep_period=self.keep_checkpoint_every
-        ),
-    ) as checkpoints:
+    schedule = self.checkpoint_schedule
+    with schedule.manager(self.checkpoint_dir) as checkpoints:
       start = checkpoints.latest_step() or 0
       if start:
         logging.info('Resuming from the checkpoint of step %d.', start)
+        if unpreserved := schedule.unpreserved(checkpoints.all_steps()):
+          logging.warning(
+              'The checkpoints of steps %s are not preserved by the current'
+              ' checkpoint settings and will be deleted at the next save.',
+              unpreserved,
+          )
         state, statistics = _restore(
             checkpoints, start, state, self.statistics()
         )
@@ -2014,6 +2152,7 @@ class Training:
         )
         with ocp.CheckpointManager(
             self.init_from.checkpoint_dir,
+            item_handlers=ocp.StandardCheckpointHandler(),
             options=ocp.CheckpointManagerOptions(read_only=True),
         ) as source:
           state, statistics = _restore(source, start, state, self.statistics())
@@ -2023,9 +2162,10 @@ class Training:
       if start >= total_steps:
         return state
 
-      def save_checkpoint(step):
+      def save_checkpoint(step, force=False):
+        # Saves at the steps of the schedule only, unless forced.
         leaves = jax.tree.leaves((state, self.statistics()))
-        checkpoints.save(step, args=ocp.args.StandardSave(leaves))
+        checkpoints.save(step, args=ocp.args.StandardSave(leaves), force=force)
 
       def evaluate(step, evaluations):
         nonlocal train_seconds, train_steps
@@ -2069,10 +2209,12 @@ class Training:
               begin = time.time()
               state = jax.block_until_ready(state)
               train_seconds += time.time() - begin
+              check_finite()
               evaluate(step, due)
             # Checkpoints follow evaluations, so a run resumed from one has
             # evaluated its step.
-            if step > start and step % self.checkpoint_every == 0:
+            if step > start and checkpoints.should_save(step):
+              check_finite()
               save_checkpoint(step)
             pushforward = stage.step_pushforward(
                 step, step - stage_start, self.trainer.random_process_rng_seed
@@ -2095,7 +2237,11 @@ class Training:
             train_step = train_step_fns[key]
             begin = time.time()
             inputs, forcings = next(batches)
-            state, loss, grad_norm = train_step(state, step, inputs, forcings)
+            state, loss, grad_norm, updated_finite = train_step(
+                state, step, inputs, forcings
+            )
+            if finite is not None:
+              finite.record(step, loss, grad_norm, updated_finite)
             train_seconds += time.time() - begin
             train_steps += 1
             if (step + 1) % self.log_every == 0 or step + 1 == total_steps:
@@ -2116,11 +2262,16 @@ class Training:
               )
               if wandb_saver is not None:
                 wandb_saver.log_train(step + 1, values)
+              # After logging, so that the interval in which training stops is
+              # logged too.
+              check_finite()
         stage_start = stage_end
       state = jax.block_until_ready(state)
+      check_finite()
       train_seconds, train_steps = 0.0, 0
       evaluate(total_steps, stage_evaluations)
-      save_checkpoint(total_steps)
+      # The last step need not be one of the schedule's.
+      save_checkpoint(total_steps, force=True)
       checkpoints.wait_until_finished()
     return state
 
@@ -2139,33 +2290,40 @@ def _restore(
   skipped.
 
   Args:
-    checkpoints: Manager of the checkpoints.
+    checkpoints: Manager of the checkpoints, with a
+      `StandardCheckpointHandler` as its item handler.
     step: Step of the checkpoint.
     state: Training state of the structure and shardings to restore.
     statistics: Normalization statistics of the structure and shardings to
       restore.
   """
-  path = epath.Path(checkpoints.directory) / str(step) / 'default'
-  saved = len(ocp.StandardCheckpointer().metadata(path).item_metadata.tree)
+  name = f'of step {step} in {checkpoints.directory}'
+  metadata = checkpoints.metadata(step).item_metadata
+  if metadata is None:
+    raise ValueError(f'The checkpoint {name} has no metadata of its arrays.')
+  saved = len(metadata.tree)
+
+  def restore(tree):
+    leaves = checkpoints.restore(
+        step, args=ocp.args.StandardRestore(jax.tree.leaves(tree))
+    )
+    return jax.tree.unflatten(jax.tree.structure(tree), leaves)
+
   current = (state, statistics)
   without_skipped = (
       (state.params, state.opt_state, state.ema_params),
       statistics,
   )
-  for tree in (current, without_skipped):
-    template = jax.tree.leaves(tree)
-    if len(template) == saved:
-      leaves = checkpoints.restore(
-          step, args=ocp.args.StandardRestore(template)
-      )
-      restored, statistics = jax.tree.unflatten(
-          jax.tree.structure(tree), leaves
-      )
-      if tree is without_skipped:
-        restored = training.TrainState(*restored, state.skipped_steps)
-      return restored, statistics
+  if saved == len(jax.tree.leaves(current)):
+    return restore(current)
+  if saved == len(jax.tree.leaves(without_skipped)):
+    (params, opt_state, ema_params), statistics = restore(without_skipped)
+    return (
+        training.TrainState(params, opt_state, ema_params, state.skipped_steps),
+        statistics,
+    )
   raise ValueError(
-      f'The checkpoint {path} has {saved} arrays, which do not match the'
+      f'The checkpoint {name} has {saved} arrays, which do not match the'
       f' {len(jax.tree.leaves(current))} of the training state and'
       ' normalization statistics.'
   )
@@ -2200,13 +2358,14 @@ def apply_overrides(config: dict, overrides: Sequence[str]) -> dict:
 def parallelism_from_flags() -> Parallelism:
   """Returns the sharding and rematerialization the launch flags describe."""
   parts = _REMAT_PARTS if 'all' in _REMAT.value else _REMAT.value
+  policy: training.RematPolicy = 'remat'
   return Parallelism(
       z_shards=_Z_SHARDS.value,
       x_shards=_X_SHARDS.value,
       y_shards=_Y_SHARDS.value,
       field_partitions=yaml.safe_load(_FIELD_PARTITIONS.value),
       remat=training.RematConfig(
-          **{f'{part}_policy': 'remat' for part in parts}
+          **{f'{part}_policy': policy for part in parts}
       ),
   )
 

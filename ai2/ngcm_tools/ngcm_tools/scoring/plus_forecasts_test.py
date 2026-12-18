@@ -226,5 +226,55 @@ class ModelFromPlusCheckpointTest(absltest.TestCase):
         plus_forecasts.run_config(os.path.join(directory, 'checkpoints'))
 
 
+class RunConfigTest(absltest.TestCase):
+
+  def test_reads_checkpoint_settings_written_before_they_were_nested(self):
+    # a real run's config, with top-level checkpoint_every and keep_checkpoint_every
+    source = os.path.join(
+        os.path.dirname(__file__), 'testdata', 'plus_pf48h_pfmix_config.yaml'
+    )
+    with open(source) as f:
+      written = yaml.safe_load(f)
+    self.assertEqual(
+        (written['checkpoint_every'], written['keep_checkpoint_every']),
+        (500, 2500),
+    )
+    with tempfile.TemporaryDirectory() as directory:
+      with open(os.path.join(directory, plus_forecasts.CONFIG_FILE), 'w') as f:
+        yaml.safe_dump(written, f, sort_keys=False)
+      read = plus_forecasts.run_config(os.path.join(directory, 'checkpoints'))
+      self.assertEqual(
+          read.checkpoints,
+          train.CheckpointConfig(save_every=500, preserve_every=2500),
+      )
+      # the rest of the config is read as written
+      self.assertEqual(read.optimizer.type, 'muon')
+      self.assertEqual(read.optimizer.max_grad_norm, 150)
+      self.assertTrue(read.optimizer.skip_non_finite)
+      self.assertEqual(
+          read.init_from,
+          train.InitConfig(
+              'gs://ngcm-intermediate/plus/runs/plus-muon5e-4-pf0/checkpoints',
+              2500,
+          ),
+      )
+
+      # a run that left keep_checkpoint_every unset
+      del written['keep_checkpoint_every']
+      with open(os.path.join(directory, plus_forecasts.CONFIG_FILE), 'w') as f:
+        yaml.safe_dump(written, f, sort_keys=False)
+      read = plus_forecasts.run_config(os.path.join(directory, 'checkpoints'))
+      self.assertEqual(
+          read.checkpoints,
+          train.CheckpointConfig(save_every=500, preserve_every=None),
+      )
+
+      written['checkpoints'] = {'save_every': 500}
+      with open(os.path.join(directory, plus_forecasts.CONFIG_FILE), 'w') as f:
+        yaml.safe_dump(written, f, sort_keys=False)
+      with self.assertRaisesRegex(ValueError, 'both checkpoints and'):
+        plus_forecasts.run_config(os.path.join(directory, 'checkpoints'))
+
+
 if __name__ == '__main__':
   absltest.main()

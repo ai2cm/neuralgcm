@@ -23,9 +23,12 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 import logging
 import re
+from typing import TypeVar
 
 import coordax as cx
 import jax
+
+_T = TypeVar('_T')
 
 # Ops that exchange data between devices, as named in compiled HLO.
 _COLLECTIVES = (
@@ -85,6 +88,8 @@ def compile_without_collectives(
   """
   compiled = fn.lower(*args).compile()
   hlo = compiled.as_text()
+  if hlo is None:
+    raise ValueError(f'{description}: the compiled program has no HLO text.')
   counts = {op: n for op, n in collective_counts(hlo).items() if n}
   sources = collective_sources(hlo)
   logging.info(
@@ -104,11 +109,11 @@ def compile_without_collectives(
 
 
 def shard_map(
-    fn: Callable[..., object],
+    fn: Callable[..., _T],
     mesh: jax.sharding.Mesh | None,
     in_specs: object,
     out_specs: object,
-) -> Callable[..., object]:
+) -> Callable[..., _T]:
   """Returns `fn` run on each device's shards, or on all without a mesh."""
   if mesh is None:
     return fn
@@ -141,9 +146,13 @@ def resized(
   parts = (
       coord.coordinates if isinstance(coord, cx.CartesianProduct) else (coord,)
   )
-  return cx.coords.compose(*[
-      axes.get(part.dims[0], part) if part.ndim == 1 else part for part in parts
-  ])
+
+  def resize(part: cx.Coordinate) -> cx.Coordinate:
+    if part.ndim == 1 and (dim := part.dims[0]) is not None:
+      return axes.get(dim, part)
+    return part
+
+  return cx.coords.compose(*[resize(part) for part in parts])
 
 
 def split_fields(tree) -> tuple[object, list[cx.Coordinate], list[jax.Array]]:

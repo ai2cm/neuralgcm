@@ -14,10 +14,13 @@
 .github/pull_request_template.md
 .gitmodules
 .pre-commit-config.yaml
-pyrefly.toml
 external/
 ai2/
 Makefile
+
+# Fork-only model code: the ocean, built on fesom-jax, a dependency of the
+# fork only (see ai2/README.md)
+neuralgcm/ocean/
 
 # Agent configuration
 .claude/

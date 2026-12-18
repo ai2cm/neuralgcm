@@ -1,8 +1,8 @@
 # Glossary
 
-Terms used across NeuralGCM and its dependencies (coordax, terrax, dinosaur)
-that have a specific meaning here. Code names are given where a term maps to
-one class or module.
+Terms used across NeuralGCM and its dependencies (coordax, terrax, dinosaur,
+fesom-jax) that have a specific meaning here. Code names are given where a term
+maps to one class or module.
 
 ## Model state
 
@@ -52,10 +52,19 @@ model computes in. By default lengths are in Earth radii and times in units of
 (`terrax.core.orographies.Orography`) and as modal coefficients for the
 dynamical core (`ModalOrography`).
 
+**pi mesh**: FESOM2's small, coarse global ocean mesh (3,140 surface nodes),
+shipped inside fesom-jax so that tests can run without downloading data.
+"pi" is the mesh's name, not the number.
+
 ## Model structure
 
 **Dynamical core** (dycore): the numerical solver of the primitive equations,
 from dinosaur.
+
+**Stepper** (`neuralgcm.ocean.stepper.OceanStepper`): a model's physics with no
+state of its own. It starts a state from the model's inputs (a **cold start**,
+with no history of earlier steps) and steps it under a forcing, an **interval**
+of steps per advance; the model holds the state between advances.
 
 **Learned physics**: a learned component that predicts tendencies of processes
 the dynamical core does not resolve, such as radiation, convection and clouds.

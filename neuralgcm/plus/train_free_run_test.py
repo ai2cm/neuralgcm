@@ -15,6 +15,7 @@ from neuralgcm.plus import per_device
 from neuralgcm.plus import train
 from neuralgcm.plus import train_test
 import numpy as np
+import pytest
 from terrax.training import train_utils
 import yaml
 
@@ -33,6 +34,12 @@ def _config(root: str, **changes) -> dict:
   with open(train_test._write_config(root)) as f:  # pylint: disable=protected-access
     config = yaml.safe_load(f)
   return config | {'evals': [], 'wandb': None} | changes
+
+
+def _calibrate(run: train.Training) -> None:
+  """Sets the normalization statistics of `run`, whose config calibrates."""
+  assert run.calibrate is not None
+  run.calibrate()
 
 
 def _leaves(tree) -> list[np.ndarray]:
@@ -100,7 +107,7 @@ class FreeRunTest(absltest.TestCase):
   # Batch slots, ensemble members, and devices of the batch and ensemble axes:
   # six members are the 2 ensemble members of 4 copies of the initial
   # condition, one on each device of the batch axis.
-  LAYOUT = (4, 2, 4, 2)
+  LAYOUT: tuple[int, int, int, int] = (4, 2, 4, 2)
 
   @classmethod
   def setUpClass(cls):
@@ -117,8 +124,11 @@ class FreeRunTest(absltest.TestCase):
         ],
     )
     cls.training = train.TrainConfig.from_dict(config).build()
-    cls.training.calibrate()
-    cls.chunked, cls.whole = cls.training.evaluations()
+    _calibrate(cls.training)
+    chunked, whole = cls.training.evaluations()
+    assert isinstance(chunked, train._FreeRunEvaluation)  # pylint: disable=protected-access
+    assert isinstance(whole, train._FreeRunEvaluation)  # pylint: disable=protected-access
+    cls.chunked, cls.whole = chunked, whole
     cls.state = cls.training.trainer.init(cls.training.model)
 
   @classmethod
@@ -130,9 +140,12 @@ class FreeRunTest(absltest.TestCase):
   def _member_layout(self) -> tuple[int, int, int, int]:
     """Returns the batch and ensemble sizes, and their devices."""
     run = self.chunked.run
-    shape = run.mesh.spmd_mesh.shape
+    spmd_mesh = run.mesh.spmd_mesh
+    assert spmd_mesh is not None
+    shape = spmd_mesh.shape
     return run.batch_size, run.ensemble_size, shape['batch'], shape['ensemble']
 
+  @pytest.mark.slow
   def test_chunks_match_one_rollout(self):
     params = self.state.ema_params
     chunked_state, chunked_acc, chunked_count = self.chunked.run.run(params)
@@ -199,6 +212,7 @@ class FreeRunTest(absltest.TestCase):
         with self.subTest(f'{name} {x.shape}'):
           self.assertEqual(x.sharding.shard_shape(x.shape)[:2], shard)
 
+  @pytest.mark.slow
   def test_free_runs_without_training(self):
     # As `train --free_run_only` runs them.
     with mock.patch.object(
@@ -250,6 +264,8 @@ class FreeRunOn1DeviceTest(FreeRunTest):
   LAYOUT = (3, 2, 1, 1)
 
 
+# Trains, interrupted and resumed.
+@pytest.mark.slow
 class ResumeTest(absltest.TestCase):
 
   def test_run_without_free_run_resumes_with_it(self):
@@ -257,7 +273,9 @@ class ResumeTest(absltest.TestCase):
     # is resumed by the same config with a free run added.
     root = self.create_tempdir().full_path
     config = _config(
-        root, stages=[{'steps': 4, 'rollout': '2h'}], checkpoint_every=1
+        root,
+        stages=[{'steps': 4, 'rollout': '2h'}],
+        checkpoints={'save_every': 1},
     )
     run = train.TrainConfig.from_dict(config).build()
     run = dataclasses.replace(
@@ -347,10 +365,16 @@ class FreeRunConfigTest(absltest.TestCase):
         self._assert_raises(message, **changes)
 
   def test_free_run_must_fit_training(self):
-    keep = dict(self.config, checkpoint_every=2, keep_checkpoint_every=4)
+    preserve = dict(
+        self.config, checkpoints={'save_every': 2, 'preserve_every': 4}
+    )
     cases = [
-        ('multiple of checkpoint_every 2', None, dict(cadence=3)),
-        ('multiple of keep_checkpoint_every 4', keep, dict(cadence=2)),
+        ('multiple of checkpoints.save_every 2', None, dict(cadence=3)),
+        (
+            'multiple of checkpoints.preserve_every 4',
+            preserve,
+            dict(cadence=2),
+        ),
         (
             'not a multiple of the model timestep',
             None,
@@ -374,7 +398,7 @@ class FreeRunConfigTest(absltest.TestCase):
             ),
         ),
     ]
-    config = dict(self.config, checkpoint_every=2)
+    config = dict(self.config, checkpoints={'save_every': 2})
     for message, base, changes in cases:
       with self.subTest(message):
         self._assert_raises(message, base or config, **changes)
