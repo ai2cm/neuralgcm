@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import dataclasses
+import functools
 from typing import Any, Literal, get_args
 
 import coordax as cx
@@ -26,6 +27,7 @@ from jax import checkpoint_policies
 from jax.ad_checkpoint import checkpoint_name  # pylint: disable=g-importing-member
 import jax.numpy as jnp
 from neuralgcm.plus import model as model_lib
+from neuralgcm.plus import per_device
 import numpy as np
 import optax
 from terrax.core import coordinates
@@ -227,6 +229,81 @@ def _leading(
   )
 
 
+_NO_PUSHFORWARD = np.timedelta64(0, 's')
+
+
+def _pushforward_steps(
+    pushforward: np.timedelta64, timestep: np.timedelta64
+) -> int:
+  """Returns the number of model steps of `pushforward`.
+
+  Raises:
+    ValueError: If `pushforward` is negative or not a multiple of `timestep`.
+  """
+  steps, remainder = divmod(pushforward, timestep)
+  if pushforward < _NO_PUSHFORWARD or remainder:
+    raise ValueError(
+        'pushforward must be a non-negative multiple of the model timestep'
+        f' {timestep}, got {pushforward}.'
+    )
+  return int(steps)
+
+
+def _after_pushforward(
+    targets: Datasets, pushforward: np.timedelta64
+) -> Datasets:
+  """Returns targets after `pushforward`, with timedeltas counted from it."""
+  after = data_loading.sel_timedelta_fields(
+      targets, slice(pushforward + np.timedelta64(1, 's'), None)
+  )
+
+  def shift(field):
+    axis = cx.coords.extract(field.coordinate, coordinates.TimeDelta)
+    shifted = coordinates.TimeDelta(axis.deltas - pushforward)
+    return field.order_as(axis, ...).untag(axis).tag(shifted, ...)
+
+  return jax.tree.map(shift, after, is_leaf=cx.is_field)
+
+
+def _data_until(tree, end: np.timedelta64):
+  """Returns fields of `tree` at timedeltas up to `end`, others unchanged."""
+
+  def select(field):
+    if 'timedelta' not in field.dims:
+      return field
+    return data_loading.sel_timedelta_fields(field, slice(None, end))
+
+  return jax.tree.map(select, tree, is_leaf=cx.is_field)
+
+
+def _pushforward(
+    model: model_lib.Model,
+    initial_state: Callable[..., model_lib.ModelState],
+    advance: Callable[..., model_lib.ModelState],
+    init: Datasets,
+    forcings: Datasets,
+    rng: cx.Field,
+    steps: int,
+) -> model_lib.ModelState:
+  """Returns states initialized from `init` and advanced `steps` model steps.
+
+  The states are computed from the parameters of `model` under
+  `jax.lax.stop_gradient`, so that no value of the computation is kept for
+  the backward pass, and returned under `jax.lax.stop_gradient`.
+  """
+  graphdef, params, others = nnx.split(model, nnx.Param, ...)
+  frozen = nnx.merge(graphdef, jax.lax.stop_gradient(params), others, copy=True)
+  state = initial_state(frozen, init, forcings, rng)
+
+  def body(model, state):
+    return advance(model, state, forcings)
+
+  state = nnx.scan(
+      body, in_axes=(None, nnx.Carry), out_axes=nnx.Carry, length=steps
+  )(frozen, state)
+  return jax.lax.stop_gradient(state)
+
+
 def rollout_aggregations(
     model: model_lib.Model,
     inputs: Datasets,
@@ -237,6 +314,7 @@ def rollout_aggregations(
     process_observations: ProcessObservations | None = None,
     mesh: parallelism.Mesh | None = None,
     remat: RematConfig | None = None,
+    pushforward: np.timedelta64 = _NO_PUSHFORWARD,
 ) -> tuple[AggregationStates, ...]:
   """Returns aggregations of evaluations of an ensemble rollout of `model`.
 
@@ -244,6 +322,17 @@ def rollout_aggregations(
   and observed at the timedeltas of the targets, the entries of `inputs` after
   timedelta 0 described by `queries_spec`. Each evaluator evaluates each
   observation, and its aggregations of all observations are summed.
+
+  With a `pushforward`, the pushforward trick (Brandstetter et al. 2022), the
+  initial states are first stepped forward over `pushforward` without being
+  observed, and the rollout that is scored starts from where they end up.
+  Only targets after `pushforward` are scored, against predictions at the
+  same times; evaluators see their timedeltas counted from the end of the
+  pushforward. Nothing before the end of the pushforward is differentiated:
+  its states are computed from parameters under `jax.lax.stop_gradient`, so
+  they hold no values for the backward pass and need no rematerialization,
+  and the state it ends in is under `jax.lax.stop_gradient` too. Each
+  ensemble member's random processes continue from its own pushforward.
 
   Prognostics, predictions and targets are sharded by the 'horizontal'
   schema of `mesh`. Terrax's `RolloutTrainer` also constrains the sharding of
@@ -261,7 +350,10 @@ def rollout_aggregations(
     process_observations: Transform of predictions and targets before they are
       evaluated, e.g. adding spectral copies of datasets. Defaults to none.
     mesh: Mesh sharding the rollout. Defaults to an unsharded mesh.
-    remat: Rematerialization of the rollout. Defaults to none.
+    remat: Rematerialization of the scored rollout. Defaults to none.
+    pushforward: Duration the initial states are stepped forward before the
+      scored rollout, a non-negative multiple of the model timestep. `inputs`
+      and `forcings` cover it as well as the scored rollout. Defaults to none.
 
   Returns:
     The aggregations of each evaluator.
@@ -274,6 +366,9 @@ def rollout_aggregations(
   targets = data_loading.select_query_data(
       data_loading.sel_target_fields(inputs), queries_spec
   )
+  pushforward_steps = _pushforward_steps(pushforward, model.timestep)
+  if pushforward_steps:
+    targets = _after_pushforward(targets, pushforward)
   timedelta, steps = _target_timedelta(targets, model.timestep)
   context = {'times': timedelta.fields['timedelta']}
 
@@ -292,6 +387,7 @@ def rollout_aggregations(
     prediction = model_observe(model, state, queries, forcings)
     return mesh.with_sharding_constraint(prediction, 'horizontal')
 
+  advance = step
   step = _rematerialized(step, remat.step_policy, 'sim_state')
   observe = _rematerialized(observe, remat.observe_policy, 'predictions')
   process = _rematerialized(
@@ -328,7 +424,12 @@ def rollout_aggregations(
     )
     return (state, agg_states), None
 
-  state = initial_state(model, init, forcings, rng)
+  if pushforward_steps:
+    state = _pushforward(
+        model, initial_state, advance, init, forcings, rng, pushforward_steps
+    )
+  else:
+    state = initial_state(model, init, forcings, rng)
   first_targets = jax.tree.map(
       lambda f: f.isel({'timedelta': 0}), targets, is_leaf=cx.is_field
   )
@@ -358,6 +459,7 @@ def rollout_loss(
     process_observations: ProcessObservations | None = None,
     mesh: parallelism.Mesh | None = None,
     remat: RematConfig | None = None,
+    pushforward: np.timedelta64 = _NO_PUSHFORWARD,
 ) -> jax.Array:
   """Returns the loss of an ensemble rollout of `model` against targets.
 
@@ -375,8 +477,26 @@ def rollout_loss(
       process_observations,
       mesh,
       remat,
+      pushforward,
   )
   return jnp.asarray(loss.evaluate_total({}, {}, agg_states).data)
+
+
+@dataclasses.dataclass(frozen=True)
+class Unsharded:
+  """A model and a processing of observations built without a mesh.
+
+  They roll out one device's samples under `jax.shard_map`, which does not
+  allow the sharding constraints of modules built with a mesh.
+
+  Attributes:
+    model: The model, whose parameters and other variables are replaced by
+      those of the model built with the mesh.
+    process_observations: The processing of predictions and targets.
+  """
+
+  model: model_lib.Model
+  process_observations: ProcessObservations
 
 
 # Merges parameters and other states into copies of a model and a processing
@@ -492,14 +612,19 @@ class Trainer:
     )
     return cx.field(keys, batch_axis, self.ensemble_axis)
 
-  def train_step_fn(self, model: model_lib.Model) -> TrainStepFn:
+  def train_step_fn(
+      self,
+      model: model_lib.Model,
+      pushforward: np.timedelta64 = _NO_PUSHFORWARD,
+      data_end: np.timedelta64 | None = None,
+  ) -> TrainStepFn:
     """Returns a jitted function taking one optimizer step on `model`.
 
     The function takes the training state, the index of the step, from which
     the keys of the ensemble are drawn, and the inputs and forcings of a batch,
     see `rollout_loss`, with a batch axis named `batch`. It returns the
     training state after the step, the loss before it, the global norm of the
-    gradient of that loss and whether the parameters, optimizer state and
+    gradient of that loss, before the optimizer clips it if it does, and whether the parameters, optimizer state and
     moving average that the step's update makes are all finite, whether or not
     the step is skipped, see `skip_non_finite`.
 
@@ -507,12 +632,20 @@ class Trainer:
       model: Model whose parameters are trained. Its parameters are replaced by
         those of the training state, and its other variables are held at their
         values when this is called.
+      pushforward: Duration rollouts are stepped forward before they are
+        scored, see `rollout_aggregations`. Defaults to none.
+      data_end: Last timedelta of the inputs and forcings that are used, or
+        all of them if unset. Data after it is dropped, so that data loaded
+        for a longer pushforward scores a rollout of the same length after
+        `pushforward`.
     """
     merge, states = self._split(model)
     decay = 1 - 2 / (self.ema_num_steps + 1)
 
     @jax.jit
     def jitted_step(state, step, inputs, forcings, states):
+      if data_end is not None:
+        inputs, forcings = _data_until((inputs, forcings), data_end)
       field = jax.tree.leaves(inputs, is_leaf=cx.is_field)[0]
       rng = self._rng(field.axes['batch'], self.random_process_rng_seed, step)
 
@@ -528,9 +661,11 @@ class Trainer:
             process_observations,
             self.mesh,
             self.remat,
+            pushforward,
         )
 
       loss, grads = jax.value_and_grad(loss_fn)(state.params)
+      grad_norm = optax.global_norm(grads)
       updates, opt_state = self.optimizer.update(
           grads, state.opt_state, state.params
       )
@@ -538,7 +673,6 @@ class Trainer:
       ema_params = jax.tree.map(
           lambda e, p: decay * e + (1 - decay) * p, state.ema_params, params
       )
-      grad_norm = optax.global_norm(grads)
       # optax types the updated params as a generic pytree of `params`' type.
       new_state = TrainState(params, opt_state, ema_params, state.skipped_steps)  # pyrefly: ignore[bad-argument-type]
       # A finite loss and gradient can still make a non-finite update, e.g.
@@ -571,19 +705,39 @@ class Trainer:
       model: model_lib.Model,
       evaluations: Sequence[LossEvaluator],
       queries_spec: data_specs.QueriesSpec,
+      pushforward: np.timedelta64 = _NO_PUSHFORWARD,
+      unsharded: Unsharded | None = None,
   ) -> EvalStepFn:
-    """Returns a jitted function evaluating rollouts of `model`.
+    """Returns a function evaluating rollouts of `model`.
 
     The function takes parameters of the model, the index of the batch, from
     which the keys of the ensemble are drawn with seed 0 as in terrax's
     `RolloutTrainer`, and the inputs and forcings of a batch. It returns the
     aggregations of each of `evaluations`, see `rollout_aggregations`.
 
+    With `unsharded`, each device rolls out its own samples, under
+    `jax.shard_map` over the mesh's batch axis, with every member of their
+    ensembles (devices of the ensemble axis repeat the rollouts of their
+    batch shard), and the rollout program is checked for collectives, see
+    `per_device`. The aggregations of the devices are then summed, as those
+    of batches are. Without it, the rollouts are sharded as training shards
+    them, and XLA may compile collectives into their loops: on 8 GPUs they
+    deadlocked.
+
     Args:
       model: Model whose parameters are replaced by those given.
       evaluations: Evaluators of each observation.
       queries_spec: Queries of the targets.
+      pushforward: Duration rollouts are stepped forward before they are
+        evaluated, see `rollout_aggregations`. Defaults to none.
+      unsharded: The model and processing of observations built without a
+        mesh, to roll out each device's samples. Fields must not be sharded
+        spatially, over the z, x or y axes of the mesh.
     """
+    if unsharded is not None:
+      return self._per_device_eval_step_fn(
+          model, evaluations, queries_spec, pushforward, unsharded
+      )
     merge, states = self._split(model)
 
     @jax.jit
@@ -600,9 +754,121 @@ class Trainer:
           queries_spec,
           process_observations,
           self.mesh,
+          pushforward=pushforward,
       )
 
     def eval_step(params, batch, inputs, forcings):
       return jitted_step(params, batch, inputs, forcings, states)
+
+    return eval_step
+
+  def _per_device_eval_step_fn(
+      self,
+      model: model_lib.Model,
+      evaluations: Sequence[LossEvaluator],
+      queries_spec: data_specs.QueriesSpec,
+      pushforward: np.timedelta64,
+      unsharded: Unsharded,
+  ) -> EvalStepFn:
+    """Returns `eval_step_fn`'s function rolling out each device's samples."""
+    spmd_mesh = self.mesh.spmd_mesh
+    shape = dict(spmd_mesh.shape) if spmd_mesh is not None else {}
+    if spatial := {a: n for a, n in shape.items() if a in 'zxy' and n > 1}:
+      raise ValueError(
+          "Evaluations cannot roll out each device's samples with fields"
+          f' sharded spatially, over mesh axes {spatial}.'
+      )
+    batch_devices = shape.get('batch', 1)
+    _, _, non_params = nnx.split(model, nnx.Param, ...)
+    unsharded_graphdef, _, _ = nnx.split(unsharded.model, nnx.Param, ...)
+    process_def, process_state = nnx.split(
+        _as_transform(unsharded.process_observations)
+    )
+    states = self._replicated((non_params, process_state))
+    replicated = jax.sharding.PartitionSpec()
+
+    # The structure and coordinates of the aggregations, set when the
+    # rollout is traced.
+    structure = {}
+
+    def local_rollout(treedef, coords, params, states, batch, arrays):
+      """Returns the aggregations of one device's samples, as arrays."""
+      non_params, process_state = states
+      model = nnx.merge(unsharded_graphdef, params, non_params, copy=True)
+      process_observations = nnx.merge(process_def, process_state, copy=True)
+      inputs, forcings = per_device.join_fields(treedef, coords, arrays)
+      field = jax.tree.leaves(inputs, is_leaf=cx.is_field)[0]
+      local_batch = field.axes['batch']
+      # This device's share of the keys of all samples, as `_rng` draws them.
+      keys = train_utils.batch_and_ensemble_parallel_rng_key(
+          batch_size=local_batch.size * batch_devices,
+          ensemble_size=self.ensemble_axis.size,
+          seeds=(0, batch),
+          mesh=None,
+      )
+      if spmd_mesh is not None:
+        first = jax.lax.axis_index('batch') * local_batch.size
+        keys = jax.lax.dynamic_slice_in_dim(keys, first, local_batch.size)
+      rng = cx.field(keys, local_batch, self.ensemble_axis)
+      aggregations = rollout_aggregations(
+          model,
+          inputs,
+          forcings,
+          rng,
+          evaluations,
+          queries_spec,
+          process_observations,
+          pushforward=pushforward,
+      )
+      agg_treedef, agg_coords, agg_arrays = per_device.split_fields(
+          aggregations
+      )
+      for coord in agg_coords:
+        if {'batch', 'ensemble'} & set(coord.dims):
+          raise ValueError(f'An aggregation has samples or members: {coord}')
+      structure['aggregations'] = agg_treedef, agg_coords
+      # A leading axis of the devices of the batch axis.
+      return [x[None] for x in agg_arrays]
+
+    @jax.jit
+    def rollout(params, states, batch, inputs, forcings):
+      treedef, coords, arrays = per_device.split_fields((inputs, forcings))
+      field = jax.tree.leaves(inputs, is_leaf=cx.is_field)[0]
+      size = field.axes['batch'].size // batch_devices
+      local_axes = {'batch': cx.SizedAxis('batch', size)}
+      local_coords = [per_device.resized(c, local_axes) for c in coords]
+      return per_device.shard_map(
+          functools.partial(local_rollout, treedef, local_coords),
+          spmd_mesh,
+          in_specs=(
+              replicated,
+              replicated,
+              replicated,
+              [per_device.field_spec(c, ('batch',)) for c in coords],
+          ),
+          out_specs=jax.sharding.PartitionSpec('batch'),
+      )(params, states, batch, arrays)
+
+    @jax.jit
+    def summed(arrays):
+      return [x.sum(axis=0) for x in arrays]
+
+    # Compiled rollouts, by the structure and shapes of the batch.
+    compiled = {}
+
+    def eval_step(params, batch, inputs, forcings):
+      args = (params, states, np.int32(batch), inputs, forcings)
+      data = (inputs, forcings)
+      key = jax.tree.structure(data), tuple(
+          (x.shape, x.dtype) for x in jax.tree.leaves(data)
+      )
+      if key not in compiled:
+        program = per_device.compile_without_collectives(
+            rollout, args, 'Evaluation rollout'
+        )
+        compiled[key] = program, structure.pop('aggregations')
+      program, (agg_treedef, agg_coords) = compiled[key]
+      arrays = summed(program(*args))
+      return per_device.join_fields(agg_treedef, agg_coords, arrays)
 
     return eval_step

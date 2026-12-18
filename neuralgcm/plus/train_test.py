@@ -208,8 +208,12 @@ def _write_config(root: str) -> str:
           'wavenumber_scaling_power': 0.5,
           'lead_time_scaling': {'base_squared_error_in_hours': 18.0},
       },
-      # Two stages, so that a run can resume between them.
-      'stages': [{'steps': 1, 'rollout': '2h'}, {'steps': 1, 'rollout': '2h'}],
+      # Two stages, so that a run can resume between them. The second scores
+      # rollouts after a pushforward.
+      'stages': [
+          {'steps': 1, 'rollout': '2h'},
+          {'steps': 1, 'rollout': '2h', 'pushforward': '2h'},
+      ],
       'calibration': {
           'time_slice': {'start': '2020-01-01T00', 'end': '2020-01-01T11'},
           'batch_count': 2,
@@ -320,6 +324,8 @@ class TrainTest(absltest.TestCase):
           self.assertTrue(np.isfinite(metrics[split][key]), (split, key))
     with self.subTest('logs_to_wandb'):
       wandb_init.assert_called_once()
+      run_id = wandb_init.call_args.kwargs['id']
+      self.assertEqual(wandb_init.call_args.kwargs['resume'], 'allow')
       logged = [c.args[0] for c in wandb_init.return_value.log.call_args_list]
       # The evaluation before the first step is logged before any loss.
       self.assertIn('eval/loss.total', logged[0])
@@ -335,9 +341,11 @@ class TrainTest(absltest.TestCase):
           mock.patch.object(
               train.CalibrationConfig, 'calibrate', side_effect=AssertionError
           ),
-          mock.patch.object(train.wandb, 'init'),
+          mock.patch.object(train.wandb, 'init') as resumed_init,
       ):
         resumed = resumed_run.run()
+      # The resumed run logs to the same wandb run.
+      self.assertEqual(resumed_init.call_args.kwargs['id'], run_id)
       jax.tree.map(np.testing.assert_array_equal, resumed, trained)
       jax.tree.map(
           np.testing.assert_array_equal,
@@ -417,9 +425,61 @@ class ConfigTest(absltest.TestCase):
         ({'steps': 0, 'rollout': '2h'}, 'at least one step'),
         ({'steps': 1, 'rollout': '3h', 'target_interval': '2h'}, 'multiple'),
         ({'steps': 1, 'rollout': '2h', 'target_interval': '0h'}, 'positive'),
+        (
+            {'steps': 1, 'rollout': '2h', 'pushforward': '-2h'},
+            'pushforward -2h is not a non-negative multiple',
+        ),
+        (
+            {
+                'steps': 1,
+                'rollout': '1h',
+                'target_interval': '30min',
+                'pushforward': '30min',
+            },
+            'not a multiple of the model timestep',
+        ),
+        (
+            {'steps': 2, 'rollout': '2h', 'pushforward_ramp_steps': 1},
+            'needs a pushforward',
+        ),
+        (
+            {
+                'steps': 2,
+                'rollout': '2h',
+                'pushforward': '2h',
+                'pushforward_ramp_steps': 3,
+            },
+            'pushforward_ramp_steps must be in',
+        ),
+        (
+            {
+                'steps': 2,
+                'rollout': '2h',
+                'pushforward': '2h',
+                'pushforward_ramp_steps': 1,
+                'pushforward_ramp_levels': 0,
+            },
+            'pushforward_ramp_levels',
+        ),
+        (
+            {
+                'steps': 2,
+                'rollout': '2h',
+                'pushforward': '2h',
+                'pushforward_probability': 0.0,
+            },
+            'pushforward_probability',
+        ),
     ]:
       with self.subTest(stage=stage):
         self._assert_raises(regex, stages=[stage])
+
+  def test_invalid_init_from_raises(self):
+    self._assert_raises(
+        'step must be positive', init_from={'checkpoint_dir': 'x', 'step': 0}
+    )
+    optimizer = {'max_grad_norm': -1.0}
+    self._assert_raises('max_grad_norm', optimizer=optimizer)
 
   def test_min_level_without_levels_raises(self):
     model_data = demo_test_utils.model_data()
@@ -430,6 +490,84 @@ class ConfigTest(absltest.TestCase):
     )
     with self.assertRaisesRegex(ValueError, 'no vertical levels'):
       targets.build({'temperature': _GRID}, model_data, [], [])
+
+
+class PushforwardRampTest(absltest.TestCase):
+
+  def _stage(self, pushforward, ramp_steps, levels=8, steps=1000):
+    return train.StageConfig(
+        steps=steps,
+        rollout='24h',
+        target_interval='6h',
+        pushforward=pushforward,
+        pushforward_ramp_steps=ramp_steps,
+        pushforward_ramp_levels=levels,
+    ).build()
+
+  def _hours(self, stage, offsets):
+    return [stage.pushforward_at(k) // np.timedelta64(1, 'h') for k in offsets]
+
+  def test_without_ramp_has_full_pushforward(self):
+    stage = self._stage('48h', 0)
+    self.assertEqual(self._hours(stage, [0, 1, 999]), [48, 48, 48])
+
+  def test_grows_linearly_rounded_down_to_target_interval(self):
+    # 30 h has 5 target intervals, fewer than the levels, so every interval
+    # is a level: 30 h times the ramp's fraction, rounded down to 6 h.
+    stage = self._stage('30h', 10)
+    hours = self._hours(stage, range(12))
+    self.assertEqual(hours, [0, 0, 6, 6, 12, 12, 18, 18, 24, 24, 30, 30])
+    expected = [6 * (k * 30 // 10 // 6) for k in range(10)]
+    self.assertEqual(hours[:10], expected)
+
+  def test_levels_cap_distinct_pushforwards(self):
+    # 120 h is 20 target intervals, in 8 levels of 62 or 63 steps.
+    stage = self._stage('120h', 500)
+    hours = self._hours(stage, range(1000))
+    self.assertEqual(sorted(set(hours[:500])), [0, 12, 30, 42, 60, 72, 90, 102])
+    self.assertEqual(set(hours[500:]), {120})
+    # Non-decreasing, never above the linear ramp.
+    self.assertEqual(hours, sorted(hours))
+    self.assertTrue(all(h <= k / 500 * 120 for k, h in enumerate(hours[:500])))
+    self.assertEqual(hours[62], 0)
+    self.assertEqual(hours[63], 12)
+    # 48 h is 8 intervals, one per level.
+    stage = self._stage('48h', 500)
+    hours = self._hours(stage, range(500))
+    self.assertEqual(sorted(set(hours)), list(range(0, 48, 6)))
+    # A ramp of 2 steps uses 2 of the 8 levels.
+    stage = self._stage('120h', 2)
+    self.assertEqual(self._hours(stage, range(4)), [0, 60, 120, 120])
+
+  def test_draws_pushforward_with_probability(self):
+    stage = train.StageConfig(
+        steps=1000,
+        rollout='24h',
+        target_interval='6h',
+        pushforward='48h',
+        pushforward_ramp_steps=500,
+    ).build()
+    self.assertEqual(stage.pushforward_probability, 0.5)
+
+    def hours(stage, seed=0):
+      return [
+          stage.step_pushforward(2500 + k, k, seed) // np.timedelta64(1, 'h')
+          for k in range(1000)
+      ]
+
+    drawn = hours(stage)
+    ramp = self._hours(stage, range(1000))
+    # Each step has the ramp's pushforward or none, the same on every call.
+    self.assertTrue(all(h in (0, r) for h, r in zip(drawn, ramp)))
+    self.assertEqual(drawn, hours(stage))
+    self.assertNotEqual(drawn, hours(stage, seed=1))
+    with_pushforward = sum(h == 48 for h in drawn[500:])
+    self.assertBetween(with_pushforward, 200, 300)
+    always = dataclasses.replace(stage, pushforward_probability=1.0)
+    self.assertEqual(hours(always), ramp)
+
+  def test_rollout_excludes_pushforward(self):
+    self.assertEqual(self._stage('120h', 500).rollout, np.timedelta64(24, 'h'))
 
 
 class ApplyOverridesTest(absltest.TestCase):
@@ -472,6 +610,61 @@ class DemoConfigTest(absltest.TestCase):
   def test_parses(self):
     config = train.TrainConfig.from_dict(DEMO_TRAINING)
     self.assertEqual(config.checkpoints.save_every, 500)
+
+  def test_parses_sweep_overrides(self):
+    # The overrides of an arm of a sweep of Muon with pushforwards.
+    overrides = (
+        [
+            'experiment_dir=gs://bucket/runs/plus-muon5e-4-pf120h-pfmix',
+            (
+                'wandb={entity: ai2cm, project: ngcm-plus, name:'
+                ' plus-muon5e-4-pf120h-pfmix}'
+            ),
+            'optimizer.type=muon',
+            'optimizer.learning_rate=5.0e-4',
+            'optimizer.muon_learning_rate=5.0e-4',
+            'optimizer.max_grad_norm=150.0',
+            'optimizer.skip_non_finite=true',
+            'checkpoints.preserve_every=2500',
+            (
+                'init_from={checkpoint_dir:'
+                ' gs://bucket/runs/plus-muon5e-4-pf0/checkpoints, step: 2500}'
+            ),
+            (
+                'free_run_evals=[{name: free_run, cadence: 2500, members: 6,'
+                " start: '2020-01-01T00', duration: 366d}]"
+            ),
+        ]
+        + [f'stages.{i}.pushforward=120h' for i in (1, 2, 3)]
+        + [f'stages.{i}.pushforward_probability=0.5' for i in (1, 2, 3)]
+        + ['stages.1.pushforward_ramp_steps=500']
+    )
+    config = train.TrainConfig.from_dict(
+        train.apply_overrides(DEMO_TRAINING, overrides)
+    )
+    self.assertEqual(config.optimizer.type, 'muon')
+    self.assertEqual(config.optimizer.max_grad_norm, 150.0)
+    self.assertTrue(config.optimizer.skip_non_finite)
+    assert config.init_from is not None
+    self.assertEqual(config.init_from.step, 2500)
+    stages = [stage.build() for stage in config.stages]
+    self.assertEqual([s.ramp_steps for s in stages], [0, 500, 0, 0])
+    self.assertEqual(
+        [s.pushforward_probability for s in stages], [0.5, 0.5, 0.5, 0.5]
+    )
+    self.assertEqual(
+        [s.pushforward // np.timedelta64(1, 'h') for s in stages],
+        [0, 120, 120, 120],
+    )
+    # Data of 72 h rollouts after 120 h, every 6 h.
+    self.assertEqual(stages[3].timedelta.deltas[-1], np.timedelta64(192, 'h'))
+    # A year of 6-hourly outputs from 2020, scoring every preserved checkpoint.
+    (free_run,) = config.free_run_evals
+    self.assertEqual(free_run.cadence, config.checkpoints.preserve_every)
+    schedule = free_run.schedule()
+    self.assertEqual(schedule.start, np.datetime64('2020-01-01T00'))
+    self.assertEqual(schedule.outputs, 366 * 4)
+    self.assertEqual(free_run.members, 6)
 
 
 class DemoParityTest(absltest.TestCase):

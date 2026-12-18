@@ -7,3 +7,6 @@ docs/_build
 docs/_autosummary
 __pycache__
 .claude/worktrees/
+
+# wandb local run files
+wandb/
