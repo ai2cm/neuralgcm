@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import datetime
 import os
+import shutil
 import signal
 import threading
 from unittest import mock
@@ -291,9 +292,9 @@ class LayoutTest(absltest.TestCase):
           1, args=checkpointing.save_args(state, statistics, config)
       )
       checkpoints.wait_until_finished()
-    with checkpointing.read_only_manager(directory) as checkpoints:
-      restored = checkpointing.restore(checkpoints, 1, *_state(0.0))
-      record = checkpointing.model_config_record(checkpoints, 1)
+    path = os.path.join(directory, '1')
+    restored = checkpointing.restore(path, *_state(0.0))
+    record = checkpointing.model_config_record(path)
     jax.tree.map(np.testing.assert_array_equal, restored, (state, statistics))
     self.assertEqual(record, inference_checkpoint.model_config_record(config))
     with self.subTest('items_are_read_by_name'):
@@ -307,13 +308,36 @@ class LayoutTest(absltest.TestCase):
         )['ema_params']
       jax.tree.map(np.testing.assert_array_equal, ema_params, state.ema_params)
 
+  def test_restores_a_copy_in_a_directory_of_any_name(self):
+    directory = self.create_tempdir().full_path
+    state, statistics = _state(1.0)
+    with _schedule(1).manager(directory) as checkpoints:
+      checkpoints.save(
+          5,
+          args=checkpointing.save_args(state, statistics, _tiny_model_config()),
+          custom_metadata={checkpointing.STEP: 5},
+      )
+      checkpoints.wait_until_finished()
+      path = checkpointing.step_path(checkpoints, 5)
+    copy = os.path.join(self.create_tempdir().full_path, 'best')
+    shutil.copytree(path, copy)
+    restored = checkpointing.restore(copy, *_state(0.0))
+    jax.tree.map(np.testing.assert_array_equal, restored, (state, statistics))
+    self.assertEqual(checkpointing.recorded_step(copy), 5)
+    with self.subTest('without_a_recorded_step'):
+      flat = self.create_tempdir().full_path
+      _save_flat(flat, 1, state, statistics)
+      self.assertIsNone(checkpointing.recorded_step(os.path.join(flat, '1')))
+    with self.subTest('missing'):
+      with self.assertRaisesRegex(ValueError, 'no training checkpoint at'):
+        checkpointing.restore(copy + '_missing', *_state(0.0))
+
   def test_restores_the_flat_layout_of_runs_without_skipped_steps(self):
     directory = self.create_tempdir().full_path
     state, statistics = _state(1.0)
     _save_flat(directory, 1, state, statistics, counts_skipped_steps=False)
     template = _state(0.0)
-    with checkpointing.read_only_manager(directory) as checkpoints:
-      restored = checkpointing.restore(checkpoints, 1, *template)
+    restored = checkpointing.restore(os.path.join(directory, '1'), *template)
     # The run resumes with the count of the template.
     expected = dataclasses.replace(
         state, skipped_steps=template[0].skipped_steps
@@ -327,13 +351,21 @@ class LayoutTest(absltest.TestCase):
     state, statistics = _state(1.0)
     _save_flat(directory, 1, state, statistics)
     with _schedule(1).manager(directory) as checkpoints:
-      restored = checkpointing.restore(checkpoints, 1, *_state(0.0))
-      self.assertIsNone(checkpointing.model_config_record(checkpoints, 1))
+      restored = checkpointing.restore(
+          checkpointing.step_path(checkpoints, 1), *_state(0.0)
+      )
+      self.assertIsNone(
+          checkpointing.model_config_record(
+              checkpointing.step_path(checkpoints, 1)
+          )
+      )
       # A resumed run saves later checkpoints with named items.
       args = checkpointing.save_args(*_state(2.0), _tiny_model_config())
       checkpoints.save(2, args=args)
       checkpoints.wait_until_finished()
-      latest = checkpointing.restore(checkpoints, 2, *_state(0.0))
+      latest = checkpointing.restore(
+          checkpointing.step_path(checkpoints, 2), *_state(0.0)
+      )
     jax.tree.map(np.testing.assert_array_equal, restored, (state, statistics))
     jax.tree.map(np.testing.assert_array_equal, latest, _state(2.0))
 
@@ -345,13 +377,13 @@ class LayoutTest(absltest.TestCase):
       args = checkpointing.save_args(*_state(2.0), _tiny_model_config())
       checkpoints.save(2, args=args)
       checkpoints.wait_until_finished()
-      template, template_statistics = _state(0.0)
-      flat = checkpointing.restore_ema_params(
-          checkpoints, 1, template.ema_params, template_statistics
-      )
-      named = checkpointing.restore_ema_params(
-          checkpoints, 2, template.ema_params, template_statistics
-      )
+    template, template_statistics = _state(0.0)
+    flat = checkpointing.restore_ema_params(
+        os.path.join(directory, '1'), template.ema_params, template_statistics
+    )
+    named = checkpointing.restore_ema_params(
+        os.path.join(directory, '2'), template.ema_params, template_statistics
+    )
     jax.tree.map(
         np.testing.assert_array_equal, flat, (state.ema_params, statistics)
     )
@@ -374,12 +406,12 @@ class LayoutTest(absltest.TestCase):
     state = dataclasses.replace(state, opt_state=opt_state)
     _save_flat(directory, 1, state, statistics)
     template, template_statistics = _state(0.0)
-    with checkpointing.read_only_manager(directory) as checkpoints:
-      restored = checkpointing.restore_ema_params(
-          checkpoints, 1, template.ema_params, template_statistics
-      )
-      with self.assertRaisesRegex(ValueError, '7 arrays.*the 6'):
-        checkpointing.restore(checkpoints, 1, template, template_statistics)
+    path = os.path.join(directory, '1')
+    restored = checkpointing.restore_ema_params(
+        path, template.ema_params, template_statistics
+    )
+    with self.assertRaisesRegex(ValueError, '7 arrays.*the 6'):
+      checkpointing.restore(path, template, template_statistics)
     jax.tree.map(
         np.testing.assert_array_equal, restored, (state.ema_params, statistics)
     )
@@ -391,10 +423,9 @@ class LayoutTest(absltest.TestCase):
     state, statistics = _state(1.0)
     _save_flat(directory, 1, state, statistics, counts_skipped_steps=False)
     template, template_statistics = _state(0.0)
-    with checkpointing.read_only_manager(directory) as checkpoints:
-      restored = checkpointing.restore_ema_params(
-          checkpoints, 1, template.ema_params, template_statistics
-      )
+    restored = checkpointing.restore_ema_params(
+        os.path.join(directory, '1'), template.ema_params, template_statistics
+    )
     jax.tree.map(
         np.testing.assert_array_equal, restored, (state.ema_params, statistics)
     )
@@ -408,25 +439,21 @@ class LayoutTest(absltest.TestCase):
         directory, 1, dataclasses.replace(state, ema_params=other), statistics
     )
     template, template_statistics = _state(0.0)
-    with checkpointing.read_only_manager(directory) as checkpoints:
-      for restore in (
-          lambda: checkpointing.restore(
-              checkpoints, 1, template, template_statistics
-          ),
-          lambda: checkpointing.restore_ema_params(
-              checkpoints, 1, template.ema_params, template_statistics
-          ),
-      ):
-        with self.assertRaisesRegex(ValueError, r'shape \(7,\), not .*\(2,\)'):
-          restore()
-      # Three arrays of parameters, twice, and the statistics are more than
-      # the checkpoint's six arrays, of which one is the count of skipped
-      # steps.
-      more = nnx.State({k: np.ones(2, np.float32) for k in 'abc'})
-      with self.assertRaisesRegex(ValueError, '6 arrays, fewer than the 7'):
-        checkpointing.restore_ema_params(
-            checkpoints, 1, more, template_statistics
-        )
+    path = os.path.join(directory, '1')
+    for restore in (
+        lambda: checkpointing.restore(path, template, template_statistics),
+        lambda: checkpointing.restore_ema_params(
+            path, template.ema_params, template_statistics
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, r'shape \(7,\), not .*\(2,\)'):
+        restore()
+    # Three arrays of parameters, twice, and the statistics are more than
+    # the checkpoint's six arrays, of which one is the count of skipped
+    # steps.
+    more = nnx.State({k: np.ones(2, np.float32) for k in 'abc'})
+    with self.assertRaisesRegex(ValueError, '6 arrays, fewer than the 7'):
+      checkpointing.restore_ema_params(path, more, template_statistics)
 
 
 class CheckpointStepTest(absltest.TestCase):

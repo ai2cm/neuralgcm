@@ -176,7 +176,8 @@ Training cannot resume from one. A run saves them in
 
 **Warm start** (`init_from` in a training config, terrax's
 `InitialCheckpoint`): starting a new training run from a training checkpoint
-of another run, rather than from initial parameters. Unlike resuming, the new
+of another run, named by its path, rather than from initial parameters.
+Unlike resuming, the new
 run saves its checkpoints in its own experiment directory; it may continue
 the other run's optimization at its step, or start at step 0 from its moving
 average of parameters with a new optimizer state.

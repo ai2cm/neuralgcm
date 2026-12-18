@@ -75,29 +75,29 @@ def export(experiment_dir: str, step: int | None, output: str | None) -> str:
   directory = checkpointing.train_checkpoint_dir(experiment_dir)
   with checkpointing.read_only_manager(directory) as checkpoints:
     step = checkpointing.checkpoint_step(checkpoints, step)
-    if output is None:
-      output = os.path.join(
-          checkpointing.inference_checkpoint_dir(experiment_dir), str(step)
-      )
-    if epath.Path(output).exists():
-      raise ValueError(f'{output} exists.')
-    record = checkpointing.model_config_record(checkpoints, step)
-    model_config = config.model
-    if record is not None:
-      model_config = inference_checkpoint.model_config_from_record(
-          record, config.model.remat
-      )
-    model_data = config.model_data.load()
-    # Parameters and statistics are replaced by the checkpoint's.
-    model = model_config.build(
-        parallelism.Mesh(), model_data, nnx.Rngs(config.seed)
+    path = checkpointing.step_path(checkpoints, step)
+  if output is None:
+    output = os.path.join(
+        checkpointing.inference_checkpoint_dir(experiment_dir), str(step)
     )
-    ema_params, statistics = checkpointing.restore_ema_params(
-        checkpoints,
-        step,
-        nnx.state(model, nnx.Param),
-        nnx.state(model, train.NORMALIZATION_STATISTICS),
+  if epath.Path(output).exists():
+    raise ValueError(f'{output} exists.')
+  record = checkpointing.model_config_record(path)
+  model_config = config.model
+  if record is not None:
+    model_config = inference_checkpoint.model_config_from_record(
+        record, config.model.remat
     )
+  model_data = config.model_data.load()
+  # Parameters and statistics are replaced by the checkpoint's.
+  model = model_config.build(
+      parallelism.Mesh(), model_data, nnx.Rngs(config.seed)
+  )
+  ema_params, statistics = checkpointing.restore_ema_params(
+      path,
+      nnx.state(model, nnx.Param),
+      nnx.state(model, train.NORMALIZATION_STATISTICS),
+  )
   nnx.update(model, statistics)
   inference_checkpoint.save(output, model_config, model_data, model, ema_params)
   return output

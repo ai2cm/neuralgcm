@@ -28,6 +28,13 @@ before items were named hold one item, `default`, of the leaves of the
 training state and normalization statistics in order, with no model config,
 and those from before `training.TrainState.skipped_steps` lack that leaf;
 `restore` reads them all.
+
+A checkpoint is read by its path, with an orbax `Checkpointer`, so that one
+copied out of its run's directory, into a directory of any name, reads as
+well as one in `train_checkpoints/<step>`, whose path is `step_path`.
+Training saves each with custom metadata of the git commit of its code and,
+under `STEP`, its step, which `recorded_step` reads; checkpoints saved before
+steps were recorded have none.
 """
 
 from __future__ import annotations
@@ -66,6 +73,8 @@ _OPT_STATE = 'opt_state'
 _SKIPPED_STEPS = 'skipped_steps'
 _STATISTICS = 'normalization_statistics'
 _MODEL_CONFIG = 'model_config'
+# Key of the step of training in the custom metadata of a training checkpoint.
+STEP = 'step'
 # The one item of checkpoints from before items were named, orbax's name for
 # the item of a single-item checkpoint.
 _FLAT = 'default'
@@ -211,6 +220,60 @@ def read_only_manager(directory: str) -> ocp.CheckpointManager:
   )
 
 
+def step_path(checkpoints: ocp.CheckpointManager, step: int) -> str:
+  """Returns the path of the training checkpoint of `step` of a manager."""
+  return os.path.join(str(checkpoints.directory), str(step))
+
+
+def _checkpointer() -> ocp.Checkpointer:
+  """Returns a checkpointer of one training checkpoint, of either layout."""
+  # Typed as Any as pyrefly would match the unpacked handlers to the other
+  # keyword parameters of `CompositeCheckpointHandler`, not just to its
+  # `**items_and_handlers`.
+  handlers: dict[str, Any] = _item_handlers()
+  return ocp.Checkpointer(ocp.CompositeCheckpointHandler(**handlers))
+
+
+def _item_metadata(path: str) -> Mapping[str, Any]:
+  """Returns the metadata of the items of the training checkpoint `path`.
+
+  Raises:
+    ValueError: If there is no checkpoint at `path`.
+  """
+  if not epath.Path(path).is_dir():
+    raise ValueError(f'There is no training checkpoint at {path}.')
+  with _checkpointer() as checkpointer:
+    return checkpointer.metadata(path).item_metadata
+
+
+def _restore_items(path: str, **items: ocp.args.CheckpointArgs) -> Any:
+  """Returns the items of the training checkpoint `path` that `items` name."""
+  with _checkpointer() as checkpointer:
+    return checkpointer.restore(path, args=ocp.args.Composite(**items))
+
+
+def custom_metadata(path: str) -> Mapping[str, Any]:
+  """Returns the custom metadata saved with the training checkpoint `path`.
+
+  Training saves its checkpoints with the git commit of the code (see
+  `provenance.CodeVersion.metadata`) and, since it began to, their step
+  under `STEP`.
+  """
+  with _checkpointer() as checkpointer:
+    return checkpointer.metadata(path).custom_metadata or {}
+
+
+def recorded_step(path: str) -> int | None:
+  """Returns the step the training checkpoint `path` records, if any.
+
+  This is the step of training at which it was saved, whatever the name of
+  its directory, as for a checkpoint copied elsewhere. Checkpoints saved
+  before steps were recorded have none.
+  """
+  step = custom_metadata(path).get(STEP)
+  return None if step is None else int(step)
+
+
 def train_checkpoint_dir(experiment_dir: str) -> str:
   """Returns the directory of training checkpoints of an experiment directory.
 
@@ -321,34 +384,31 @@ def _skipped_steps(state: training.TrainState) -> dict[str, Any]:
 
 
 def restore(
-    checkpoints: ocp.CheckpointManager,
-    step: int,
+    path: str,
     state: training.TrainState,
     statistics: nnx.State,
 ) -> tuple[training.TrainState, nnx.State]:
-  """Returns the training state and statistics of the checkpoint of `step`.
+  """Returns the training state and statistics of the checkpoint `path`.
 
   Reads checkpoints of both layouts, see the module docstring.
 
   Args:
-    checkpoints: Manager of the checkpoints, from `CheckpointSchedule.manager`
-      or `read_only_manager`.
-    step: Step of the checkpoint.
+    path: Path of the checkpoint, such as `step_path` of a manager's step.
     state: Training state of the structure and shardings restored.
     statistics: Normalization statistics of the structure and shardings
       restored.
   """
-  if _FLAT in checkpoints.item_metadata(step).keys():
-    return _restore_flat(checkpoints, step, state, statistics)
-  restored = checkpoints.restore(
-      step,
-      args=ocp.args.Composite(**{
+  if _FLAT in _item_metadata(path).keys():
+    return _restore_flat(path, state, statistics)
+  restored = _restore_items(
+      path,
+      **{
           _PARAMS: ocp.args.StandardRestore(state.params),
           _EMA_PARAMS: ocp.args.StandardRestore(state.ema_params),
           _OPT_STATE: ocp.args.StandardRestore(state.opt_state),
           _SKIPPED_STEPS: ocp.args.StandardRestore(_skipped_steps(state)),
           _STATISTICS: ocp.args.StandardRestore(statistics),
-      }),
+      },
   )
   return (
       training.TrainState(
@@ -361,16 +421,15 @@ def restore(
   )
 
 
-def _flat_metadata(checkpoints: ocp.CheckpointManager, step: int) -> list[Any]:
+def _flat_metadata(path: str) -> list[Any]:
   """Returns the metadata of the arrays of a checkpoint of the flat layout."""
-  return list(checkpoints.item_metadata(step)[_FLAT].tree)
+  return list(_item_metadata(path)[_FLAT].tree)
 
 
 def _check_flat_shapes(
     saved: Sequence[Any],
     leaves: Sequence[Any],
-    checkpoints: ocp.CheckpointManager,
-    step: int,
+    path: str,
     what: str,
 ) -> None:
   """Raises unless `leaves` have the shapes of the arrays `saved`.
@@ -379,7 +438,6 @@ def _check_flat_shapes(
   error, and checkpoints of the flat layout record no model config, so this
   is what tells that one is of another model or optimizer.
   """
-  path = os.path.join(str(checkpoints.directory), str(step))
   if len(saved) != len(leaves):
     raise ValueError(
         f'The training checkpoint {path} has {len(saved)} arrays, which do not'
@@ -394,8 +452,7 @@ def _check_flat_shapes(
 
 
 def _restore_flat(
-    checkpoints: ocp.CheckpointManager,
-    step: int,
+    path: str,
     state: training.TrainState,
     statistics: nnx.State,
 ) -> tuple[training.TrainState, nnx.State]:
@@ -406,7 +463,7 @@ def _restore_flat(
   `statistics`. Checkpoints from before `TrainState.skipped_steps` restore
   with none skipped.
   """
-  saved = _flat_metadata(checkpoints, step)
+  saved = _flat_metadata(path)
   current = (state, statistics)
   without_skipped = (
       (state.params, state.opt_state, state.ema_params),
@@ -415,13 +472,10 @@ def _restore_flat(
   has_skipped = len(saved) != len(jax.tree.leaves(without_skipped))
   tree = current if has_skipped else without_skipped
   leaves = jax.tree.leaves(tree)
-  _check_flat_shapes(
-      saved, leaves, checkpoints, step, 'the training state and statistics'
-  )
-  arrays = checkpoints.restore(
-      step,
-      args=ocp.args.Composite(**{_FLAT: ocp.args.StandardRestore(leaves)}),
-  )[_FLAT]
+  _check_flat_shapes(saved, leaves, path, 'the training state and statistics')
+  arrays = _restore_items(path, **{_FLAT: ocp.args.StandardRestore(leaves)})[
+      _FLAT
+  ]
   if has_skipped:
     return jax.tree.unflatten(jax.tree.structure(current), arrays)
   (params, opt_state, ema_params), statistics = jax.tree.unflatten(
@@ -434,12 +488,11 @@ def _restore_flat(
 
 
 def restore_ema_params(
-    checkpoints: ocp.CheckpointManager,
-    step: int,
+    path: str,
     ema_params: nnx.State,
     statistics: nnx.State,
 ) -> tuple[nnx.State, nnx.State]:
-  """Returns the moving average of parameters and statistics of `step`.
+  """Returns the moving average of parameters and statistics of `path`.
 
   Only those items are read, except from checkpoints of the flat layout (see
   the module docstring), which are read in full. Their arrays are the leaves
@@ -451,9 +504,7 @@ def restore_ema_params(
   by being an integer scalar, which no parameter is, and is not returned.
 
   Args:
-    checkpoints: Manager of the checkpoints, from `CheckpointSchedule.manager`
-      or `read_only_manager`.
-    step: Step of the checkpoint.
+    path: Path of the checkpoint, such as `step_path` of a manager's step.
     ema_params: Moving average of parameters of the structure and shardings
       restored.
     statistics: Normalization statistics of the structure and shardings
@@ -463,8 +514,8 @@ def restore_ema_params(
     ValueError: If a checkpoint of the flat layout has too few arrays, or
       arrays of other shapes than those of `ema_params` and `statistics`.
   """
-  if _FLAT in checkpoints.item_metadata(step).keys():
-    saved = _flat_metadata(checkpoints, step)
+  if _FLAT in _item_metadata(path).keys():
+    saved = _flat_metadata(path)
     params = jax.tree.leaves(ema_params)
     stats = jax.tree.leaves(statistics)
     stats_start = len(saved) - len(stats)
@@ -477,10 +528,9 @@ def restore_ema_params(
     opt_count = ema_start - len(params)
     if opt_count < 0:
       raise ValueError(
-          'The training checkpoint'
-          f' {os.path.join(str(checkpoints.directory), str(step))} has'
-          f' {len(saved)} arrays, fewer than the {2 * len(params) + len(stats)}'
-          ' of two copies of the parameters and the statistics.'
+          f'The training checkpoint {path} has {len(saved)} arrays, fewer than'
+          f' the {2 * len(params) + len(stats)} of two copies of the parameters'
+          ' and the statistics.'
       )
     # The optimizer state and the count of skipped steps are read to host
     # memory and dropped.
@@ -491,14 +541,12 @@ def restore_ema_params(
     _check_flat_shapes(
         saved,
         leaves,
-        checkpoints,
-        step,
+        path,
         'the parameters, an optimizer state, the parameters, a count of'
         ' skipped steps if any, and statistics',
     )
-    restored = checkpoints.restore(
-        step,
-        args=ocp.args.Composite(**{_FLAT: ocp.args.StandardRestore(leaves)}),
+    restored = _restore_items(
+        path, **{_FLAT: ocp.args.StandardRestore(leaves)}
     )[_FLAT]
     return (
         jax.tree.unflatten(
@@ -509,30 +557,30 @@ def restore_ema_params(
             jax.tree.structure(statistics), restored[stats_start:]
         ),
     )
-  restored = checkpoints.restore(
-      step,
-      args=ocp.args.Composite(**{
+  restored = _restore_items(
+      path,
+      **{
           _EMA_PARAMS: ocp.args.StandardRestore(ema_params),
           _STATISTICS: ocp.args.StandardRestore(statistics),
-      }),
+      },
   )
   return restored[_EMA_PARAMS], restored[_STATISTICS]
 
 
-def model_config_record(
-    checkpoints: ocp.CheckpointManager, step: int
-) -> dict[str, Any] | None:
-  """Returns the model config the checkpoint of `step` records, if any.
+def model_config_record(path: str) -> dict[str, Any] | None:
+  """Returns the model config the training checkpoint `path` records, if any.
 
   Checkpoints from before items were named record none. See
   `inference_checkpoint.model_config_record`.
+
+  Raises:
+    ValueError: If there is no checkpoint at `path`.
   """
-  if _MODEL_CONFIG not in checkpoints.item_metadata(step).keys():
+  if _MODEL_CONFIG not in _item_metadata(path).keys():
     return None
-  restored = checkpoints.restore(
-      step, args=ocp.args.Composite(**{_MODEL_CONFIG: ocp.args.JsonRestore()})
-  )
-  return restored[_MODEL_CONFIG]
+  return _restore_items(path, **{_MODEL_CONFIG: ocp.args.JsonRestore()})[
+      _MODEL_CONFIG
+  ]
 
 
 def _differences(saved: Any, current: Any, path: str) -> list[str]:
@@ -619,12 +667,13 @@ def check_latest_model_config(
     step = checkpoints.latest_step()
     if step is None:
       return
-    record = model_config_record(checkpoints, step)
+    path = step_path(checkpoints, step)
+  record = model_config_record(path)
   if record is not None:
     check_model_config(
         record,
         config,
-        os.path.join(directory, str(step)),
+        path,
         'Use the model config of the checkpoint, or another experiment_dir to'
         ' train a new model.',
     )
