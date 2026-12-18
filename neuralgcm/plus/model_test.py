@@ -1,11 +1,13 @@
 """Equivalence tests of `Model` against the reference hybrid model."""
 
+from collections.abc import Sequence
 import copy
 import dataclasses
 import functools
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import chex
 import coordax as cx
 import dacite
 from flax import nnx
@@ -1335,6 +1337,42 @@ def _operators(**surface):
   return operators
 
 
+def _features_configs(config: dict, sections: Sequence[str]) -> list[dict]:
+  """The `features` mappings of the learned components in `sections`."""
+  found = []
+  if 'learned_physics' in sections:
+    found.append(config['learned_physics']['features'])
+  if 'operators' in sections:
+    found += [o['config']['features'] for o in config['operators'].values()]
+  if 'assimilation_sources' in sections:
+    found += [
+        s['correction']['features']
+        for s in config['assimilation_sources'].values()
+    ]
+  return found
+
+
+def _without_groups(config: dict, sections: Sequence[str]) -> dict:
+  """`config` whose components in `sections` read no feature group."""
+  config = copy.deepcopy(config)
+  # Operators of the demo share one `features` mapping, hence the default.
+  for features in _features_configs(config, sections):
+    features.pop('groups', None)
+  return config
+
+
+def _with_groups_listed(config: dict) -> dict:
+  """`config` with each component's groups replaced by their feature names."""
+  config = copy.deepcopy(config)
+  groups = config.pop('feature_groups')
+  sections = ('learned_physics', 'operators', 'assimilation_sources')
+  for features in _features_configs(config, sections):
+    if 'groups' in features:
+      listed = [n for g in features.pop('groups') for n in groups[g]]
+      features['names'] = listed + features.get('names', [])
+  return config
+
+
 class ModelConfigTest(absltest.TestCase):
 
   def test_accumulation_observed_as_operator_key_raises(self):
@@ -1374,6 +1412,49 @@ class ModelConfigTest(absltest.TestCase):
               features={'names': ['lon_lat'], 'random_fields': ['missing']}
           )
       )
+
+  def test_group_of_undeclared_feature_raises(self):
+    with self.assertRaisesRegex(
+        ValueError, r"Feature group 'common' lists features \['missing'\]"
+    ):
+      demo_test_utils.model_config(feature_groups={'common': ['missing']})
+
+  def test_component_reading_removed_group_raises(self):
+    # Every learned component of the demo reads the group `common`; each is
+    # left as the only reader in turn.
+    for reader, without_group in (
+        ('Learned physics', ('operators', 'assimilation_sources')),
+        (
+            "Operator 'era5:pressure'",
+            ('learned_physics', 'assimilation_sources'),
+        ),
+        (
+            "Assimilation correction 'pressure'",
+            ('learned_physics', 'operators'),
+        ),
+    ):
+      with self.subTest(reader):
+        config = _without_groups(demo_test_utils.MODEL_CONFIG, without_group)
+        with self.assertRaisesRegex(
+            ValueError, rf"{reader} reads feature groups \['common'\]"
+        ):
+          demo_test_utils.model_config(**config | {'feature_groups': {}})
+
+  def test_feature_groups_read_as_listed_names(self):
+    # A model whose components read a group has the parameters of one whose
+    # components list the group's features by name.
+    grouped = demo_test_utils.model_config()
+    listed = demo_test_utils.model_config(
+        **_with_groups_listed(demo_test_utils.MODEL_CONFIG)
+    )
+    data = demo_test_utils.model_data()
+    states = [
+        nnx.to_pure_dict(
+            nnx.state(config.build(parallelism.Mesh(), data, nnx.Rngs(0)))
+        )
+        for config in (grouped, listed)
+    ]
+    chex.assert_trees_all_equal(*states)
 
   def test_component_reading_removed_random_field_raises(self):
     all_fields = demo_test_utils.MODEL_CONFIG['random_fields']

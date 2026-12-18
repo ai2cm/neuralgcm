@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 import dataclasses
 from typing import Any, final
 
@@ -314,6 +314,22 @@ class OperatorConfig(abc.ABC):
     """Whether the operator reads the model's precipitation plus evaporation."""
 
   @abc.abstractmethod
+  def feature_names(
+      self, name: str, feature_groups: Mapping[str, Sequence[str]]
+  ) -> list[str]:
+    """Names of the model features the operator reads.
+
+    Args:
+      name: Key of the operator in the model, for error messages.
+      feature_groups: Names of the features of each of the model's feature
+        groups.
+
+    Raises:
+      ValueError: If the operator reads a group that is not defined, a
+        feature twice or a feature named like its own inputs.
+    """
+
+  @abc.abstractmethod
   def build(
       self,
       name: str,
@@ -399,6 +415,11 @@ class PressureLevelsOperatorConfig(OperatorConfig):
   @property
   def random_fields(self) -> list[str]:
     return self.features.random_fields
+
+  def feature_names(self, name, feature_groups):
+    return self.features.feature_names(
+        f'Operator {name!r}', feature_groups, (_PROGNOSTICS,)
+    )
 
   def _levels(self) -> coordinates.PressureLevels:
     if self.pressure_levels is None:
@@ -511,6 +532,11 @@ class SurfaceOperatorConfig(OperatorConfig):
   @property
   def random_fields(self) -> list[str]:
     return self.features.random_fields
+
+  def feature_names(self, name, feature_groups):
+    return self.features.feature_names(
+        f'Operator {name!r}', feature_groups, (_PROGNOSTICS,)
+    )
 
   def build(self, name, features, context):
     network = _column_network(

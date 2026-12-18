@@ -45,6 +45,7 @@ class BuildContext:
       tracers: Sequence[str],
       timesteps: timesteps_lib.ModelTimesteps,
       random_fields: Mapping[str, random_fields_lib.RandomField],
+      feature_groups: Mapping[str, Sequence[str]],
       rngs: nnx.Rngs,
   ):
     """Initializes the context.
@@ -57,6 +58,8 @@ class BuildContext:
       tracers: Names of tracers in the prognostic state.
       timesteps: Model timesteps.
       random_fields: The model's random fields, by name.
+      feature_groups: Names of the features of each of the model's feature
+        groups.
       rngs: Random number generators for parameter initialization.
     """
     self.grids = grids
@@ -66,6 +69,7 @@ class BuildContext:
     self.tracers = tuple(tracers)
     self.timesteps = timesteps
     self.random_fields = dict(random_fields)
+    self.feature_groups = {k: tuple(v) for k, v in feature_groups.items()}
     self.rngs = rngs
 
   @property

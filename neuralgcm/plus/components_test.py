@@ -57,6 +57,69 @@ class ComponentFeaturesConfigTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, r"'input_clip': 0"):
       components.ComponentFeaturesConfig(input_clip=0)
 
+  def test_feature_names_lists_groups_then_names(self):
+    config = components.ComponentFeaturesConfig(
+        groups=['surface', 'static'], names=['radiation']
+    )
+    groups = {'static': ['lon_lat', 'orography'], 'surface': ['land_sea_mask']}
+    self.assertEqual(
+        config.feature_names('Physics', groups, reserved=()),
+        ['land_sea_mask', 'lon_lat', 'orography', 'radiation'],
+    )
+
+  def test_feature_names_without_groups_are_names(self):
+    config = components.ComponentFeaturesConfig(names=['radiation'])
+    self.assertEqual(
+        config.feature_names('Physics', {'static': ['lon_lat']}, reserved=()),
+        ['radiation'],
+    )
+
+  def test_duplicate_group_raises(self):
+    with self.assertRaisesRegex(ValueError, r"groups \['static'\] twice"):
+      components.ComponentFeaturesConfig(groups=['static', 'static'])
+
+  def test_unknown_group_raises(self):
+    config = components.ComponentFeaturesConfig(groups=['missing'])
+    with self.assertRaisesRegex(
+        ValueError, r"Physics reads feature groups \['missing'\]"
+    ):
+      config.feature_names('Physics', {'static': ['lon_lat']}, reserved=())
+
+  def test_feature_in_group_and_names_raises(self):
+    config = components.ComponentFeaturesConfig(
+        groups=['static'], names=['lon_lat']
+    )
+    with self.assertRaisesRegex(
+        ValueError, r"Physics reads features \['lon_lat'\] twice"
+    ):
+      config.feature_names('Physics', {'static': ['lon_lat']}, reserved=())
+
+  def test_feature_in_two_groups_raises(self):
+    config = components.ComponentFeaturesConfig(groups=['a', 'b'])
+    groups = {'a': ['lon_lat'], 'b': ['lon_lat', 'orography']}
+    with self.assertRaisesRegex(
+        ValueError, r"Physics reads features \['lon_lat'\] twice"
+    ):
+      config.feature_names('Physics', groups, reserved=())
+
+  def test_group_feature_named_like_random_field_raises(self):
+    config = components.ComponentFeaturesConfig(
+        groups=['static'], random_fields=['grf']
+    )
+    with self.assertRaisesRegex(
+        ValueError, r"Physics reads features \['grf'\] twice"
+    ):
+      config.feature_names('Physics', {'static': ['grf']}, reserved=())
+
+  def test_group_feature_with_reserved_name_raises(self):
+    config = components.ComponentFeaturesConfig(groups=['static'])
+    with self.assertRaisesRegex(
+        ValueError, r"Physics .*\['prognostics'\] are reserved"
+    ):
+      config.feature_names(
+          'Physics', {'static': ['prognostics']}, reserved=['prognostics']
+      )
+
   def test_check_reserved(self):
     config = components.ComponentFeaturesConfig(
         names=['lon_lat'], random_fields=['grf']

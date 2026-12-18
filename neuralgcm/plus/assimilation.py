@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 
 import coordax as cx
@@ -66,6 +66,24 @@ class AssimilationCorrectionConfig:
       raise ValueError(
           f'Correction timedelta must include zero, got {self.timedelta}.'
       )
+
+  def feature_names(
+      self, name: str, feature_groups: Mapping[str, Sequence[str]]
+  ) -> list[str]:
+    """Names of the model features read.
+
+    Args:
+      name: Name of the correction's source in the model, for error messages.
+      feature_groups: Names of the features of each of the model's feature
+        groups.
+
+    Raises:
+      ValueError: If a group read is not defined, a feature is read twice or
+        a feature has the name of the correction's own inputs.
+    """
+    return self.features.feature_names(
+        f'{COMPONENT} {name!r}', feature_groups, (_INPUT_STATE,)
+    )
 
   def timedelta_coord(self) -> coordinates.TimeDelta | None:
     """Timedeltas of the data read, if any."""

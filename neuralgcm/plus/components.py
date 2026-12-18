@@ -80,26 +80,77 @@ def as_transform(fn: Callable[[State], State]) -> typing.Transform:
   return cast(typing.Transform, fn)
 
 
+def _duplicates(names: Sequence[str]) -> list[str]:
+  return sorted({n for n in names if names.count(n) > 1})
+
+
+def _check_reserved(
+    component: str, names: Sequence[str], reserved: Collection[str]
+) -> None:
+  if used := sorted(set(names) & set(reserved)):
+    raise ValueError(
+        f'{component} feature names {used} are reserved for its own inputs.'
+    )
+
+
 @dataclasses.dataclass
 class ComponentFeaturesConfig:
   """The features a learned component reads besides its own inputs.
 
   Parameters:
-    names: Names of the model's `features` read.
+    groups: Names of the model's `feature_groups` read. A group stands for
+      the features it lists, so components that read the same features need
+      not each list them.
+    names: Names of the model's `features` read besides those of `groups`.
     random_fields: Names of the model's `random_fields` whose samples are
       read as features.
     input_clip: Normalized features are clipped smoothly to this magnitude.
   """
 
+  groups: list[str] = dataclasses.field(default_factory=list)
   names: list[str] = dataclasses.field(default_factory=list)
   random_fields: list[str] = dataclasses.field(default_factory=list)
   input_clip: float = 15.0
 
   def __post_init__(self):
     networks.check_positive(input_clip=self.input_clip)
-    listed = [*self.names, *self.random_fields]
-    if duplicates := sorted({n for n in listed if listed.count(n) > 1}):
+    if duplicates := _duplicates(self.groups):
+      raise ValueError(f'A component reads feature groups {duplicates} twice.')
+    if duplicates := _duplicates([*self.names, *self.random_fields]):
       raise ValueError(f'A component reads features {duplicates} twice.')
+
+  def feature_names(
+      self,
+      component: str,
+      feature_groups: Mapping[str, Sequence[str]],
+      reserved: Collection[str],
+  ) -> list[str]:
+    """Names of the model features read: those of `groups`, then `names`.
+
+    Args:
+      component: Name of the component, for error messages.
+      feature_groups: Names of the features of each of the model's feature
+        groups.
+      reserved: Names of the features of the component's own inputs.
+
+    Raises:
+      ValueError: If a group is not one of `feature_groups`, a feature is
+        read twice, through two groups or a group and `names`, or a feature
+        of a group has a reserved name.
+    """
+    if unknown := [g for g in self.groups if g not in feature_groups]:
+      raise ValueError(
+          f'{component} reads feature groups {unknown} that are not defined,'
+          f' available: {sorted(feature_groups)}.'
+      )
+    names = [n for g in self.groups for n in feature_groups[g]] + self.names
+    if duplicates := _duplicates([*names, *self.random_fields]):
+      raise ValueError(
+          f'{component} reads features {duplicates} twice, through its'
+          ' feature groups and names.'
+      )
+    _check_reserved(component, names, reserved)
+    return names
 
   def check_reserved(self, component: str, reserved: Collection[str]) -> None:
     """Raises if a listed name is one of the component's own features.
@@ -108,11 +159,7 @@ class ComponentFeaturesConfig:
       component: Name of the component, for error messages.
       reserved: Names of the features of the component's own inputs.
     """
-    listed = [*self.names, *self.random_fields]
-    if used := sorted(set(listed) & set(reserved)):
-      raise ValueError(
-          f'{component} feature names {used} are reserved for its own inputs.'
-      )
+    _check_reserved(component, [*self.names, *self.random_fields], reserved)
 
 
 @final
@@ -265,7 +312,12 @@ def component_features(
       component, config.random_fields, random_fields
   )
   return ComponentFeatures(
-      features=select(features, config.names, component, reads_state),
+      features=select(
+          features,
+          config.feature_names(component, context.feature_groups, (own_key,)),
+          component,
+          reads_state,
+      ),
       sample_coords={
           n: random_fields[n].sample_coord for n in config.random_fields
       },

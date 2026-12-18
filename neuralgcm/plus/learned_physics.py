@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import dataclasses
 import functools
 from typing import final
@@ -115,6 +116,23 @@ class LearnedPhysicsConfig:
 
   def __post_init__(self):
     self.features.check_reserved(COMPONENT, (_PROGNOSTICS,))
+
+  def feature_names(
+      self, feature_groups: Mapping[str, Sequence[str]]
+  ) -> list[str]:
+    """Names of the model features read.
+
+    Args:
+      feature_groups: Names of the features of each of the model's feature
+        groups.
+
+    Raises:
+      ValueError: If a group read is not defined, a feature is read twice or
+        a feature has the name of the component's own inputs.
+    """
+    return self.features.feature_names(
+        COMPONENT, feature_groups, (_PROGNOSTICS,)
+    )
 
   def build(
       self,

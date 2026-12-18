@@ -486,6 +486,24 @@ class AssimilationSourceConfig:
       return []
     return self.correction.features.random_fields
 
+  def feature_names(
+      self, name: str, feature_groups: Mapping[str, Sequence[str]]
+  ) -> list[str]:
+    """Names of the model features the correction reads.
+
+    Args:
+      name: Name of the source in the model, for error messages.
+      feature_groups: Names of the features of each of the model's feature
+        groups.
+
+    Raises:
+      ValueError: If the correction reads a group that is not defined, a
+        feature twice or a feature named like its own inputs.
+    """
+    if self.correction is None:
+      return []
+    return self.correction.feature_names(name, feature_groups)
+
   def build_correction(
       self,
       features: dict[str, features_lib.Feature],

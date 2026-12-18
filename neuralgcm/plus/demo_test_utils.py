@@ -88,11 +88,8 @@ def _at_test_resolution(model: dict[str, Any]) -> dict[str, Any]:
 # The demo model of `configs/demo.yaml` at test resolution, as read from YAML.
 MODEL_CONFIG = _at_test_resolution(demo_training()['model'])
 FEATURES = MODEL_CONFIG['features']
-# Names of the features of the demo's assimilation correction, which the
-# feature lists of its other networks extend.
-DEFAULT_FEATURE_NAMES = MODEL_CONFIG['assimilation_sources']['pressure'][
-    'correction'
-]['features']['names']
+# Names of the features that every learned component of the demo reads.
+DEFAULT_FEATURE_NAMES = MODEL_CONFIG['feature_groups']['common']
 # The demo's random fields, in the order their keys are split in, and the module
 # of the reference model that holds the random process of each.
 RANDOM_FIELD_MODULES = {
@@ -190,6 +187,7 @@ def build_context(
           k: c.build(grids(), timesteps.physics_timestep, test_utils.SIM_UNITS)
           for k, c in (random_fields or {}).items()
       },
+      feature_groups={},
       rngs=nnx.Rngs(seed),
   )
 

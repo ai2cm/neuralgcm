@@ -431,10 +431,14 @@ class ModelConfig:
     orography: Orography.
     tracers: Names of tracers in the prognostic state.
     features: Features read by learned components, by name, see `features`.
+    feature_groups: Names of features read together, by group name. A
+      component that lists a group under its `features.groups` reads every
+      feature of the group.
     random_fields: Random fields whose samples learned components read as
       features, by name, see `random_fields`. Components that list the same
-      field read the same sample. Each field advances once per physics
-      timestep.
+      field read the same sample. Each field is sampled when a forecast
+      starts; those the atmosphere step or an operator reads advance once per
+      atmosphere step.
     water_budget: The water budget diagnosed in every atmosphere step, if
       any.
       Operators that constrain precipitation or evaporation need it.
@@ -460,6 +464,7 @@ class ModelConfig:
   features: dict[str, features_lib.FeatureSelector] = dataclasses.field(
       default_factory=dict
   )
+  feature_groups: dict[str, list[str]] = dataclasses.field(default_factory=dict)
   random_fields: dict[str, random_fields_lib.RandomFieldConfig] = (
       dataclasses.field(default_factory=dict)
   )
@@ -510,6 +515,19 @@ class ModelConfig:
     }
     for reader, names in readers.items():
       random_fields_lib.check_random_fields(reader, names, self.random_fields)
+    for group, names in self.feature_groups.items():
+      if unknown := [n for n in names if n not in self.features]:
+        raise ValueError(
+            f'Feature group {group!r} lists features {unknown} that are not'
+            f' defined, available: {sorted(self.features)}.'
+        )
+    # Each raises if the component reads an undefined group, a feature
+    # twice or a feature named like its own inputs.
+    self.learned_physics.feature_names(self.feature_groups)
+    for name, operator in operators.items():
+      operator.feature_names(name, self.feature_groups)
+    for name, source in self.assimilation_sources.items():
+      source.feature_names(name, self.feature_groups)
 
   def build(
       self,
@@ -565,6 +583,7 @@ class ModelConfig:
             k: c.build(grids, timesteps.physics_timestep, sim_units)
             for k, c in self.random_fields.items()
         },
+        feature_groups=self.feature_groups,
         rngs=rngs,
     )
 
