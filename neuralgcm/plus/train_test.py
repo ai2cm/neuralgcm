@@ -428,7 +428,7 @@ class TrainTest(absltest.TestCase):
     with self.subTest('resumes_without_training'):
       resume()
     with self.subTest('resumes_with_other_rematerialization'):
-      model = dataclasses.replace(config.model, remat='physics_step')
+      model = dataclasses.replace(config.model, remat='atmosphere_step')
       resume(dataclasses.replace(config, model=model))
     with self.subTest('refuses_another_model'):
       model = dataclasses.replace(config.model, tracers=[])

@@ -346,7 +346,7 @@ class CheckModelConfigTest(absltest.TestCase):
 
   def test_passes_another_rematerialization(self):
     record = inference_checkpoint.model_config_record(_tiny_model_config())
-    self._check(record, _tiny_model_config(remat='physics_step'))
+    self._check(record, _tiny_model_config(remat='atmosphere_step'))
 
   def test_passes_a_record_without_a_field_at_its_default(self):
     # As a record written before the field was added would be.
