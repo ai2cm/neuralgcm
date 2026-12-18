@@ -17,6 +17,10 @@ Here the ocean reads its forcing dataset `atmosphere:surface` from
 observations of the atmosphere, and the atmosphere reads `ocean:surface` from
 observations of the ocean. Forcing datasets that no coupling supplies are
 read from the forcings given to the coupled model, as for a single model.
+
+A coupling supplies the latest observation of its source, or with a
+`mean_interval` the mean of the observations over each such interval, as
+suits a flux that the target is to receive the total of.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ from typing import Any, final
 import coordax as cx
 from flax import nnx
 import jax
+import jax.numpy as jnp
 import jax_datetime as jdt
 from neuralgcm.base import operator_utils
 from neuralgcm.plus import model_api
@@ -51,20 +56,37 @@ class Coupling:
   of its steps. The target reads the latest observation whatever its own
   time.
 
+  With a `mean_interval`, the target instead reads the mean of the
+  observations taken after each step of the source in the latest whole
+  interval, counted from the initial time. Until the first interval is whole
+  it reads the observation of the initial state. The observations must be of
+  floating point numbers.
+
   Parameters:
     source: Name of the component that is observed.
     target: Name of the component whose forcing dataset is supplied.
     data_key: Data key of the forcing dataset of the target.
     source_data_key: Data key of the observations of the source. Defaults to
       `data_key`.
+    mean_interval: Interval that observations are averaged over, a multiple
+      of the timestep of the coupled model. By default the target reads the
+      latest observation.
   """
 
   source: str
   target: str
   data_key: str
   source_data_key: str | None = None
+  mean_interval: np.timedelta64 | None = None
 
   def __post_init__(self):
+    if self.mean_interval is not None and self.mean_interval <= np.timedelta64(
+        0, 's'
+    ):
+      raise ValueError(
+          f'Coupling of {self.data_key!r} has a mean_interval of'
+          f' {self.mean_interval}, which must be positive.'
+      )
     if self.source == self.target:
       raise ValueError(
           f'Coupling of {self.data_key!r} has component {self.source!r} as'
@@ -87,12 +109,20 @@ class CoupledState:
   Attributes:
     components: State of each component, by name.
     coupled_forcings: The forcing variables that each coupling supplies to
-      its target, the latest observation of its source, in the order of the
-      model's couplings.
+      its target, in the order of the model's couplings: the latest
+      observation of the source, or the mean of its observations over the
+      latest whole `mean_interval`, before the first of which it is the
+      observation of the initial state.
+    sums: Sum of the observations of each coupling in its `mean_interval` so
+      far, in the order of the model's couplings. Empty for a coupling
+      without one.
+    steps: Number of steps taken since the initial state.
   """
 
   components: dict[str, Any]
   coupled_forcings: tuple[dict[str, cx.Field], ...]
+  sums: tuple[dict[str, cx.Field], ...]
+  steps: cx.Field
 
 
 def _snapshot_coordinate(spec: object) -> cx.Coordinate:
@@ -218,10 +248,12 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
   """Named component models, stepped in turn and coupled by observations.
 
   `step` steps the components in the order they are listed, each by the
-  timestep they share. The observations of a coupling are refreshed as soon
-  as its source has stepped. A target listed after the source of a coupling
-  therefore steps with observations of the source at the end of the step, and
-  one listed before it with observations at the start of the step.
+  timestep they share. A coupling is observed as soon as its source has
+  stepped. A target listed after the source of a coupling therefore steps
+  with observations of the source at the end of the step, and one listed
+  before it with observations at the start of the step. A coupling with a
+  `mean_interval` changes what its target reads only on the steps that
+  complete an interval.
 
   `initial_state` initializes a component once the coupled forcing datasets
   that its initialization reads are observed, and first observes a coupling
@@ -247,7 +279,8 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
       ValueError: If there are no components, components differ in timestep
         or observe the same data key, a coupling names a missing component,
         forcing dataset or observation, two couplings supply the same forcing
-        dataset, or components cannot be initialized and couplings first
+        dataset, a `mean_interval` is not a multiple of the timestep, or
+        components cannot be initialized and couplings first
         observed in any order, as each waits on another.
     """
     if not components:
@@ -287,10 +320,24 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
             f' {coupling.target!r}.'
         )
       supplied.add((coupling.target, coupling.data_key))
+    timestep = next(iter(timesteps.values()))
+    interval_steps: list[int | None] = []
+    for coupling in couplings:
+      interval = coupling.mean_interval
+      if interval is not None and interval % timestep != np.timedelta64(0, 's'):
+        raise ValueError(
+            f'Coupling of {coupling.data_key!r} has a mean_interval of'
+            f' {interval}, which is not a multiple of the timestep {timestep}.'
+        )
+      interval_steps.append(
+          None if interval is None else int(interval / timestep)
+      )
     self.components = nnx.data(dict(components))
     self.couplings = tuple(couplings)
     self._coupling_queries = tuple(_queries(c, components) for c in couplings)
     self._owners = owners
+    # Steps in the `mean_interval` of each coupling, None if it has none.
+    self._interval_steps = tuple(interval_steps)
     self._initialization_rounds = _initialization_rounds(components, couplings)
 
   @property
@@ -344,7 +391,7 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
     Args:
       name: Name of the component.
       forcings: Forcings given to the coupled model.
-      observations: Latest observations of couplings, by their index.
+      observations: What the target of each coupling reads, by its index.
     """
     forcings = dict(forcings)
     for index, coupling in enumerate(self.couplings):
@@ -375,7 +422,7 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
       index: Index of the coupling.
       state: State of the source of the coupling.
       forcings: Forcings given to the coupled model.
-      observations: Latest observations of couplings, by their index.
+      observations: What the target of each coupling reads, by its index.
     """
     coupling = self.couplings[index]
     observed = self.components[coupling.source].observe(
@@ -384,6 +431,36 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
         self._forcings(coupling.source, forcings, observations),
     )
     return dict(observed[coupling.observed_data_key])
+
+  def _accumulate(
+      self,
+      index: int,
+      observation: dict[str, cx.Field],
+      value: dict[str, cx.Field],
+      total: dict[str, cx.Field],
+      steps: cx.Field,
+  ) -> tuple[dict[str, cx.Field], dict[str, cx.Field]]:
+    """Returns what the target of a coupling reads and the sum of its interval.
+
+    Args:
+      index: Index of the coupling.
+      observation: Observation of the source after its latest step.
+      value: What the target read before that step.
+      total: Sum of the earlier observations in the interval.
+      steps: Number of steps taken, counting the latest.
+    """
+    interval_steps = self._interval_steps[index]
+    if interval_steps is None:
+      return observation, total
+    # Whether the latest step completes an interval.
+    whole = cx.cmap(lambda n: n % interval_steps == 0)(steps)
+    where = cx.cmap(jnp.where)
+    new_value, new_total = {}, {}
+    for name, field in observation.items():
+      summed = total[name] + field
+      new_value[name] = where(whole, summed / interval_steps, value[name])
+      new_total[name] = where(whole, cx.cmap(jnp.zeros_like)(summed), summed)
+    return new_value, new_total
 
   def initial_state(
       self, inputs: Datasets, forcings: Datasets, rng: cx.Field
@@ -395,6 +472,10 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
       forcings: Forcings at the initial time that no coupling supplies.
       rng: Key for random processes, split into a key for each component in
         the order they are listed.
+
+    Raises:
+      ValueError: If a coupling with a `mean_interval` observes a field that
+        is not of floating point numbers.
     """
     count = len(self.components)
     keys = cx.cmap(lambda key: tuple(jax.random.split(key, count)))(rng)
@@ -410,9 +491,29 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
         observations[index] = self._observe_coupling(
             index, states[self.couplings[index].source], forcings, observations
         )
+    values = tuple(observations[i] for i in range(len(self.couplings)))
+    for coupling, value in zip(self.couplings, values):
+      # A mean of integers is not of their dtype, which a state must keep.
+      for name, field in value.items():
+        dtype = jnp.result_type(field.data)
+        if coupling.mean_interval is not None and not jnp.issubdtype(
+            dtype, jnp.floating
+        ):
+          raise ValueError(
+              f'Coupling of {coupling.data_key!r} has a mean_interval and'
+              f' observes {name!r} of dtype {dtype}, which must be floating.'
+          )
+    sums = tuple(
+        {}
+        if interval_steps is None
+        else {k: cx.cmap(jnp.zeros_like)(f) for k, f in value.items()}
+        for value, interval_steps in zip(values, self._interval_steps)
+    )
     return CoupledState(
         {name: states[name] for name in self.components},
-        tuple(observations[i] for i in range(len(self.couplings))),
+        values,
+        sums,
+        cx.field(jnp.zeros((), jnp.int32)),
     )
 
   def step(self, state: CoupledState, forcings: Datasets) -> CoupledState:
@@ -423,22 +524,30 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
       forcings: Forcings covering the timestep that no coupling supplies.
     """
     states = dict(state.components)
-    observations = dict(enumerate(state.coupled_forcings))
+    values = dict(enumerate(state.coupled_forcings))
+    sums = dict(enumerate(state.sums))
+    steps = state.steps + 1
     for name, component in self.components.items():
       states[name] = component.step(
-          states[name], self._forcings(name, forcings, observations)
+          states[name], self._forcings(name, forcings, values)
       )
       # Each is observed with the couplings as they were when the source
       # had stepped, so their order does not matter.
-      observations |= {
-          index: self._observe_coupling(
-              index, states[name], forcings, observations
-          )
+      observed = {
+          index: self._observe_coupling(index, states[name], forcings, values)
           for index, coupling in enumerate(self.couplings)
           if coupling.source == name
       }
+      for index, observation in observed.items():
+        values[index], sums[index] = self._accumulate(
+            index, observation, values[index], sums[index], steps
+        )
+    count = range(len(self.couplings))
     return CoupledState(
-        states, tuple(observations[i] for i in range(len(self.couplings)))
+        states,
+        tuple(values[i] for i in count),
+        tuple(sums[i] for i in count),
+        steps,
     )
 
   def observe(
@@ -480,8 +589,8 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
   ) -> CoupledState:
     """Returns `state` with each component's state sharded by `mesh`.
 
-    Observations of couplings are sharded by the 'horizontal' schema of
-    `mesh`, like observations that are evaluated.
+    Observations of couplings and their sums are sharded by the 'horizontal'
+    schema of `mesh`, like observations that are evaluated.
     """
     return CoupledState(
         {
@@ -489,4 +598,6 @@ class CoupledModel(model_api.ModelABC[CoupledState]):
             for name, component in self.components.items()
         },
         mesh.with_sharding_constraint(state.coupled_forcings, 'horizontal'),
+        mesh.with_sharding_constraint(state.sums, 'horizontal'),
+        state.steps,
     )
