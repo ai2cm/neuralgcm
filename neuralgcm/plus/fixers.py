@@ -1,4 +1,4 @@
-"""Fixers that adjust the state at the end of every physics step, by type.
+"""Fixers that adjust the state at the end of every atmosphere step, by type.
 
 A state fixer restores a global quantity of the prognostics, such as dry air
 mass, that the step should conserve but does not exactly. It runs after the
@@ -13,23 +13,23 @@ from collections.abc import Callable, Mapping
 import dataclasses
 from typing import Any, final
 
-import coordax as cx
 from flax import nnx
-from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import build_context as build_context_lib
+from neuralgcm.plus import operators as operators_lib
+from neuralgcm.plus import prognostics as prognostics_lib
 from neuralgcm.plus import registry
 from terrax.atmosphere import diagnostics as atm_diagnostics
 from terrax.atmosphere import fixers as atm_fixers
 from terrax.core import coordinates
 from terrax.core import spherical_harmonics
-from terrax.core import typing
 from terrax.core import units
 
-State = dict[str, cx.Field]
+State = prognostics_lib.State
 
 
 @final
 class StateFixer(nnx.Module):
-  """Adjusts the state at the end of a physics step.
+  """Adjusts the state at the end of an atmosphere step.
 
   `diagnose_start` computes values from the prognostics at the start of the
   step, such as column dry air mass, and `fixer` adjusts the state at the end
@@ -77,13 +77,13 @@ class StateFixerConfig(abc.ABC):
   @abc.abstractmethod
   def build(
       self,
-      parts: features_lib.FeatureParts,
-      operators: Mapping[str, typing.ObservationOperator],
+      context: build_context_lib.BuildContext,
+      operators: Mapping[str, operators_lib.Operator],
   ) -> StateFixer:
     """Builds the fixer.
 
     Args:
-      parts: Parts that the features of the model are built from.
+      context: What the components of the model are built from.
       operators: Observation operators of the model, by key.
     """
 
@@ -118,7 +118,7 @@ def _terrax_dry_air_mass_fixer(
 @STATE_FIXERS.register('global_dry_air_mass')
 @dataclasses.dataclass
 class GlobalDryAirMassConfig(StateFixerConfig):
-  """Restores the global dry air mass of the start of every physics step.
+  """Restores the global dry air mass of the start of every atmosphere step.
 
   Surface pressure is scaled by the same factor everywhere. The mass of every
   tracer of the model is excluded from dry air, so the tracers should be
@@ -132,16 +132,16 @@ class GlobalDryAirMassConfig(StateFixerConfig):
 
   def build(
       self,
-      parts: features_lib.FeatureParts,
-      operators: Mapping[str, typing.ObservationOperator],
+      context: build_context_lib.BuildContext,
+      operators: Mapping[str, operators_lib.Operator],
   ) -> StateFixer:
     del operators  # unused
-    args = (parts.grids.model, parts.grids.levels, parts.sim_units)
+    args = (context.grids.model, context.grids.levels, context.sim_units)
     return StateFixer(
         diagnose_start=atm_diagnostics.ExtractColumnDryAirMass(
-            *args, moisture_species=parts.tracers
+            *args, moisture_species=context.tracers
         ),
-        fixer=_terrax_dry_air_mass_fixer(*args, parts.tracers),
+        fixer=_terrax_dry_air_mass_fixer(*args, context.tracers),
     )
 
 
@@ -167,7 +167,7 @@ class StateFixerSelector:
 
   def build(
       self,
-      parts: features_lib.FeatureParts,
-      operators: Mapping[str, typing.ObservationOperator],
+      context: build_context_lib.BuildContext,
+      operators: Mapping[str, operators_lib.Operator],
   ) -> StateFixer:
-    return self._fixer.build(parts, operators)
+    return self._fixer.build(context, operators)
