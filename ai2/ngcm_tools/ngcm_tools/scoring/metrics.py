@@ -6,11 +6,12 @@ start date and lead, the area means the scores are built from:
   squared error        of each member, and of the ensemble mean
   error                of each member (forecast minus ERA5), whose mean is the global-mean bias
   CRPS                 of the ensemble, from its members: mean |member - ERA5| minus half the mean |member - member'|
-                       over distinct pairs (the fair estimate; for two members, terrax's `CRPS` metric)
+                       over distinct pairs (the fair estimate, terrax's `CRPS` metric)
 
 NaNs are kept, not skipped, so a forecast that blows up shows; accumulated variables are NaN at lead 0. Area
-means are weighted by cos(latitude), normalized to mean 1, as terrax's `GridAreaWeighting` weights the demo
-config's evaluation. `Scores.skill` gives, at every lead, the RMSE of the members (the root of the mean squared error
+means are weighted by the area of each latitude's band, normalized to mean 1, as terrax's `GridAreaWeighting`
+weights the demo config's evaluation. `metrics_test.py` checks both against terrax. They are computed here rather
+than with terrax's metrics because the scores keep NaNs and are accumulated per start date on xarray data. `Scores.skill` gives, at every lead, the RMSE of the members (the root of the mean squared error
 over start dates, members and area), the RMSE of the ensemble mean, the mean CRPS, and the global-mean bias. `Scores.bias_maps` gives the
 forecast minus ERA5 at `fields.BIAS_LEAD_HOURS`, averaged over start dates and members.
 """
@@ -26,9 +27,20 @@ FIELD_DIM = 'field'
 
 
 def area_weights(latitude: xarray.DataArray) -> xarray.DataArray:
-  """cos(latitude), normalized to mean 1 over the latitudes."""
-  weights = np.cos(np.deg2rad(latitude))
-  return weights / weights.mean()
+  """The area of each latitude's band, normalized to mean 1 over the latitudes.
+
+  As terrax's `GridAreaWeighting`: a band runs from midway to the latitude below to midway to the one above, and
+  from the poles at the ends, so its area is proportional to the difference of the sines of its bounds.
+  """
+  radians = np.deg2rad(latitude.values)
+  order = np.argsort(radians)
+  ascending = radians[order]
+  bounds = np.concatenate(
+      [[-np.pi / 2], (ascending[:-1] + ascending[1:]) / 2, [np.pi / 2]]
+  )
+  weights = np.empty_like(radians)
+  weights[order] = np.sin(bounds[1:]) - np.sin(bounds[:-1])
+  return latitude.copy(data=weights / weights.mean())
 
 
 def _area_mean(values: xarray.DataArray) -> xarray.DataArray:
