@@ -23,9 +23,7 @@ TARGETS = {'era5:pressure': list(demo.CORE_PRESSURE_VARS)}
 def _batch(model, hours):
   """Inputs and forcings of a batch of rollouts over `hours` hourly targets."""
   datasets = training_test_utils.training_data()
-  times = train.RolloutTimes(
-      coordinates.TimeDelta(np.arange(hours + 1) * HOUR)
-  )
+  times = train.RolloutTimes(coordinates.TimeDelta(np.arange(hours + 1) * HOUR))
   inputs_spec, forcings_spec = train.rollout_specs(
       times, model.inputs_spec, model.forcings_spec, TARGETS, datasets
   )
