@@ -38,4 +38,4 @@ gantry run "${GANTRY_ARGS[@]}" \
   --shared-memory 32GiB \
   --min-runtime 1h \
   $DRY_RUN \
-  -- python ai2/scripts/plus/run_patched.py neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml "${OVERRIDE_FLAGS[@]}"
+  -- python -m neuralgcm.plus.train neuralgcm/plus/configs/demo.yaml "${OVERRIDE_FLAGS[@]}"
