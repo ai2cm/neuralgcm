@@ -305,6 +305,15 @@ class OperatorConfig(abc.ABC):
 
   @property
   @abc.abstractmethod
+  def surface_variables(self) -> frozenset[str]:
+    """Variables predicted on the model's horizontal grid, without levels.
+
+    Other components may read these from the operator, such as energy fluxes
+    read by an energy balance fixer.
+    """
+
+  @property
+  @abc.abstractmethod
   def random_fields(self) -> list[str]:
     """Names of the model's random fields the operator reads."""
 
@@ -340,6 +349,36 @@ class OperatorConfig(abc.ABC):
 
 
 OPERATORS: registry.Registry[OperatorConfig] = registry.Registry('Operator')
+
+
+def check_operator_variables(
+    component: str,
+    operator: str,
+    variables: Collection[str],
+    operator_variables: Mapping[str, frozenset[str]],
+) -> None:
+  """Raises if `operator` is not configured or does not predict `variables`.
+
+  Args:
+    component: Description of the reading component used in errors.
+    operator: Key of the operator read.
+    variables: Variables read from the operator on the model's horizontal
+      grid.
+    operator_variables: Variables each configured operator predicts on the
+      model's horizontal grid, by operator key, see
+      `OperatorConfig.surface_variables`.
+  """
+  if operator not in operator_variables:
+    raise ValueError(
+        f'{component} reads operator {operator!r}, which is not configured;'
+        f' operators: {sorted(operator_variables)}.'
+    )
+  predicted = operator_variables[operator]
+  if missing := sorted(set(variables) - predicted):
+    raise ValueError(
+        f'{component} reads {missing} from operator {operator!r}, which'
+        f' predicts {sorted(predicted)} on the horizontal grid.'
+    )
 
 
 def _column_network(
@@ -411,6 +450,10 @@ class PressureLevelsOperatorConfig(OperatorConfig):
   @property
   def reads_water_budget(self) -> bool:
     return False
+
+  @property
+  def surface_variables(self) -> frozenset[str]:
+    return frozenset()  # Every variable is on pressure levels.
 
   @property
   def random_fields(self) -> list[str]:
@@ -528,6 +571,14 @@ class SurfaceOperatorConfig(OperatorConfig):
   @property
   def reads_water_budget(self) -> bool:
     return self.water_budget_constraint is not None
+
+  @property
+  def surface_variables(self) -> frozenset[str]:
+    variables = set(self.variables)
+    if (constraint := self.water_budget_constraint) is not None:
+      # The variable not constrained is the remainder of the water budget.
+      variables |= {constraint.precipitation, constraint.evaporation}
+    return frozenset(variables)
 
   @property
   def random_fields(self) -> list[str]:

@@ -152,6 +152,13 @@ no simulation state.
 one dataset of forcings. The model slices the forcings at the time of each
 call and passes the values to the components that declare the reads.
 
+**Tendency fixer** (`fixers.TendencyFixer`, `tendency_fixers` in a model
+config): a correction applied to the tendencies of learned physics in every
+atmosphere step, after the water budget and before the dynamical core, from
+values it computes from them and the prognostics at the start of the step,
+such as heating each column to remove its energy imbalance. The water budget
+sees the tendencies before the fixers.
+
 **State fixer** (`fixers.StateFixer`, `state_fixers` in a model config): a
 correction applied to the prognostics at the end of every atmosphere step,
 after the dynamical core and on the model grid, to restore a global quantity
@@ -161,6 +168,17 @@ with a value computed from the prognostics at the start of the step.
 **Dry air mass**: the mass of air excluding its moisture species, the tracers
 whose mass is water, such as specific humidity. A column's dry air mass is
 the integral over pressure of one minus their sum, divided by gravity.
+
+**Column energy**: the energy of an atmospheric column per unit area,
+p_s Φ_s / g + (p_s / g) ∫ (Cp T + Lv q + k) dσ, with surface pressure p_s,
+surface geopotential Φ_s, specific humidity q and kinetic energy per unit
+mass k, less Lf q_i, the latent heat of fusion of cloud ice, when cloud ice is
+included; the moist enthalpy form of `terrax.atmosphere.diagnostics`.
+
+**Energy imbalance** (`fixers.EnergyImbalance`): the net energy flux into a
+column, top of atmosphere minus surface, as an operator predicts it, less the
+rate of change of its column energy implied by the tendencies of learned
+physics. Zero when learned physics conserves energy given those fluxes.
 
 **Model units** (`ModelUnits`): sim units together with the physical units of
 each variable entering or leaving the model. Datasets and queries whose keys

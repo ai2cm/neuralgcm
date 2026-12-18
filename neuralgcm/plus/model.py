@@ -7,7 +7,7 @@ and maps its state to observed variables with observation operators. See
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import dataclasses
 from typing import Literal, final, get_args
 
@@ -27,6 +27,7 @@ from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import initializers as initializers_lib
 from neuralgcm.plus import learned_physics as learned_physics_lib
 from neuralgcm.plus import model_data as model_data_lib
+from neuralgcm.plus import model_summary
 from neuralgcm.plus import model_units as model_units_lib
 from neuralgcm.plus import operators as operators_lib
 from neuralgcm.plus import orography as orography_lib
@@ -406,6 +407,8 @@ class ModelComponents:
       every other prognostic.
     water_budget: Diagnoses the water budget of every atmosphere step, if
       any.
+    tendency_fixers: Adjust the tendencies of every atmosphere step before
+      the dynamical core, in order.
     state_fixers: Adjust the state at the end of every atmosphere step, in
       order.
     operators: Observation operators on nondimensional prognostics.
@@ -417,6 +420,7 @@ class ModelComponents:
 
   learned_physics: components_lib.Component
   water_budget: water_budget_lib.WaterBudget | None
+  tendency_fixers: list[fixers_lib.TendencyFixer]
   state_fixers: list[fixers_lib.StateFixer]
   operators: dict[str, operators_lib.Operator]
   assimilation_corrections: dict[str, initializers_lib.AssimilationCorrection]
@@ -446,6 +450,10 @@ class ModelConfig:
     water_budget: The water budget diagnosed in every atmosphere step, if
       any.
       Operators that constrain precipitation or evaporation need it.
+    tendency_fixers: Fixers adjusting the tendencies of learned physics
+      before the dynamical core in every atmosphere step, in the order they
+      are applied, see `fixers`. The water budget sees the tendencies before
+      them. Each type may be given once.
     state_fixers: Fixers adjusting the state after the dynamical core in
       every atmosphere step, in the order they are applied, see `fixers`.
       Each type may be given once.
@@ -476,6 +484,9 @@ class ModelConfig:
       dataclasses.field(default_factory=dict)
   )
   water_budget: water_budget_lib.WaterBudgetConfig | None = None
+  tendency_fixers: list[fixers_lib.TendencyFixerSelector] = dataclasses.field(
+      default_factory=list
+  )
   state_fixers: list[fixers_lib.StateFixerSelector] = dataclasses.field(
       default_factory=list
   )
@@ -538,17 +549,32 @@ class ModelConfig:
       operator.feature_names(name, self.feature_groups)
     for name, source in self.assimilation_sources.items():
       source.feature_names(name, self.feature_groups)
-    self._check_state_fixers()
+    self._check_fixers('Tendency fixer', self.tendency_fixers)
+    self._check_fixers('State fixer', self.state_fixers)
+    summary = model_summary.ModelSummary(
+        tracers=tuple(self.tracers),
+        operator_variables={
+            k: op.surface_variables for k, op in operators.items()
+        },
+    )
+    for fixer in self.tendency_fixers:
+      fixer.check(summary)
 
-  def _check_state_fixers(self):
-    types = [f.type for f in self.state_fixers]
+  def _check_fixers(
+      self,
+      kind: str,
+      fixers: Sequence[
+          fixers_lib.TendencyFixerSelector | fixers_lib.StateFixerSelector
+      ],
+  ):
+    types = [f.type for f in fixers]
     if duplicates := sorted({t for t in types if types.count(t) > 1}):
-      raise ValueError(f'State fixers {duplicates} are given more than once.')
+      raise ValueError(f'{kind}s {duplicates} are given more than once.')
     conserved = set(self.dycore.conserve_global_mean)
-    for fixer in self.state_fixers:
+    for fixer in fixers:
       if both := sorted(fixer.adjusted_prognostics & conserved):
         raise ValueError(
-            f'State fixer {fixer.type!r} adjusts {both}, whose global mean'
+            f'{kind} {fixer.type!r} adjusts {both}, whose global mean'
             ' dycore.conserve_global_mean holds fixed; use one or the other.'
         )
 
@@ -632,6 +658,9 @@ class ModelConfig:
     return ModelComponents(
         learned_physics=self.learned_physics.build(features, context),
         water_budget=water_budget,
+        tendency_fixers=[
+            f.build(context, operators) for f in self.tendency_fixers
+        ],
         state_fixers=[f.build(context, operators) for f in self.state_fixers],
         operators=operators,
         assimilation_corrections={
@@ -689,6 +718,7 @@ class ModelConfig:
         ),
         timestep=timesteps.physics_timestep,
         water_budget=components.water_budget,
+        tendency_fixers=components.tendency_fixers,
         state_fixers=components.state_fixers,
     )
     corrections = components.assimilation_corrections

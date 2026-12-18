@@ -1,4 +1,4 @@
-"""One step of the atmosphere: learned physics, the dynamical core and fixers.
+"""One step of the atmosphere: learned physics, fixers and the dynamical core.
 
 It is not called a physics step because in atmospheric science "physics"
 means the subgrid-scale processes alone, and this step also integrates the
@@ -34,10 +34,12 @@ class AtmosphereStep(nnx.Module):
      the prognostics, forcings and samples of random fields at T;
   2. diagnoses the water budget of the step, if any, from those tendencies
      and the prognostics at T;
-  3. integrates the tendencies with the dynamical core, which adds the
+  3. applies the tendency fixers in order, each given the prognostics,
+     forcings and samples at T and the water budget values of this step;
+  4. integrates the tendencies with the dynamical core, which adds the
      resolved dynamics over its own substeps and holds the learned
      tendencies fixed;
-  4. applies the state fixers in order, on the model grid, each comparing
+  5. applies the state fixers in order, on the model grid, each comparing
      the state with a value computed from the prognostics at T, and sets
      `time` to T + timestep.
 
@@ -56,6 +58,7 @@ class AtmosphereStep(nnx.Module):
       dycore: dycore_lib.DynamicalCore,
       timestep: np.timedelta64,
       water_budget: water_budget_lib.WaterBudget | None,
+      tendency_fixers: Sequence[fixers_lib.TendencyFixer],
       state_fixers: Sequence[fixers_lib.StateFixer],
   ):
     """Initializes the step.
@@ -65,7 +68,11 @@ class AtmosphereStep(nnx.Module):
         tendencies of every prognostic other than `time`.
       dycore: Integrates tendencies over one physics timestep.
       timestep: Duration of one step, the physics timestep.
-      water_budget: Diagnoses the water budget of the step, if any.
+      water_budget: Diagnoses the water budget of the step, if any, from
+        the tendencies before the tendency fixers.
+      tendency_fixers: Adjust the tendencies before the dynamical core, given
+        the prognostics, forcings and samples at the start of the step and
+        the water budget values of the step, in order.
       state_fixers: Adjust the state after the dynamical core, on the model
         grid, given the prognostics at the start of the step, in order.
     """
@@ -73,6 +80,7 @@ class AtmosphereStep(nnx.Module):
     self.dycore = dycore
     self.timestep = timestep
     self.water_budget = water_budget
+    self.tendency_fixers = nnx.data(list(tendency_fixers))
     self.state_fixers = nnx.data(list(state_fixers))
 
   @property
@@ -81,6 +89,8 @@ class AtmosphereStep(nnx.Module):
     reads = tuple(self.learned_physics.forcing_reads)
     if self.water_budget is not None:
       reads += self.water_budget.forcing_reads
+    for fixer in self.tendency_fixers:
+      reads += fixer.forcing_reads
     return reads
 
   @property
@@ -89,6 +99,8 @@ class AtmosphereStep(nnx.Module):
     names = tuple(self.learned_physics.random_fields)
     if self.water_budget is not None:
       names += self.water_budget.random_fields
+    for fixer in self.tendency_fixers:
+      names += fixer.random_fields
     return tuple(dict.fromkeys(names))
 
   def initial_water_budget_state(
@@ -136,6 +148,11 @@ class AtmosphereStep(nnx.Module):
       assert water_budget_state is not None  # From the initial state.
       water_budget_state = self.water_budget.step(
           water_budget_state, tendencies, prognostics, forcing_values, samples
+      )
+    diagnostics = self.diagnostic_values(water_budget_state)
+    for fixer in self.tendency_fixers:
+      tendencies = fixer(
+          tendencies, prognostics, forcing_values, samples, diagnostics
       )
     advanced = {k: v for k, v in prognostics.items() if k != 'time'}
     advanced = self.dycore.step(advanced, tendencies)

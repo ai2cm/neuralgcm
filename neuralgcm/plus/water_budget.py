@@ -341,12 +341,18 @@ class AccumulationConfig:
   def validate(
       self, operators: Mapping[str, operators_lib.OperatorConfig]
   ) -> None:
-    """Raises unless `operators` has the evaporation operator."""
+    """Raises unless `operators` has an evaporation operator predicting it."""
     if self.operator not in operators:
       raise ValueError(
           f'The accumulation reads operator {self.operator!r},'
           f' available: {sorted(operators)}.'
       )
+    operators_lib.check_operator_variables(
+        'The accumulation',
+        self.operator,
+        {self.evaporation_key},
+        {k: op.surface_variables for k, op in operators.items()},
+    )
 
   def build_observers(
       self, accumulation: WaterAccumulation
