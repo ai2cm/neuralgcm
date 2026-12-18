@@ -1,8 +1,15 @@
-"""Skill and bias maps of synthetic forecasts with a known error (`scoring_testing`)."""
+"""Skill and bias maps of synthetic forecasts with a known error (`scoring_testing`), and the CRPS and area weights
+checked against terrax's, which the training evaluation uses."""
 
 from absl.testing import absltest
+from absl.testing import parameterized
+import coordax as cx
 import numpy as np
 import pandas as pd
+from terrax.core import coordinates
+from terrax.metrics import base
+from terrax.metrics import probabilistic_metrics
+from terrax.metrics import weighting
 import xarray
 
 from ngcm_tools.scoring import fields
@@ -52,7 +59,7 @@ class SkillTest(absltest.TestCase):
         testing.expected_rmse()[1:],
     )
 
-  def test_weights_errors_by_cos_latitude(self):
+  def test_weights_errors_by_latitude_band_area(self):
     truth = testing.truth(seed=0)
     ensemble = truth.copy()
     # an error of 1 at the equatorward latitudes only, in both members
@@ -66,8 +73,10 @@ class SkillTest(absltest.TestCase):
     )
     scores = metrics.Scores((fields.Field(fields.TEMPERATURE, 850),), ())
     scores.add(testing.START, ensemble, truth)
-    cosines = np.cos(np.deg2rad(testing.LATITUDES))
-    expected = np.sqrt((cosines[1] + cosines[2]) / cosines.sum())
+    # the bands of -60, -20, 20 and 60 degrees run from -90, -40, 0, 40 to -40, 0, 40, 90 degrees
+    bounds = np.deg2rad([-90.0, -40.0, 0.0, 40.0, 90.0])
+    areas = np.diff(np.sin(bounds))
+    expected = np.sqrt((areas[1] + areas[2]) / areas.sum())
     np.testing.assert_allclose(
         scores.skill().rmse.sel({fields.LEAD_DIM: 168}), [expected]
     )
@@ -85,6 +94,70 @@ class SkillTest(absltest.TestCase):
         np.broadcast_to(
             testing.expected_ensemble_mean_rmse(), (2, len(fields.LEAD_HOURS))
         ),
+    )
+
+
+class TerraxAgreementTest(parameterized.TestCase):
+  """The scores agree with terrax's `CRPS` metric and `GridAreaWeighting` on the TL63 grid."""
+
+  def setUp(self):
+    super().setUp()
+    self.grid = coordinates.LonLatGrid.TL63()
+    self.longitude = np.asarray(self.grid.fields['longitude'].data)
+    self.latitude = np.asarray(self.grid.fields['latitude'].data)
+
+  def _terrax_weights(self) -> np.ndarray:
+    """terrax's area weights of a field on the grid, normalized to mean 1."""
+    field = cx.field(np.zeros(self.grid.shape), self.grid)
+    weights = np.asarray(
+        weighting.GridAreaWeighting().weights(field).data, dtype=float
+    )
+    return weights / weights.mean()
+
+  @parameterized.parameters(1, -1)
+  def test_area_weights_are_terraxs_in_either_latitude_order(self, order):
+    latitude = xarray.DataArray(
+        self.latitude[::order],
+        dims=['latitude'],
+        coords={'latitude': self.latitude[::order]},
+    )
+    ours = metrics.area_weights(latitude).sel(latitude=self.latitude).values
+    # terrax's weights are constant along longitude, and in float32: the difference of the sines of a band's
+    # bounds loses about 1e-5 of its relative precision
+    np.testing.assert_allclose(ours, self._terrax_weights()[0], rtol=1e-4)
+
+  @parameterized.parameters(2, 4)
+  def test_crps_and_its_area_mean_are_terraxs(self, members):
+    rng = np.random.default_rng(members)
+    shape = (self.longitude.size, self.latitude.size)
+    ensemble = rng.normal(size=(members, *shape)).astype(np.float32)
+    truth = rng.normal(size=shape).astype(np.float32)
+
+    crps_metric = probabilistic_metrics.CRPS()
+    statistics = base.compute_unique_statistics_for_all_metrics(
+        {'crps': crps_metric},
+        {'x': cx.field(ensemble, cx.SizedAxis('ensemble', members), self.grid)},
+        {'x': cx.field(truth, self.grid)},
+    )
+    terrax_crps = np.asarray(
+        crps_metric.values_from_mean_statistics(statistics)['x'].data
+    )
+    terrax_mean = (terrax_crps * self._terrax_weights()).mean()
+
+    coords = {'longitude': self.longitude, 'latitude': self.latitude}
+    ours = metrics._crps(  # pylint: disable=protected-access
+        xarray.DataArray(
+            ensemble,
+            dims=[fields.MEMBER_DIM, 'longitude', 'latitude'],
+            coords=coords,
+        ),
+        xarray.DataArray(truth, dims=['longitude', 'latitude'], coords=coords),
+    )
+    np.testing.assert_allclose(ours.values, terrax_crps, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(
+        float(metrics._area_mean(ours)),  # pylint: disable=protected-access
+        terrax_mean,
+        rtol=1e-6,
     )
 
 
