@@ -40,7 +40,8 @@ class AtmosphereStep(nnx.Module):
      resolved dynamics over its own substeps and holds the learned
      tendencies fixed;
   5. applies the state fixers in order, on the model grid, each comparing
-     the state with a value computed from the prognostics at T, and sets
+     the state with a value computed from the prognostics, forcings and
+     samples at T and the water budget values of this step, and sets
      `time` to T + timestep.
 
   Time convention: prognostics are snapshots, tendencies and the water
@@ -74,7 +75,8 @@ class AtmosphereStep(nnx.Module):
         the prognostics, forcings and samples at the start of the step and
         the water budget values of the step, in order.
       state_fixers: Adjust the state after the dynamical core, on the model
-        grid, given the prognostics at the start of the step, in order.
+        grid, given the prognostics, forcings and samples at the start of the
+        step and the water budget values of the step, in order.
     """
     self.learned_physics = learned_physics
     self.dycore = dycore
@@ -89,7 +91,7 @@ class AtmosphereStep(nnx.Module):
     reads = tuple(self.learned_physics.forcing_reads)
     if self.water_budget is not None:
       reads += self.water_budget.forcing_reads
-    for fixer in self.tendency_fixers:
+    for fixer in [*self.tendency_fixers, *self.state_fixers]:
       reads += fixer.forcing_reads
     return reads
 
@@ -99,7 +101,7 @@ class AtmosphereStep(nnx.Module):
     names = tuple(self.learned_physics.random_fields)
     if self.water_budget is not None:
       names += self.water_budget.random_fields
-    for fixer in self.tendency_fixers:
+    for fixer in [*self.tendency_fixers, *self.state_fixers]:
       names += fixer.random_fields
     return tuple(dict.fromkeys(names))
 
@@ -157,7 +159,9 @@ class AtmosphereStep(nnx.Module):
     advanced = {k: v for k, v in prognostics.items() if k != 'time'}
     advanced = self.dycore.step(advanced, tendencies)
     for fixer in self.state_fixers:
-      advanced = fixer(prognostics, advanced)
+      advanced = fixer(
+          prognostics, advanced, forcing_values, samples, diagnostics
+      )
     advanced['time'] = time + self.timestep
     return advanced, water_budget_state
 

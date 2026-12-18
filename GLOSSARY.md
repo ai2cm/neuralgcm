@@ -162,8 +162,10 @@ sees the tendencies before the fixers.
 **State fixer** (`fixers.StateFixer`, `state_fixers` in a model config): a
 correction applied to the prognostics at the end of every atmosphere step,
 after the dynamical core and on the model grid, to restore a global quantity
-the step should conserve, such as global dry air mass. It compares the state
-with a value computed from the prognostics at the start of the step.
+the step should conserve, such as global dry air mass, or a global budget,
+such as global energy. It compares the state with a value computed at the
+start of the step from the prognostics and, where an operator predicts part
+of it, from the side inputs and water budget values of the step.
 
 **Dry air mass**: the mass of air excluding its moisture species, the tracers
 whose mass is water, such as specific humidity. A column's dry air mass is
@@ -179,6 +181,13 @@ included; the moist enthalpy form of `terrax.atmosphere.diagnostics`.
 column, top of atmosphere minus surface, as an operator predicts it, less the
 rate of change of its column energy implied by the tendencies of learned
 physics. Zero when learned physics conserves energy given those fluxes.
+
+**Column energy budget** (`column_energy_budget`, of
+`fixers.ColumnEnergyBudget`): the column energy at the start of an
+atmosphere step plus the net energy flux into the column over the step, top
+of atmosphere minus surface, as an operator predicts it. The global energy
+fixer shifts temperature so the global integral of column energy at the end
+of the step equals that of the budget.
 
 **Model units** (`ModelUnits`): sim units together with the physical units of
 each variable entering or leaving the model. Datasets and queries whose keys

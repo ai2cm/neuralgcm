@@ -1352,6 +1352,195 @@ class TendencyFixerTest(absltest.TestCase):
     np.testing.assert_allclose(fixed, heated, rtol=0, atol=5e-4)
 
 
+_GLOBAL_ENERGY = fixers.StateFixerSelector(
+    'global_energy', {'operator': _FLUXES}
+)
+# Net flux into every column of 600 W m-2, large enough that a model without
+# the fixer misses the budget by far more than float32 rounding.
+_STRONG_FLUX_WATTS = {k: 0.0 for k in _FLUX_WATTS} | {
+    'top_net_solar_radiation': 600.0
+}
+
+
+def _hourly_physics_config():
+  """`_config(False)` with one-hour physics steps, as the energy fixer needs."""
+  return dataclasses.replace(
+      _config(False),
+      timesteps=timesteps.TimestepsConfig(
+          timestep='2h',
+          aggregate_every='1h',
+          physics_timestep='1h',
+          dycore_substeps=2,
+      ),
+  )
+
+
+def _build_with_global_energy(
+    state_fixers, watts=None, flux_scale=0.1, components=_components
+):
+  """Builds `_hourly_physics_config` with a flux operator `_FLUXES`.
+
+  Args:
+    state_fixers: Selectors of the state fixers of the model.
+    watts: Energy fluxes of the operator in W m-2, by default `_FLUX_WATTS`.
+    flux_scale: Scale of the operator's dependence on surface pressure.
+    components: Builds the components of the model from its build context.
+
+  Returns:
+    The model and its build context.
+  """
+  config = _hourly_physics_config()
+  context = config.build_context(
+      parallelism.Mesh(),
+      test_utils.model_data(test_utils.small_grids(False).model.lon_lat_grid),
+      nnx.Rngs(0),
+  )
+  built = components(context)
+  built.operators[_FLUXES] = operators_lib.PrognosticsOperator(
+      _flux_operator(context.grids, context.sim_units, watts, flux_scale)
+  )
+  built.state_fixers = [f.build(context, built.operators) for f in state_fixers]
+  return config.assemble(context, built), context
+
+
+def _global_energy(prognostics, context):
+  """Global integral of the column energy of nondimensional `prognostics`.
+
+  Column energy is p_s Φ_s / g + (p_s / g) Σ_k Δσ_k (Cp T + Lv q + k), with
+  surface geopotential Φ_s and kinetic energy per unit mass k. A float64
+  reference written from this formula, for sigma levels and without cloud
+  ice.
+
+  Args:
+    prognostics: Prognostics on sigma levels.
+    context: Build context of the model, for its grids, sim units and
+      orography.
+
+  Returns:
+    The global integral, in float64.
+  """
+  grids, sim_units = context.grids, context.sim_units
+  to_nodal = grids.model.to_nodal
+  nodal = lambda k: np.asarray(to_nodal(prognostics[k]).data, np.float64)
+  surface_pressure = np.exp(nodal('log_surface_pressure'))
+  winds = transforms.VelocityFromDivCurl(grids.model)(
+      {k: prognostics[k] for k in ('vorticity', 'divergence')}
+  )
+  kinetic = 0.5 * sum(
+      np.asarray(w.data, np.float64) ** 2 for w in winds.values()
+  )
+  g = sim_units.gravity_acceleration
+  integrand = (
+      sim_units.Cp * nodal('temperature')
+      + sim_units.Lv * nodal('specific_humidity')
+      + kinetic
+  )
+  thickness = np.diff(grids.levels.boundaries)
+  surface_geopotential = g * np.asarray(
+      context.orography.model.nodal_orography.data, np.float64
+  )
+  column = (
+      surface_pressure * surface_geopotential
+      + surface_pressure * np.einsum('k,kxy->xy', thickness, integrand)
+  ) / g
+  grid = grids.model.lon_lat_grid
+  return float(grid.integrate(cx.field(column, grid), radius=1.0).data)
+
+
+class GlobalEnergyFixerTest(absltest.TestCase):
+
+  def test_matches_reference_model(self):
+    model, _ = _build_with_global_energy([_GLOBAL_ENERGY])
+    grids = test_utils.small_grids(False)
+    sim_units = test_utils.SIM_UNITS
+    # The reference reads the budget at the start of a step from a step start
+    # diagnostic, which plus computes within the fixer. Its modules are built
+    # from terrax directly, with the same parameters and orography.
+    components = _reference_components(
+        grids, model.timesteps, sim_units, with_correction=False
+    )
+    flux_operator = _flux_operator(grids, sim_units)
+    components.operators[_FLUXES] = flux_operator
+    orographies = orography.OrographyConfig().build(
+        grids,
+        test_utils.model_data(grids.model.lon_lat_grid),
+        sim_units,
+        nnx.Rngs(0),
+    )
+    args = (grids.model, grids.levels, sim_units, orographies.model)
+    grid = grids.model.lon_lat_grid
+    reference = _reference_model(
+        model,
+        components=components,
+        step_start_diagnostics={
+            'energy_budget': diagnostics.InstantDiagnostic(
+                atm_diagnostics.ExtractColumnEnergyBudget(
+                    *args,
+                    observation_operator=flux_operator,
+                    energy_fluxes_query={k: grid for k in _FLUX_WATTS},
+                    dt=np.timedelta64(1, 'h'),
+                ),
+                {k: grid for k in ('column_energy', 'column_energy_budget')},
+            )
+        },
+        state_fixers=[atm_fixers.GlobalEnergyFixer(*args)],
+    )
+    inputs = _inputs(grids)
+    forcings = _forcings(grids)
+    rng = cx.field(jax.random.key(42))
+
+    state = model.initial_state(inputs, forcings, rng)
+    reference.assimilate(inputs)
+    _sample_reference(rng, {_PHYSICS_GRF: reference.learned_physics})
+    reference.update_dynamic_inputs(forcings)
+    for step in range(3):
+      with self.subTest(step=step):
+        state = model.step(state, forcings)
+        reference.advance()
+        _assert_fields_equal(
+            self, state.prognostics, reference.prognostics.get_value()
+        )
+
+  def test_global_energy_follows_budget(self):
+    grids = test_utils.small_grids(False)
+    sim_units = test_utils.SIM_UNITS
+
+    def budget_miss(state_fixers):
+      """Relative miss of the global energy budget over one model step."""
+      # Learned physics without tendencies leaves the dynamical core, which
+      # conserves energy closely, as the only other change of energy.
+      model, context = _build_with_global_energy(
+          state_fixers,
+          _STRONG_FLUX_WATTS,
+          flux_scale=0.0,
+          components=_heating_components(0.0),
+      )
+      state = _initial_state(model, grids)
+      start = _global_energy(state.prognostics, context)
+      state = model.step(state, _forcings(grids))
+      end = _global_energy(state.prognostics, context)
+      # A step of 2 hours is 2 atmosphere steps, over which the budget adds
+      # the net flux into every column for 2 hours.
+      grid = grids.model.lon_lat_grid
+      area = grid.integrate(cx.field(np.ones(grid.shape), grid), radius=1.0)
+      flux = (
+          2
+          * float(_hourly_accumulation(600.0, sim_units))
+          * float(np.asarray(area.data))
+      )
+      return (end - (start + flux)) / start
+
+    # The flux adds 1.5e-3 of global energy, which a model without the fixer
+    # does not gain.
+    self.assertGreater(abs(budget_miss([])), 5e-4)
+    # Global energy, about 2.8e9 J m-2 per column, is computed and adjusted
+    # in float32, of relative spacing 1.2e-7, from sums over levels and the
+    # grid, at each of 2 atmosphere steps. 1e-5 allows about 80 such
+    # roundings, and is 150 times below the flux, which a fixer ignoring it
+    # would miss.
+    self.assertLess(abs(budget_miss([_GLOBAL_ENERGY])), 1e-5)
+
+
 @dataclasses.dataclass(frozen=True)
 class _Source:
   """An assimilation source and the input timedeltas of its toy correction."""
@@ -1821,6 +2010,26 @@ def _energy_balance_overrides():
   }
 
 
+_GLOBAL_ENERGY_YAML = """
+state_fixers:
+  - type: global_energy
+    config: {operator: era5:surface}
+"""
+
+
+def _global_energy_overrides(operator='era5:surface'):
+  """Demo config overrides adding a global energy fixer reading `operator`.
+
+  The demo's surface operator also predicts the energy fluxes the fixer reads.
+  """
+  overrides = _energy_balance_overrides()
+  del overrides['tendency_fixers']
+  overrides['state_fixers'] = [
+      {'type': 'global_energy', 'config': {'operator': operator}}
+  ]
+  return overrides
+
+
 _DYCORE_WITHOUT_CONSERVATION = demo_test_utils.MODEL_CONFIG['dycore'] | {
     'conserve_global_mean': []
 }
@@ -2071,6 +2280,52 @@ class ModelConfigTest(absltest.TestCase):
         r" \['temperature'\].*use one or the other",
     ):
       demo_test_utils.model_config(dycore=dycore, **_energy_balance_overrides())
+
+  def test_global_energy_from_yaml(self):
+    overrides = _global_energy_overrides()
+    del overrides['state_fixers']
+    config = demo_test_utils.model_config(
+        **overrides, **yaml.safe_load(_GLOBAL_ENERGY_YAML)
+    )
+    self.assertEqual([f.type for f in config.state_fixers], ['global_energy'])
+
+  def test_global_energy_needs_hourly_physics(self):
+    timesteps_config = demo_test_utils.MODEL_CONFIG['timesteps'] | {
+        'aggregate_every': '1h',
+        'physics_timestep': '30 minutes',
+    }
+    with self.assertRaisesRegex(
+        ValueError, 'physics timestep must be 1 hour, got'
+    ):
+      demo_test_utils.model_config(
+          timesteps=timesteps_config, **_global_energy_overrides()
+      )
+
+  def test_global_energy_of_operator_without_fluxes_raises(self):
+    overrides = _global_energy_overrides()
+    del overrides['operators']
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Global energy fixer reads \[.*\] from operator 'era5:surface'",
+    ):
+      demo_test_utils.model_config(**overrides)
+
+  def test_global_energy_of_unknown_operator_raises(self):
+    overrides = _global_energy_overrides(operator='bogus')
+    with self.assertRaisesRegex(
+        ValueError, "Global energy fixer reads operator 'bogus', which is not"
+    ):
+      demo_test_utils.model_config(**overrides)
+
+  def test_global_energy_with_conserved_temperature_raises(self):
+    dycore = demo_test_utils.MODEL_CONFIG['dycore'] | {
+        'conserve_global_mean': ['log_surface_pressure', 'temperature']
+    }
+    with self.assertRaisesRegex(
+        ValueError,
+        r"State fixer 'global_energy' adjusts \['temperature'\].*use one or",
+    ):
+      demo_test_utils.model_config(dycore=dycore, **_global_energy_overrides())
 
   def test_build_leaves_model_free_of_simulation_state(self):
     config = demo_test_utils.model_config()
