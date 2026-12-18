@@ -231,7 +231,7 @@ def _write_config(root: str) -> str:
       }],
       'wandb': {'project': 'test'},
       'log_every': 1,
-      'checkpoint_every': 1,
+      'checkpoints': {'save_every': 1},
   }
   path = os.path.join(root, 'config.yaml')
   with open(path, 'w') as f:
@@ -240,6 +240,23 @@ def _write_config(root: str) -> str:
 
 
 class TrainTest(absltest.TestCase):
+
+  @pytest.mark.slow
+  def test_preserves_checkpoints_every_preserve_every(self):
+    path = _write_config(self.create_tempdir().full_path)
+    with open(path) as f:
+      config = yaml.safe_load(f)
+    config |= {
+        'stages': [{'steps': 4, 'rollout': '2h'}],
+        'evals': [],
+        'wandb': None,
+        'checkpoints': {'save_every': 1, 'preserve_every': 2},
+    }
+    config = train.TrainConfig.from_dict(config)
+    config.build().run()
+    checkpoints = os.path.join(config.experiment_dir, 'checkpoints')
+    # The two latest checkpoints, and those every 2 steps.
+    self.assertCountEqual(os.listdir(checkpoints), ['2', '3', '4'])
 
   @pytest.mark.slow
   def test_trains_and_resumes(self):
@@ -364,7 +381,11 @@ class ConfigTest(absltest.TestCase):
     self._assert_raises('at least one stage', stages=[])
     self._assert_raises('ensemble_size', ensemble_size=1)
     self._assert_raises('log_every', log_every=0)
-    self._assert_raises('checkpoint_every', checkpoint_every=0)
+    self._assert_raises('save_every', checkpoints={'save_every': 0})
+    self._assert_raises(
+        'preserve_every', checkpoints={'save_every': 2, 'preserve_every': 3}
+    )
+    self._assert_raises('preserve_every', checkpoints={'preserve_every': 0})
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
 
@@ -450,7 +471,7 @@ class DemoConfigTest(absltest.TestCase):
 
   def test_parses(self):
     config = train.TrainConfig.from_dict(DEMO_TRAINING)
-    self.assertEqual(config.checkpoint_every, 500)
+    self.assertEqual(config.checkpoints.save_every, 500)
 
 
 class DemoParityTest(absltest.TestCase):
@@ -602,6 +623,13 @@ class DemoParityTest(absltest.TestCase):
         self.assertEqual(
             data.time_slice.as_tuple(), demo_stage.train_time_slice
         )
+
+  def test_checkpoints(self):
+    config = train.TrainConfig.from_dict(DEMO_TRAINING)
+    demo_config = self.demo['checkpoint_config']
+    checkpoints = config.checkpoints
+    self.assertEqual(checkpoints.save_every, demo_config.save_interval_steps)
+    self.assertEqual(checkpoints.preserve_every, demo_config.keep_every_n_steps)
 
   def test_parallelism(self):
     # The demo shards ensembles over 2 devices by default, as train.py does on
