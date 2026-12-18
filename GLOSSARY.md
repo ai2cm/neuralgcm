@@ -180,6 +180,20 @@ intermediate values of a part of a rollout again in the backward pass, rather
 than keeping them in memory from the forward pass. It trades computation for
 memory, so that longer rollouts fit on a device.
 
+**Mesh** and **mesh axes** (`train.Parallelism`): the devices of a run laid
+out on named axes: `batch` for samples, `ensemble` for ensemble members, and
+`z`, `x` and `y` for spatial sharding of fields. A field dimension sharded over
+an axis is split between that axis's devices.
+
+**Collective**: an operation of a compiled program that exchanges data between
+devices, such as an all-gather or all-reduce. Every device of its group must
+reach it, so a device waiting in a collective that the others do not reach
+hangs the run.
+
+**Per-device evaluation** (`per_device`): an evaluation in which each device
+rolls out its own samples, with all of their ensemble members, under
+`jax.shard_map`, in a program checked to have no collectives.
+
 **Selector**: YAML that chooses one of several config types by name, as in
 `{type: epd, config: {hidden_size: 384}}`, where `config` holds that type's
 options. Each kind of config has a `registry.Registry` of its types.
