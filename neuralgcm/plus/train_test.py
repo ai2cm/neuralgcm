@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import shutil
+import signal
 from typing import Any, TypeVar
 from unittest import mock
 
@@ -18,6 +19,7 @@ from flax import nnx
 import jax
 import jax.numpy as jnp
 import jax_datetime as jdt
+from neuralgcm.plus import checkpointing
 from neuralgcm.plus import demo_test_utils
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import provenance
@@ -239,23 +241,57 @@ def _write_config(root: str) -> str:
   return path
 
 
+def _train_config(test: absltest.TestCase, **changes) -> train.TrainConfig:
+  """Returns the config `_write_config` writes for `test`, with `changes`."""
+  with open(_write_config(test.create_tempdir().full_path)) as f:
+    config = yaml.safe_load(f)
+  return train.TrainConfig.from_dict(config | changes)
+
+
+def _record_sigterm(test: absltest.TestCase) -> list[int]:
+  """Records SIGTERM for the rest of `test` rather than ending the process.
+
+  So a test raising SIGTERM fails, rather than killing pytest, if training
+  does not handle it.
+  """
+  received = []
+  previous = signal.signal(
+      signal.SIGTERM, lambda signum, frame: received.append(signum)
+  )
+  test.addCleanup(signal.signal, signal.SIGTERM, previous)
+  return received
+
+
+def _terminating_after_first_batch(batches: train.Batches) -> train.Batches:
+  """Returns `batches` raising SIGTERM as the second batch of a stage is drawn.
+
+  Training draws that batch at its second step, so it stops at its third.
+  """
+
+  def terminating(timedelta):
+    stage_batches = batches(timedelta)
+    yield next(stage_batches)
+    signal.raise_signal(signal.SIGTERM)
+    yield from stage_batches
+
+  return terminating
+
+
 class TrainTest(absltest.TestCase):
 
   @pytest.mark.slow
   def test_preserves_checkpoints_of_stages_and_every_preserve_every(self):
-    path = _write_config(self.create_tempdir().full_path)
-    with open(path) as f:
-      config = yaml.safe_load(f)
-    config |= {
-        'stages': [
-            {'steps': 3, 'rollout': '2h'},
-            {'steps': 5, 'rollout': '2h'},
-        ],
-        'evals': [],
-        'wandb': None,
-        'checkpoints': {'save_every': 2, 'preserve_every': 4},
-    }
-    config = train.TrainConfig.from_dict(config)
+    config = _train_config(
+        self,
+        stages=[{'steps': 3, 'rollout': '2h'}, {'steps': 5, 'rollout': '2h'}],
+        evals=[],
+        wandb=None,
+        checkpoints={
+            'save_every': 2,
+            'save_after_seconds': None,
+            'preserve_every': 4,
+        },
+    )
     version = provenance.CodeVersion(commit='abc123', dirty=True)
     run = dataclasses.replace(config.build(), code_version=version)
     run.run()
@@ -367,6 +403,62 @@ class TrainTest(absltest.TestCase):
       resume()
       self.assertCountEqual(os.listdir(checkpoints), ['1', '2'])
 
+  @pytest.mark.slow
+  def test_stops_on_sigterm_and_resumes(self):
+    # No checkpoint is due by steps or by time before the end of the first
+    # stage, at step 2.
+    config = _train_config(
+        self,
+        stages=[{'steps': 2, 'rollout': '2h'}, {'steps': 1, 'rollout': '2h'}],
+        wandb=None,
+        checkpoints={'save_every': 100, 'save_after_seconds': None},
+    )
+    uninterrupted = dataclasses.replace(
+        config, experiment_dir=config.experiment_dir + '_uninterrupted'
+    )
+    expected = uninterrupted.build().run()
+    run = config.build()
+    received = _record_sigterm(self)
+    handler = signal.getsignal(signal.SIGTERM)
+    batches = _terminating_after_first_batch(run.batches)
+    with self.assertRaisesRegex(checkpointing.TrainingInterrupted, 'step 2'):
+      dataclasses.replace(run, batches=batches).run()
+    self.assertEmpty(received)
+    self.assertIs(signal.getsignal(signal.SIGTERM), handler)
+    checkpoints = os.path.join(config.experiment_dir, 'checkpoints')
+    metrics_dir = os.path.join(config.experiment_dir, 'metrics')
+    self.assertEqual(os.listdir(checkpoints), ['2'])
+    # The run stopped before the evaluations of step 2.
+    self.assertCountEqual(
+        os.listdir(metrics_dir), ['metrics_000000.json', 'metrics_000001.json']
+    )
+    resumed = config.build().run()
+    # Resuming at the end of a stage continues to the same state, and the
+    # resumed run evaluates the step it stopped at.
+    jax.tree.map(np.testing.assert_array_equal, resumed, expected)
+    self.assertCountEqual(
+        os.listdir(metrics_dir),
+        os.listdir(os.path.join(uninterrupted.experiment_dir, 'metrics')),
+    )
+    self.assertIn('metrics_000002.json', os.listdir(metrics_dir))
+
+  @pytest.mark.slow
+  def test_saves_a_checkpoint_off_schedule_on_sigterm(self):
+    # Step 2, at which the run stops, is not one at which the schedule saves.
+    run = _train_config(
+        self,
+        stages=[{'steps': 4, 'rollout': '2h'}],
+        evals=[],
+        wandb=None,
+        checkpoints={'save_every': 100, 'save_after_seconds': None},
+    ).build()
+    received = _record_sigterm(self)
+    batches = _terminating_after_first_batch(run.batches)
+    with self.assertRaisesRegex(checkpointing.TrainingInterrupted, 'step 2'):
+      dataclasses.replace(run, batches=batches).run()
+    self.assertEmpty(received)
+    self.assertEqual(os.listdir(run.checkpoint_dir), ['2'])
+
   def test_model_with_normalization_needs_calibration(self):
     path = _write_config(self.create_tempdir().full_path)
     with open(path) as f:
@@ -400,6 +492,9 @@ class ConfigTest(absltest.TestCase):
         'preserve_every', checkpoints={'save_every': 2, 'preserve_every': 3}
     )
     self._assert_raises('preserve_every', checkpoints={'preserve_every': 0})
+    self._assert_raises(
+        'save_after_seconds', checkpoints={'save_after_seconds': 0}
+    )
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
 

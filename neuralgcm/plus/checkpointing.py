@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Generator, Sequence
+import contextlib
 import dataclasses
 import datetime
+import signal
+import threading
 
+import jax
 import orbax.checkpoint as ocp
 from orbax.checkpoint import checkpoint_manager
 
@@ -26,6 +30,12 @@ class CheckpointSchedule:
 
   Attributes:
     save_every: Interval in steps between checkpoints.
+    save_after_seconds: Seconds after the latest checkpoint from which a
+      checkpoint is also saved at the next step, or None to save by steps
+      only. With it set, a checkpoint is also saved at the first step offered
+      when there is no checkpoint, or when the latest was written longer ago,
+      as after resuming. Not saved while an earlier checkpoint is still being
+      written.
     preserve_every: Interval in steps between checkpoints preserved besides
       the two latest and the boundaries, if any.
     boundaries: Steps at which a checkpoint is also saved, and preserved: the
@@ -33,6 +43,7 @@ class CheckpointSchedule:
   """
 
   save_every: int
+  save_after_seconds: int | None
   preserve_every: int | None
   boundaries: tuple[int, ...]
 
@@ -69,10 +80,31 @@ class CheckpointSchedule:
     )
     return [step for step, keep in zip(steps, preserved) if not keep]
 
+  def save_policy(self) -> ocp.checkpoint_managers.SaveDecisionPolicy:
+    """Returns the policy deciding whether a checkpoint is saved at a step.
+
+    Besides the steps of this schedule, a checkpoint is saved when orbax
+    detects a preemption, which it does only for multi-process runs
+    initialized by `jax.distributed`. `termination_requests` covers
+    single-process runs.
+    """
+    policies: list[ocp.checkpoint_managers.SaveDecisionPolicy] = [
+        ocp.checkpoint_managers.FixedIntervalPolicy(self.save_every),
+        ocp.checkpoint_managers.SpecificStepsPolicy(list(self.boundaries)),
+        ocp.checkpoint_managers.PreemptionCheckpointingPolicy(),
+    ]
+    if self.save_after_seconds is not None:
+      policies.append(
+          ocp.checkpoint_managers.ContinuousCheckpointingPolicy(
+              minimum_interval_secs=self.save_after_seconds
+          )
+      )
+    return ocp.checkpoint_managers.AnySavePolicy(policies)
+
   def manager(self, directory: str) -> ocp.CheckpointManager:
     """Returns the manager of the checkpoints of this schedule in `directory`.
 
-    Its `save` skips the steps that are not the schedule's.
+    Its `save` skips the steps `save_policy` does not save, unless forced.
     Checkpoints are saved and restored with `ocp.args.StandardSave` and
     `ocp.args.StandardRestore`.
     """
@@ -82,12 +114,60 @@ class CheckpointSchedule:
         # restored.
         item_handlers=ocp.StandardCheckpointHandler(),
         options=ocp.CheckpointManagerOptions(
-            save_decision_policy=ocp.checkpoint_managers.AnySavePolicy([
-                ocp.checkpoint_managers.FixedIntervalPolicy(self.save_every),
-                ocp.checkpoint_managers.SpecificStepsPolicy(
-                    list(self.boundaries)
-                ),
-            ]),
+            save_decision_policy=self.save_policy(),
             preservation_policy=self.preservation_policy(),
         ),
     )
+
+
+class TrainingInterrupted(Exception):
+  """Training stopped before its last step, on a request to terminate."""
+
+
+@contextlib.contextmanager
+def termination_requests() -> Generator[Callable[[], bool]]:
+  """Yields a function telling whether SIGTERM asked the process to terminate.
+
+  Within the context, the first SIGTERM is recorded rather than ending the
+  process, so that training can save a checkpoint and stop at its next step.
+  Cluster managers commonly send SIGTERM some time before they kill a
+  preempted job. A second SIGTERM goes to the previous handler, by default
+  ending the process, so that a run stuck before its next step, such as in
+  compilation or a long evaluation, can still be stopped. The previous
+  handler is restored on exit.
+
+  This is for single-process training. In three cases SIGTERM is left to its
+  current handler and the function always returns False. The first is a
+  multi-process run initialized by `jax.distributed`. Such a run has jax's
+  preemption notifier, which orbax's `PreemptionCheckpointingPolicy` follows
+  and which a handler here would replace. The second is a current handler
+  installed other than from Python, which Python cannot restore. The third is
+  a thread other than the main one, where Python cannot handle signals.
+  """
+  requested = False
+
+  def is_requested() -> bool:
+    return requested
+
+  previous = signal.getsignal(signal.SIGTERM)
+  if (
+      jax.process_count() > 1
+      or previous is None
+      or threading.current_thread() is not threading.main_thread()
+  ):
+    yield is_requested
+    return
+
+  def handle(signum, frame):
+    # Python runs this in the main thread between bytecodes, possibly while
+    # the main thread holds a lock, so it takes none.
+    del signum, frame
+    nonlocal requested
+    requested = True
+    signal.signal(signal.SIGTERM, previous)
+
+  signal.signal(signal.SIGTERM, handle)
+  try:
+    yield is_requested
+  finally:
+    signal.signal(signal.SIGTERM, previous)
