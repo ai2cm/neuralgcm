@@ -235,7 +235,7 @@ def _write_config(root: str) -> str:
       }],
       'wandb': {'project': 'test'},
       'log_every': 1,
-      'checkpoint_every': 1,
+      'checkpoints': {'save_every': 1},
   }
   path = os.path.join(root, 'config.yaml')
   with open(path, 'w') as f:
@@ -245,7 +245,8 @@ def _write_config(root: str) -> str:
 
 class TrainTest(absltest.TestCase):
 
-  def test_keeps_checkpoints_every_keep_checkpoint_every(self):
+  @pytest.mark.slow
+  def test_preserves_checkpoints_every_preserve_every(self):
     path = _write_config(self.create_tempdir().full_path)
     with open(path) as f:
       config = yaml.safe_load(f)
@@ -253,7 +254,7 @@ class TrainTest(absltest.TestCase):
         'stages': [{'steps': 4, 'rollout': '2h'}],
         'evals': [],
         'wandb': None,
-        'keep_checkpoint_every': 2,
+        'checkpoints': {'save_every': 1, 'preserve_every': 2},
     }
     config = train.TrainConfig.from_dict(config)
     config.build().run()
@@ -388,11 +389,11 @@ class ConfigTest(absltest.TestCase):
     self._assert_raises('at least one stage', stages=[])
     self._assert_raises('ensemble_size', ensemble_size=1)
     self._assert_raises('log_every', log_every=0)
-    self._assert_raises('checkpoint_every', checkpoint_every=0)
+    self._assert_raises('save_every', checkpoints={'save_every': 0})
     self._assert_raises(
-        'keep_checkpoint_every', checkpoint_every=2, keep_checkpoint_every=3
+        'preserve_every', checkpoints={'save_every': 2, 'preserve_every': 3}
     )
-    self._assert_raises('keep_checkpoint_every', keep_checkpoint_every=0)
+    self._assert_raises('preserve_every', checkpoints={'preserve_every': 0})
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
 
@@ -608,7 +609,7 @@ class DemoConfigTest(absltest.TestCase):
 
   def test_parses(self):
     config = train.TrainConfig.from_dict(DEMO_TRAINING)
-    self.assertEqual(config.checkpoint_every, 500)
+    self.assertEqual(config.checkpoints.save_every, 500)
 
   def test_parses_sweep_overrides(self):
     # The overrides of an arm of a sweep of Muon with pushforwards.
@@ -624,7 +625,7 @@ class DemoConfigTest(absltest.TestCase):
             'optimizer.muon_learning_rate=5.0e-4',
             'optimizer.max_grad_norm=150.0',
             'optimizer.skip_non_finite=true',
-            'keep_checkpoint_every=2500',
+            'checkpoints.preserve_every=2500',
             (
                 'init_from={checkpoint_dir:'
                 ' gs://bucket/runs/plus-muon5e-4-pf0/checkpoints, step: 2500}'
@@ -657,9 +658,9 @@ class DemoConfigTest(absltest.TestCase):
     )
     # Data of 72 h rollouts after 120 h, every 6 h.
     self.assertEqual(stages[3].timedelta.deltas[-1], np.timedelta64(192, 'h'))
-    # A year of 6-hourly outputs from 2020, scoring every kept checkpoint.
+    # A year of 6-hourly outputs from 2020, scoring every preserved checkpoint.
     (free_run,) = config.free_run_evals
-    self.assertEqual(free_run.cadence, config.keep_checkpoint_every)
+    self.assertEqual(free_run.cadence, config.checkpoints.preserve_every)
     schedule = free_run.schedule()
     self.assertEqual(schedule.start, np.datetime64('2020-01-01T00'))
     self.assertEqual(schedule.outputs, 366 * 4)
@@ -815,6 +816,13 @@ class DemoParityTest(absltest.TestCase):
         self.assertEqual(
             data.time_slice.as_tuple(), demo_stage.train_time_slice
         )
+
+  def test_checkpoints(self):
+    config = train.TrainConfig.from_dict(DEMO_TRAINING)
+    demo_config = self.demo['checkpoint_config']
+    checkpoints = config.checkpoints
+    self.assertEqual(checkpoints.save_every, demo_config.save_interval_steps)
+    self.assertEqual(checkpoints.preserve_every, demo_config.keep_every_n_steps)
 
   def test_parallelism(self):
     # The demo shards ensembles over 2 devices by default, as train.py does on

@@ -85,15 +85,14 @@ OVERRIDES=(
   optimizer.muon_learning_rate=5.0e-4
   "optimizer.max_grad_norm=$MAX_GRAD_NORM"
   optimizer.skip_non_finite=true
-  keep_checkpoint_every=2500
+  checkpoints.preserve_every=2500
   "init_from=$INIT_FROM"
 )
 if [[ "${SMOKE:-0}" == 1 ]]; then
   # The shuffle buffer is 4 GiB rather than 20, filled in a fraction of the time.
   OVERRIDES+=(
     wandb=null
-    keep_checkpoint_every=null
-    checkpoint_every=3
+    "checkpoints={save_every: 3, preserve_every: null}"
     "stages=[{steps: 2500, rollout: 6h, target_interval: 6h}, {steps: 5, rollout: 24h, target_interval: 6h}]"
     evals.0.cadence=3
     data.shuffle_buffer_size=4294967296
