@@ -41,7 +41,7 @@ from terrax.core import units
 config.parse_flags_with_absl()
 
 
-def _dimensionless_units(*keys: str) -> dict[str, Any]:
+def _dimensionless_units(*keys: str) -> dict[str, dict[str, str]]:
   """Returns a `units_mapping` kwarg declaring synthetic test keys."""
   return dict(units_mapping={k: 'dimensionless' for k in keys})
 
@@ -57,7 +57,7 @@ class LabeledStateModelTest(parameterized.TestCase):
         **_dimensionless_units('total'),
     )
     x = cx.field(np.array([2.5, 4.0]), s_axis)
-    model.assimilate({'state': {'total': x}})  # pyrefly: ignore[bad-argument-count]
+    model.assimilate({'state': {'total': x}})
     state = model.prognostics.get_value()
     np.testing.assert_allclose(state['total'].data, [2.5, 4.0])
 
@@ -78,7 +78,7 @@ class LabeledStateModelTest(parameterized.TestCase):
         **_dimensionless_units('total'),
     )
     x = cx.field(np.array([1.0, 2.0]), s_axis)
-    model.assimilate({'state': {'total': x}})  # pyrefly: ignore[bad-argument-count]
+    model.assimilate({'state': {'total': x}})
 
     update = cx.field(np.array([10.0, 10.0]), s_axis)
     model.stage_updates({'total': update})
@@ -103,7 +103,7 @@ class LabeledStateModelTest(parameterized.TestCase):
         **_dimensionless_units('total'),
     )
     x = cx.field(np.array([0.0, 0.0]), s_axis)
-    model.assimilate({'state': {'total': x}})  # pyrefly: ignore[bad-argument-count]
+    model.assimilate({'state': {'total': x}})
 
     update = cx.field(np.array([1.0, 2.0]), s_axis)
     for _ in range(3):
@@ -124,18 +124,18 @@ class LabeledStateModelTest(parameterized.TestCase):
         **_dimensionless_units('total'),
     )
     x = cx.field(np.array([3.0, 5.0]), s_axis)
-    model.assimilate({'state': {'total': x}})  # pyrefly: ignore[bad-argument-count]
+    model.assimilate({'state': {'total': x}})
 
     with self.subTest('full_state'):
       query = {'state': {'total': s_axis}}
-      obs = model.observe(query)  # pyrefly: ignore[bad-argument-type]
-      np.testing.assert_allclose(obs['state']['total'].data, [3.0, 5.0])  # pyrefly: ignore[no-matching-overload]
+      obs = model.observe(query)
+      np.testing.assert_allclose(obs['state']['total'].data, [3.0, 5.0])
 
     with self.subTest('partial_state'):
       a_s_axis = cx.LabeledAxis('station', ['A'])
       query = {'state': {'total': a_s_axis}}
-      obs = model.observe(query)  # pyrefly: ignore[bad-argument-type]
-      np.testing.assert_allclose(obs['state']['total'].data, [3.0])  # pyrefly: ignore[no-matching-overload]
+      obs = model.observe(query)
+      np.testing.assert_allclose(obs['state']['total'].data, [3.0])
 
   def test_missing_assimilation_input_raises(self):
     s_axis = cx.LabeledAxis('station', ['A', 'B'])
@@ -147,7 +147,7 @@ class LabeledStateModelTest(parameterized.TestCase):
     with self.assertRaisesRegex(
         ValueError, 'missing required prognostic variable'
     ):
-      model.assimilate({'state': {}})  # pyrefly: ignore[bad-argument-count]
+      model.assimilate({'state': {}})
 
   def test_invalid_update_every_raises(self):
     s_axis = cx.LabeledAxis('station', ['A', 'B'])
@@ -180,7 +180,7 @@ class LabeledStateModelTest(parameterized.TestCase):
     )
     x = cx.field(np.array([2.5, 4.0]), s_axis)
     with self.assertRaisesRegex(ValueError, "Key 'total' not found"):
-      model.assimilate({'state': {'total': x}})  # pyrefly: ignore[bad-argument-count]
+      model.assimilate({'state': {'total': x}})
 
   def test_apply_update_method_set(self):
     s_axis = cx.LabeledAxis('station', ['A', 'B'])
@@ -192,7 +192,7 @@ class LabeledStateModelTest(parameterized.TestCase):
         **_dimensionless_units('total'),
     )
     x = cx.field(np.array([10.0, 20.0]), s_axis)
-    model.assimilate({'state': {'total': x}})  # pyrefly: ignore[bad-argument-count]
+    model.assimilate({'state': {'total': x}})
 
     replacement = cx.field(np.array([99.0, 88.0]), s_axis)
     model.stage_updates({'total': replacement})
@@ -211,7 +211,7 @@ class LabeledStateModelTest(parameterized.TestCase):
         **_dimensionless_units('state_var'),
     )
     x = cx.field(np.array([1.0, 2.0]), s_axis)
-    model.assimilate({'state': {'state_var': x}})  # pyrefly: ignore[bad-argument-count]
+    model.assimilate({'state': {'state_var': x}})
 
     update = cx.field(np.array([3.0, 4.0]), s_axis)
     model.stage_updates({'update_var': update})
@@ -250,7 +250,7 @@ class LabeledStateModelTest(parameterized.TestCase):
         **_dimensionless_units('state_var', 'condition_var'),
     )
     x = cx.field(np.array([1.0, 2.0]), s_axis)
-    model.assimilate({'state': {'state_var': x}})  # pyrefly: ignore[bad-argument-count]
+    model.assimilate({'state': {'state_var': x}})
 
     # Advance two steps to fully propagate time t state into the lag buffer
     model.advance()
@@ -259,7 +259,7 @@ class LabeledStateModelTest(parameterized.TestCase):
     obs = model.observe(
         {'state': {'state_var': s_axis, 'condition_var': s_axis}}
     )
-    np.testing.assert_allclose(obs['state']['condition_var'].data, [1.0, 2.0])  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(obs['state']['condition_var'].data, [1.0, 2.0])
 
   def test_nondim_and_redim_units_and_nondim_queries(self):
     s_axis = cx.LabeledAxis('station', ['A', 'B'])
@@ -271,12 +271,12 @@ class LabeledStateModelTest(parameterized.TestCase):
         sim_units=sim_units,
     )
     swe_meters = cx.field(np.array([1.5, 3.0]), s_axis)
-    model.assimilate({'snotel': {'snow_water_equivalent': swe_meters}})  # pyrefly: ignore[bad-argument-count]
+    model.assimilate({'snotel': {'snow_water_equivalent': swe_meters}})
 
     expected_nondim = sim_units.nondimensionalize(
         typing.Quantity('meter') * np.array([1.5, 3.0])
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         model.prognostic_values()['snow_water_equivalent'].data,
         expected_nondim,
     )
@@ -286,18 +286,16 @@ class LabeledStateModelTest(parameterized.TestCase):
         'snotel': {'snow_water_equivalent': s_axis},
         'nondim_snotel': {'snow_water_equivalent': s_axis},
     })
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs['snotel']['snow_water_equivalent'].data, [1.5, 3.0], rtol=1e-5
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs['nondim_snotel']['snow_water_equivalent'].data, expected_nondim
     )
 
     # Assimilating from `nondim_snotel` bypasses `nondim_transform`.
-    model.assimilate(
-        {'nondim_snotel': {'snow_water_equivalent': swe_meters}}  # pyrefly: ignore[bad-argument-count]
-    )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    model.assimilate({'nondim_snotel': {'snow_water_equivalent': swe_meters}})
+    np.testing.assert_allclose(
         model.prognostic_values()['snow_water_equivalent'].data, [1.5, 3.0]
     )
 
@@ -316,8 +314,8 @@ class LabeledStateModelTest(parameterized.TestCase):
         np.array([[1.0, 2.0], [10.0, 20.0], [100.0, 200.0]]),
         cx.coords.compose(td_axis, s_axis),
     )
-    model.assimilate({'snotel_prognostics': {'snow_water_equivalent': swe}})  # pyrefly: ignore[bad-argument-count]
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    model.assimilate({'snotel_prognostics': {'snow_water_equivalent': swe}})
+    np.testing.assert_allclose(
         model.prognostic_values()['snow_water_equivalent'].data, [10.0, 20.0]
     )
     self.assertEqual(
@@ -355,7 +353,7 @@ class LabeledStateModelTest(parameterized.TestCase):
             'time_offset': 'set',
         },
     )
-    model.assimilate({  # pyrefly: ignore[bad-argument-count]
+    model.assimilate({
         'stations': {
             'snow_water_equivalent': cx.field(np.array([1.0, 2.0]), s_axis),
             '2m_temperature': cx.field(np.array([280.0, 290.0]), s_axis),
@@ -371,13 +369,11 @@ class LabeledStateModelTest(parameterized.TestCase):
       })
       model.advance()
     state = model.prognostic_values()
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
-        state['snow_water_equivalent'].data, [2.0, 4.0]
-    )
-    np.testing.assert_allclose(state['2m_temperature'].data, [282.0, 292.0])  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(state['snow_water_equivalent'].data, [2.0, 4.0])
+    np.testing.assert_allclose(state['2m_temperature'].data, [282.0, 292.0])
     # `time_offset` is in `'set'` mode but was not in `stage_updates`, so it
     # preserves its assimilated value rather than being overwritten with 0.
-    np.testing.assert_allclose(state['time_offset'].data, [0.25, -0.5])  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(state['time_offset'].data, [0.25, -0.5])
 
   def test_instant_diagnostic_tracks_lag_state_at_assimilate_and_advance(
       self,
@@ -407,7 +403,7 @@ class LabeledStateModelTest(parameterized.TestCase):
     )
     t0 = cx.field(np.array([280.0, 290.0]), s_axis)
     offset0 = cx.field(np.array([0.1, -0.2]), s_axis)
-    model.assimilate({'metar': {'2m_temperature': t0, 'time_offset': offset0}})  # pyrefly: ignore[bad-argument-count]
+    model.assimilate({'metar': {'2m_temperature': t0, 'time_offset': offset0}})
 
     # Immediately after `assimilate`, `*_1h_lag` diagnostics match initial
     # state.
@@ -418,10 +414,10 @@ class LabeledStateModelTest(parameterized.TestCase):
             'time_offset_1h_lag': s_axis,
         }
     })
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs_0['metar']['2m_temperature_1h_lag'].data, [280.0, 290.0]
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs_0['metar']['time_offset_1h_lag'].data, [0.1, -0.2]
     )
 
@@ -438,13 +434,13 @@ class LabeledStateModelTest(parameterized.TestCase):
         },
         'diagnostics': {'2m_temperature_1h_lag': s_axis},
     })
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs_1['metar']['2m_temperature'].data, [285.0, 295.0]
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs_1['metar']['2m_temperature_1h_lag'].data, [280.0, 290.0]
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs_1['diagnostics']['2m_temperature_1h_lag'].data, [280.0, 290.0]
     )
 
@@ -463,9 +459,9 @@ class _DecreaseToZeroModel(base_model_lib.Model):
 
   def __post_init__(self):
     if self.units_mapping is None:
-      self.units_mapping = dict(_dimensionless_units('total', 'delta')[
-          'units_mapping'
-      ])
+      self.units_mapping = dict(
+          _dimensionless_units('total', 'delta')['units_mapping']
+      )
     super().__post_init__()
 
   def prognostic_values(self) -> dict[str, cx.Field]:
@@ -512,9 +508,7 @@ class _OperatorDrivenModel(base_model_lib.Model):
   """Minimal `Model` that evaluates `self.operators` with unit conversions."""
 
   prognostics: dict[str, cx.Field] = nnx.data(default_factory=dict)
-  model_timestep: np.timedelta64 = nnx.static(
-      default=np.timedelta64(1, 'h')
-  )
+  model_timestep: np.timedelta64 = nnx.static(default=np.timedelta64(1, 'h'))
 
   def prognostic_values(self) -> dict[str, cx.Field]:
     return dict(self.prognostics)
@@ -605,13 +599,13 @@ class WithObservedStateTest(parameterized.TestCase):
 
     query_invalid = {'state': {'delta': s_axis, 'total': s_axis}}
     with self.assertRaisesRegex(ValueError, 'Field in query'):
-      base_model.observe(query_invalid)  # pyrefly: ignore[bad-argument-type]
+      base_model.observe(query_invalid)
 
     total_field = cx.field(np.array([1.0, 0.0]), s_axis)
     query_valid = {'state': {'delta': s_axis, 'total': total_field}}
-    obs = base_model.observe(query_valid)  # pyrefly: ignore[bad-argument-type]
-    np.testing.assert_allclose(obs['state']['delta'].data, [-0.1, 0.0])  # pyrefly: ignore[no-matching-overload]
-    np.testing.assert_allclose(obs['state']['total'].data, [1.0, 0.0])  # pyrefly: ignore[no-matching-overload]
+    obs = base_model.observe(query_valid)
+    np.testing.assert_allclose(obs['state']['delta'].data, [-0.1, 0.0])
+    np.testing.assert_allclose(obs['state']['total'].data, [1.0, 0.0])
 
   def test_wrapper_forwards_query_and_enables_coordinate_query(self):
     wrapper, s_axis = self._make_wrapped_model()
@@ -619,10 +613,10 @@ class WithObservedStateTest(parameterized.TestCase):
     wrapper.assimilate({'state': {'total': x}})
 
     query = {'state': {'delta': s_axis, 'total': s_axis}}
-    obs = wrapper.observe(query)  # pyrefly: ignore[bad-argument-type]
+    obs = wrapper.observe(query)
     self.assertIn('state', obs)
-    np.testing.assert_allclose(obs['state']['delta'].data, [-0.1, 0.0])  # pyrefly: ignore[no-matching-overload]
-    np.testing.assert_allclose(obs['state']['total'].data, [1.0, 0.0])  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(obs['state']['delta'].data, [-0.1, 0.0])
+    np.testing.assert_allclose(obs['state']['total'].data, [1.0, 0.0])
 
   def test_wrapper_observes_subset_of_stations(self):
     wrapper, s_axis = self._make_wrapped_model()
@@ -632,27 +626,27 @@ class WithObservedStateTest(parameterized.TestCase):
     # Query with only station S2.
     s_subset = cx.LabeledAxis('station', ['S2'])
     query = {'state': {'delta': s_subset, 'total': s_subset}}
-    obs = wrapper.observe(query)  # pyrefly: ignore[bad-argument-type]
+    obs = wrapper.observe(query)
     self.assertIn('state', obs)
-    np.testing.assert_allclose(obs['state']['delta'].data, [-0.02])  # pyrefly: ignore[no-matching-overload]
-    np.testing.assert_allclose(obs['state']['total'].data, [0.5])  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(obs['state']['delta'].data, [-0.02])
+    np.testing.assert_allclose(obs['state']['total'].data, [0.5])
 
   def test_observe_preserves_auxiliary_tags(self):
     wrapper, s_axis = self._make_wrapped_model()
     x = cx.field(np.array([1.0, 0.0]), s_axis)
     wrapper.assimilate({'state': {'total': x}})
     query = {'state': {'delta': s_axis, 'total': typing.Auxiliary(s_axis)}}
-    obs = wrapper.observe(query)  # pyrefly: ignore[bad-argument-type]
+    obs = wrapper.observe(query)
     self.assertIn('state', obs)
     self.assertIn('delta', obs['state'])
     self.assertNotIn('total', obs['state'])
-    np.testing.assert_allclose(obs['state']['delta'].data, [-0.1, 0.0])  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(obs['state']['delta'].data, [-0.1, 0.0])
 
   def test_observe_missing_forwarded_key_raises(self):
     wrapper, s_axis = self._make_wrapped_model()
     query_missing = {'state': {'delta': s_axis}}
     with self.assertRaisesRegex(ValueError, 'requires key'):
-      wrapper.observe(query_missing)  # pyrefly: ignore[bad-argument-type]
+      wrapper.observe(query_missing)
 
   @parameterized.named_parameters(
       # Data for 'total' is forwarded and used by the base model as is.
@@ -674,7 +668,7 @@ class WithObservedStateTest(parameterized.TestCase):
     }
     data = {'state': {'total': cx.field(np.array([0.0, 1.0]), s_axis)}}
     queries = data_specs.construct_query(
-        data if is_present else {}, queries_spec  # pyrefly: ignore[bad-argument-type]
+        data if is_present else {}, queries_spec
     )
     obs = wrapper.observe(queries)
     self.assertEqual(set(obs['state']), {'delta'})
@@ -702,9 +696,7 @@ class WithObservedStateTest(parameterized.TestCase):
 
       def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
         prev = inputs[swe_prev_key]
-        diff = cx.field(
-            jnp.full(prev.shape, one_meter_nondim), prev.coordinate
-        )
+        diff = cx.field(jnp.full(prev.shape, one_meter_nondim), prev.coordinate)
         return inputs | {swe_diff_key: diff}
 
     base_model = _OperatorDrivenModel(
@@ -741,10 +733,10 @@ class WithObservedStateTest(parameterized.TestCase):
     obs = wrapper.observe(
         {'snotel': {swe_diff_key: s_axis, swe_prev_key: s_axis}}
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs['snotel'][swe_prev_key].data, swe_meters, rtol=1e-5
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs['snotel'][swe_diff_key].data, [1.0, 1.0], rtol=1e-5
     )
 
@@ -757,22 +749,22 @@ class WithObservedStateTest(parameterized.TestCase):
             swe_prev_key: cx.field(provided_meters, s_axis),
         }
     })
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs['snotel'][swe_prev_key].data, provided_meters, rtol=1e-5
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs['snotel'][swe_diff_key].data, [1.0, 1.0], rtol=1e-5
     )
 
     # Field entry under a `nondim_` key: taken as nondimensional as-is.
     provided_nondim = cx.field(provided_meters * one_meter_nondim, s_axis)
-    obs = wrapper.observe({
-        'nondim_snotel': {swe_diff_key: s_axis, swe_prev_key: provided_nondim}
-    })
+    obs = wrapper.observe(
+        {'nondim_snotel': {swe_diff_key: s_axis, swe_prev_key: provided_nondim}}
+    )
     cx.testing.assert_fields_allclose(
         obs['nondim_snotel'][swe_prev_key], provided_nondim
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs['nondim_snotel'][swe_diff_key].data,
         [one_meter_nondim, one_meter_nondim],
         rtol=1e-5,
@@ -802,12 +794,12 @@ class WithObservedStateTest(parameterized.TestCase):
     wrapper.assimilate({'state': {'prog_total': x_prog, 'lag_total': x_lag}})
 
     query = {'state': {'delta': s_axis, 'total': s_axis}}
-    obs = wrapper.observe(query)  # pyrefly: ignore[bad-argument-type]
-    np.testing.assert_allclose(obs['state']['delta'].data, [-0.1, -0.02])  # pyrefly: ignore[no-matching-overload]
-    np.testing.assert_allclose(obs['state']['total'].data, [100.0, 50.0])  # pyrefly: ignore[no-matching-overload]
+    obs = wrapper.observe(query)
+    np.testing.assert_allclose(obs['state']['delta'].data, [-0.1, -0.02])
+    np.testing.assert_allclose(obs['state']['total'].data, [100.0, 50.0])
 
     wrapper.advance()
-    state = wrapper.observation_models['state'].prognostics.get_value()  # pyrefly: ignore[missing-attribute]
+    state = wrapper.observation_models['state'].prognostics.get_value()
     np.testing.assert_allclose(state['prog_total'].data, [9.9, 4.98])
 
   def test_direct_state_observation_shortcut(self):
@@ -815,9 +807,9 @@ class WithObservedStateTest(parameterized.TestCase):
     x = cx.field(np.array([10.0, 20.0]), s_axis)
     wrapper.assimilate({'state': {'total': x}})
     query = {'state_state': {'total': s_axis}}
-    obs = wrapper.observe(query)  # pyrefly: ignore[bad-argument-type]
+    obs = wrapper.observe(query)
     self.assertIn('state_state', obs)
-    np.testing.assert_allclose(obs['state_state']['total'].data, [10.0, 20.0])  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(obs['state_state']['total'].data, [10.0, 20.0])
 
   def test_timestep_delegated_to_base(self):
     wrapper, _ = self._make_wrapped_model()
@@ -840,9 +832,7 @@ class WithObservedStateTest(parameterized.TestCase):
 
       def __call__(self, inputs: dict[str, cx.Field]) -> dict[str, cx.Field]:
         prev = inputs['snow_water_equivalent_day_before_PST']
-        diff = cx.field(
-            jnp.full(prev.shape, one_meter_nondim), prev.coordinate
-        )
+        diff = cx.field(jnp.full(prev.shape, one_meter_nondim), prev.coordinate)
         return inputs | {'snow_water_equivalent_daily_diff_PST': diff}
 
     snotel_op = observation_operators.TransformObservationOperator(
@@ -902,22 +892,22 @@ class WithObservedStateTest(parameterized.TestCase):
         'snotel_state': {'snow_water_equivalent_day_before_PST': s_axis},
         'nondim_snotel_state': {'snow_water_equivalent_day_before_PST': s_axis},
     })
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs['snotel']['snow_water_equivalent_day_before_PST'].data,
         [3.0, 6.0],
         rtol=1e-5,
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs['snotel']['snow_water_equivalent_daily_diff_PST'].data,
         [1.0, 1.0],
         rtol=1e-5,
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs['snotel_state']['snow_water_equivalent_day_before_PST'].data,
         [3.0, 6.0],
         rtol=1e-5,
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs['nondim_snotel_state']['snow_water_equivalent_day_before_PST'].data,
         np.array([3.0, 6.0]) * one_meter_nondim,
         rtol=1e-5,
@@ -967,24 +957,25 @@ class WithObservedStateTest(parameterized.TestCase):
         },
         'nondim_snotel_state': {'snow_water_equivalent_day_before_PST': s_axis},
     })
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs_si['snotel']['snow_water_equivalent_day_before_PST'].data,
         [3.0, 6.0],
         rtol=1e-5,
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs_si['snotel']['snow_water_equivalent_daily_diff_PST'].data,
         [1.0, 1.0],
         rtol=1e-5,
     )
     # Direct state is served in the wrapper's (`DEFAULT_UNITS`) nondim units.
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
-        obs_si['nondim_snotel_state']['snow_water_equivalent_day_before_PST']
-        .data,
+    np.testing.assert_allclose(
+        obs_si['nondim_snotel_state'][
+            'snow_water_equivalent_day_before_PST'
+        ].data,
         np.array([3.0, 6.0]) * one_meter_nondim,
         rtol=1e-5,
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs_model_si.prognostic_values()[
             'snow_water_equivalent_day_before_PST'
         ].data,
@@ -1145,29 +1136,29 @@ class WithObservedStateTest(parameterized.TestCase):
     # Step 1: `metar` updates on every 1h step (t: +1.0 -> [281, 291]);
     # `snotel` only stages its update until step 2.
     wrapper.advance()
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         snotel_state.prognostic_values()[
             'snow_water_equivalent_day_before_PST'
         ].data,
         [10.0, 20.0],
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         metar_state.prognostic_values()['2m_temperature'].data, [281.0, 291.0]
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         metar_state.prognostic_values()['10m_wind_speed'].data, [5.0, 8.0]
     )
 
     # Step 2: `snotel` applies its 2h update (+1.0, +2.0 -> [11, 22]);
     # `metar` updates again ([282, 292]) with `2m_temperature_1h_lag`=[281, 291]
     wrapper.advance()
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         snotel_state.prognostic_values()[
             'snow_water_equivalent_day_before_PST'
         ].data,
         [11.0, 22.0],
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         metar_state.prognostic_values()['2m_temperature'].data, [282.0, 292.0]
     )
 
@@ -1184,13 +1175,13 @@ class WithObservedStateTest(parameterized.TestCase):
         }
     })
     # Expected: t_before ([281, 291]) + 1.0 + 2.0 * 0.5 = [283.0, 293.0].
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs['metar']['2m_temperature'].data, [283.0, 293.0]
     )
 
   def test_wrapping_coupled_ocean_atmosphere_model(self):
     s_axis = cx.LabeledAxis('station', ['S1', 'S2'])
-    t = cx.field(jdt.to_datetime('2020-01-01T00:00'))  # pyrefly: ignore[bad-argument-type]
+    t = cx.field(jdt.to_datetime('2020-01-01T00:00'))
     ocean = _OperatorDrivenModel(
         prognostics={
             'sea_surface_temperature': cx.field(jnp.ones(2), s_axis),
@@ -1244,7 +1235,7 @@ class WithObservedStateTest(parameterized.TestCase):
         },
     )
     obs = wrapper.observe({'snotel': {'snow_water_equivalent': s_axis}})
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         obs['snotel']['snow_water_equivalent'].data, [3.0, 4.0]
     )
 
@@ -1317,7 +1308,7 @@ class WithObservedStateTest(parameterized.TestCase):
             'metar_time_offset',
         },
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         prog['snow_water_equivalent'].data,
         np.array([2.0, 5.0]) * one_meter_nondim,
         rtol=1e-5,

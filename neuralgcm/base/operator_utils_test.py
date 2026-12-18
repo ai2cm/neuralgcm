@@ -130,7 +130,7 @@ class OperatorUtilsTest(absltest.TestCase):
 
   def test_merge_prognostics(self):
     ax = cx.SizedAxis('x', 2)
-    t = cx.field(jdt.to_datetime('2020-01-01T00:00'))  # pyrefly: ignore[bad-argument-type]
+    t = cx.field(jdt.to_datetime('2020-01-01T00:00'))
     f1 = cx.field(jnp.array([1.0, 2.0]), ax)
     f2 = cx.field(jnp.array([3.0, 4.0]), ax)
     c1 = _DummyComponent(prognostics={'sst': f1, 'time': t})
@@ -257,7 +257,7 @@ class OperatorUtilsTest(absltest.TestCase):
         'top_ds': {'sst': ax, 'u': ax, 'marker': ax},
         'atm_1': {'u': ax},
     }
-    observed = composite.observe(queries)  # pyrefly: ignore[bad-argument-type]
+    observed = composite.observe(queries)
     self.assertEqual(list(observed.keys()), list(queries.keys()))
     self.assertEqual(ocean.observe_calls, [('ocean_ds',)])
     # Both atmosphere keys are batched into a single `observe_nondim` call.
@@ -315,19 +315,19 @@ class OperatorUtilsTest(absltest.TestCase):
     })
     # Physical units are defined by the ocean's mapping; nondimensional values
     # are expressed in the composite's (SI) `sim_units` rather than the ocean's.
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         observed['ocean_ds']['sst'].data, sst_kelvin, rtol=1e-6
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         observed['nondim_ocean_ds']['sst'].data, sst_kelvin, rtol=1e-6
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         observed['diagnostics']['sst_diag'].data, sst_kelvin, rtol=1e-6
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         observed['nondim_diagnostics']['sst_diag'].data, sst_kelvin, rtol=1e-6
     )
-    np.testing.assert_allclose(  # pyrefly: ignore[no-matching-overload]
+    np.testing.assert_allclose(
         composite.prognostic_values()['sst'].data, sst_kelvin, rtol=1e-6
     )
     cx.testing.assert_fields_allclose(
@@ -356,7 +356,7 @@ class OperatorUtilsTest(absltest.TestCase):
     components = {'ocean': ocean, 'atmosphere': atmosphere}
     units_mapping = {'a': 'dimensionless', 'b': 'dimensionless'}
     composite = _DummyComposite(
-        components=components, units_mapping=units_mapping  # pyrefly: ignore[bad-argument-type]
+        components=components, units_mapping=units_mapping
     )
     with self.assertRaisesRegex(ValueError, 'multiple model components'):
       composite.observe({'shared': {'a': ax}})
@@ -364,7 +364,7 @@ class OperatorUtilsTest(absltest.TestCase):
     # Top-level operator overrides an overlapping component key.
     override_op = observation_operators.DataObservationOperator({'a': 2.0 * f})
     composite = _DummyComposite(
-        components=components,  # pyrefly: ignore[bad-argument-type]
+        components=components,
         operators={'shared': override_op},
         units_mapping=units_mapping,
     )
@@ -386,7 +386,7 @@ class OperatorUtilsTest(absltest.TestCase):
     modal_vol = cx.coords.compose(levels, ylm_grid)
     nodal_vol = cx.coords.compose(levels, grid)
     zeros_modal = cx.field(jnp.zeros(modal_vol.shape), modal_vol)
-    time = cx.field(jdt.to_datetime('2000-01-01T00:00'))  # pyrefly: ignore[bad-argument-type]
+    time = cx.field(jdt.to_datetime('2000-01-01T00:00'))
     prognostics = {
         'divergence': zeros_modal,
         'vorticity': zeros_modal,
@@ -411,20 +411,19 @@ class OperatorUtilsTest(absltest.TestCase):
     }
     observed = op.observe(prognostics, query)
     self.assertEqual(set(observed.keys()), set(query.keys()))
-    cx.testing.assert_fields_allclose(
-        observed['divergence_ylm'], zeros_modal
-    )
+    cx.testing.assert_fields_allclose(observed['divergence_ylm'], zeros_modal)
     cx.testing.assert_fields_allclose(
         observed['surface_pressure'],
         cx.field(jnp.ones(grid.shape), grid),
     )
     # `time` is passed through, e.g. for querying by `MultiTimeDataCoupler`.
     self.assertEqual(
-        observed['time'].data.to_datetime64(), time.data.to_datetime64()  # pyrefly: ignore[missing-attribute]
+        observed['time'].data.to_datetime64(), time.data.to_datetime64()
     )
     # Nodal fields and `time` do not get a `'_ylm'` suffix.
     with self.assertRaises(ValueError):
       op.observe(prognostics, {'specific_humidity_ylm': nodal_vol})
+
 
 if __name__ == '__main__':
   absltest.main()

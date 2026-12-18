@@ -1,44 +1,28 @@
 # Ai2 fork-only pre-commit hooks (never exported upstream). See ai2/README.md.
 #
 # `pre-commit run --all-files` must pass (`make lint`, and CI on every PR).
-# Upstream is not entirely formatter-clean, and reformatting its code here
-# would conflict with upstream merges and add noise to upstream PRs, so the
-# upstream files that fail a hook are excluded below instead of fixed. When an
-# upstream sync brings in another such file, add it to the list; when upstream
-# fixes one, remove it.
+# Upstream formats its Python files, other than neuralgcm/legacy/, with the
+# pyink settings in pyproject.toml, so nearly all of them pass as they are.
+# The upstream files listed below still fail a hook; changing them here would
+# conflict with upstream merges and add noise to upstream PRs, so they are
+# excluded instead of fixed. When an upstream sync brings in another such
+# file, add it to the list; when upstream fixes one, remove it.
 exclude: |
   (?x)^(
     external/.*|
     neuralgcm/legacy/.*|
-    # Upstream files that pyink would reformat.
-    docs/conf\.py|
-    neuralgcm/base/operator_utils\.py|
-    neuralgcm/base/operator_utils_test\.py|
-    neuralgcm/classical/primitive_equations_test\.py|
-    neuralgcm/coupled/auxiliary\.py|
-    neuralgcm/coupled/auxiliary_test\.py|
+    # Upstream file that the public pyink formats differently from upstream's
+    # internal formatter (it breaks before the `|` in `tx.Merge(a | {...})`).
     neuralgcm/training/ngcm_2_0/demo_hybrid_atmosphere_config\.py|
-    # Upstream files that don't end in exactly one newline.
-    CONTRIBUTING\.md|
-    docs/index\.md|
-    pyproject\.toml
+    # Upstream file that doesn't end in exactly one newline.
+    docs/index\.md
   )$
 repos:
 - repo: https://github.com/google/pyink
-  rev: 24.10.1
+  # Settings are upstream's, read from [tool.pyink] in pyproject.toml.
+  rev: 26.5.1
   hooks:
   - id: pyink
-    # Closest match to upstream's (Google-internal) formatting.
-    args:
-    - --pyink-indentation=2
-    - --line-length=80
-    - --pyink-use-majority-quotes
-    - --unstable
-    - "--pyink-annotation-pragmas=noqa"
-    - "--pyink-annotation-pragmas=pylint:"
-    - "--pyink-annotation-pragmas=pytype:"
-    - "--pyink-annotation-pragmas=type:"
-    - "--pyink-annotation-pragmas=pyrefly:"
 - repo: https://github.com/pre-commit/pre-commit-hooks
   rev: v6.0.0
   hooks:
@@ -48,3 +32,15 @@ repos:
   - id: check-yaml
   - id: end-of-file-fixer
   - id: trailing-whitespace
+- repo: local
+  hooks:
+  # Same check as CI's "pyrefly" job; see ai2/README.md. Runs pyrefly on the
+  # whole working tree, which pre-commit has reduced to the staged changes
+  # (plus any untracked files). Skipped in CI's "pre-commit (all files)" job,
+  # since that job has no .venv and the pyrefly job covers it.
+  - id: pyrefly
+    name: pyrefly
+    entry: make typecheck
+    language: system
+    pass_filenames: false
+    files: \.pyi?$|^pyproject\.toml$

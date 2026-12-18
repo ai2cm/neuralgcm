@@ -98,7 +98,7 @@ class UnitsPassageTest(absltest.TestCase):
     ax = cx.SizedAxis('x', 2)
     mapping = {'snow_depth': 'centimeter', 'time': 'dimensionless'}
     x = cx.field(jnp.array([100.0, 250.0]), ax)
-    time = cx.field(jdt.to_datetime('2000-01-01T00:00'))  # pyrefly: ignore[bad-argument-type]
+    time = cx.field(jdt.to_datetime('2000-01-01T00:00'))
     fields = {'snow_depth': x, 'time': time}
     nondim = units_utils.units_passage(
         fields, None, units.DEFAULT_UNITS, mapping
@@ -159,8 +159,8 @@ class NondimQueryTest(absltest.TestCase):
     expected = units_utils.units_passage(
         {'snow_depth': depth}, None, units.DEFAULT_UNITS, mapping
     )['snow_depth']
-    cx.testing.assert_fields_allclose(depth_out, expected)  # pyrefly: ignore[bad-argument-type]
-    self.assertEqual(depth_out.dtype, jnp.float32)  # pyrefly: ignore[missing-attribute]
+    cx.testing.assert_fields_allclose(depth_out, expected)
+    self.assertEqual(depth_out.dtype, jnp.float32)
     self.assertIs(out['station_id'], station_id)  # Factor one, same object.
     self.assertIs(out['snow_cover_fraction'], ax)
     self.assertIs(out['time'], query['time'])

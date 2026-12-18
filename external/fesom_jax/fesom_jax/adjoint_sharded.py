@@ -195,7 +195,7 @@ def _scheduled(seq) -> bool:
 
 def _forcing_spec(sf):
     """The ``shard_map`` spec of a folded per-step forcing ``[K, P*Lmax_nod, …]``: the device axis sharded, the per-step
-    scalars (REcoM's calendar ``daynew``/``ndpyr``, ``integrate_sharded._STEP_SCALARS``, ``[K]``) replicated, as
+    scalars (``integrate_sharded._STEP_SCALARS``, ``[K]``) replicated, as
     :func:`fesom_jax.integrate_sharded._fold_forcing_seq` places them."""
     return type(sf)(**{k: None if v is None else (_R if k in ish._STEP_SCALARS else PartitionSpec(None, "p"))
                        for k, v in sf._asdict().items()})

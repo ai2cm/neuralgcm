@@ -3,8 +3,9 @@
 # that don't pass; an upstream sync PR that fails here needs its new failing
 # files added to that list.
 #
-# Also fails on any pyrefly type error in the files pyrefly.toml includes; an
-# upstream sync PR that fails it needs the new errors fixed or suppressed.
+# Also fails on any pyrefly type error, under upstream's settings in
+# pyproject.toml; an upstream sync PR that fails it needs the new errors fixed
+# or suppressed.
 name: ai2-pre-commit
 
 on:
@@ -31,6 +32,9 @@ jobs:
         path: ~/.cache/pre-commit
         key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
     - name: Run pre-commit on all files
+      # The pyrefly job below runs this hook, with the .venv it needs.
+      env:
+        SKIP: pyrefly
       run: make lint LINT_ARGS="--show-diff-on-failure --color=always"
 
   pyrefly:

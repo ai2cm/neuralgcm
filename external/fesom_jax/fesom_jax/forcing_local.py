@@ -120,7 +120,7 @@ class LocalForcing:
                 out[name] = None
                 continue
             arr = np.asarray(getattr(seq_local, name))     # [n_steps, n_local]
-            if name in STEP_SCALARS:                       # [n_steps] per-step scalars (REcoM calendar): replicated
+            if name in STEP_SCALARS:                       # [n_steps] per-step scalars: replicated
                 out[name] = arr
                 continue
             n_steps = arr.shape[0]

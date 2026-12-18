@@ -244,9 +244,9 @@ class OceanAtmosphere(model.Model):
     self.ocean.assimilate(inputs)
     self.atmosphere.assimilate(inputs)
     if self.ocean_to_atmosphere_coupler is not None:
-      self.ocean_to_atmosphere_coupler.update_fields(self._observe_ocean())  # pyrefly: ignore[bad-argument-count]
+      self.ocean_to_atmosphere_coupler.update_fields(self._observe_ocean())
     if self.atmosphere_to_ocean_coupler is not None:
-      self.atmosphere_to_ocean_coupler.update_fields(self._observe_atmosphere())  # pyrefly: ignore[bad-argument-count]
+      self.atmosphere_to_ocean_coupler.update_fields(self._observe_atmosphere())
 
   def advance(self) -> None:
     # pylint: disable=protected-access
@@ -255,13 +255,13 @@ class OceanAtmosphere(model.Model):
       coupled.atmosphere.advance()
       if coupled.atmosphere_to_ocean_coupler is not None:
         coupled.atmosphere_to_ocean_coupler.update_fields(
-            coupled._observe_atmosphere()  # pyrefly: ignore[bad-argument-count]
+            coupled._observe_atmosphere()
         )
       # Ocean is advanced with coupler updated to step-ahead values.
       coupled.ocean.advance()
       if coupled.ocean_to_atmosphere_coupler is not None:
         coupled.ocean_to_atmosphere_coupler.update_fields(
-            coupled._observe_ocean()  # pyrefly: ignore[bad-argument-count]
+            coupled._observe_ocean()
         )
 
     # pylint: enable=protected-access
@@ -473,17 +473,17 @@ class OceanLandAtmosphere(model.Model):
     self.land.assimilate(inputs)
     self.atmosphere.assimilate(inputs)
     if self.ocean_to_atmosphere_coupler is not None:
-      self.ocean_to_atmosphere_coupler.update_fields(self._observe_ocean())  # pyrefly: ignore[bad-argument-count]
+      self.ocean_to_atmosphere_coupler.update_fields(self._observe_ocean())
     if self.land_to_atmosphere_coupler is not None:
-      self.land_to_atmosphere_coupler.update_fields(self._observe_land())  # pyrefly: ignore[bad-argument-count]
+      self.land_to_atmosphere_coupler.update_fields(self._observe_land())
     if self.atm_query:
       to_ocean, to_land = self._observe_atmosphere()
       if self.atmosphere_to_ocean_coupler is not None:
         assert to_ocean is not None
-        self.atmosphere_to_ocean_coupler.update_fields(to_ocean)  # pyrefly: ignore[bad-argument-count]
+        self.atmosphere_to_ocean_coupler.update_fields(to_ocean)
       if self.atmosphere_to_land_coupler is not None:
         assert to_land is not None
-        self.atmosphere_to_land_coupler.update_fields(to_land)  # pyrefly: ignore[bad-argument-count]
+        self.atmosphere_to_land_coupler.update_fields(to_land)
 
   def advance(self) -> None:
     # pylint: disable=protected-access
@@ -494,20 +494,20 @@ class OceanLandAtmosphere(model.Model):
         to_ocean, to_land = coupled._observe_atmosphere()
         if coupled.atmosphere_to_ocean_coupler is not None:
           assert to_ocean is not None
-          coupled.atmosphere_to_ocean_coupler.update_fields(to_ocean)  # pyrefly: ignore[bad-argument-count]
+          coupled.atmosphere_to_ocean_coupler.update_fields(to_ocean)
         if coupled.atmosphere_to_land_coupler is not None:
           assert to_land is not None
-          coupled.atmosphere_to_land_coupler.update_fields(to_land)  # pyrefly: ignore[bad-argument-count]
+          coupled.atmosphere_to_land_coupler.update_fields(to_land)
       # Ocean and land are advanced with couplers updated to step-ahead values.
       coupled.ocean.advance()
       coupled.land.advance()
       if coupled.ocean_to_atmosphere_coupler is not None:
         coupled.ocean_to_atmosphere_coupler.update_fields(
-            coupled._observe_ocean()  # pyrefly: ignore[bad-argument-count]
+            coupled._observe_ocean()
         )
       if coupled.land_to_atmosphere_coupler is not None:
         coupled.land_to_atmosphere_coupler.update_fields(
-            coupled._observe_land()  # pyrefly: ignore[bad-argument-count]
+            coupled._observe_land()
         )
 
     # pylint: enable=protected-access

@@ -27,7 +27,7 @@ State = dict[str, cx.Field]
 
 # Builds a single-step integrator for `equation` with nondimensional step `dt`.
 # An integrator is bound to an equation, and the equation includes tendencies
-# that change every physics step, so dynamical cores hold a factory rather than
+# that change every atmosphere step, so dynamical cores hold a factory rather than
 # an integrator.
 IntegratorFactory = Callable[
     [time_integrators.ImplicitExplicitODE, float],
@@ -136,7 +136,7 @@ class ModalFilterConfig:
   """Exponential spectral filter.
 
   Applied once per step of the component it belongs to: once per dycore step
-  for the dycore's filters, and once per physics step for learned physics.
+  for the dycore's filters, and once per atmosphere step for learned physics.
   The damping per application is set from that step's duration.
 
   Parameters:
