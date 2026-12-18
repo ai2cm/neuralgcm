@@ -10,6 +10,7 @@ from neuralgcm.plus import train
 from neuralgcm.plus import train_test
 from neuralgcm.plus import training
 import orbax.checkpoint as ocp
+import pytest
 import yaml
 
 HOUR = np.timedelta64(1, 'h')
@@ -38,6 +39,8 @@ def _assert_equal(actual, expected):
     np.testing.assert_array_equal(a, e)
 
 
+# Each test trains.
+@pytest.mark.slow
 class InitFromTest(absltest.TestCase):
 
   def test_starts_from_another_runs_checkpoint(self):
@@ -108,6 +111,7 @@ class InitFromTest(absltest.TestCase):
         run('from_other', {'checkpoint_dir': other, 'step': 1})
 
 
+@pytest.mark.slow
 class RampTest(absltest.TestCase):
 
   def test_ramps_pushforward_on_cut_data(self):

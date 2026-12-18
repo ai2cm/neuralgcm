@@ -15,6 +15,7 @@ from neuralgcm.plus import per_device
 from neuralgcm.plus import train
 from neuralgcm.plus import train_test
 import numpy as np
+import pytest
 from terrax.training import train_utils
 import yaml
 
@@ -144,6 +145,7 @@ class FreeRunTest(absltest.TestCase):
     shape = spmd_mesh.shape
     return run.batch_size, run.ensemble_size, shape['batch'], shape['ensemble']
 
+  @pytest.mark.slow
   def test_chunks_match_one_rollout(self):
     params = self.state.ema_params
     chunked_state, chunked_acc, chunked_count = self.chunked.run.run(params)
@@ -210,6 +212,7 @@ class FreeRunTest(absltest.TestCase):
         with self.subTest(f'{name} {x.shape}'):
           self.assertEqual(x.sharding.shard_shape(x.shape)[:2], shard)
 
+  @pytest.mark.slow
   def test_free_runs_without_training(self):
     # As `train --free_run_only` runs them.
     with mock.patch.object(
@@ -261,6 +264,8 @@ class FreeRunOn1DeviceTest(FreeRunTest):
   LAYOUT = (3, 2, 1, 1)
 
 
+# Trains, interrupted and resumed.
+@pytest.mark.slow
 class ResumeTest(absltest.TestCase):
 
   def test_run_without_free_run_resumes_with_it(self):

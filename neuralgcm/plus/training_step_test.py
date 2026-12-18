@@ -182,6 +182,8 @@ class SkipNonFiniteTest(absltest.TestCase):
     )
 
 
+# Each test compiles training steps.
+@pytest.mark.slow
 class GradNormTest(absltest.TestCase):
 
   def test_grad_norm_is_before_clipping(self):
@@ -226,6 +228,7 @@ def _model_with_learned_initializer():
   ).build(parallelism.Mesh(), demo_test_utils.model_data(), nnx.Rngs(0))
 
 
+@pytest.mark.slow
 class InitializerGradientTest(absltest.TestCase):
 
   def test_only_steps_without_pushforward_train_the_initializer(self):
@@ -265,6 +268,7 @@ class InitializerGradientTest(absltest.TestCase):
     )
 
 
+@pytest.mark.slow
 class DataEndTest(absltest.TestCase):
 
   def test_cut_data_scores_the_shorter_rollout(self):

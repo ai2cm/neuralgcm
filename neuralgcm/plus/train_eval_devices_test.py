@@ -10,6 +10,7 @@ from neuralgcm.plus import train
 from neuralgcm.plus import train_free_run_test
 from neuralgcm.plus import train_test
 from neuralgcm.plus import training
+import pytest
 import yaml
 
 
@@ -28,6 +29,9 @@ def _sharded_eval_step_fn(self, *args):
 _EVAL_STEP_FN = training.Trainer.eval_step_fn
 
 
+# Each test compiles a training run's evaluation rollouts. The subclasses
+# inherit the mark.
+@pytest.mark.slow
 class EvaluationOn8DevicesTest(absltest.TestCase):
   """Evaluations on the 8 test devices, a batch axis of 4 by an ensemble of 2.
 
@@ -114,7 +118,7 @@ class EvaluationOn8DevicesTest(absltest.TestCase):
       self.assertEqual(sum(per_device.collective_counts(hlo).values()), 0)
 
   def test_collective_in_rollout_raises(self):
-    (evaluation, *_) = self._evaluations(self.training)
+    evaluation, *_ = self._evaluations(self.training)
     with mock.patch.object(
         per_device, 'collective_counts', return_value={'all-gather': 1}
     ):

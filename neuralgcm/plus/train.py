@@ -1946,6 +1946,7 @@ class _FreeRunEvaluation:
         eval_ema=values, seconds_per_evaluation=seconds
     )
 
+
 class NonFiniteLossError(RuntimeError):
   """A training step's loss, gradient or update was not finite."""
 
