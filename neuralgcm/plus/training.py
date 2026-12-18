@@ -1,4 +1,4 @@
-"""Training of a `Model` on rollouts, by optimizing its parameters.
+"""Training of a model on rollouts, by optimizing its parameters.
 
 A training step initializes an ensemble of model states for each sample of a
 batch, steps the states forward, observes them at the times of the targets and
@@ -25,7 +25,7 @@ import jax
 from jax import checkpoint_policies
 from jax.ad_checkpoint import checkpoint_name  # pylint: disable=g-importing-member
 import jax.numpy as jnp
-from neuralgcm.plus import model as model_lib
+from neuralgcm.plus import model_api
 import numpy as np
 import optax
 from terrax.core import coordinates
@@ -39,7 +39,7 @@ from terrax.training import data_loading
 from terrax.training import train_utils
 from terrax.training import trainer as terrax_trainer
 
-Datasets = dict[str, dict[str, cx.Field]]
+Datasets = model_api.Datasets
 LossEvaluator = (
     evaluators.Evaluator
     | evaluators.FlattenedEvaluator
@@ -228,7 +228,7 @@ def _leading(
 
 
 def rollout_aggregations(
-    model: model_lib.Model,
+    model: model_api.ModelABC,
     inputs: Datasets,
     forcings: Datasets,
     rng: cx.Field,
@@ -245,9 +245,8 @@ def rollout_aggregations(
   timedelta 0 described by `queries_spec`. Each evaluator evaluates each
   observation, and its aggregations of all observations are summed.
 
-  Prognostics, predictions and targets are sharded by the 'horizontal'
-  schema of `mesh`. Terrax's `RolloutTrainer` also constrains the sharding of
-  the model context, which here is left to XLA.
+  States are sharded by `mesh` as the model's `shard_state` constrains them,
+  and predictions and targets by the 'horizontal' schema of `mesh`.
 
   Args:
     model: The model to roll out.
@@ -284,9 +283,7 @@ def rollout_aggregations(
   model_observe = _vectorized(lambda m, *args: m.observe(*args), axes, mesh)
 
   def step(model, state, forcings):
-    state = model_step(model, state, forcings)
-    prognostics = mesh.with_sharding_constraint(state.prognostics, 'horizontal')
-    return dataclasses.replace(state, prognostics=prognostics)
+    return model.shard_state(model_step(model, state, forcings), mesh)
 
   def observe(model, state, queries, forcings):
     prediction = model_observe(model, state, queries, forcings)
@@ -349,7 +346,7 @@ def rollout_aggregations(
 
 
 def rollout_loss(
-    model: model_lib.Model,
+    model: model_api.ModelABC,
     inputs: Datasets,
     forcings: Datasets,
     rng: cx.Field,
@@ -382,7 +379,7 @@ def rollout_loss(
 # Merges parameters and other states into copies of a model and a processing
 # of observations, see `Trainer._split`.
 _Merge = Callable[
-    [nnx.State, object], tuple[model_lib.Model, transforms.TransformABC]
+    [nnx.State, object], tuple[model_api.ModelABC, transforms.TransformABC]
 ]
 EvalStepFn = Callable[
     [nnx.State, int | jax.Array, Datasets, Datasets],
@@ -392,7 +389,7 @@ EvalStepFn = Callable[
 
 @dataclasses.dataclass(frozen=True)
 class Trainer:
-  """Trains the parameters of a `Model` on ensemble rollouts.
+  """Trains the parameters of a model on ensemble rollouts.
 
   Attributes:
     optimizer: Optimizer of the model's parameters.
@@ -438,7 +435,7 @@ class Trainer:
   def _replicated(self, tree):
     return train_utils.ensure_replicated(tree, mesh=self.mesh.spmd_mesh)
 
-  def _split(self, model: model_lib.Model) -> tuple[_Merge, nnx.State]:
+  def _split(self, model: model_api.ModelABC) -> tuple[_Merge, nnx.State]:
     """Returns a function merging parameters into copies of modules.
 
     nnx transforms refuse modules from outer traces, so jitted functions take
@@ -468,7 +465,7 @@ class Trainer:
 
     return merge, self._replicated((non_params, process_state))
 
-  def init(self, model: model_lib.Model) -> TrainState:
+  def init(self, model: model_api.ModelABC) -> TrainState:
     """Returns the state of training starting from the parameters of `model`."""
     params = self._replicated(nnx.state(model, nnx.Param))
     return self._replicated(
@@ -492,7 +489,7 @@ class Trainer:
     )
     return cx.field(keys, batch_axis, self.ensemble_axis)
 
-  def train_step_fn(self, model: model_lib.Model) -> TrainStepFn:
+  def train_step_fn(self, model: model_api.ModelABC) -> TrainStepFn:
     """Returns a jitted function taking one optimizer step on `model`.
 
     The function takes the training state, the index of the step, from which
@@ -568,7 +565,7 @@ class Trainer:
 
   def eval_step_fn(
       self,
-      model: model_lib.Model,
+      model: model_api.ModelABC,
       evaluations: Sequence[LossEvaluator],
       queries_spec: data_specs.QueriesSpec,
   ) -> EvalStepFn:

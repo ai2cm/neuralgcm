@@ -25,6 +25,7 @@ from neuralgcm.plus import forcings as forcings_lib
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import initializers as initializers_lib
 from neuralgcm.plus import learned_physics as learned_physics_lib
+from neuralgcm.plus import model_api
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import model_units as model_units_lib
 from neuralgcm.plus import operators as operators_lib
@@ -107,7 +108,7 @@ def _maybe_remat(fn: StepFn, remat: bool) -> StepFn:
 
 
 @final
-class Model(nnx.Module):
+class Model(model_api.ModelABC[ModelState]):
   """Hybrid atmosphere model advancing an explicit `ModelState`.
 
   Usage::
@@ -393,6 +394,17 @@ class Model(nnx.Module):
       for k, obs in observed.items():
         outputs[NONDIM_PREFIX + k] = obs
     return {k: outputs[k] for k in queries}
+
+  def shard_state(
+      self, state: ModelState, mesh: parallelism.Mesh
+  ) -> ModelState:
+    """Returns `state` with prognostics sharded by `mesh`.
+
+    Prognostics are constrained to the 'horizontal' schema of `mesh`. The
+    sharding of the random field states and the water budget is left to XLA.
+    """
+    prognostics = mesh.with_sharding_constraint(state.prognostics, 'horizontal')
+    return dataclasses.replace(state, prognostics=prognostics)
 
 
 @dataclasses.dataclass
