@@ -48,13 +48,17 @@ Bulk path — fidelity notes (``fesom_bulk.c``).
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax.numpy as jnp
+import numpy as np
 
 from . import ops
 from .config import VCPW
 from .mesh import Mesh
+
+if TYPE_CHECKING:                       # avoids a circular import
+    from .surface_forcing import StepForcing
 
 
 def raw_element_stress(mesh: Mesh, tau0: float = 0.05, Ly_factor: float = 2.0):
@@ -245,6 +249,26 @@ class BulkFluxes(NamedTuple):
     water_flux: jnp.ndarray         # evap − prec_rain − prec_snow (m/s, +up)
     stress_node_surf: jnp.ndarray   # cd·ρ_air·|Δu|·Δu at nodes (N/m²)
     stress_surf: jnp.ndarray        # node→elem mean-of-3 (N/m²)
+
+
+#: The StepForcing fields holding the air's heights, named as bulk_surface_fluxes' keywords.
+AIR_HEIGHT_FIELDS = ("z_wind", "z_tair", "z_shum")
+
+
+def air_heights(sf: StepForcing) -> dict[str, jnp.ndarray]:
+    """The heights ``sf`` sets, as keywords for :func:`bulk_surface_fluxes`; unset ones keep its 10 m default."""
+    return {name: getattr(sf, name) for name in AIR_HEIGHT_FIELDS if getattr(sf, name) is not None}
+
+
+def check_air_heights(sf: StepForcing) -> None:
+    """Raise ValueError if a height ``sf`` sets is not finite and positive (it would make the fluxes NaN).
+    Needs concrete values, so call it outside jit."""
+    for name, value in air_heights(sf).items():
+        z = np.asarray(value)
+        bad = np.flatnonzero(~(np.isfinite(z) & (z > 0.0)))
+        if bad.size:
+            where = f" at step {bad[0]} ({bad.size} bad)" if z.ndim else ""
+            raise ValueError(f"StepForcing.{name} must be finite and positive, got {z.flat[bad[0]]}{where}")
 
 
 def bulk_surface_fluxes(mesh: Mesh, u_air, v_air, shum, shortwave, longwave, Tair,
