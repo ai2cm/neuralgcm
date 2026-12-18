@@ -20,8 +20,7 @@ config must also match the model the training run trained, as the run's record o
 config, `ngcm_tools.scoring.model_config_check`): on a mismatch, or if the run keeps no wandb id or wandb cannot
 give its record, scoring stops unless --allow-model-config-mismatch, and the outcome is recorded as the wandb
 config's `model_config_check`. A plus training checkpoint's model is built from the `config.yaml` its run keeps
-beside its checkpoints, with dinosaur's Fourier transforms as matmuls as its training ran them
-(`ngcm_tools.scoring.plus_forecasts`). The scores
+beside its checkpoints (`ngcm_tools.scoring.plus_forecasts`). The scores
 (`ngcm_tools.scoring.metrics`) are written to OUTPUT_DIR (local or gs://): `skill.nc` (RMSE, ensemble-mean
 RMSE, CRPS and global-mean bias by field and lead), `scores_per_start.nc` (the area means of each start date)
 and `bias_maps.nc` (forecast minus ERA5 at days 1, 3 and 7).
@@ -309,10 +308,6 @@ def main() -> None:
       'model_config_source': config_source,
       # whether a fallback config matched the training run's model on wandb (`model_config_check`)
       'model_config_check': config_check,
-      # dinosaur's Fourier transforms: matmuls for plus checkpoints, as they trained (`plus_forecasts`)
-      'fourier_transforms': (
-          'matmul' if args.plus_checkpoints_dir else 'default'
-      ),
       'use_ema': not args.released,
       'training_run_id': training_run_id,
       'start_dates': [start.isoformat() for start in starts],
