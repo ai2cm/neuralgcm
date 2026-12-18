@@ -163,10 +163,16 @@ class LatitudeConfig(FeatureConfig):
     return _constant_feature(feature_transforms.LatitudeFeatures(context.grid))
 
 
-@FEATURES.register('radiation')
+@FEATURES.register('toa_insolation')
 @dataclasses.dataclass
-class RadiationConfig(FeatureConfig):
-  """Incoming top-of-atmosphere solar radiation at the input time."""
+class ToaInsolationConfig(FeatureConfig):
+  """Incoming solar radiation at the top of the atmosphere.
+
+  The instantaneous flux at the time of the inputs, computed from that time
+  and each column's longitude and latitude, and divided by its largest value
+  over a year, so it is between 0 and 1 and zero at night. Its field is
+  named `radiation`, the name terrax gives it.
+  """
 
   def build(self, name, context):
     return _constant_feature(

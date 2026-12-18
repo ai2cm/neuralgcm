@@ -59,19 +59,19 @@ class ComponentFeaturesConfigTest(absltest.TestCase):
 
   def test_feature_names_lists_groups_then_names(self):
     config = components.ComponentFeaturesConfig(
-        groups=['surface', 'static'], names=['radiation']
+        groups=['surface', 'static'], names=['toa_insolation']
     )
     groups = {'static': ['lon_lat', 'orography'], 'surface': ['land_sea_mask']}
     self.assertEqual(
         config.feature_names('Physics', groups, reserved=()),
-        ['land_sea_mask', 'lon_lat', 'orography', 'radiation'],
+        ['land_sea_mask', 'lon_lat', 'orography', 'toa_insolation'],
     )
 
   def test_feature_names_without_groups_are_names(self):
-    config = components.ComponentFeaturesConfig(names=['radiation'])
+    config = components.ComponentFeaturesConfig(names=['toa_insolation'])
     self.assertEqual(
         config.feature_names('Physics', {'static': ['lon_lat']}, reserved=()),
-        ['radiation'],
+        ['toa_insolation'],
     )
 
   def test_duplicate_group_raises(self):

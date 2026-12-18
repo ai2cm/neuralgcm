@@ -31,7 +31,7 @@ model:
   orography: {correction_scale: 63.71}
   features:
     lon_lat: {type: latitude}
-    radiation: {type: radiation}
+    toa_insolation: {type: toa_insolation}
     orography: {type: orography}
     orography_grad: {type: orography_gradients}
     surface_covariates: {type: land_sea_mask}
@@ -51,7 +51,7 @@ model:
   # under `features.groups` to read its features, ahead of any it lists under
   # `features.names`.
   feature_groups:
-    common: [lon_lat, radiation, orography, orography_grad, surface_covariates, learned_surface_features]
+    common: [lon_lat, toa_insolation, orography, orography_grad, surface_covariates, learned_surface_features]
   learned_physics:
     network: &epd_384 {type: epd, config: {hidden_size: 384, num_process_blocks: 5}}
     tendency_scales: physics_tendency
