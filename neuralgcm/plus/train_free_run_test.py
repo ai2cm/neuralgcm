@@ -268,7 +268,9 @@ class ResumeTest(absltest.TestCase):
     # is resumed by the same config with a free run added.
     root = self.create_tempdir().full_path
     config = _config(
-        root, stages=[{'steps': 4, 'rollout': '2h'}], checkpoint_every=1
+        root,
+        stages=[{'steps': 4, 'rollout': '2h'}],
+        checkpoints={'save_every': 1},
     )
     run = train.TrainConfig.from_dict(config).build()
     run = dataclasses.replace(
@@ -358,10 +360,16 @@ class FreeRunConfigTest(absltest.TestCase):
         self._assert_raises(message, **changes)
 
   def test_free_run_must_fit_training(self):
-    keep = dict(self.config, checkpoint_every=2, keep_checkpoint_every=4)
+    preserve = dict(
+        self.config, checkpoints={'save_every': 2, 'preserve_every': 4}
+    )
     cases = [
-        ('multiple of checkpoint_every 2', None, dict(cadence=3)),
-        ('multiple of keep_checkpoint_every 4', keep, dict(cadence=2)),
+        ('multiple of checkpoints.save_every 2', None, dict(cadence=3)),
+        (
+            'multiple of checkpoints.preserve_every 4',
+            preserve,
+            dict(cadence=2),
+        ),
         (
             'not a multiple of the model timestep',
             None,
@@ -385,7 +393,7 @@ class FreeRunConfigTest(absltest.TestCase):
             ),
         ),
     ]
-    config = dict(self.config, checkpoint_every=2)
+    config = dict(self.config, checkpoints={'save_every': 2})
     for message, base, changes in cases:
       with self.subTest(message):
         self._assert_raises(message, base or config, **changes)
