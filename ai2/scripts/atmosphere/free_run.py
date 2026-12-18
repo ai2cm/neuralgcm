@@ -2,7 +2,6 @@
 forced by ERA5's observed sea surface, to test its stability; and logs it to Weights & Biases as an inference run.
 
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
-      [--model-config CONFIG.json] [--allow-model-config-mismatch]
   python ai2/scripts/atmosphere/free_run.py OUTPUT_DIR --released CKPT.pkl
       [--name NAME] [--start 2020-01-01T00] [--days 366] [--seeds 0,1,2,3,4,5] [--chunk-days 61]
       [--wandb-entity ENTITY --wandb-project PROJECT] [--allow-unreproducible | --no-wandb]
@@ -12,8 +11,7 @@ Each seed's run (`ngcm_tools.free_run`) assimilates ERA5 at `--start` and advanc
 nearest-filled for the released model, as Google's demo fills them), to `--days` or to the first 6-hourly output
 that is not finite, whichever is first. Every field the model is observed in (all 37 pressure levels) is checked at
 every output. The model runs `--chunk-days` per jitted call, carrying its state, with float32 matmuls at
-`--matmul-precision` (default highest). The model is built and checked as score_checkpoint.py builds it (`--model-config`,
-`--allow-model-config-mismatch`).
+`--matmul-precision` (default highest). The model is built as score_checkpoint.py builds it.
 
 Written to OUTPUT_DIR (local or gs://): `seed{N}/timeseries.nc` (6-hourly area-weighted global means of T850, Z500,
 6 h precipitation and, where the model has it, 2 m temperature; the mean 850 hPa zonal wind over 5S-5N, 160-250E;
@@ -39,7 +37,6 @@ from ngcm_tools import free_run
 from ngcm_tools import jobs
 from ngcm_tools import provenance
 from ngcm_tools.scoring import forecasts
-from ngcm_tools.scoring import model_config_check
 from ngcm_tools.scoring import wandb_logging
 import pandas as pd
 
@@ -70,21 +67,6 @@ def main() -> None:
       '--step',
       type=int,
       help='the training step to run (with --checkpoints-dir)',
-  )
-  parser.add_argument(
-      '--model-config',
-      help=(
-          'a JSON model config to restore into if the run has lost its own'
-          ' (with --checkpoints-dir); default the stored demo config'
-      ),
-  )
-  parser.add_argument(
-      '--allow-model-config-mismatch',
-      action='store_true',
-      help=(
-          'restore into the fallback model config even if it differs from the'
-          " training run's model on wandb, or that cannot be checked"
-      ),
   )
   parser.add_argument(
       '--group', help="the wandb group: the training run's name"
@@ -136,15 +118,8 @@ def main() -> None:
   args = parser.parse_args()
   if args.checkpoints_dir and args.step is None:
     parser.error('--checkpoints-dir needs --step')
-  if args.released and (
-      args.step is not None
-      or args.model_config
-      or args.allow_model_config_mismatch
-  ):
-    parser.error(
-        '--step, --model-config and --allow-model-config-mismatch are for'
-        ' --checkpoints-dir'
-    )
+  if args.released and args.step is not None:
+    parser.error('--step is for --checkpoints-dir')
   if args.days < 1 or args.chunk_days < 1:
     parser.error('--days and --chunk-days must be at least 1')
 
@@ -177,18 +152,9 @@ def main() -> None:
         forecasts.load_released_model(args.released), data, surface
     )
     name = args.name or 'google-' + pathlib.PurePath(args.released).stem
-    model_config_source = model_config_outcome = None
   else:
-    check_fallback = model_config_check.FallbackCheck(
-        entity,
-        project,
-        training_run_id,
-        allow_mismatch=args.allow_model_config_mismatch,
-    )
-    model, model_config_source, model_config_outcome = (
-        forecasts.model_from_training_checkpoint(
-            args.checkpoints_dir, args.step, check_fallback, args.model_config
-        )
+    model = forecasts.model_from_training_checkpoint(
+        args.checkpoints_dir, args.step
     )
     runner = free_run.training_runner(model, data, surface)
     name = (
@@ -199,8 +165,6 @@ def main() -> None:
       'model': 'released' if args.released else 'training_checkpoint',
       'checkpoint_path': args.released or args.checkpoints_dir,
       'step': args.step,
-      'model_config_source': model_config_source,
-      'model_config_check': model_config_outcome,
       'use_ema': not args.released,
       'training_run_id': training_run_id,
       'start': start.isoformat(),
