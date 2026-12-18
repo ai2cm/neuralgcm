@@ -21,6 +21,7 @@ from neuralgcm.plus import build_context as build_context_lib
 from neuralgcm.plus import components as components_lib
 from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import fixers as fixers_lib
 from neuralgcm.plus import forcings as forcings_lib
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import initializers as initializers_lib
@@ -405,6 +406,8 @@ class ModelComponents:
       every other prognostic.
     water_budget: Diagnoses the water budget of every atmosphere step, if
       any.
+    state_fixers: Adjust the state at the end of every atmosphere step, in
+      order.
     operators: Observation operators on nondimensional prognostics.
     assimilation_corrections: Learned corrections of assimilation sources,
       keyed by source name.
@@ -414,6 +417,7 @@ class ModelComponents:
 
   learned_physics: components_lib.Component
   water_budget: water_budget_lib.WaterBudget | None
+  state_fixers: list[fixers_lib.StateFixer]
   operators: dict[str, operators_lib.Operator]
   assimilation_corrections: dict[str, initializers_lib.AssimilationCorrection]
   random_fields: dict[str, random_fields_lib.RandomField]
@@ -442,6 +446,9 @@ class ModelConfig:
     water_budget: The water budget diagnosed in every atmosphere step, if
       any.
       Operators that constrain precipitation or evaporation need it.
+    state_fixers: Fixers adjusting the state after the dynamical core in
+      every atmosphere step, in the order they are applied, see `fixers`.
+      Each type may be given once.
     operators: Observation operators, by dataset key.
     prognostics_data_key: Key of the prognostics dataset read at
       initialization and of the operator observing prognostics.
@@ -469,6 +476,9 @@ class ModelConfig:
       dataclasses.field(default_factory=dict)
   )
   water_budget: water_budget_lib.WaterBudgetConfig | None = None
+  state_fixers: list[fixers_lib.StateFixerSelector] = dataclasses.field(
+      default_factory=list
+  )
   operators: dict[str, operators_lib.OperatorSelector] = dataclasses.field(
       default_factory=dict
   )
@@ -528,6 +538,19 @@ class ModelConfig:
       operator.feature_names(name, self.feature_groups)
     for name, source in self.assimilation_sources.items():
       source.feature_names(name, self.feature_groups)
+    self._check_state_fixers()
+
+  def _check_state_fixers(self):
+    types = [f.type for f in self.state_fixers]
+    if duplicates := sorted({t for t in types if types.count(t) > 1}):
+      raise ValueError(f'State fixers {duplicates} are given more than once.')
+    conserved = set(self.dycore.conserve_global_mean)
+    for fixer in self.state_fixers:
+      if both := sorted(fixer.adjusted_prognostics & conserved):
+        raise ValueError(
+            f'State fixer {fixer.type!r} adjusts {both}, whose global mean'
+            ' dycore.conserve_global_mean holds fixed; use one or the other.'
+        )
 
   def build(
       self,
@@ -609,6 +632,7 @@ class ModelConfig:
     return ModelComponents(
         learned_physics=self.learned_physics.build(features, context),
         water_budget=water_budget,
+        state_fixers=[f.build(context, operators) for f in self.state_fixers],
         operators=operators,
         assimilation_corrections={
             name: correction
@@ -665,6 +689,7 @@ class ModelConfig:
         ),
         timestep=timesteps.physics_timestep,
         water_budget=components.water_budget,
+        state_fixers=components.state_fixers,
     )
     corrections = components.assimilation_corrections
     if unknown := set(corrections) - set(self.assimilation_sources):

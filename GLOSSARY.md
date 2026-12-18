@@ -152,6 +152,16 @@ no simulation state.
 one dataset of forcings. The model slices the forcings at the time of each
 call and passes the values to the components that declare the reads.
 
+**State fixer** (`fixers.StateFixer`, `state_fixers` in a model config): a
+correction applied to the prognostics at the end of every atmosphere step,
+after the dynamical core and on the model grid, to restore a global quantity
+the step should conserve, such as global dry air mass. It compares the state
+with a value computed from the prognostics at the start of the step.
+
+**Dry air mass**: the mass of air excluding its moisture species, the tracers
+whose mass is water, such as specific humidity. A column's dry air mass is
+the integral over pressure of one minus their sum, divided by gravity.
+
 **Model units** (`ModelUnits`): sim units together with the physical units of
 each variable entering or leaving the model. Datasets and queries whose keys
 start with `nondim_` are in sim units instead.

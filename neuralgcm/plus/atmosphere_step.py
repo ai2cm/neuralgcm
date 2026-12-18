@@ -1,4 +1,4 @@
-"""One step of the atmosphere: learned physics and the dynamical core.
+"""One step of the atmosphere: learned physics, the dynamical core and fixers.
 
 It is not called a physics step because in atmospheric science "physics"
 means the subgrid-scale processes alone, and this step also integrates the
@@ -8,11 +8,13 @@ which learned physics is evaluated.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import final
 
 from flax import nnx
 from neuralgcm.plus import components as components_lib
 from neuralgcm.plus import dycore as dycore_lib
+from neuralgcm.plus import fixers as fixers_lib
 from neuralgcm.plus import forcings as forcings_lib
 from neuralgcm.plus import prognostics as prognostics_lib
 from neuralgcm.plus import random_fields as random_fields_lib
@@ -34,7 +36,10 @@ class AtmosphereStep(nnx.Module):
      and the prognostics at T;
   3. integrates the tendencies with the dynamical core, which adds the
      resolved dynamics over its own substeps and holds the learned
-     tendencies fixed, and sets `time` to T + timestep.
+     tendencies fixed;
+  4. applies the state fixers in order, on the model grid, each comparing
+     the state with a value computed from the prognostics at T, and sets
+     `time` to T + timestep.
 
   Time convention: prognostics are snapshots, tendencies and the water
   budget belong to a step. A step from T to T + timestep uses the tendencies
@@ -51,6 +56,7 @@ class AtmosphereStep(nnx.Module):
       dycore: dycore_lib.DynamicalCore,
       timestep: np.timedelta64,
       water_budget: water_budget_lib.WaterBudget | None,
+      state_fixers: Sequence[fixers_lib.StateFixer],
   ):
     """Initializes the step.
 
@@ -60,11 +66,14 @@ class AtmosphereStep(nnx.Module):
       dycore: Integrates tendencies over one physics timestep.
       timestep: Duration of one step, the physics timestep.
       water_budget: Diagnoses the water budget of the step, if any.
+      state_fixers: Adjust the state after the dynamical core, on the model
+        grid, given the prognostics at the start of the step, in order.
     """
     self.learned_physics = learned_physics
     self.dycore = dycore
     self.timestep = timestep
     self.water_budget = water_budget
+    self.state_fixers = nnx.data(list(state_fixers))
 
   @property
   def forcing_reads(self) -> tuple[forcings_lib.ForcingRead, ...]:
@@ -130,6 +139,8 @@ class AtmosphereStep(nnx.Module):
       )
     advanced = {k: v for k, v in prognostics.items() if k != 'time'}
     advanced = self.dycore.step(advanced, tendencies)
+    for fixer in self.state_fixers:
+      advanced = fixer(prognostics, advanced)
     advanced['time'] = time + self.timestep
     return advanced, water_budget_state
 
