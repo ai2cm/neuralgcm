@@ -14,6 +14,7 @@ from etils.epath import backend as epath_backend
 from flax import nnx
 from fsspec.implementations import memory
 import jax
+import jax.numpy as jnp
 from neuralgcm.plus import checkpointing
 from neuralgcm.plus import inference_checkpoint
 from neuralgcm.plus import model as model_lib
@@ -234,7 +235,8 @@ def _state(value: float) -> tuple[training.TrainState, nnx.State]:
   def tree(size):
     return nnx.State({'a': np.full(size, value, np.float32)})
 
-  skipped_steps = np.asarray(value, np.int32)
+  # A jax scalar, as training's count is.
+  skipped_steps = jnp.asarray(value, jnp.int32)
   state = training.TrainState(
       tree(2), (tree(3), tree(4)), tree(5), skipped_steps
   )
