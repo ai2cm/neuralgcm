@@ -77,7 +77,7 @@
  },
  "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/decode/kernel": {
   "dtype": "float32",
-  "sha256": "195e069ad001798d82f556aa1b97b8d69ead1b67e10cec87a8e8c22f07a1c4d2",
+  "sha256": "7eede26d06c258c990c5cf2013b2bce33d085ad6dbf5a843adb56255ce118a61",
   "shape": [
    8,
    8
@@ -92,7 +92,7 @@
  },
  "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/encode/kernel": {
   "dtype": "float32",
-  "sha256": "2a8efaae5be85d5ef1296005e48706391553531a65632ff1ed0a2b9ce2ea71a5",
+  "sha256": "98840bc936f0020657242dbfbde8a9adaf8c1c998454a7fc006b2bc68fdac555",
   "shape": [
    3,
    8
@@ -107,7 +107,7 @@
  },
  "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/process_blocks/0/layers/0/kernel": {
   "dtype": "float32",
-  "sha256": "73473c7ff1e4768def3cf9e240345ec3283bf9ba3454176741bf9f8b328ccfcf",
+  "sha256": "20432421fb141a84032d248b5a6a1b45f94c7e5064788c7b0469daff525e07af",
   "shape": [
    8,
    8
@@ -122,7 +122,7 @@
  },
  "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/process_blocks/0/layers/1/kernel": {
   "dtype": "float32",
-  "sha256": "c2fd0d553924ef6ee6e6c501a441d91a6bcca44642ff4e51a963808440c91588",
+  "sha256": "b5bbd522e4d188eb9b3090783f16ef73ee007b58462314bf2611447516945e5a",
   "shape": [
    8,
    8
@@ -137,7 +137,7 @@
  },
  "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/process_blocks/0/layers/2/kernel": {
   "dtype": "float32",
-  "sha256": "ccc83d17f90ffba6ef75ae72f9a8a76cabf13bbde23dba8c117e61758bce36ef",
+  "sha256": "52b5e9b4819e306278586f473886cd15fc1b1405e83d0db6862c26f122291697",
   "shape": [
    8,
    8
@@ -152,7 +152,7 @@
  },
  "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/process_blocks/0/layers/3/kernel": {
   "dtype": "float32",
-  "sha256": "b1756615ae673970fc93a89180f3529e01055981501f69e1d13088d253da2b4d",
+  "sha256": "90cc957b338d46803664b64a6379b845ad9f9d589dff8351a267546bbf876631",
   "shape": [
    8,
    8
@@ -197,7 +197,7 @@
  },
  "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/decode/kernel": {
   "dtype": "float32",
-  "sha256": "c562e2ba7145aa87b8846d7d8fe69590d426a76821fbb4ba677f72974f98e7db",
+  "sha256": "e18477ee5331362ca5a20113c2a7808fc5a3923f3700b1f298eb5045df5be6aa",
   "shape": [
    8,
    8
@@ -212,7 +212,7 @@
  },
  "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/encode/kernel": {
   "dtype": "float32",
-  "sha256": "676992c36af1d2cdd465df522b8a3a6073cd009858ac39023b9b80525ed49b56",
+  "sha256": "c57316232d8582e429625d655e96d29b887be18c45c5bdd00c4e6c92d44e7091",
   "shape": [
    2,
    8
@@ -227,7 +227,7 @@
  },
  "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/process_blocks/0/layers/0/kernel": {
   "dtype": "float32",
-  "sha256": "fa63e5cd7b305ff66708020c0d073a37a7119b54555c19ee91398d4701526236",
+  "sha256": "6f78d35650a75a01c631f486b8403d6bd7a3c789e8b2b66749d75e829f5d5017",
   "shape": [
    8,
    8
@@ -242,7 +242,7 @@
  },
  "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/process_blocks/0/layers/1/kernel": {
   "dtype": "float32",
-  "sha256": "8e6a239dc3c61d1c1dc2137c74ee63a6f2c7f23b0a75f13b271658ff6e4b4150",
+  "sha256": "bfee3e44ca57010948b1eaf353f8fc09d09089f02508d6e13d36ea48fcee3f11",
   "shape": [
    8,
    8
@@ -257,7 +257,7 @@
  },
  "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/process_blocks/0/layers/2/kernel": {
   "dtype": "float32",
-  "sha256": "069ff1599770db1e552aaef63b0b8ed10875f53bda4543579a20122068593491",
+  "sha256": "63a6301b26d716a2ce4ebca664aba8e71a6e5fb330c38accd8b0182717786801",
   "shape": [
    8,
    8
@@ -272,7 +272,7 @@
  },
  "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/process_blocks/0/layers/3/kernel": {
   "dtype": "float32",
-  "sha256": "2c06c1768b74231d810cf5961d03cb96cbbc612f9e0d121c851b35aa9de36bf3",
+  "sha256": "a9c0919ccda8681ed19936b01105d74641f65257f28fbc5c892e08487ccf972a",
   "shape": [
    8,
    8
@@ -743,7 +743,7 @@
  },
  "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/decode/kernel": {
   "dtype": "float32",
-  "sha256": "cca0a7cc725495de01af4f8476b35895912c589c645b91fff4add6aaae851243",
+  "sha256": "7ca39774eb1a37d044afee70ba8a1ade69e1aa5dffdde762b19cdb1486b78b84",
   "shape": [
    8,
    33
@@ -758,7 +758,7 @@
  },
  "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/encode/kernel": {
   "dtype": "float32",
-  "sha256": "113dabcf0eb70d416bda2fde144857f11cc4909d66ca56f8d1ab813457478fe5",
+  "sha256": "a1f6fd79f7886f2483167d706819a09efbc3556605a88f6611e7402dbbe126b9",
   "shape": [
    163,
    8
@@ -773,7 +773,7 @@
  },
  "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/process_blocks/0/layers/0/kernel": {
   "dtype": "float32",
-  "sha256": "b20400961f0cff60dda49fcee530821ab49918aec0fecfd68b7a070e7ec9b934",
+  "sha256": "75977efe86e85ea66d162dafdfcd50980d3d863e66116083c21e35a296e7c6c5",
   "shape": [
    8,
    8
@@ -788,7 +788,7 @@
  },
  "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/process_blocks/0/layers/1/kernel": {
   "dtype": "float32",
-  "sha256": "c7f3945bbe5922c203c73d1e8b440d373f804cc225dbc7fd6d213f43230f2c4e",
+  "sha256": "32dfbd6ba932dcc452243033d283dab58438e541f790a415d9cc8ff72cc450db",
   "shape": [
    8,
    8
@@ -803,7 +803,7 @@
  },
  "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/process_blocks/0/layers/2/kernel": {
   "dtype": "float32",
-  "sha256": "15ab8a3feed075706a4a72cbde98c8dc92534e32f0853eb3c4e02d8ace8b0d77",
+  "sha256": "93ff7750ac4c9c43ef11222f4c5f317a59f3868d0c8eb3447885759f1428ab3d",
   "shape": [
    8,
    8
@@ -818,7 +818,7 @@
  },
  "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/process_blocks/0/layers/3/kernel": {
   "dtype": "float32",
-  "sha256": "087228adbb884e03a9d4e6d98523aca15bd181f91a8972e8986fd700e73b2e4c",
+  "sha256": "7f87c0c5b030d2e12f668ceca50975115dc5304349703732b3e63f563a4bbdf4",
   "shape": [
    8,
    8
@@ -878,7 +878,7 @@
  },
  "initializer/initializers/1/orography/orography": {
   "dtype": "float32",
-  "sha256": "4800312e560b745a2208e1a9627e633e52dcf18fe85fa69e4292bcf5952d8c3d",
+  "sha256": "a486ae541e62b4a7ce20630f10ac6eb445651b09885578cf74ea7d9c977c89d8",
   "shape": [
    32,
    17
@@ -1319,7 +1319,7 @@
  },
  "operators/era5:pressure/correction/tower/tower/neural_net/decode/kernel": {
   "dtype": "float32",
-  "sha256": "c39acd81e53521f2502f8ec5b3392cf64602f500ffebde7cf1105e3254b813a3",
+  "sha256": "87aa76b6d8cc11f67d81160fd52cee0f446f00843bb65fd0f4ff890df961be79",
   "shape": [
    8,
    25
@@ -1334,7 +1334,7 @@
  },
  "operators/era5:pressure/correction/tower/tower/neural_net/encode/kernel": {
   "dtype": "float32",
-  "sha256": "f5141a180ca656fcc621608193e25084b6100739142b66c89cadf986fa0c8b27",
+  "sha256": "617f2eed4243ffdce41416fc09f39b7aa0bdf04334f953d9132a848da8187ff5",
   "shape": [
    134,
    8
@@ -1349,7 +1349,7 @@
  },
  "operators/era5:pressure/correction/tower/tower/neural_net/process_blocks/0/layers/0/kernel": {
   "dtype": "float32",
-  "sha256": "794254ed0e3786629a43e51e21a3b20068218f711d1b2499c9d53146e3deb78b",
+  "sha256": "604671aa68d08c71169ea01b77cbece89c95565330d8a7a9e573a8516ca58c69",
   "shape": [
    8,
    8
@@ -1364,7 +1364,7 @@
  },
  "operators/era5:pressure/correction/tower/tower/neural_net/process_blocks/0/layers/1/kernel": {
   "dtype": "float32",
-  "sha256": "318a4847a00b167c94ce695853b5767db802f9f4eabbfe6253d26eabd504ba89",
+  "sha256": "13f0a774dd667597a00eb893751dc540cd5badba37092f848c9c324983acaa06",
   "shape": [
    8,
    8
@@ -1379,7 +1379,7 @@
  },
  "operators/era5:pressure/correction/tower/tower/neural_net/process_blocks/0/layers/2/kernel": {
   "dtype": "float32",
-  "sha256": "521676762393df77302df62065cb341982261ba96a03c0ced745519a2a6e8af8",
+  "sha256": "9a056481b3aede2aef7188b70c72e93623f587780023017b77c14504279d6c72",
   "shape": [
    8,
    8
@@ -1394,7 +1394,7 @@
  },
  "operators/era5:pressure/correction/tower/tower/neural_net/process_blocks/0/layers/3/kernel": {
   "dtype": "float32",
-  "sha256": "f8f1818c6a13344d9f7cb2c59d6fc7a7c0f87085a05e4faa033848b8d5460178",
+  "sha256": "5fc17532103a15eea2ee2b3dac3bba75c22ec5f143172ed377473670b1e78a1f",
   "shape": [
    8,
    8
