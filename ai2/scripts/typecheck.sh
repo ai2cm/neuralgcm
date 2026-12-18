@@ -68,11 +68,6 @@ check_args=(
   # resolve through site-packages; point it at their sources directly.
   --search-path . --search-path external/coordax
   --search-path external/dinosaur --search-path external/terrax
-  # Excludes given here replace the ones in pyproject.toml instead of adding to
-  # them, so the first repeats upstream's. The second is ours: upstream checks
-  # neuralgcm/legacy (apart from its reference_code), which has about 160
-  # errors in our environment.
-  --project-excludes '**/*_test.py' --project-excludes 'neuralgcm/legacy/**'
 )
 
 (cd "$tmp/base" && $pyrefly check "${check_args[@]}" \
