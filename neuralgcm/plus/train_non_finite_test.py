@@ -42,7 +42,7 @@ def _run(
       'evals': [],
       'wandb': None,
       'stages': [{'steps': 3, 'rollout': '2h'}],
-      'checkpoint_every': 1,
+      'checkpoints': {'save_every': 1},
   } | changes
   run = train.TrainConfig.from_dict(config).build()
 
