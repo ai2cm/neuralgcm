@@ -858,6 +858,24 @@ class ModelTest(parameterized.TestCase):
     self.assertEqual(set(model.forcings_spec), {_FORCING_KEY})
     self.assertEqual(set(model.forcings_spec[_FORCING_KEY]), {_SST, 'time'})
 
+  def test_initial_forcings_are_those_the_initializer_reads(self):
+    # The atmosphere step of both models reads the forcing; only the
+    # assimilation correction of the second reads it when the state is
+    # initialized.
+    uncorrected = _build(separate_dycore=False)
+    corrected = _build(separate_dycore=False, source=_source())
+    self.assertEqual(set(uncorrected.forcings_spec), {_FORCING_KEY})
+    self.assertEqual(set(uncorrected.initial_forcings_spec), set())
+    self.assertEqual(set(corrected.initial_forcings_spec), {_FORCING_KEY})
+
+  def test_observation_forcings_are_those_each_operator_reads(self):
+    # The atmosphere step reads the forcing; no operator does.
+    model = _build(separate_dycore=False)
+    self.assertNotEmpty(model.operators)
+    self.assertEqual(
+        model.observation_forcings_spec, {key: {} for key in model.operators}
+    )
+
   def test_ambiguous_initial_inputs_raise(self):
     model = _build(separate_dycore=False)
     grids = test_utils.small_grids(False)

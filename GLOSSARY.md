@@ -203,3 +203,9 @@ space and time, the model's source of stochasticity, declared once by name
 and read by the learned components that list it. Components read a sample,
 the field's values on the model grid; a field read by several components
 gives all of them the same sample.
+
+**Coupled model**, **component** and **coupling** (`coupled.CoupledModel`):
+a coupled model steps several named component models, such as an atmosphere
+and an ocean, in the order they are listed. A coupling supplies one forcing
+dataset of a target component with observations of a source component, taken
+once the source is initialized and after each of its steps, in place of data.

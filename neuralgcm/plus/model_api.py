@@ -47,6 +47,26 @@ class ModelABC(nnx.Module, abc.ABC, Generic[StateT]):
   def forcings_spec(self) -> Specs:
     """Specs of the forcings that the model reads."""
 
+  @property
+  @abc.abstractmethod
+  def initial_forcings_spec(self) -> Specs:
+    """Specs of the forcings that `initial_state` reads.
+
+    These are among `forcings_spec`. A model coupling this one to others
+    initializes the models that supply these forcings first.
+    """
+
+  @property
+  @abc.abstractmethod
+  def observation_forcings_spec(self) -> Mapping[str, Specs]:
+    """Specs of the forcings that `observe` reads, by data key of the query.
+
+    The keys are the data keys that `observe` answers for training targets.
+    A model coupling this one to others sends each query to the model with
+    its data key, so these keys must differ between coupled models, and
+    observes a model once the forcings of the query are supplied.
+    """
+
   @abc.abstractmethod
   def initial_state(
       self, inputs: Datasets, forcings: Datasets, rng: cx.Field

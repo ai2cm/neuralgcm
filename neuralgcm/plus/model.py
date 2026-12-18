@@ -231,6 +231,29 @@ class Model(model_api.ModelABC[ModelState]):
     """Returns the samples of the named random fields in `states`."""
     return random_fields_lib.random_samples(self._fields(names), states)
 
+  @property
+  def initial_forcings_spec(
+      self,
+  ) -> dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]:
+    """Specs of the forcings that the initializer reads."""
+    return forcings_lib.forcings_spec(self.initializer.forcing_reads)
+
+  @property
+  def observation_forcings_spec(
+      self,
+  ) -> dict[
+      str, dict[str, dict[str, cx.Coordinate | data_specs.CoordLikeSpec]]
+  ]:
+    """Specs of the forcings that each operator reads, by operator key.
+
+    `observe` also answers these keys prefixed with `'nondim_'` and the
+    `'diagnostics'` key, which every model has and so are left out.
+    """
+    return {
+        key: forcings_lib.forcings_spec(operator.forcing_reads)
+        for key, operator in self.operators.items()
+    }
+
   def initial_state(
       self, inputs: dict[str, State], forcings: Forcings, rng: cx.Field
   ) -> ModelState:
