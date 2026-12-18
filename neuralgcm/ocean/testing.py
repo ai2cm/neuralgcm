@@ -82,7 +82,7 @@ class LightStepper(stepper_lib.OceanStepper):
       elements: int,
       levels: int,
       dt: np.timedelta64 = np.timedelta64(600, 's'),
-      dtype: jnp.dtype = jnp.float32,
+      dtype: jax.typing.DTypeLike = jnp.float32,
   ):
     """Builds the stepper.
 
