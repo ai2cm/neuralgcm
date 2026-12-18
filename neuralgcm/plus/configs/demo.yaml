@@ -5,8 +5,8 @@
 #     --remat all
 #
 # The --remat flag rematerializes all parts of rollouts as the demo does, which saves memory in the backward pass, see
-# training.RematConfig. The demo's other parallelism, ensembles sharded over 2 devices, is what train.py derives on an
-# even number of devices.
+# training.RematConfig. The demo's other parallelism, ensembles sharded over 2 devices, is what train.py derives for
+# batches of 4 on 8 devices.
 #
 # Model data is written by `python -m neuralgcm.plus.scripts.make_demo_model_data`.
 # demo_test_utils.py checks this model against the demo's at test resolution,

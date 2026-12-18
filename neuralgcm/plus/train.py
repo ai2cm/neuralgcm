@@ -11,8 +11,11 @@ Sharding over devices and rematerialization depend on the devices of a
 launch, not the experiment, so they are flags rather than part of the
 configuration, see `Parallelism`: ``--z_shards``, ``--x_shards``,
 ``--y_shards``, ``--field_partitions`` and ``--remat``, e.g. ``--remat all``
-or ``--remat step,observe``. Ensembles are sharded over as many devices as
-their size allows, and batches over the rest.
+or ``--remat step,observe``. Each ensemble stays on one device when the
+batch sizes allow it, and is otherwise split over as few devices as they need.
+The layout of the batch axis sets the order and grouping of training samples,
+so a launch whose layout differs from another's draws samples from the same
+data in a different order and does not reproduce it exactly.
 
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
 checkpoints of the training state and of the model's normalization statistics
@@ -37,7 +40,8 @@ this is how to find the code for an old checkpoint.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Mapping, Sequence
 import copy
 import dataclasses
 import functools
@@ -706,14 +710,30 @@ class CalibrationConfig:
 class Parallelism:
   """Sharding and rematerialization of training on the devices of a launch.
 
-  These options trade memory for speed on particular devices, and change
-  results only by rounding, so they are set at launch rather than in
-  `TrainConfig`: one config runs on different systems.
+  These options trade memory for speed on particular devices, so they are
+  set at launch rather than in `TrainConfig`: one config runs on different
+  systems. They change results by rounding, and, where they change the size of
+  the batch axis, by the order of samples: terrax's data loader reads one
+  stream of samples per device of the batch axis, each seeded by its index,
+  so batches are drawn from the same samples but grouped and ordered
+  differently, and a run does not reproduce one on another layout exactly.
 
   Devices form a mesh of `batch`, `ensemble`, `z`, `x` and `y` axes, as
   terrax's `RolloutTrainer` shards, see terrax's `create_spmd_mesh`. The
-  ensemble axis has the most devices that divide both the ensemble size and
-  the devices not on the z, x and y axes, and the batch axis has the rest.
+  devices not on the z, x and y axes are split between the batch and ensemble
+  axes. Among the numbers of devices that divide both the ensemble size and
+  these devices, the ensemble axis has the fewest that leave a batch axis
+  dividing every batch size, see `TrainConfig.batch_sizes`. If none does, it
+  has the most, and `batch_size_per_device` raises for the batches that do not
+  divide over the batch axis. So each device holds whole ensembles whenever
+  the batch sizes allow it, and then cross-member terms of the loss, such as the
+  pairs of members of the CRPS, need no communication between devices.
+  Memory per device is about the same either way: each device holds the same
+  number of members' activations, and inputs and forcings, which are per
+  sample and copied over the ensemble axis, take no more. For example, 8 devices with
+  ensembles of 2 form a batch axis of 8 for batches of 8 samples, and a batch
+  axis of 4 and an ensemble axis of 2 for batches of 4.
+
   Fields are sharded by schemas of partitions of their dimensions over axes of
   the mesh: their `batch` and `ensemble` dimensions over the axes of the same
   names, and other dimensions as `field_partitions` describes.
@@ -757,8 +777,21 @@ class Parallelism:
               ' a z, x or y axis.'
           )
 
-  def build(self, ensemble_size: int) -> parallelism.Mesh:
-    """Returns the mesh of all devices, for ensembles of `ensemble_size`."""
+  def build(
+      self, ensemble_size: int, batch_sizes: Collection[int]
+  ) -> parallelism.Mesh:
+    """Returns the mesh of all devices.
+
+    Args:
+      ensemble_size: Number of ensemble members of each sample.
+      batch_sizes: Number of samples of each batch sharded over the mesh, over
+        all devices.
+    """
+    if not batch_sizes:
+      raise ValueError(
+          'The mesh needs the batch sizes sharded over it to lay out its'
+          ' batch and ensemble axes, got none.'
+      )
     spatial_shards = self.z_shards * self.x_shards * self.y_shards
     devices, remainder = divmod(jax.device_count(), spatial_shards)
     if remainder or not devices:
@@ -766,8 +799,18 @@ class Parallelism:
           f'{jax.device_count()} devices cannot be divided into z, x and y'
           f' axes of {self.z_shards}, {self.x_shards} and {self.y_shards}.'
       )
+    most_shards = math.gcd(ensemble_size, devices)
+    ensemble_shards = next(
+        (
+            shards
+            for shards in range(1, most_shards + 1)
+            if most_shards % shards == 0
+            and all(size % (devices // shards) == 0 for size in batch_sizes)
+        ),
+        most_shards,
+    )
     spmd_mesh = terrax_trainer.create_spmd_mesh(
-        ensemble_shards=math.gcd(ensemble_size, devices),
+        ensemble_shards=ensemble_shards,
         z_shards=self.z_shards,
         x_shards=self.x_shards,
         y_shards=self.y_shards,
@@ -1049,6 +1092,15 @@ class TrainConfig:
   def from_dict(cls, config: dict) -> TrainConfig:
     return dacite.from_dict(cls, config, config=dacite.Config(strict=True))
 
+  def batch_sizes(self) -> list[int]:
+    """Returns the number of samples of each batch sharded over the mesh.
+
+    These are the batches of every stage and of every evaluation, including
+    the evaluation of the loss. Calibration steps samples without a batch
+    axis, so it shards no batch.
+    """
+    return [self.data.batch_size, *(e.batch_size for e in self.evals)]
+
   def build(self, options: Parallelism | None = None) -> Training:
     """Returns the training this config describes.
 
@@ -1058,12 +1110,10 @@ class TrainConfig:
         rematerialization.
     """
     options = options or Parallelism()
-    mesh = options.build(self.ensemble_size)
+    mesh = options.build(self.ensemble_size, self.batch_sizes())
+    logging.info('Parallelism mesh: %s.', mesh.spmd_mesh)
     # Checks that batches divide over the devices before loading anything.
-    for batch_size in [
-        self.data.batch_size,
-        *(e.batch_size for e in self.evals),
-    ]:
+    for batch_size in self.batch_sizes():
       batch_size_per_device(batch_size, mesh)
     model_data = self.model_data.load()
     model = self.model.build(mesh, model_data, nnx.Rngs(self.seed))

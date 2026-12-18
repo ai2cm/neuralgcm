@@ -106,7 +106,8 @@ def _canonical(spec):
 
 def _demo_mesh() -> parallelism.Mesh:
   """Returns the mesh train.py derives for the demo on the test's devices."""
-  return train.Parallelism().build(DEMO_TRAINING['ensemble_size'])
+  config = train.TrainConfig.from_dict(DEMO_TRAINING)
+  return train.Parallelism().build(config.ensemble_size, config.batch_sizes())
 
 
 T = TypeVar('T')
@@ -641,9 +642,9 @@ class DemoParityTest(absltest.TestCase):
     self.assertEqual(checkpoints.preserve_every, demo_config.keep_every_n_steps)
 
   def test_parallelism(self):
-    # The demo shards ensembles over 2 devices by default, as train.py does on
-    # an even number of devices such as the test's 8. The demo's mesh above
-    # has one ensemble shard, so that it fits on any number of devices.
+    # The demo shards ensembles over 2 devices by default, as train.py does
+    # for the demo's batches of 4 on the test's 8 devices. The demo's mesh
+    # above has one ensemble shard, so that it fits on any number of devices.
     mesh = _demo_mesh()
     assert mesh.spmd_mesh is not None
     demo_shards = (
@@ -827,26 +828,53 @@ class DemoCalibrationTest(absltest.TestCase):
 
 class ParallelismTest(absltest.TestCase):
 
-  def test_shards_ensembles_over_devices_they_divide(self):
-    # The test's 8 devices.
-    cases = {
-        (2, 1): {'batch': 4, 'ensemble': 2, 'z': 1, 'x': 1, 'y': 1},
-        (3, 1): {'batch': 8, 'ensemble': 1, 'z': 1, 'x': 1, 'y': 1},
-        (4, 2): {'batch': 1, 'ensemble': 4, 'z': 1, 'x': 2, 'y': 1},
-    }
-    for (ensemble_size, x_shards), shape in cases.items():
-      with self.subTest(ensemble_size=ensemble_size, x_shards=x_shards):
-        mesh = train.Parallelism(x_shards=x_shards).build(ensemble_size)
-        assert mesh.spmd_mesh is not None
-        self.assertEqual(dict(mesh.spmd_mesh.shape), shape)
-        self.assertEqual(
-            mesh.field_partitions['horizontal'],
-            {'batch': 'batch', 'ensemble': 'ensemble'},
-        )
+  def _assert_shape(
+      self, parallelism_options, ensemble_size, batch_sizes, **expected
+  ):
+    """Asserts the mesh shape on the test's 8 devices, unset axes being 1."""
+    mesh = parallelism_options.build(ensemble_size, batch_sizes)
+    assert mesh.spmd_mesh is not None
+    shape = dict(batch=1, ensemble=1, z=1, x=1, y=1) | expected
+    self.assertEqual(dict(mesh.spmd_mesh.shape), shape)
+
+  def test_keeps_ensembles_on_one_device_when_batches_allow(self):
+    # Batches of 8 and 16 divide over all 8 devices on the batch axis.
+    self._assert_shape(train.Parallelism(), 2, [8, 16], batch=8)
+    # With batches of 4, 4 of the 8 devices fit on the batch axis, so
+    # ensembles of 2 split over the other 2. Ensembles of 4 split over 2
+    # devices too, rather than over the 4 that divide them and the devices.
+    self._assert_shape(train.Parallelism(), 2, [8, 4], batch=4, ensemble=2)
+    self._assert_shape(train.Parallelism(), 4, [8, 4], batch=4, ensemble=2)
+    # Ensembles of 1, and of 3, which shares no divisor but 1 with 8, are
+    # never split.
+    self._assert_shape(train.Parallelism(), 1, [8], batch=8)
+    self._assert_shape(train.Parallelism(), 3, [8], batch=8)
+
+  def test_spatial_shards_leave_fewer_devices_for_batches(self):
+    # 2 x shards leave 4 of the 8 devices for the batch and ensemble axes.
+    options = train.Parallelism(x_shards=2)
+    self._assert_shape(options, 2, [4], batch=4, x=2)
+    self._assert_shape(options, 2, [2], batch=2, ensemble=2, x=2)
+    self._assert_shape(options, 4, [1], batch=1, ensemble=4, x=2)
+    mesh = options.build(2, [4])
+    self.assertEqual(
+        mesh.field_partitions['horizontal'],
+        {'batch': 'batch', 'ensemble': 'ensemble'},
+    )
+
+  def test_batches_that_cannot_divide_over_devices_raise(self):
+    # No batch axis of 8 or 4 devices divides 6 samples. The mesh splits
+    # ensembles of 2 over as many devices as it can, leaving a batch axis of
+    # 4 devices.
+    mesh = train.Parallelism().build(2, [8, 6])
+    with self.assertRaisesRegex(
+        ValueError, 'Batch size 6 is not a multiple of the 4 devices'
+    ):
+      train.batch_size_per_device(6, mesh)
 
   def test_too_many_spatial_shards_raises(self):
     with self.assertRaisesRegex(ValueError, 'cannot be divided'):
-      train.Parallelism(x_shards=3).build(2)
+      train.Parallelism(x_shards=3).build(2, [8])
 
   def test_invalid_options_raise(self):
     cases: dict[str, dict[str, Any]] = {
@@ -886,7 +914,8 @@ class ParallelismTest(absltest.TestCase):
         pass
 
   def test_batch_size_per_device(self):
-    mesh = train.Parallelism().build(2)
+    # A batch axis of 4 devices, with ensembles of 2 split over the others.
+    mesh = train.Parallelism().build(2, [4])
     self.assertEqual(train.batch_size_per_device(8, mesh), 2)
     with self.assertRaisesRegex(ValueError, 'not a multiple'):
       train.batch_size_per_device(6, mesh)
@@ -897,6 +926,51 @@ class ParallelismTest(absltest.TestCase):
     config['data']['batch_size'] = 6
     with self.assertRaisesRegex(ValueError, 'not a multiple'):
       train.TrainConfig.from_dict(config).build()
+
+  def test_evaluation_batches_split_ensembles(self):
+    # Batches of 8 alone would leave all 8 devices on the batch axis. An
+    # evaluation's batches of 4 divide over a batch axis of 4 devices at most,
+    # so ensembles of 2 split over the other 2.
+    with open(_write_config(self.create_tempdir().full_path)) as f:
+      config = yaml.safe_load(f)
+    config['data']['batch_size'] = 8
+    config['evals'][0]['batch_size'] = 4
+    train_config = train.TrainConfig.from_dict(config)
+    self._assert_shape(
+        train.Parallelism(),
+        train_config.ensemble_size,
+        train_config.batch_sizes(),
+        batch=4,
+        ensemble=2,
+    )
+    config['evals'][0]['batch_size'] = 8
+    train_config = train.TrainConfig.from_dict(config)
+    self._assert_shape(
+        train.Parallelism(),
+        train_config.ensemble_size,
+        train_config.batch_sizes(),
+        batch=8,
+    )
+
+  def test_no_batch_sizes_raise(self):
+    with self.assertRaisesRegex(ValueError, 'batch sizes'):
+      train.Parallelism().build(2, [])
+
+  def test_mesh_divides_batches_of_stages_and_evaluations(self):
+    # Batches of 8 alone would leave all 8 devices on the batch axis. With
+    # batches of 6 too, no batch axis divides both, so ensembles of 2 split
+    # over 2 devices, and the batch axis of 4 cannot divide 6, whether the
+    # stages or the evaluation have the batches of 6.
+    with open(_write_config(self.create_tempdir().full_path)) as f:
+      config = yaml.safe_load(f)
+    for data_size, eval_size in [(8, 6), (6, 8)]:
+      with self.subTest(data=data_size, eval=eval_size):
+        config['data']['batch_size'] = data_size
+        config['evals'][0]['batch_size'] = eval_size
+        with self.assertRaisesRegex(
+            ValueError, 'Batch size 6 is not a multiple of the 4 devices'
+        ):
+          train.TrainConfig.from_dict(config).build()
 
 
 class EvalConfigTest(absltest.TestCase):
