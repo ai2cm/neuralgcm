@@ -1,10 +1,10 @@
 """7-day forecasts from neuralgcm.plus training checkpoints, scored as the demo-config checkpoints are.
 
-A plus training run (`python -m neuralgcm.plus.train`, launched through ai2/scripts/plus/run_patched.py) keeps its
-`TrainConfig` as `config.yaml` in its experiment directory and saves orbax checkpoints of the leaves of its training
-state and the model's normalization statistics in `checkpoints/`. `model_from_plus_checkpoint` rebuilds the model
-from that config, unsharded as the trainer's evaluations roll it out, and restores a checkpoint's moving average of
-parameters (`TrainState.ema_params`, which the trainer's evaluations and free runs use) and its statistics.
+A plus training run (`python -m neuralgcm.plus.train`) keeps its `TrainConfig` as `config.yaml` in its experiment
+directory and saves orbax checkpoints of the leaves of its training state and the model's normalization statistics in
+`checkpoints/`. `model_from_plus_checkpoint` rebuilds the model from that config, unsharded as the trainer's evaluations
+roll it out, and restores a checkpoint's moving average of parameters (`TrainState.ema_params`, which the trainer's
+evaluations and free runs use) and its statistics.
 
 `PlusCheckpointForecaster` rolls the model out through plus's own API, as the trainer's free run does
 (`neuralgcm.plus.free_run`): `Model.initial_state` from the start's inputs, `Model.step` to each 6-hourly lead, and
@@ -13,9 +13,6 @@ parameters (`TrainState.ema_params`, which the trainer's evaluations and free ru
 which must be the scorer's, as the free run reads them. The demo-config forecaster instead runs terrax's inference
 API (`terrax.core.api.forecast_steps`), which cannot run plus's terrax adapter: the adapter's forcings and key are
 left as shapes there. The forecast's layout, regridding check and lead-0 accumulations are `forecasts.scored_layout`'s.
-
-The trainer runs with dinosaur's Fourier transforms as matmuls (`ngcm_tools.fourier_matmul`, applied by
-run_patched.py); `PlusCheckpointForecaster` applies the same patch before it builds the model.
 """
 
 import functools
@@ -32,7 +29,6 @@ from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import train
 from neuralgcm.plus import training
 from ngcm_tools import era5
-from ngcm_tools import fourier_matmul
 from ngcm_tools.scoring import fields
 from ngcm_tools.scoring import forecasts
 import numpy as np
@@ -217,7 +213,6 @@ class PlusCheckpointForecaster(forecasts.Forecaster):
     Raises:
       ValueError: the run's ERA5 stores are not the scorer's (`ngcm_tools.era5.STORES`).
     """
-    fourier_matmul.use_matmul_fourier_transforms()
     self.config = run_config(checkpoints_dir)
     stores = self.config.data.datasets
     for key, scored in _DATA_KEYS.items():
