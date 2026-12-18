@@ -48,13 +48,17 @@ Bulk path — fidelity notes (``fesom_bulk.c``).
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax.numpy as jnp
+import numpy as np
 
 from . import ops
 from .config import VCPW
 from .mesh import Mesh
+
+if TYPE_CHECKING:                       # avoids a circular import
+    from .surface_forcing import StepForcing
 
 
 def raw_element_stress(mesh: Mesh, tau0: float = 0.05, Ly_factor: float = 2.0):
@@ -175,7 +179,7 @@ def ncar_ocean_fluxes_mode(tair_C, shum, u_wind, v_wind, T_oc_C, u_w, v_w,
         psi_h = jnp.where(zeta > 0.0, -5.0 * zeta, psi_h_un)
         return psi_m, psi_h
 
-    for _ in range(BULK_N_ITTS):
+    for it in range(BULK_N_ITTS):
         cd_rt = jnp.sqrt(cd)
         ustar = cd_rt * u                                  # L-Y 7a
         tstar = (ch / cd_rt) * (t10 - ts)                  # L-Y 7b
@@ -208,6 +212,9 @@ def ncar_ocean_fluxes_mode(tair_C, shum, u_wind, v_wind, T_oc_C, u_w, v_w,
         xx = (jnp.log(z_wind / 10.0) - psi_h_u) / BULK_VONKARM
         ch = ch_n10 / (1.0 + ch_n10 * xx / cd_n10_rt) * jnp.sqrt(cd / cd_n10)
         ce = ce_n10 / (1.0 + ce_n10 * xx / cd_n10_rt) * jnp.sqrt(cd / cd_n10)
+        if it < BULK_N_ITTS - 1:             # gpu.bulk_iter_barrier (ops.iteration_barrier)
+            cd, ch, ce, cd_n10_rt, u10, t10, q10, tv = ops.iteration_barrier(
+                "FESOM_BULK_ITER_BARRIER", cd, ch, ce, cd_n10_rt, u10, t10, q10, tv)
 
     return cd, ce, ch
 
@@ -242,6 +249,26 @@ class BulkFluxes(NamedTuple):
     water_flux: jnp.ndarray         # evap − prec_rain − prec_snow (m/s, +up)
     stress_node_surf: jnp.ndarray   # cd·ρ_air·|Δu|·Δu at nodes (N/m²)
     stress_surf: jnp.ndarray        # node→elem mean-of-3 (N/m²)
+
+
+#: The StepForcing fields holding the air's heights, named as bulk_surface_fluxes' keywords.
+AIR_HEIGHT_FIELDS = ("z_wind", "z_tair", "z_shum")
+
+
+def air_heights(sf: StepForcing) -> dict[str, jnp.ndarray]:
+    """The heights ``sf`` sets, as keywords for :func:`bulk_surface_fluxes`; unset ones keep its 10 m default."""
+    return {name: getattr(sf, name) for name in AIR_HEIGHT_FIELDS if getattr(sf, name) is not None}
+
+
+def check_air_heights(sf: StepForcing) -> None:
+    """Raise ValueError if a height ``sf`` sets is not finite and positive (it would make the fluxes NaN).
+    Needs concrete values, so call it outside jit."""
+    for name, value in air_heights(sf).items():
+        z = np.asarray(value)
+        bad = np.flatnonzero(~(np.isfinite(z) & (z > 0.0)))
+        if bad.size:
+            where = f" at step {bad[0]} ({bad.size} bad)" if z.ndim else ""
+            raise ValueError(f"StepForcing.{name} must be finite and positive, got {z.flat[bad[0]]}{where}")
 
 
 def bulk_surface_fluxes(mesh: Mesh, u_air, v_air, shum, shortwave, longwave, Tair,

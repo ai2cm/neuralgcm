@@ -1,10 +1,10 @@
 """7-day forecasts from neuralgcm.plus training checkpoints, scored as the demo-config checkpoints are.
 
-A plus training run (`python -m neuralgcm.plus.train`, launched through ai2/scripts/plus/run_patched.py) keeps its
-`TrainConfig` as `config.yaml` in its experiment directory and saves orbax checkpoints of the leaves of its training
-state and the model's normalization statistics in `checkpoints/`. `model_from_plus_checkpoint` rebuilds the model
-from that config, unsharded as the trainer's evaluations roll it out, and restores a checkpoint's moving average of
-parameters (`TrainState.ema_params`, which the trainer's evaluations and free runs use) and its statistics.
+A plus training run (`python -m neuralgcm.plus.train`) keeps its `TrainConfig` as `config.yaml` in its experiment
+directory and saves orbax checkpoints of the leaves of its training state and the model's normalization statistics in
+`checkpoints/`. `model_from_plus_checkpoint` rebuilds the model from that config, unsharded as the trainer's evaluations
+roll it out, and restores a checkpoint's moving average of parameters (`TrainState.ema_params`, which the trainer's
+evaluations and free runs use) and its statistics.
 
 `PlusCheckpointForecaster` rolls the model out through plus's own API, as the trainer's free run does
 (`neuralgcm.plus.free_run`): `Model.initial_state` from the start's inputs, `Model.step` to each 6-hourly lead, and
@@ -13,9 +13,6 @@ parameters (`TrainState.ema_params`, which the trainer's evaluations and free ru
 which must be the scorer's, as the free run reads them. The demo-config forecaster instead runs terrax's inference
 API (`terrax.core.api.forecast_steps`), which cannot run plus's terrax adapter: the adapter's forcings and key are
 left as shapes there. The forecast's layout, regridding check and lead-0 accumulations are `forecasts.scored_layout`'s.
-
-The trainer runs with dinosaur's Fourier transforms as matmuls (`ngcm_tools.fourier_matmul`, applied by
-run_patched.py); `PlusCheckpointForecaster` applies the same patch before it builds the model.
 """
 
 import functools
@@ -32,7 +29,6 @@ from neuralgcm.plus import nnx_adapter
 from neuralgcm.plus import train
 from neuralgcm.plus import training
 from ngcm_tools import era5
-from ngcm_tools import fourier_matmul
 from ngcm_tools.scoring import fields
 from ngcm_tools.scoring import forecasts
 import numpy as np
@@ -106,18 +102,47 @@ def _upgrade_time_slices(config):
   return upgraded
 
 
+def _upgrade_checkpoints(config: dict) -> dict:
+  """`config`, with checkpoint settings in the schema of `train.CheckpointConfig` if written in the one before it.
+
+  Runs before main's #57 wrote top-level `checkpoint_every` and `keep_checkpoint_every` (unset by default); since,
+  they are `checkpoints: {save_every, preserve_every}`, with the same meanings, and the old keys fail to parse.
+
+  Raises:
+    ValueError: `config` has both the old keys and `checkpoints`.
+  """
+  old = {
+      'checkpoint_every': 'save_every',
+      'keep_checkpoint_every': 'preserve_every',
+  }
+  if not old.keys() & config.keys():
+    return config
+  if 'checkpoints' in config:
+    raise ValueError(
+        'the config has both checkpoints and'
+        f' {sorted(old.keys() & config.keys())}'
+    )
+  upgraded = {key: value for key, value in config.items() if key not in old}
+  upgraded['checkpoints'] = {
+      new: config[key] for key, new in old.items() if key in config
+  }
+  return upgraded
+
+
 def run_config(checkpoints_dir: str) -> train.TrainConfig:
   """The config of the plus training run whose `checkpoints` directory is `checkpoints_dir`.
 
-  A config written before the grids' schema (`_upgrade_grids`) or the time slices' (`_upgrade_time_slices`) changed is
-  read in the current one.
+  A config written before the grids' schema (`_upgrade_grids`), the time slices' (`_upgrade_time_slices`) or the
+  checkpoint settings' (`_upgrade_checkpoints`) changed is read in the current one.
   """
   path = epath.Path(checkpoints_dir.rstrip('/')).parent / CONFIG_FILE
   if not path.exists():
     raise FileNotFoundError(
         f'no {CONFIG_FILE} beside {checkpoints_dir}: not a plus training run'
     )
-  config = _upgrade_time_slices(yaml.safe_load(path.read_text()))
+  config = _upgrade_checkpoints(
+      _upgrade_time_slices(yaml.safe_load(path.read_text()))
+  )
   config['model']['grids'] = _upgrade_grids(config['model']['grids'])
   return train.TrainConfig.from_dict(config)
 
@@ -143,6 +168,8 @@ def model_from_plus_checkpoint(
   statistics = nnx.state(model, nnx_adapter.NORMALIZATION_STATISTICS)
   with ocp.CheckpointManager(
       checkpoints_dir,
+      # `train._restore` reads the checkpoint's metadata before restoring it
+      item_handlers=ocp.StandardCheckpointHandler(),
       options=ocp.CheckpointManagerOptions(read_only=True),
   ) as manager:
     if step not in manager.all_steps():
@@ -162,13 +189,11 @@ def restore(
     checkpoints_dir: str, step: int
 ) -> tuple[train.TrainConfig, model_lib.Model, dict[str, xarray.Dataset]]:
   """The config, the model restored at `step` (`model_from_plus_checkpoint`) and the opened ERA5 datasets of the plus
-  training run whose `checkpoints` directory is `checkpoints_dir`, with dinosaur's Fourier transforms as matmuls, as
-  the trainer ran them.
+  training run whose `checkpoints` directory is `checkpoints_dir`.
 
   Raises:
     ValueError: the run's ERA5 stores are not the scorer's (`ngcm_tools.era5.STORES`).
   """
-  fourier_matmul.use_matmul_fourier_transforms()
   config = run_config(checkpoints_dir)
   stores = config.data.datasets
   for key, scored in _DATA_KEYS.items():

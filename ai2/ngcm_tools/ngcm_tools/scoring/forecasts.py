@@ -5,35 +5,27 @@ Each forecaster gives one 6-hourly forecast from a start date and a random seed,
 `TrainingCheckpointForecaster` restores a demo-config training checkpoint (ai2cm/neuralgcm_ocean_temp's
 `scripts/atmosphere/run_demo_config.py`)
 with its EMA weights, through terrax's model API, building the model from the config the run keeps beside its
-checkpoints or, where the run has lost it, from a stored one (`model_config_source`) once that is checked to be the
-model the run trained (`model_config_check`); `ReleasedModelForecaster` runs a checkpoint of Google's released
-NeuralGCM (Kochkov et al. 2024) through neuralgcm's legacy API.
+checkpoints; `ReleasedModelForecaster` runs a checkpoint of Google's released NeuralGCM (Kochkov et al. 2024) through
+neuralgcm's legacy API.
 `ensemble_forecasts` runs a forecaster's members from each start date. `Era5` reads the forecasts' inputs and the
 ERA5 they are compared with, from the stores the demo config trains on (`ngcm_tools.era5`).
 """
 
 import abc
-from collections.abc import Callable, Iterable, Iterator
-import json
-import logging
+from collections.abc import Iterable, Iterator
 import pickle
 
 import coordax
 from dinosaur import jax_numpy_utils as dinosaur_jax_numpy_utils
 from dinosaur import xarray_utils as dinosaur_xarray_utils
 from etils import epath
-import fiddle as fdl
-from flax import nnx
 import jax
 import neuralgcm
 from ngcm_tools import era5
 from ngcm_tools.scoring import fields
-from ngcm_tools.scoring import model_config_check
 import numpy as np
-import orbax.checkpoint as ocp
 import pandas as pd
 from terrax.core import api
-from terrax.core import checkpointing as model_checkpointing
 from terrax.core import coordinates
 from terrax.core import xarray_utils
 from terrax.training import checkpointing
@@ -44,16 +36,6 @@ _STEPS = len(fields.LEAD_HOURS) - 1
 # ERA5's ocean surface, which every model takes as dynamic inputs (forcings)
 SEA_SURFACE_VARIABLES = fields.OCEAN_VARIABLES
 
-# The model config of every demo-config run (ai2cm/neuralgcm_ocean_temp's `scripts/atmosphere/run_demo_config.py`): the serialized
-# fiddle config of `neuralgcm.training.ngcm_2_0.demo_hybrid_atmosphere_config.get_config`'s model at the neuralgcm
-# commit that repository's environment/deps.txt pins, as terrax keeps it in a run's root checkpoint metadata, copied from
-# gs://ngcm-intermediate/baseline/2026-11-30-NeuralGCM-demo-batch2/demo-batch2-seed42/checkpoints/metadata/_ROOT_METADATA
-# (`custom_metadata['fiddle_model_config']`), stored here without indentation. Every run's copy under gs://ngcm-intermediate/baseline/ held the same
-# bytes on 2026-12-08, the Adam and Muon runs' alike: the optimizer is not part of the model's config.
-DEMO_MODEL_CONFIG = epath.Path(__file__).with_name('demo_model_config.json')
-# `model_config_source`'s names for the config a run keeps and for `DEMO_MODEL_CONFIG`
-CHECKPOINT_MODEL_CONFIG = 'checkpoint'
-STORED_DEMO_MODEL_CONFIG = 'stored_demo'
 # where terrax's trainer keeps the model's config in a run's root checkpoint metadata
 # (`terrax.training.checkpointing._MODEL_CONFIG_KEY`)
 _MODEL_CONFIG_KEY = 'fiddle_model_config'
@@ -187,112 +169,39 @@ def _without_accumulation_at_start(forecast: xarray.Dataset) -> xarray.Dataset:
   return forecast
 
 
-def model_config_source(
-    checkpoints_dir: str, model_config: str | None = None
-) -> str:
-  """Where the config of the model a training run's checkpoints are restored into comes from.
+def _require_model_config(checkpoints_dir: str) -> None:
+  """Raises unless a training run's checkpoints keep the config of the model they restore into.
 
   terrax's trainer keeps the model's config in the root metadata of a run's checkpoints (`metadata/_ROOT_METADATA`
   in `checkpoints_dir`), which a run resumed on gs:// loses: when the trainer restarts, orbax finds the metadata
   there, so does not write it again, and then deletes `metadata/` with the folders of unfinished checkpoints, since
   it holds no `commit_success.txt`. Training never reads it again; restoring a checkpoint needs it.
 
-  Args:
-    checkpoints_dir: a training run's `checkpoints`.
-    model_config: a JSON file of a model's serialized fiddle config, as terrax keeps it in a run's root metadata
-      (`custom_metadata['fiddle_model_config']`), to use if the run has lost its own.
-
-  Returns:
-    `CHECKPOINT_MODEL_CONFIG` if the run keeps its config. Otherwise, with a warning, `model_config` if given, else
-    `STORED_DEMO_MODEL_CONFIG` (`DEMO_MODEL_CONFIG`).
-
   Raises:
-    FileNotFoundError: `model_config` does not exist.
+    FileNotFoundError: the run keeps no model config.
   """
-  if model_config is not None and not epath.Path(model_config).exists():
-    raise FileNotFoundError(f'no model config at {model_config}')
   with checkpointing.read_only_manager(checkpoints_dir) as manager:
     kept = _MODEL_CONFIG_KEY in (manager.metadata().custom_metadata or {})
-  if kept:
-    if model_config is not None:
-      logging.warning(
-          '%s keeps its model config: restoring into it, not into %s',
-          checkpoints_dir,
-          model_config,
-      )
-    return CHECKPOINT_MODEL_CONFIG
-  source = model_config or STORED_DEMO_MODEL_CONFIG
-  logging.warning(
-      '%s keeps no model config (its metadata/_ROOT_METADATA is missing):'
-      ' restoring into %s',
-      checkpoints_dir,
-      model_config or f'the stored demo config, {DEMO_MODEL_CONFIG}',
-  )
-  return source
-
-
-def _restore_ema_params(
-    model: api.Model, checkpoints_dir: str, step: int
-) -> api.Model:
-  """`model`, its parameters set to the EMA weights at `step` and its other saved variables restored.
-
-  Restores as `terrax.training.checkpointing.model_from_training_checkpoint` does into the model it builds from the
-  run's own config, which it cannot be given. orbax raises if the checkpoint's parameters do not have the tree
-  structure and shapes of `model`'s.
-  """
-  state = model_checkpointing.split_model_state_for_saving(model)
-  items = {'ema_params': ocp.args.StandardRestore(state.params)}
-  has_non_params = bool(jax.tree.leaves(state.non_params))
-  if has_non_params:
-    items['non_params'] = ocp.args.StandardRestore(state.non_params)
-  with checkpointing.read_only_manager(checkpoints_dir) as manager:
-    restored = manager.restore(step, args=ocp.args.Composite(**items))
-  nnx.update(model, restored['ema_params'])
-  if has_non_params:
-    nnx.update(model, restored['non_params'])
-  return model
-
-
-# a check of a fallback model config before a checkpoint is restored into it: given the config, it returns the outcome
-# to record, or raises to refuse it (`model_config_check.FallbackCheck`)
-FallbackCheck = Callable[[fdl.Buildable], str]
+  if not kept:
+    raise FileNotFoundError(
+        f'{checkpoints_dir} keeps no model config (its'
+        ' metadata/_ROOT_METADATA is missing, as after a resume on gs://), so'
+        ' its checkpoints cannot be restored'
+    )
 
 
 def model_from_training_checkpoint(
-    checkpoints_dir: str,
-    step: int,
-    check_fallback: FallbackCheck,
-    model_config: str | None = None,
-) -> tuple[api.Model, str, str]:
-  """The model at `step` of a training run, with its EMA weights, where its config came from, and how it was checked.
-
-  The model is built from the config `model_config_source` picks (given `model_config`). A config whose parameters
-  differ from the checkpoint's in tree structure or shape is refused; one that differs only in settings that hold no
-  parameters (a time step, a filter's strength) would restore without error, so a fallback config is first given to
-  `check_fallback`, which refuses it by raising.
-
-  Returns:
-    The model; the config's source (`model_config_source`); and `model_config_check.NOT_NEEDED` if the run kept its
-    own config, else what `check_fallback` returned.
+    checkpoints_dir: str, step: int
+) -> api.Model:
+  """The model at `step` of a training run, with its EMA weights, built from the config the run keeps.
 
   Raises:
-    ValueError: the checkpoint's parameters do not fit the model that config builds.
+    FileNotFoundError: the run keeps no model config (`_require_model_config`).
   """
-  source = model_config_source(checkpoints_dir, model_config)
-  if source == CHECKPOINT_MODEL_CONFIG:
-    model = checkpointing.model_from_training_checkpoint(
-        checkpoints_dir, step=step, use_ema_params=True
-    )
-    return model, source, model_config_check.NOT_NEEDED
-  path = (
-      DEMO_MODEL_CONFIG
-      if source == STORED_DEMO_MODEL_CONFIG
-      else epath.Path(source)
+  _require_model_config(checkpoints_dir)
+  return checkpointing.model_from_training_checkpoint(
+      checkpoints_dir, step=step, use_ema_params=True
   )
-  config = checkpointing.load_fiddle_json(path.read_text())
-  check = check_fallback(config)
-  model = api.Model.from_fiddle_config(config)
-  return _restore_ema_params(model, checkpoints_dir, step), source, check
 
 
 # the keys of the observation operators the demo config and neuralgcm.plus's demo config observe ERA5 by, and the
@@ -340,8 +249,7 @@ def scored_layout(
 class TrainingCheckpointForecaster(Forecaster):
   """A demo-config model restored from a training checkpoint, with its EMA weights.
 
-  The model is rebuilt from the config the trainer stores beside its checkpoints, or the one `model_config_source`
-  falls back to where the run has lost it once `check_fallback` passes it, and run through terrax's inference API
+  The model is rebuilt from the config the trainer stores beside its checkpoints and run through terrax's inference API
   (`terrax.core.api.forecast_steps`): it assimilates the pressure-level ERA5 at the start, takes ERA5's sea surface
   temperature and sea ice as dynamic inputs, and is observed every 6 h by its own ERA5 observation operators, as the
   trainer's evaluation observes it.
@@ -352,21 +260,10 @@ class TrainingCheckpointForecaster(Forecaster):
       checkpoints_dir: str,
       step: int,
       data: Era5,
-      check_fallback: FallbackCheck,
-      model_config: str | None = None,
   ):
-    """Restores the EMA weights at `step` from `checkpoints_dir`, a training run's `checkpoints`.
-
-    `model_config` is the config to build the model from if the run has lost its own, once `check_fallback` passes
-    it (`model_from_training_checkpoint`). The attributes `model_config_source` and `model_config_check` name the
-    config the model was built from and the outcome of its check.
-    """
+    """Restores the EMA weights at `step` from `checkpoints_dir`, a training run's `checkpoints`."""
     self._data = data
-    model, self.model_config_source, self.model_config_check = (
-        model_from_training_checkpoint(
-            checkpoints_dir, step, check_fallback, model_config
-        )
-    )
+    model = model_from_training_checkpoint(checkpoints_dir, step)
     self._model = api.InferenceModel.from_model_api(model)
     self._queries = observation_queries()
 

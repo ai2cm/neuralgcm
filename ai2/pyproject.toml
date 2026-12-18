@@ -13,15 +13,15 @@ dependencies = [
     "coordax[complete,tests]",
     "dinosaur[tests]",
     "terrax[tests]",
-    "fesom-jax[dev]",
     "dacite",
+    "fesom-jax[dev]",
     "fsspec",
     "gcsfs",
     "pytest-xdist",
     "pyyaml",
     "scipy",
-    "ngcm-tools",
     "wandb",
+    "ngcm-tools",
 ]
 
 [tool.uv]

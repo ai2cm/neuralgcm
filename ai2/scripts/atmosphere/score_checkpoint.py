@@ -2,7 +2,6 @@
 the v2 coupled model), on 7-day forecasts against ERA5, and logs the scores to Weights & Biases as an inference run.
 
   python ai2/scripts/atmosphere/score_checkpoint.py OUTPUT_DIR --checkpoints-dir DIR --step STEP [--group NAME]
-      [--model-config CONFIG.json] [--allow-model-config-mismatch]
   python ai2/scripts/atmosphere/score_checkpoint.py OUTPUT_DIR --plus-checkpoints-dir DIR --step STEP [--group NAME]
   python ai2/scripts/atmosphere/score_checkpoint.py OUTPUT_DIR --released CKPT.pkl
   python ai2/scripts/atmosphere/score_checkpoint.py OUTPUT_DIR --released-v2 CKPT_DIR
@@ -14,16 +13,9 @@ The forecasts (`ngcm_tools.scoring.forecasts`) run from `--n-starts` start dates
 2024-01-03 alternating 00 and 12 UTC (`forecasts.eval_start_dates`), or from the `--start-dates` given, with
 `--members` members each, with float32 matmuls at `--matmul-precision` (default highest: no TF32 on GPUs);
 `--first K` scores only the first K start dates, for a quick check. A training checkpoint's model is built from
-the config its run keeps beside its checkpoints; a run resumed on gs:// loses it, and its model is then built, with a
-warning, from `--model-config` (a serialized fiddle model config, as in a run's `metadata/_ROOT_METADATA` under
-`custom_metadata.fiddle_model_config`) or else from the demo config stored in the package
-(`forecasts.model_config_source`). A config whose parameters do not fit the checkpoint's is refused. A fallback
-config must also match the model the training run trained, as the run's record on wandb gives it (the trainer's fiddle
-config, `ngcm_tools.scoring.model_config_check`): on a mismatch, or if the run keeps no wandb id or wandb cannot
-give its record, scoring stops unless --allow-model-config-mismatch, and the outcome is recorded as the wandb
-config's `model_config_check`. A plus training checkpoint's model is built from the `config.yaml` its run keeps
-beside its checkpoints, with dinosaur's Fourier transforms as matmuls as its training ran them
-(`ngcm_tools.scoring.plus_forecasts`). Google's released v2 model (an Orbax checkpoint directory such as
+the config its run keeps beside its checkpoints (`metadata/_ROOT_METADATA`); a run that has lost it, as a run resumed
+on gs:// does, is refused. A plus training checkpoint's model is built from the `config.yaml` its run keeps beside its
+checkpoints (`ngcm_tools.scoring.plus_forecasts`). Google's released v2 model (an Orbax checkpoint directory such as
 gs://neuralgcm/models/v2.0_coupled_atm_ocean_1_4_deg; `ngcm_tools.scoring.released_v2`) runs on TL127 without
 forcings, its ocean predicted: it assimilates ARCO ERA5 regridded to TL127, each start's cached in
 `--initial-conditions-cache` and read ahead while earlier starts run, and is observed on TL63 by its own operators,
@@ -57,7 +49,6 @@ from ngcm_tools import tracking
 from ngcm_tools.scoring import fields
 from ngcm_tools.scoring import forecasts
 from ngcm_tools.scoring import metrics
-from ngcm_tools.scoring import model_config_check
 from ngcm_tools.scoring import plus_forecasts
 from ngcm_tools.scoring import released_v2
 from ngcm_tools.scoring import wandb_logging
@@ -170,21 +161,6 @@ def main() -> None:
       ),
   )
   parser.add_argument(
-      '--model-config',
-      help=(
-          'a JSON model config to restore into if the run has lost its own'
-          ' (with --checkpoints-dir); default the stored demo config'
-      ),
-  )
-  parser.add_argument(
-      '--allow-model-config-mismatch',
-      action='store_true',
-      help=(
-          'restore into the fallback model config even if it differs from the'
-          " training run's model on wandb, or that cannot be checked"
-      ),
-  )
-  parser.add_argument(
       '--group', help="the wandb group: the training run's name"
   )
   parser.add_argument('--name', help="the run's wandb name")
@@ -253,13 +229,6 @@ def main() -> None:
   released = args.released or args.released_v2
   if released and args.step is not None:
     parser.error('--step is for --checkpoints-dir or --plus-checkpoints-dir')
-  if not args.checkpoints_dir and (
-      args.model_config or args.allow_model_config_mismatch
-  ):
-    parser.error(
-        '--model-config and --allow-model-config-mismatch are for'
-        ' --checkpoints-dir'
-    )
 
   _log_progress()
   # On GPUs jax's default lets float32 matmuls run in TF32, which adds a lead-independent error to the released
@@ -298,30 +267,21 @@ def main() -> None:
         args.name
         or 'google-' + pathlib.PurePath(args.released_v2.rstrip('/')).name
     )
-    model_kind, config_source, config_check = 'released_v2', None, None
+    model_kind = 'released_v2'
   elif args.released:
     forecaster = forecasts.ReleasedModelForecaster(args.released, data)
     name = args.name or 'google-' + pathlib.PurePath(args.released).stem
-    model_kind, config_source, config_check = 'released', None, None
+    model_kind = 'released'
   elif args.plus_checkpoints_dir:
     forecaster = plus_forecasts.PlusCheckpointForecaster(
         args.plus_checkpoints_dir, args.step, data
     )
     model_kind = 'plus_training_checkpoint'
-    config_source, config_check = plus_forecasts.CONFIG_FILE, None
   else:
-    check_fallback = model_config_check.FallbackCheck(
-        entity,
-        project,
-        training_run_id,
-        allow_mismatch=args.allow_model_config_mismatch,
-    )
     forecaster = forecasts.TrainingCheckpointForecaster(
-        args.checkpoints_dir, args.step, data, check_fallback, args.model_config
+        args.checkpoints_dir, args.step, data
     )
     model_kind = 'training_checkpoint'
-    config_source = forecaster.model_config_source
-    config_check = forecaster.model_config_check
   if training_checkpoints:
     name = (
         args.name
@@ -354,15 +314,6 @@ def main() -> None:
       'model': model_kind,
       'checkpoint_path': released or training_checkpoints,
       'step': args.step,
-      # the config the model was built from: the run's own ('checkpoint'), 'stored_demo', or a --model-config file;
-      # a plus run's own config.yaml
-      'model_config_source': config_source,
-      # whether a fallback config matched the training run's model on wandb (`model_config_check`)
-      'model_config_check': config_check,
-      # dinosaur's Fourier transforms: matmuls for plus checkpoints, as they trained (`plus_forecasts`)
-      'fourier_transforms': (
-          'matmul' if args.plus_checkpoints_dir else 'default'
-      ),
       'use_ema': not released,
       'v2_spectral_precision': (
           args.v2_spectral_precision if args.released_v2 else None

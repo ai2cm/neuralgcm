@@ -18,7 +18,6 @@ from terrax.core import random_processes
 from terrax.core import transforms
 from terrax.core import typing
 
-
 T = TypeVar('T')
 
 # Pure (array-valued) simulation state of a wrapped module. Opaque to

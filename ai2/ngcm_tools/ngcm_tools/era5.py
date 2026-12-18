@@ -12,9 +12,15 @@ _DATASETS = 'gs://ngcm-intermediate/datasets'
 # 37 pressure levels; 2 m temperature, SST and sea ice among the surface fields; precipitation accumulated over the
 # 6 h ending at each time (m)
 STORES = {
-    'pressure_era5_path': f'{_DATASETS}/era5_pressure/1979-to-20260303_128x64_gauss_37-level_stride6h.zarr',
-    'surface_era5_path': f'{_DATASETS}/era5_surface/1979-to-20260303_128x64_gauss_surface_stride6h.zarr',
-    'precip_era5_path': f'{_DATASETS}/era5_surface/1979-to-20260303_128x64_gauss_total-precip-6h_stride6h.zarr',
+    'pressure_era5_path': (
+        f'{_DATASETS}/era5_pressure/1979-to-20260303_128x64_gauss_37-level_stride6h.zarr'
+    ),
+    'surface_era5_path': (
+        f'{_DATASETS}/era5_surface/1979-to-20260303_128x64_gauss_surface_stride6h.zarr'
+    ),
+    'precip_era5_path': (
+        f'{_DATASETS}/era5_surface/1979-to-20260303_128x64_gauss_total-precip-6h_stride6h.zarr'
+    ),
 }
 
 

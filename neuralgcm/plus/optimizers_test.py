@@ -1,6 +1,7 @@
 """Tests for `optimizers` and the Muon option of `train.OptimizerConfig`."""
 
 import collections
+from typing import Any
 
 from absl.testing import absltest
 from flax import nnx
@@ -78,18 +79,16 @@ class MuonDimensionNumbersTest(absltest.TestCase):
 
 class MuonOptimizerConfigTest(absltest.TestCase):
 
-  def _config(self, **changes):
-    return train.OptimizerConfig(
-        **{
-            'type': 'muon',
-            'learning_rate': 5e-4,
-            'muon_learning_rate': 1e-3,
-            'decay': train.LearningRateDecayConfig(
-                transition_begin=2, transition_steps=4, decay_rate=0.5
-            ),
-        }
-        | changes
-    )
+  def _config(self, **changes: Any) -> train.OptimizerConfig:
+    defaults: dict[str, Any] = {
+        'type': 'muon',
+        'learning_rate': 5e-4,
+        'muon_learning_rate': 1e-3,
+        'decay': train.LearningRateDecayConfig(
+            transition_begin=2, transition_steps=4, decay_rate=0.5
+        ),
+    }
+    return train.OptimizerConfig(**(defaults | changes))
 
   def test_matches_optax_muon(self):
     config = self._config()
@@ -162,7 +161,7 @@ class MuonOptimizerConfigTest(absltest.TestCase):
     grads = [jax.tree.map(lambda g: 20 * g, small), small]
     for optimizer_type in ('muon', 'adam'):
       with self.subTest(optimizer_type):
-        changes = {'type': optimizer_type}
+        changes: dict[str, Any] = {'type': optimizer_type}
         if optimizer_type == 'adam':
           changes['muon_learning_rate'] = None
         clipped = self._config(max_grad_norm=max_norm, **changes).build()
@@ -196,7 +195,8 @@ class MuonOptimizerConfigTest(absltest.TestCase):
         self.assertGreater(
             float(
                 optax.global_norm(
-                    jax.tree.map(lambda a, b: a - b, updates, unclipped)
+                    # `grads` is not empty, so the loop set both.
+                    jax.tree.map(lambda a, b: a - b, updates, unclipped)  # pyrefly: ignore[unbound-name]
                 )
             ),
             0.1 * float(optax.global_norm(unclipped)),

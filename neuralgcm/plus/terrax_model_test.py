@@ -11,6 +11,7 @@ from neuralgcm.plus import terrax_model
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
+import pytest
 from terrax.core import api
 from terrax.core import coordinates
 from terrax.core import typing
@@ -35,13 +36,15 @@ def _initialize(model: api.Model, inputs, forcings, rng) -> api.Model:
   })
   batched.update_dynamic_inputs(forcings)
   ensemble = batched.to_vectorized({typing.SimulationVariable: _ENSEMBLE})
-  ensemble.initialize_random_processes(rng)
+  # Its signature is hidden by the `ensure_unchanged_state_structure` decorator.
+  ensemble.initialize_random_processes(rng)  # pyrefly: ignore[bad-argument-count]
   ensemble.assimilate(inputs)
   return ensemble
 
 
 class TerraxModelTest(absltest.TestCase):
 
+  @pytest.mark.slow
   def test_matches_model_per_ensemble_member(self):
     model = training_test_utils.tiny_model()
     adapter = terrax_model.TerraxModel(model)
@@ -49,13 +52,18 @@ class TerraxModelTest(absltest.TestCase):
     levels = coordinates.PressureLevels(demo_test_utils.PRESSURE_LEVELS)
     inputs = {
         'era5:pressure': test_utils.pressure_level_dataset(
-            grid, levels, cx.field(jdt.to_datetime(demo_test_utils.START))
+            grid,
+            levels,
+            # coordax fields hold jax_datetime values; its signature omits them.
+            cx.field(jdt.to_datetime(demo_test_utils.START)),  # pyrefly: ignore[bad-argument-type]
         )
     }
     forcings = demo_test_utils.forcings()
     keys = jax.random.split(jax.random.key(42), _ENSEMBLE.size)
     pressure = cx.coords.compose(levels, grid)
-    queries = {'era5:pressure': {k: pressure for k in demo.CORE_PRESSURE_VARS}}
+    queries: typing.Queries = {
+        'era5:pressure': {k: pressure for k in demo.CORE_PRESSURE_VARS}
+    }
     steps = 2
 
     @nnx.jit
@@ -92,10 +100,8 @@ class TerraxModelTest(absltest.TestCase):
             result = actual[step][name]
             dims = [d for d in result.dims if d not in ('batch', 'ensemble')]
             self.assertEqual(dims, list(field.dims))
-            index = tuple(
-                {'batch': 0, 'ensemble': member}.get(d, slice(None))
-                for d in result.dims
-            )
+            positions: dict[str | None, int] = {'batch': 0, 'ensemble': member}
+            index = tuple(positions.get(d, slice(None)) for d in result.dims)
             # The adapter runs the members batched, which reorders float32
             # operations. Values near the kinks of the model's networks
             # amplify that at a few points to differences beyond 5% of a

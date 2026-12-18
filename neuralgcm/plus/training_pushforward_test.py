@@ -12,6 +12,7 @@ from neuralgcm.plus import train
 from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
+import pytest
 from terrax.core import coordinates
 from terrax.metrics import aggregation
 from terrax.metrics import evaluators
@@ -110,6 +111,7 @@ class PushforwardTest(absltest.TestCase):
     _, _, zero = self._loss_fn(np.timedelta64(0, 's'))
     np.testing.assert_array_equal(zero(params, self.inputs), default())
 
+  @pytest.mark.slow
   def test_scores_only_targets_after_pushforward(self):
     loss, _, _ = self._loss_fn(PUSHFORWARD)
     expected = loss()
@@ -149,6 +151,7 @@ class PushforwardTest(absltest.TestCase):
     nan_after, _, _ = self._loss_fn(PUSHFORWARD, replaced(False))
     self.assertTrue(np.isnan(nan_after()))
 
+  @pytest.mark.slow
   def test_no_gradient_through_pushforward(self):
     pushforward = training._pushforward  # pylint: disable=protected-access
     graphdef, params, others = nnx.split(self.model, nnx.Param, ...)
