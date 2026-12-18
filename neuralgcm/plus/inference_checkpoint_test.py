@@ -97,10 +97,13 @@ class InferenceCheckpointTest(absltest.TestCase):
     return os.path.join(self.create_tempdir().full_path, 'checkpoint')
 
   def assert_outputs_equal(self, actual, expected):
-    """Asserts that outputs of `_step_and_observe` are bitwise equal."""
+    """Asserts that step outputs are finite and bitwise equal."""
     actual_arrays, expected_arrays = _arrays(actual), _arrays(expected)
     self.assertEqual(jax.tree.structure(actual), jax.tree.structure(expected))
     for a, b in zip(actual_arrays, expected_arrays, strict=True):
+      # `assert_array_equal` takes NaNs as equal, so two models that both
+      # gave NaN would otherwise compare equal.
+      self.assertTrue(np.isfinite(a).all())
       np.testing.assert_array_equal(a, b)
 
   def assert_constants_equal(self, actual, expected):
