@@ -22,6 +22,7 @@ from neuralgcm.plus import components as components_lib
 from neuralgcm.plus import dycore as dycore_lib
 from neuralgcm.plus import features as features_lib
 from neuralgcm.plus import forcings as forcings_lib
+from neuralgcm.plus import fourier_matmul
 from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import initializers as initializers_lib
 from neuralgcm.plus import learned_physics as learned_physics_lib
@@ -568,6 +569,14 @@ class ModelConfig:
     Returns:
       The context.
     """
+    # Before the model's grids are built, so that batches and ensembles split
+    # across GPUs stay split through spherical harmonic transforms. Training
+    # needs no call of its own: `TrainConfig.build` builds the model before
+    # its loss and evaluations, whose transforms construct their dinosaur
+    # harmonics only when traced. This is process-wide: it also affects other
+    # dinosaur grids built afterwards in this process. Remove it once terrax
+    # has a `fourier_method` option (neuralgcm/terrax#213).
+    fourier_matmul.use_matmul_fourier_transforms()
     sim_units = units.get_si_units()
     timesteps = self.timesteps.build()
     grids = self.grids.build(mesh)

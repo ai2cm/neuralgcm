@@ -32,6 +32,7 @@ import pytest
 from terrax.core import coordinates
 from terrax.core import normalizations
 from terrax.core import parallelism
+from terrax.core import spherical_harmonics
 from terrax.core import xarray_utils
 from terrax.training import data_loading
 from terrax.training import model_calibrators
@@ -369,6 +370,59 @@ class TrainTest(absltest.TestCase):
     config = dataclasses.replace(config, calibration=None, wandb=None)
     with self.assertRaisesRegex(ValueError, 'calibration'):
       config.run()
+
+
+def _primitives(jaxpr: jax.extend.core.Jaxpr) -> set[str]:
+  """Returns the names of the primitives of `jaxpr` and its sub-programs."""
+  names = set()
+  for eqn in jaxpr.eqns:
+    names.add(eqn.primitive.name)
+    for param in eqn.params.values():
+      # Parameters hold one sub-program or a sequence of them (e.g. the
+      # branches of `cond`), and jaxprs offer no common interface for both.
+      for sub in param if isinstance(param, (tuple, list)) else (param,):
+        # Sub-programs are closed or open, depending on the primitive.
+        sub = getattr(sub, 'jaxpr', sub)
+        if hasattr(sub, 'eqns'):
+          names |= _primitives(sub)
+  return names
+
+
+def _clear_ylm_mapper_caches():
+  spherical_harmonics.YlmMapper.dinosaur_grid.cache_clear()
+  spherical_harmonics.YlmMapper.ylm_map.cache_clear()
+
+
+class FourierTransformTest(absltest.TestCase):
+
+  @pytest.mark.slow
+  def test_train_step_on_gpu_transforms_by_matmul(self):
+    # Given no mesh, as plus's grids give it none, dinosaur's spherical
+    # harmonics default to FFTs on a GPU, which XLA cannot partition over the
+    # batch or ensemble axes of a mesh. Building the model makes matrix
+    # products the default; `conftest.py` restores dinosaur's default after.
+    # The spectral loss's `YlmMapper` caches dinosaur grids, and with them
+    # the method each resolved on first use, across tests. Those of earlier
+    # tests would hide FFTs, and this test's are not left to later ones.
+    _clear_ylm_mapper_caches()
+    self.addCleanup(_clear_ylm_mapper_caches)
+    # Traces made while the backend is mocked as a GPU are not left for
+    # other tests to reuse.
+    self.addCleanup(jax.clear_caches)
+    path = _write_config(self.create_tempdir().full_path)
+    with open(path) as f:
+      config = train.TrainConfig.from_dict(yaml.safe_load(f))
+    with mock.patch.object(jax, 'default_backend', return_value='gpu'):
+      run = config.build()
+      state = run.trainer.init(run.model)
+      inputs, forcings = next(run.batches(run.stages[0].timedelta))
+      jaxpr = jax.make_jaxpr(run.trainer.train_step_fn(run.model))(
+          state, 0, inputs, forcings
+      )
+    primitives = _primitives(jaxpr.jaxpr)
+    # The step transforms by the matrix products of `dot_general`.
+    self.assertIn('dot_general', primitives)
+    self.assertNotIn('fft', primitives)
 
 
 class ConfigTest(absltest.TestCase):
