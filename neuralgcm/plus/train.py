@@ -45,12 +45,15 @@ checkpoint.
 ``checkpoints.best`` names criteria, each a logged metric of the evaluations
 and whether lower or higher is better, by which the best checkpoints of a run
 are kept. After each evaluation whose value of a criterion's metric is the
-best so far, the training and inference checkpoints of that step replace
-those in ``best/<name>/train_checkpoint`` and
-``best/<name>/inference_checkpoint`` of the experiment directory. This does
-not change which checkpoints are saved or preserved by the other settings. A
-best training checkpoint is like any other: ``init_from.checkpoint`` can name
-it, and ``inference_checkpoint.load`` loads the best inference checkpoint.
+best so far in the current stage, the training and inference checkpoints of
+that step replace those in ``best/<name>/train_checkpoint`` and
+``best/<name>/inference_checkpoint`` of the experiment directory. Best
+tracking resets at the start of every stage, whose first evaluation replaces
+them, since the loss of rollouts of one stage's length is not comparable with
+that of another (see `BestCheckpointConfig`). This does not change which
+checkpoints are saved or preserved by the other settings. A best training
+checkpoint is like any other: ``init_from.checkpoint`` can name it, and
+``inference_checkpoint.load`` loads the best inference checkpoint.
 
 A run without training checkpoints of its own can start from a training
 checkpoint of another run, named by its path in ``init_from.checkpoint`` (see
@@ -88,9 +91,10 @@ code with the same model and training state, so this is how to find the code
 for an old checkpoint. It also records its step, as ``step``, so that a copy of
 it in a directory of any name still says which step it is of, and the logged
 values of the metrics of the evaluations of that step, if any, as ``metrics``.
-Best checkpoints also record their criterion, its metric and mode, and the
-value, as ``best``. Inference checkpoints saved by training record the same,
-read by `inference_checkpoint.custom_metadata`.
+Best checkpoints also record their criterion, its metric and mode, the value
+and the index of the stage of the evaluation, as ``best``. Inference
+checkpoints saved by training record the same, read by
+`inference_checkpoint.custom_metadata`.
 """
 
 from __future__ import annotations
@@ -1163,6 +1167,21 @@ class InitFromConfig:
 class BestCheckpointConfig:
   """A metric by which the best checkpoints of a run are kept.
 
+  Best values are compared within a stage of training only. At the start of
+  each stage the best value so far is forgotten, so the first evaluation of
+  the stage replaces the best checkpoints, and later evaluations of the stage
+  replace them when they do better. The best checkpoints at the end of a run
+  are therefore the best of its last stage. A run resumed partway through a
+  stage keeps the best value of that stage, recorded with the best
+  checkpoints, and ignores one recorded in an earlier stage.
+
+  The reason is the loss: `<split>/loss.total` is the loss of the current
+  stage's rollouts, so its values from stages of different rollout lengths
+  are not comparable, and a stage of longer rollouts typically has a higher
+  loss. Evaluations configured in `evals` have their own fixed `rollout` (see
+  `EvalConfig`), so their metrics are comparable across stages, but best
+  tracking resets at each stage for them too, for now.
+
   Parameters:
     metric: Key of the metric as it is logged: the split, `train`, `eval` or
       `eval_ema` (the evaluation samples with the moving average of
@@ -1170,11 +1189,7 @@ class BestCheckpointConfig:
       a metric of an evaluation, such as
       `eval_ema/<evaluation name>.<data key>.rmse_P500_24h/<variable>` (see
       `EvalMetricsConfig`), or `<split>/loss.total` for the loss of the
-      most frequent evaluation. That loss is of the current stage's
-      rollouts, so values from stages of different rollouts are compared as
-      they are: a stage of longer rollouts typically has a higher loss, which
-      may not improve on that of earlier stages. Metrics of evaluations are
-      of fixed lead times, and comparable over stages.
+      most frequent evaluation, of the current stage's rollouts.
     mode: Whether lower (`min`) or higher (`max`) values are better.
   """
 
@@ -1226,12 +1241,14 @@ class CheckpointConfig:
       without one unless `save_every` falls there.
     best: Criteria by which the best checkpoints are kept, by name. After
       every evaluation giving a criterion's metric a value better than any
-      before in the run, the training and inference checkpoints of the step
-      replace those in `best/<name>/train_checkpoint` and
+      before in the current stage, the training and inference checkpoints of
+      the step replace those in `best/<name>/train_checkpoint` and
       `best/<name>/inference_checkpoint` of the experiment directory, apart
       from the checkpoints saved by `save_every`, which this does not change.
-      Their custom metadata records the criterion and the value, from which a
-      resumed run takes the best value so far. Names are of letters, digits,
+      Best tracking resets at the start of every stage, see
+      `BestCheckpointConfig`. Their custom metadata records the criterion,
+      the value and the index of the stage, from which a run resumed in the
+      same stage takes the best value so far. Names are of letters, digits,
       `_` and `-`.
   """
 
@@ -1829,12 +1846,14 @@ class Training:
 
   After the evaluations of a step, the training and inference checkpoints of
   the step replace the best checkpoints of each criterion of `best` whose
-  metric they give a better value than any before, see
-  `checkpointing.replace_best`. A resumed run takes the best values so far
-  from the checkpoints it kept, which may be of steps after the one it
-  resumes from, and replaces them only by better values. Training
-  checkpoints record the metrics of the evaluations of their step, if any,
-  under `checkpointing.METRICS` in their custom metadata.
+  metric they give a better value than any before in the current stage, see
+  `checkpointing.replace_best`: the first evaluation of each stage replaces
+  them whatever its value. A run resumed partway through a stage takes the
+  best values so far from the checkpoints it kept if they are of that stage,
+  even if they are of steps after the one it resumes from, and replaces them
+  only by better values. Training checkpoints record the metrics of the
+  evaluations of their step, if any, under `checkpointing.METRICS` in their
+  custom metadata.
 
   Attributes:
     model: The model, whose parameters are the initial ones. Its
@@ -1923,6 +1942,7 @@ class Training:
       directory: str,
       criterion: checkpointing.BestCriterion,
       step: int,
+      stage: int,
       value: float,
       metrics: Mapping[str, float],
       state: training.TrainState,
@@ -1933,13 +1953,14 @@ class Training:
       directory: Directory of the best checkpoints of `criterion`.
       criterion: The criterion.
       step: Step of `state`.
+      stage: Index of the stage whose evaluation this is.
       value: Value of the criterion's metric at `step`.
       metrics: Values of the metrics of the evaluations of `step`.
       state: The training state.
     """
     metadata = self._metadata(step) | {
         checkpointing.METRICS: dict(metrics),
-        checkpointing.BEST: criterion.record(value),
+        checkpointing.BEST: criterion.record(value, stage),
     }
 
     def write(staged: str) -> None:
@@ -2097,18 +2118,30 @@ class Training:
         return state
 
       saved_step = start
-      best_values = {
-          directory: checkpointing.best_value(directory, criterion)
-          for directory, criterion in self.best.items()
-      }
-      for directory, value in best_values.items():
-        if value is not None:
-          logging.info(
-              'The best checkpoints in %s have %s %s.',
-              directory,
-              self.best[directory].metric,
-              value,
-          )
+      # Index of the current stage, and the best values of its evaluations
+      # so far by the directory of their checkpoints.
+      stage_index, best_values = 0, {}
+
+      def start_best_tracking(stage):
+        # Best values are compared within a stage only: those of earlier
+        # stages are forgotten, but a run resumed partway through a stage
+        # keeps those of the stage from before it stopped.
+        nonlocal stage_index, best_values
+        stage_index = stage
+        best_values = {
+            directory: checkpointing.best_value(directory, criterion, stage)
+            for directory, criterion in self.best.items()
+        }
+        for directory, value in best_values.items():
+          if value is not None:
+            logging.info(
+                'The best checkpoints in %s have %s %s in stage %d.',
+                directory,
+                self.best[directory].metric,
+                value,
+                stage,
+            )
+
       # Step and values of the metrics of the latest evaluations.
       evaluated_step, evaluated = None, {}
 
@@ -2173,7 +2206,15 @@ class Training:
           if value is not None and criterion.improves(
               value, best_values[directory]
           ):
-            self._save_best(directory, criterion, step, value, evaluated, state)
+            self._save_best(
+                directory,
+                criterion,
+                step,
+                stage_index,
+                value,
+                evaluated,
+                state,
+            )
             best_values[directory] = value
 
       evaluations = list(self.evaluations())
@@ -2181,9 +2222,10 @@ class Training:
       train_seconds, train_steps = 0.0, 0
       stage_start = 0
       stage_evaluations = evaluations
-      for stage in self.stages:
+      for index, stage in enumerate(self.stages):
         stage_end = stage_start + stage.steps
         if start < stage_end:
+          start_best_tracking(index)
           stage_evaluations = list(evaluations)
           if self.loss_evaluation is not None:
             stage_evaluations.insert(0, self.loss_evaluation(stage.timedelta))

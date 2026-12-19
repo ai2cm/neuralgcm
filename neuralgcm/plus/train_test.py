@@ -1,5 +1,6 @@
 """Tests of training a model from a YAML configuration."""
 
+from collections.abc import Iterator
 import copy
 import dataclasses
 import functools
@@ -835,6 +836,30 @@ def _best_of(values: dict[int, float], mode: str) -> int:
   return pick(sorted(values), key=lambda step: values[step])
 
 
+@dataclasses.dataclass
+class _ScriptedEvaluation:
+  """An evaluation giving `_EVAL_RMSE` the next of `values` each time.
+
+  So that a test chooses which evaluations do better than others.
+  """
+
+  values: Iterator[float]
+  cadence: int = 1
+
+  def evaluate(self, state: training.TrainState) -> trainer.OnlineEvalMetrics:
+    del state  # Unused.
+    split, key = _EVAL_RMSE.split('/', 1)
+    return trainer.OnlineEvalMetrics(**{split: {key: next(self.values)}})
+
+
+def _scripted(run: train.Training, values: list[float]) -> train.Training:
+  """Returns `run` with its evaluations giving `values` in turn."""
+  evaluation = _ScriptedEvaluation(iter(values))
+  return dataclasses.replace(
+      run, evaluations=lambda: [evaluation], loss_evaluation=None
+  )
+
+
 class BestCheckpointsTest(absltest.TestCase):
   """A run keeping the checkpoints of its best evaluations."""
 
@@ -847,13 +872,29 @@ class BestCheckpointsTest(absltest.TestCase):
       run: train.Training,
       name: str,
       mode: str,
+      stage: int,
+      stage_start: int,
   ) -> int:
-    """Asserts the best checkpoints of `name` are of the best logged step.
+    """Asserts the best checkpoints of `name` are of the best step of `stage`.
+
+    Args:
+      config: Config of the run.
+      run: The run.
+      name: Name of the criterion.
+      mode: Mode of the criterion.
+      stage: Index of the last stage of the run, within which best values are
+        compared.
+      stage_start: First step of that stage. Its evaluations are those logged
+        at it and after.
 
     Returns:
       The step of the best checkpoints.
     """
-    values = _logged(config.experiment_dir, _EVAL_RMSE)
+    values = {
+        step: value
+        for step, value in _logged(config.experiment_dir, _EVAL_RMSE).items()
+        if step >= stage_start
+    }
     step = _best_of(values, mode)
     directory = self._best_dir(config, name)
     # No checkpoints are left partly replaced.
@@ -870,6 +911,7 @@ class BestCheckpointsTest(absltest.TestCase):
             'metric': _EVAL_RMSE,
             'mode': mode,
             'value': values[step],
+            'stage': stage,
         },
     )
     self.assertEqual(metadata['metrics'][_EVAL_RMSE], values[step])
@@ -903,10 +945,10 @@ class BestCheckpointsTest(absltest.TestCase):
     run.run()
 
     with self.subTest('of_the_best_evaluations'):
-      # Evaluated at steps 0, 1 and 2.
+      # Evaluated at steps 0, 1 and 2, the last two in the second stage.
       self.assertLen(_logged(config.experiment_dir, _EVAL_RMSE), 3)
       for name, criterion in best.items():
-        self._assert_best(config, run, name, criterion['mode'])
+        self._assert_best(config, run, name, criterion['mode'], 1, 1)
 
     with self.subTest('scheduled_checkpoints_record_their_metrics'):
       values = _logged(config.experiment_dir, _EVAL_RMSE)
@@ -925,7 +967,7 @@ class BestCheckpointsTest(absltest.TestCase):
       run.run()
       self.assertLen(_logged(config.experiment_dir, _EVAL_RMSE), 4)
       for name, criterion in best.items():
-        self._assert_best(config, run, name, criterion['mode'])
+        self._assert_best(config, run, name, criterion['mode'], 2, 2)
 
     with self.subTest('warm_start_from_the_best'):
       path = os.path.join(self._best_dir(config, 'lowest'), 'train_checkpoint')
@@ -946,6 +988,47 @@ class BestCheckpointsTest(absltest.TestCase):
           path, warm_run.trainer.init(warm_run.model), warm_run.statistics()
       )
       _assert_equal(_run_without_calibration(warm_run, stages=[]), expected)
+
+  @pytest.mark.slow
+  def test_resets_the_best_at_each_stage_and_not_on_resuming(self):
+    best = {'lowest': {'metric': _EVAL_RMSE, 'mode': 'min'}}
+    # The second stage spans steps 1 to 3, and a stop on SIGTERM at step 3
+    # resumes partway through it.
+    config = _train_config(
+        self,
+        wandb=None,
+        stages=[{'steps': 1, 'rollout': '2h'}, {'steps': 3, 'rollout': '2h'}],
+        checkpoints={'save_every': 1, 'best': best},
+    )
+    run = config.build()
+
+    with self.subTest('first_evaluation_of_a_stage_replaces_a_better_best'):
+      # Evaluated at step 0 of the first stage, then at steps 1 and 2 of the
+      # second, whose 5.0 at step 1 replaces the 1.0 of the first stage.
+      _record_sigterm(self)
+      interrupted = dataclasses.replace(
+          _scripted(run, [1.0, 5.0, 4.0]),
+          batches=_terminating_after_first_batch(run.batches),
+      )
+      with self.assertRaisesRegex(checkpointing.TrainingInterrupted, 'step 3'):
+        interrupted.run()
+      self.assertEqual(self._assert_best(config, run, 'lowest', 'min', 1, 1), 2)
+
+    with self.subTest('resuming_in_a_stage_keeps_its_best'):
+      # Evaluated at steps 3 and 4, both worse than the 4.0 of step 2.
+      run = config.build()
+      _scripted(run, [4.5, 4.2]).run()
+      self.assertEqual(self._assert_best(config, run, 'lowest', 'min', 1, 1), 2)
+
+    with self.subTest('resuming_in_a_later_stage_forgets_the_best'):
+      # A third stage, from which the run resumes at step 4, evaluating at
+      # steps 4 and 5: both worse than the 4.0 of the second stage.
+      config = dataclasses.replace(
+          config, stages=[*config.stages, config.stages[0]]
+      )
+      run = config.build()
+      _scripted(run, [9.0, 8.0]).run()
+      self.assertEqual(self._assert_best(config, run, 'lowest', 'min', 2, 4), 5)
 
 
 class ReferenceInitialCheckpointTest(absltest.TestCase):
