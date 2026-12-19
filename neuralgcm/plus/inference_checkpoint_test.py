@@ -190,6 +190,20 @@ class InferenceCheckpointTest(absltest.TestCase):
     ):
       np.testing.assert_array_equal(a, b)
 
+  def test_reads_the_custom_metadata_saved(self):
+    path = self._path()
+    raw, average = test_utils.trained_model()
+    metadata = {'step': 3, 'git_commit': 'abc'}
+    inference_checkpoint.save(
+        path,
+        test_utils.config(),
+        _model_data(),
+        raw,
+        average,
+        custom_metadata=metadata,
+    )
+    self.assertEqual(inference_checkpoint.custom_metadata(path), metadata)
+
   def test_loads_with_the_remat_given(self):
     path = self._path()
     saved_config = dataclasses.replace(test_utils.config(), remat='timestep')
@@ -394,6 +408,15 @@ class InferenceCheckpointTest(absltest.TestCase):
 
 class GoldenCheckpointTest(absltest.TestCase):
   """Checkpoints of earlier code load and give the model they gave then."""
+
+  def test_golden_checkpoints_have_no_custom_metadata(self):
+    # They were saved before custom metadata was recorded.
+    for version in range(1, inference_checkpoint.FORMAT_VERSION + 1):
+      with self.subTest(version=version):
+        path = os.path.join(
+            test_utils.golden_dir(version), test_utils.CHECKPOINT
+        )
+        self.assertEqual(inference_checkpoint.custom_metadata(path), {})
 
   def test_loads_golden_checkpoints(self):
     for version in range(1, inference_checkpoint.FORMAT_VERSION + 1):

@@ -505,10 +505,11 @@ def replace_best(directory: str, write: Callable[[str], None]) -> None:
       staged.rmtree()
     staged.parent.mkdir(parents=True, exist_ok=True)
 
-  _on_primary_host('neuralgcm_plus_best_clear', clear)
+  _on_primary_host(f'neuralgcm_plus_best_clear:{directory}', clear)
   write(str(staged))
   _on_primary_host(
-      'neuralgcm_plus_best_swap', lambda: _finish_replacing(directory)
+      f'neuralgcm_plus_best_swap:{directory}',
+      lambda: _finish_replacing(directory),
   )
 
 
@@ -525,7 +526,8 @@ def best_value(directory: str, criterion: BestCriterion) -> float | None:
     criterion: The criterion.
   """
   _on_primary_host(
-      'neuralgcm_plus_best_recover', lambda: _finish_replacing(directory)
+      f'neuralgcm_plus_best_recover:{directory}',
+      lambda: _finish_replacing(directory),
   )
   path = best_train_checkpoint(directory)
   if not epath.Path(path).exists():

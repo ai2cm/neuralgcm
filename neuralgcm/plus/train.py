@@ -204,6 +204,8 @@ Specs = dict[str, dict[str, cx.Coordinate]]
 # Splits under which metrics of evaluations are logged, see
 # `_Evaluation.evaluate`.
 _SPLITS = ('train', 'eval', 'eval_ema')
+# Name of the evaluation of the loss, see `TrainConfig.build`.
+_LOSS_EVALUATION = 'loss'
 
 _LOSS_DIMS = (
     'ensemble',
@@ -900,28 +902,45 @@ class EvalMetricsConfig:
       if metric not in ('rmse', 'crps'):
         raise ValueError(f'metrics must be rmse or crps, got {metric!r}.')
 
+  def metric_keys(self) -> list[str]:
+    """Returns the keys of the metrics, `{metric}_P{level}_{lead}h/{variable}`."""
+    return [
+        f'{key}/{variable}'
+        for _, _, _, key in self._metrics()
+        for variable in self.variables
+    ]
+
+  def _metrics(self) -> list[tuple[str, int, int, str]]:
+    """Returns the metric, level, lead time in hours and key of each metric.
+
+    Keys are `{metric}_P{level}_{lead}h`, to which the evaluator appends the
+    variable.
+    """
+    return [
+        (metric, level, hours, f'{metric}_P{level}_{hours}h')
+        for level in self.levels
+        for hours in self.lead_times_in_hours
+        for metric in self.metrics
+    ]
+
   def build(self) -> evaluators.Evaluator:
     metric_types = {
         'rmse': deterministic_metrics.RMSE(),
         'crps': probabilistic_metrics.CRPS(),
     }
     metrics, getters, aggregators = {}, {}, {}
-    for level in self.levels:
-      for hours in self.lead_times_in_hours:
-        lead_time = weighting.CoordinateMaskWeighting(
-            coordinates.TimeDelta(np.array([np.timedelta64(hours, 'h')])),
-            masked_value=1.0,
-            unmasked_value=0.0,
-        )
-        aggregator = aggregation.Aggregator(
-            dims_to_reduce=_LOSS_DIMS,
-            weight_by=[weighting.GridAreaWeighting(), lead_time],
-        )
-        for name in self.metrics:
-          key = f'{name}_P{level}_{hours}h'
-          metrics[key] = metric_types[name]
-          getters[key] = transforms.Sel({'pressure': level})
-          aggregators[key] = aggregator
+    for name, level, hours, key in self._metrics():
+      lead_time = weighting.CoordinateMaskWeighting(
+          coordinates.TimeDelta(np.array([np.timedelta64(hours, 'h')])),
+          masked_value=1.0,
+          unmasked_value=0.0,
+      )
+      metrics[key] = metric_types[name]
+      getters[key] = transforms.Sel({'pressure': level})
+      aggregators[key] = aggregation.Aggregator(
+          dims_to_reduce=_LOSS_DIMS,
+          weight_by=[weighting.GridAreaWeighting(), lead_time],
+      )
     return evaluators.Evaluator(
         metrics=metrics, getters=getters, aggregators=aggregators
     )
@@ -965,7 +984,7 @@ class EvalConfig:
   batch_size: int = 1
 
   def __post_init__(self):
-    if self.name == 'loss':
+    if self.name == _LOSS_EVALUATION:
       raise ValueError('Evaluation name "loss" is the loss evaluation\'s.')
     if self.cadence < 1 or self.batches < 1 or self.batch_size < 1:
       raise ValueError('cadence, batches and batch_size must be positive.')
@@ -995,12 +1014,9 @@ class EvalConfig:
     `EvalMetricsConfig`.
     """
     return [
-        f'{self.name}.{key}.{metric}_P{level}_{hours}h/{variable}'
-        for key, m in self.metrics.items()
-        for metric in m.metrics
-        for level in m.levels
-        for hours in m.lead_times_in_hours
-        for variable in m.variables
+        f'{self.name}.{data_key}.{key}'
+        for data_key, metrics in self.metrics.items()
+        for key in metrics.metric_keys()
     ]
 
   def build(self) -> evaluators.NestedEvaluators:
@@ -1154,7 +1170,11 @@ class BestCheckpointConfig:
       a metric of an evaluation, such as
       `eval_ema/<evaluation name>.<data key>.rmse_P500_24h/<variable>` (see
       `EvalMetricsConfig`), or `<split>/loss.total` for the loss of the
-      most frequent evaluation.
+      most frequent evaluation. That loss is of the current stage's
+      rollouts, so values from stages of different rollouts are compared as
+      they are: a stage of longer rollouts typically has a higher loss, which
+      may not improve on that of earlier stages. Metrics of evaluations are
+      of fixed lead times, and comparable over stages.
     mode: Whether lower (`min`) or higher (`max`) values are better.
   """
 
@@ -1164,6 +1184,21 @@ class BestCheckpointConfig:
   def __post_init__(self):
     if self.mode not in ('min', 'max'):
       raise ValueError(f'mode must be min or max, got {self.mode!r}.')
+
+  def validate(self, name: str, logged: set[str]) -> None:
+    """Raises ValueError if the metric is not among the `logged` keys."""
+    if self.metric not in logged:
+      raise ValueError(
+          f'The metric {self.metric!r} of best checkpoints {name} is not'
+          ' logged by the evaluations. Their metrics are keyed'
+          f' <split>/<key>, the split one of {", ".join(_SPLITS)} and the'
+          ' key loss.total or a key of EvalConfig.metric_keys, such as'
+          f' {min(logged, default="none, without evaluations")}.'
+      )
+
+  def build(self, name: str) -> checkpointing.BestCriterion:
+    """Returns the criterion named `name` this config describes."""
+    return checkpointing.BestCriterion(name, self.metric, self.mode)
 
 
 @dataclasses.dataclass
@@ -1247,10 +1282,12 @@ class CheckpointConfig:
 
   def best_criteria(self) -> list[checkpointing.BestCriterion]:
     """Returns the criteria by which the best checkpoints are kept."""
-    return [
-        checkpointing.BestCriterion(name, best.metric, best.mode)
-        for name, best in self.best.items()
-    ]
+    return [best.build(name) for name, best in self.best.items()]
+
+  def validate_best_metrics(self, logged: set[str]) -> None:
+    """Raises ValueError if a metric of `best` is not a `logged` key."""
+    for name, best in self.best.items():
+      best.validate(name, logged)
 
 
 @dataclasses.dataclass
@@ -1334,20 +1371,12 @@ class TrainConfig:
         raise ValueError(
             f'Metrics {missing} of evaluation {e.name} have no dataset in data.'
         )
-    if self.checkpoints.best:
-      keys = [k for e in self.evals for k in e.metric_keys()]
-      # The loss is evaluated with the most frequent evaluation, if any.
-      keys += ['loss.total'] if self.evals else []
-      logged = {f'{split}/{k}' for split in _SPLITS for k in keys}
-      for name, best in self.checkpoints.best.items():
-        if best.metric not in logged:
-          raise ValueError(
-              f'The metric {best.metric!r} of best checkpoints {name} is not'
-              ' logged by the evaluations. Their metrics are keyed'
-              f' <split>/<key>, the split one of {", ".join(_SPLITS)} and the'
-              ' key loss.total or a key of EvalConfig.metric_keys, such as'
-              f' {min(logged, default="none, without evaluations")}.'
-          )
+    keys = [k for e in self.evals for k in e.metric_keys()]
+    # The loss is evaluated with the most frequent evaluation, if any.
+    keys += [f'{_LOSS_EVALUATION}.total'] if self.evals else []
+    self.checkpoints.validate_best_metrics(
+        {f'{split}/{k}' for split in _SPLITS for k in keys}
+    )
 
   @classmethod
   def from_dict(cls, config: dict) -> TrainConfig:
@@ -1488,7 +1517,7 @@ class TrainConfig:
 
       def loss_evaluation(timedelta):
         return evaluation(
-            'loss',
+            _LOSS_EVALUATION,
             frequent.cadence,
             timedelta,
             targets,
@@ -2132,6 +2161,15 @@ class Training:
         evaluated_step, evaluated = step, metrics_lib.flat_values(metrics)
         for directory, criterion in self.best.items():
           value = evaluated.get(criterion.metric)
+          if value is not None and not math.isfinite(value):
+            logging.warning(
+                'The metric %s of best checkpoints %s is %s at step %s, which'
+                ' never replaces them.',
+                criterion.metric,
+                criterion.name,
+                value,
+                step,
+            )
           if value is not None and criterion.improves(
               value, best_values[directory]
           ):
