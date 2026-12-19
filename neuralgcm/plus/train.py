@@ -50,11 +50,13 @@ checkpoints of that step replace those in ``best/<name>/train_checkpoint`` and
 ``best/<name>/inference_checkpoint`` of the experiment directory. Metrics of
 the loss evaluation (``loss.*``) cannot be criteria: they are of the current
 stage's rollouts, so not comparable between stages, whereas each configured
-evaluation has its own fixed rollout. To choose by the lead time of a stage,
-configure an evaluation with that stage's rollout. This does not change which
-checkpoints are saved or preserved by the other settings. A
-best training checkpoint is like any other: ``init_from.checkpoint`` can name
-it, and ``inference_checkpoint.load`` loads the best inference checkpoint.
+evaluation has its own fixed rollout. An evaluation with ``loss: true`` records
+the training loss of its rollouts as ``<name>.loss.total``, a criterion like a
+validation loss; to choose by the lead time of a stage, configure it with that
+stage's rollout. This does not change which checkpoints are saved or preserved
+by the other settings. A best training checkpoint is like any other:
+``init_from.checkpoint`` can name it, and ``inference_checkpoint.load`` loads
+the best inference checkpoint.
 
 A run without training checkpoints of its own can start from a training
 checkpoint of another run, named by its path in ``init_from.checkpoint`` (see
@@ -962,7 +964,10 @@ class EvalConfig:
   average of parameters (`eval_ema`).
 
   The most frequent evaluation also records the loss of the current stage's
-  rollouts, as an evaluation named `loss`.
+  rollouts, as an evaluation named `loss`. Its values depend on the stage's
+  rollout length; with `loss`, an evaluation records the same loss of its own
+  rollouts, whose length is fixed, so its values are comparable over the run,
+  as a validation loss.
 
   Parameters:
     name: Name of the evaluation, which prefixes the keys of its metrics.
@@ -972,6 +977,9 @@ class EvalConfig:
       timestep.
     time_slice: First and last initial times of evaluation samples.
     metrics: Metrics of each dataset, by data key.
+    loss: Whether to also record the training loss (`TrainConfig.loss`) of
+      the evaluation's rollouts, its total keyed `{name}.loss.total` and its
+      terms as `metrics.loss_values` keys them with name `{name}.loss`.
     batches: Number of batches of samples.
     batch_size: Number of samples in a batch, over all devices. A multiple
       of the size of the batch axis of the parallelism mesh, see
@@ -983,7 +991,10 @@ class EvalConfig:
   rollout: str
   target_interval: str
   time_slice: TimeSlice
-  metrics: dict[str, EvalMetricsConfig]
+  metrics: dict[str, EvalMetricsConfig] = dataclasses.field(
+      default_factory=dict
+  )
+  loss: bool = False
   batches: int = 1
   batch_size: int = 1
 
@@ -992,8 +1003,10 @@ class EvalConfig:
       raise ValueError('Evaluation name "loss" is the loss evaluation\'s.')
     if self.cadence < 1 or self.batches < 1 or self.batch_size < 1:
       raise ValueError('cadence, batches and batch_size must be positive.')
-    if not self.metrics:
-      raise ValueError('An evaluation needs metrics of at least one dataset.')
+    if not self.metrics and not self.loss:
+      raise ValueError(
+          'An evaluation needs metrics of at least one dataset, or loss.'
+      )
     # A lead time that is not a target time would weight no observation.
     target_times = list(self.timedelta().deltas[1:])
     for key, metrics in self.metrics.items():
@@ -1015,16 +1028,23 @@ class EvalConfig:
     """Returns the keys of the metrics, without the split they are logged in.
 
     These are `{name}.{data_key}.{metric}_P{level}_{lead}h/{variable}`, see
-    `EvalMetricsConfig`.
+    `EvalMetricsConfig`, and with `loss`, `{name}.loss.total`.
     """
-    return [
+    keys = [
         f'{self.name}.{data_key}.{key}'
         for data_key, metrics in self.metrics.items()
         for key in metrics.metric_keys()
     ]
+    return keys + ([f'{self.loss_name()}.total'] if self.loss else [])
 
-  def build(self) -> evaluators.NestedEvaluators:
-    """Returns the evaluator of the metrics."""
+  def loss_name(self) -> str:
+    """Returns the name prefixing the keys of the loss's values, see `loss`."""
+    return f'{self.name}.{_LOSS_EVALUATION}'
+
+  def build(self) -> evaluators.NestedEvaluators | None:
+    """Returns the evaluator of the metrics, or None without any."""
+    if not self.metrics:
+      return None
     return evaluators.NestedEvaluators(
         {key: m.build() for key, m in self.metrics.items()},
         default_evaluator=evaluators.Evaluator.empty(),
@@ -1173,14 +1193,15 @@ class BestCheckpointConfig:
       parameters, which inference checkpoints hold), then `/` and the key of
       a metric of an evaluation, such as
       `eval_ema/<evaluation name>.<data key>.rmse_P500_24h/<variable>` (see
-      `EvalMetricsConfig`). It must be a metric of a configured evaluation
-      (`TrainConfig.evals`), whose rollout is fixed, so that its values are
-      comparable over the whole run. Metrics of the loss evaluation
-      (`<split>/loss.*`) are not allowed: that loss is of the current stage's
-      rollouts, so a stage of longer rollouts typically has a higher loss,
-      not comparable with that of earlier stages. To choose by the lead time
-      of a particular stage, configure an evaluation with that stage's
-      rollout and use its metric.
+      `EvalMetricsConfig`), or `<split>/<evaluation name>.loss.total` for the
+      training loss of an evaluation with `loss` set. It must be a metric of a
+      configured evaluation (`TrainConfig.evals`), whose rollout is fixed, so
+      that its values are comparable over the whole run. Metrics of the loss
+      evaluation (`<split>/loss.*`) are not allowed: that loss is of the
+      current stage's rollouts, so a stage of longer rollouts typically has a
+      higher loss, not comparable with that of earlier stages. To choose by
+      the loss at the lead time of a particular stage, configure an
+      evaluation with that stage's rollout and `loss` set.
     mode: Whether lower (`min`) or higher (`max`) values are better.
   """
 
@@ -1204,8 +1225,10 @@ class BestCheckpointConfig:
           f'The metric {self.metric!r} of best checkpoints {name} is of the'
           ' loss evaluation, whose rollouts are those of the current stage,'
           ' so its values are not comparable between stages. Use a metric'
-          ' of a configured evaluation, which has a fixed rollout; configure'
-          " one with a stage's rollout to choose by that lead time."
+          ' of a configured evaluation, which has a fixed rollout, such as'
+          ' <split>/<evaluation name>.loss.total of one with loss: true.'
+          " Configure one with a stage's rollout to choose by that lead"
+          ' time.'
       )
     if self.metric not in logged:
       raise ValueError(
@@ -1473,6 +1496,7 @@ class TrainConfig:
         samples: EvalConfig,
         metrics: evaluators.NestedEvaluators | None,
         loss: training.LossEvaluator | None,
+        loss_name: str,
     ) -> _Evaluation:
       """Returns an evaluation of rollouts over `timedelta`.
 
@@ -1484,6 +1508,7 @@ class TrainConfig:
         samples: Evaluation whose batches of samples are evaluated.
         metrics: Evaluator of metrics, if any.
         loss: Evaluator of a loss, if any.
+        loss_name: Name prefixing the keys of the loss's values.
       """
       inputs_spec, forcings_spec = rollout_specs(
           timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
@@ -1508,6 +1533,7 @@ class TrainConfig:
           cadence=cadence,
           metrics=metrics,
           loss=loss,
+          loss_name=loss_name,
           step_fn=trainer.eval_step_fn(
               model, evaluated, _queries_spec(_target_coords(datasets, targets))
           ),
@@ -1515,16 +1541,24 @@ class TrainConfig:
           eval_data=data(samples.time_slice),
       )
 
+    def evaluated_targets(e: EvalConfig) -> dict[str, list[str]]:
+      """Returns the targets of the metrics of `e`, and of its loss if any."""
+      names = {key: list(m.variables) for key, m in e.metrics.items()}
+      for key, variables in (targets if e.loss else {}).items():
+        names[key] = list(dict.fromkeys([*names.get(key, []), *variables]))
+      return names
+
     def evaluations():
       return [
           evaluation(
               e.name,
               e.cadence,
               e.timedelta(),
-              {key: m.variables for key, m in e.metrics.items()},
+              evaluated_targets(e),
               e,
               metrics=e.build(),
-              loss=None,
+              loss=trainer.loss if e.loss else None,
+              loss_name=e.loss_name(),
           )
           for e in self.evals
       ]
@@ -1544,6 +1578,7 @@ class TrainConfig:
             frequent,
             metrics=None,
             loss=trainer.loss,
+            loss_name=_LOSS_EVALUATION,
         )
 
     calibrate = None
@@ -1702,6 +1737,8 @@ class _Evaluation:
     cadence: Interval in steps between evaluations.
     metrics: Evaluator of metrics, if any.
     loss: Evaluator of a loss, if any.
+    loss_name: Name prefixing the keys of the loss's values, see
+      `metrics.loss_values`.
     step_fn: Function aggregating metrics and loss of a batch, see
       `training.Trainer.eval_step_fn`.
     train_data: Batches of samples of the training data.
@@ -1712,6 +1749,7 @@ class _Evaluation:
   cadence: int
   metrics: evaluators.NestedEvaluators | None
   loss: training.LossEvaluator | None
+  loss_name: str
   step_fn: training.EvalStepFn
   train_data: Iterable[tuple[training.Datasets, training.Datasets]]
   eval_data: Iterable[tuple[training.Datasets, training.Datasets]]
@@ -1733,7 +1771,7 @@ class _Evaluation:
       values |= metrics_lib.metric_values(self.name, self.metrics, agg)
     if self.loss is not None:
       agg = aggregations.pop(0)
-      values |= metrics_lib.loss_values(self.name, self.loss, agg)
+      values |= metrics_lib.loss_values(self.loss_name, self.loss, agg)
     return values
 
   def evaluate(

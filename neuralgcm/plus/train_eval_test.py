@@ -83,6 +83,7 @@ class EvaluationTest(absltest.TestCase):
           cadence=1,
           metrics=metrics,
           loss=loss,
+          loss_name=name,
           step_fn=plus_trainer.eval_step_fn(
               model, evaluated, schema.queries_spec
           ),

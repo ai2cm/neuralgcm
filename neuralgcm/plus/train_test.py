@@ -846,6 +846,7 @@ class BestCheckpointsTest(absltest.TestCase):
       config: train.TrainConfig,
       run: train.Training,
       name: str,
+      metric: str,
       mode: str,
   ) -> int:
     """Asserts the best checkpoints of `name` are of the best logged step.
@@ -853,7 +854,7 @@ class BestCheckpointsTest(absltest.TestCase):
     Returns:
       The step of the best checkpoints.
     """
-    values = _logged(config.experiment_dir, _EVAL_RMSE)
+    values = _logged(config.experiment_dir, metric)
     step = _best_of(values, mode)
     directory = self._best_dir(config, name)
     # No checkpoints are left partly replaced.
@@ -867,12 +868,12 @@ class BestCheckpointsTest(absltest.TestCase):
         metadata['best'],
         {
             'criterion': name,
-            'metric': _EVAL_RMSE,
+            'metric': metric,
             'mode': mode,
             'value': values[step],
         },
     )
-    self.assertEqual(metadata['metrics'][_EVAL_RMSE], values[step])
+    self.assertEqual(metadata['metrics'][metric], values[step])
     self.assertEqual(
         metadata['git_commit'], provenance.this_code_version().commit
     )
@@ -906,7 +907,7 @@ class BestCheckpointsTest(absltest.TestCase):
       # Evaluated at steps 0, 1 and 2.
       self.assertLen(_logged(config.experiment_dir, _EVAL_RMSE), 3)
       for name, criterion in best.items():
-        self._assert_best(config, run, name, criterion['mode'])
+        self._assert_best(config, run, name, _EVAL_RMSE, criterion['mode'])
 
     with self.subTest('scheduled_checkpoints_record_their_metrics'):
       values = _logged(config.experiment_dir, _EVAL_RMSE)
@@ -925,7 +926,7 @@ class BestCheckpointsTest(absltest.TestCase):
       run.run()
       self.assertLen(_logged(config.experiment_dir, _EVAL_RMSE), 4)
       for name, criterion in best.items():
-        self._assert_best(config, run, name, criterion['mode'])
+        self._assert_best(config, run, name, _EVAL_RMSE, criterion['mode'])
 
     with self.subTest('warm_start_from_the_best'):
       path = os.path.join(self._best_dir(config, 'lowest'), 'train_checkpoint')
@@ -946,6 +947,52 @@ class BestCheckpointsTest(absltest.TestCase):
           path, warm_run.trainer.init(warm_run.model), warm_run.statistics()
       )
       _assert_equal(_run_without_calibration(warm_run, stages=[]), expected)
+
+  @pytest.mark.slow
+  def test_keeps_the_best_checkpoints_by_the_loss_of_an_evaluation(self):
+    metric = 'eval_ema/eval.loss.total'
+    # Stages of the rollouts and target times of the evaluation, whose
+    # batches the loss evaluation also takes, so that both evaluate the
+    # loss of the same rollouts.
+    stage = {'steps': 1, 'rollout': '2h', 'target_interval': '1h'}
+    base = _train_config(self, wandb=None)
+    config = dataclasses.replace(
+        base,
+        stages=[train.StageConfig(**stage)] * 2,
+        evals=[dataclasses.replace(base.evals[0], loss=True)],
+        checkpoints=train.CheckpointConfig(
+            save_every=1,
+            best={'lowest': train.BestCheckpointConfig(metric, 'min')},
+        ),
+    )
+    run = config.build()
+    run.run()
+
+    with self.subTest('equals_the_loss_of_the_same_rollouts'):
+      directory = os.path.join(config.experiment_dir, 'metrics')
+      for name in sorted(os.listdir(directory)):
+        with open(os.path.join(directory, name)) as f:
+          metrics = json.load(f)
+        for split in ('train', 'eval', 'eval_ema'):
+          values = metrics[split]
+          expected = {
+              f'eval.{k}': v for k, v in values.items() if k.startswith('loss')
+          }
+          self.assertIn('eval.loss.total', expected)
+          actual = {k: values[k] for k in expected}
+          # Both are of the same computation, which XLA may compile into
+          # differently fused float32 operations.
+          np.testing.assert_allclose(
+              list(actual.values()),
+              list(expected.values()),
+              rtol=1e-5,
+              err_msg=f'{name} {split}',
+          )
+
+    with self.subTest('of_the_best_evaluation'):
+      # Evaluated at steps 0, 1 and 2.
+      self.assertLen(_logged(config.experiment_dir, metric), 3)
+      self._assert_best(config, run, 'lowest', metric, 'min')
 
 
 class ReferenceInitialCheckpointTest(absltest.TestCase):
@@ -1109,6 +1156,22 @@ class ConfigTest(absltest.TestCase):
     with self.subTest('without_evaluations'):
       best = {'rmse': {'metric': rmse, 'mode': 'min'}}
       self._assert_raises('not logged', evals=[], checkpoints={'best': best})
+    best = {'loss': {'metric': 'eval_ema/eval.loss.total', 'mode': 'min'}}
+    with self.subTest('of_the_loss_of_an_evaluation'):
+      evals = [self.config['evals'][0] | {'loss': True}]
+      config = train.TrainConfig.from_dict(
+          self.config | {'evals': evals, 'checkpoints': {'best': best}}
+      )
+      self.assertEqual(
+          config.checkpoints.best_criteria(),
+          [
+              checkpointing.BestCriterion(
+                  'loss', 'eval_ema/eval.loss.total', 'min'
+              )
+          ],
+      )
+    with self.subTest('of_the_loss_of_an_evaluation_without_loss'):
+      self._assert_raises('not logged', checkpoints={'best': best})
     with self.subTest('of_another_mode'):
       best = {'rmse': {'metric': rmse, 'mode': 'lowest'}}
       with self.assertRaises(dacite.DaciteError):
@@ -1689,6 +1752,29 @@ class EvalConfigTest(absltest.TestCase):
       with self.subTest(message):
         with self.assertRaisesRegex(ValueError, message):
           self._config(**overrides)
+
+  def test_metric_keys(self):
+    metrics = ['eval.era5:pressure.rmse_P500_12h/temperature']
+    for overrides, expected in [
+        ({}, metrics),
+        ({'loss': True}, [*metrics, 'eval.loss.total']),
+        ({'loss': True, 'metrics': {}}, ['eval.loss.total']),
+    ]:
+      with self.subTest(**overrides):
+        config = self._config(
+            **{
+                'metrics': {
+                    'era5:pressure': train.EvalMetricsConfig(
+                        variables=['temperature'],
+                        levels=[500],
+                        lead_times_in_hours=[12],
+                        metrics=['rmse'],
+                    )
+                }
+            }
+            | overrides
+        )
+        self.assertEqual(config.metric_keys(), expected)
 
   def test_invalid_metrics_raise(self):
     with self.assertRaisesRegex(ValueError, 'rmse or crps'):

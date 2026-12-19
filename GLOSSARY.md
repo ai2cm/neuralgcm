@@ -182,7 +182,9 @@ the checkpoints saved every so many steps, which are kept by their step,
 these are kept by their metric. The metric must be one of a configured
 evaluation (`evals`), whose rollout is fixed, so best values are compared over
 the whole run; the loss evaluation's metrics, whose rollouts are those of the
-current stage, are not allowed. To choose by a stage's lead time, configure an
+current stage, are not allowed. An evaluation with `loss: true` records the
+training loss of its own rollouts (`<name>.loss.total`), which can be used
+instead, like a validation loss. To choose by a stage's lead time, configure an
 evaluation with that stage's rollout.
 
 **Warm start** (`init_from` in a training config, terrax's
