@@ -424,7 +424,7 @@ class Trainer:
   queries_spec: data_specs.QueriesSpec
   ensemble_axis: cx.SizedAxis
   ema_num_steps: int
-  random_process_rng_seed: int = 0
+  random_process_rng_seed: int = dataclasses.field(kw_only=True)
   eval_random_process_rng_seed: int = dataclasses.field(kw_only=True)
   process_observations: ProcessObservations = dataclasses.field(
       default_factory=transforms.Identity
