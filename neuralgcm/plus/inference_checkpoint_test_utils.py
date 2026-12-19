@@ -301,6 +301,7 @@ def write_golden(directory: str) -> None:
       model_data(model_config),
       model,
       average,
+      custom_metadata={},
   )
   # orbax writes these markers holding the absolute path written to, which
   # should not be committed; it does not read them when restoring local paths.

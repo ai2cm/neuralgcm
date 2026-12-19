@@ -53,6 +53,7 @@ def _save(
       _model_data(),
       model,
       average,
+      custom_metadata={},
   )
   return model
 
@@ -162,7 +163,12 @@ class InferenceCheckpointTest(absltest.TestCase):
     nnx.update(model, jax.jit(lambda state: state)(constants))
     self.assertNotEqual([a.dtype for a in _constants(model)], built_dtypes)
     inference_checkpoint.save(
-        path, test_utils.config(), _model_data(), model, average
+        path,
+        test_utils.config(),
+        _model_data(),
+        model,
+        average,
+        custom_metadata={},
     )
     loaded = inference_checkpoint.load(path, 'none')
     self.assert_constants_equal(loaded, model)
@@ -171,7 +177,12 @@ class InferenceCheckpointTest(absltest.TestCase):
     path = self._path()
     raw, average = test_utils.trained_model()
     inference_checkpoint.save(
-        path, test_utils.config(), _model_data(), raw, average
+        path,
+        test_utils.config(),
+        _model_data(),
+        raw,
+        average,
+        custom_metadata={},
     )
     loaded = nnx.state(inference_checkpoint.load(path, 'none'), nnx.Param)
     for a, b in zip(
@@ -196,6 +207,7 @@ class InferenceCheckpointTest(absltest.TestCase):
           _model_data(),
           model,
           nnx.from_flat_state(flat),
+          custom_metadata={},
       )
 
   def test_loads_the_model_data(self):
@@ -224,7 +236,7 @@ class InferenceCheckpointTest(absltest.TestCase):
     path = self._path()
     model, average = test_utils.trained_model()
     inference_checkpoint.save(
-        path, test_utils.config(), expected, model, average
+        path, test_utils.config(), expected, model, average, custom_metadata={}
     )
     loaded = inference_checkpoint.load_model_data(path)
     xarray.testing.assert_identical(loaded.surface, expected.surface)
@@ -245,6 +257,7 @@ class InferenceCheckpointTest(absltest.TestCase):
           model_data_lib.ModelData(surface=surface, scales=data.scales),
           model,
           average,
+          custom_metadata={},
       )
 
   def test_colliding_names_raise(self):
@@ -339,7 +352,12 @@ class InferenceCheckpointTest(absltest.TestCase):
     average = jax.tree.map(lambda x: x.astype(jnp.float16), average)
     nnx.update(model, average)
     inference_checkpoint.save(
-        path, test_utils.config(), _model_data(), model, average
+        path,
+        test_utils.config(),
+        _model_data(),
+        model,
+        average,
+        custom_metadata={},
     )
     with self.assertRaisesRegex(ValueError, 'type float16'):
       inference_checkpoint.load(path, 'none')
@@ -368,6 +386,7 @@ class InferenceCheckpointTest(absltest.TestCase):
         _model_data(),
         model,
         nnx.state(model, nnx.Param),
+        custom_metadata={},
     )
     loaded = inference_checkpoint.load(path, 'none')
     self.assert_constants_equal(loaded, model)

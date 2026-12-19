@@ -32,6 +32,10 @@ The directory is an orbax checkpoint of two items:
   - `model_data/surface/<variable>` and
     `model_data/scales/<table>/<variable>`: the model data.
 
+Custom metadata saved with the checkpoint, such as the git commit of the code
+that saved it and the step of training, is read by `custom_metadata`. It is
+not needed to load the model.
+
 Names of variables
 ------------------
 
@@ -415,6 +419,7 @@ def save(
     model_data: model_data_lib.ModelData,
     model: model_lib.Model,
     parameters: nnx.State,
+    custom_metadata: Mapping[str, Any],
 ) -> None:
   """Saves an inference checkpoint of a model to `path`.
 
@@ -432,6 +437,9 @@ def save(
     parameters: Parameters to save in place of those of `model`, as
       `nnx.state(model, nnx.Param)` holds them: of a training state, the
       moving average `ema_params`.
+    custom_metadata: Custom metadata saved with the checkpoint, which
+      `custom_metadata` reads, such as the git commit of the code and the
+      step of training. JSON.
   """
   expected = {p for p, _ in nnx.to_flat_state(nnx.state(model, nnx.Param))}
   given = {p for p, _ in nnx.to_flat_state(parameters)}
@@ -470,7 +478,17 @@ def save(
             _CONFIG: ocp.args.JsonSave(_json(metadata)),
             _ARRAYS: ocp.args.StandardSave(arrays),
         }),
+        custom_metadata=dict(custom_metadata),
     )
+
+
+def custom_metadata(path: str) -> Mapping[str, Any]:
+  """Returns the custom metadata saved with the checkpoint at `path`.
+
+  Empty for checkpoints saved before it was recorded.
+  """
+  with ocp.Checkpointer(ocp.CompositeCheckpointHandler()) as checkpointer:
+    return checkpointer.metadata(path).custom_metadata or {}
 
 
 def _migrated(

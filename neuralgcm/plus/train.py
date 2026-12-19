@@ -42,6 +42,16 @@ after a stop on SIGTERM, which saves none. ``python -m
 neuralgcm.plus.export_inference_checkpoint`` saves one from any training
 checkpoint.
 
+``checkpoints.best`` names criteria, each a logged metric of the evaluations
+and whether lower or higher is better, by which the best checkpoints of a run
+are kept. After each evaluation whose value of a criterion's metric is the
+best so far, the training and inference checkpoints of that step replace
+those in ``best/<name>/train_checkpoint`` and
+``best/<name>/inference_checkpoint`` of the experiment directory. This does
+not change which checkpoints are saved or preserved by the other settings. A
+best training checkpoint is like any other: ``init_from.checkpoint`` can name
+it, and ``inference_checkpoint.load`` loads the best inference checkpoint.
+
 A run without training checkpoints of its own can start from a training
 checkpoint of another run, named by its path in ``init_from.checkpoint`` (see
 `InitFromConfig`): a warm start, either
@@ -76,7 +86,11 @@ custom metadata (``CheckpointManager.metadata(step).custom_metadata``, or
 `checkpointing.custom_metadata` of its path). A checkpoint restores only into
 code with the same model and training state, so this is how to find the code
 for an old checkpoint. It also records its step, as ``step``, so that a copy of
-it in a directory of any name still says which step it is of.
+it in a directory of any name still says which step it is of, and the logged
+values of the metrics of the evaluations of that step, if any, as ``metrics``.
+Best checkpoints also record their criterion, its metric and mode, and the
+value, as ``best``. Inference checkpoints saved by training record the same,
+read by `inference_checkpoint.custom_metadata`.
 """
 
 from __future__ import annotations
@@ -87,11 +101,12 @@ import dataclasses
 import functools
 import math
 import os
+import re
 import signal
 import sys
 import time
 import types
-from typing import Literal
+from typing import Any, Literal
 
 from absl import app
 from absl import flags
@@ -185,6 +200,10 @@ flags.register_validator(
 )
 
 Specs = dict[str, dict[str, cx.Coordinate]]
+
+# Splits under which metrics of evaluations are logged, see
+# `_Evaluation.evaluate`.
+_SPLITS = ('train', 'eval', 'eval_ema')
 
 _LOSS_DIMS = (
     'ensemble',
@@ -969,6 +988,21 @@ class EvalConfig:
     """Returns the initial time and target times of rollouts."""
     return StageConfig(1, self.rollout, self.target_interval).build().timedelta
 
+  def metric_keys(self) -> list[str]:
+    """Returns the keys of the metrics, without the split they are logged in.
+
+    These are `{name}.{data_key}.{metric}_P{level}_{lead}h/{variable}`, see
+    `EvalMetricsConfig`.
+    """
+    return [
+        f'{self.name}.{key}.{metric}_P{level}_{hours}h/{variable}'
+        for key, m in self.metrics.items()
+        for metric in m.metrics
+        for level in m.levels
+        for hours in m.lead_times_in_hours
+        for variable in m.variables
+    ]
+
   def build(self) -> evaluators.NestedEvaluators:
     """Returns the evaluator of the metrics."""
     return evaluators.NestedEvaluators(
@@ -1087,9 +1121,18 @@ class InitFromConfig:
           path,
           'Use the model config of the checkpoint init_from names.',
       )
+    step = checkpointing.recorded_step(path)
+    if best := checkpointing.custom_metadata(path).get(checkpointing.BEST):
+      logging.info(
+          'init_from names the best training checkpoint of its run by %s:'
+          ' that of step %s, whose %s was %s.',
+          best['criterion'],
+          step,
+          best['metric'],
+          best['value'],
+      )
     if self.reset_optimizer_state:
       return InitialCheckpoint(path, 0, reset_optimizer_state=True)
-    step = checkpointing.recorded_step(path)
     if step is None:
       raise ValueError(
           f'The training checkpoint {path}, which init_from names, records no'
@@ -1098,6 +1141,29 @@ class InitFromConfig:
           ' to start at step 0 from its moving average of parameters.'
       )
     return InitialCheckpoint(path, step, reset_optimizer_state=False)
+
+
+@dataclasses.dataclass
+class BestCheckpointConfig:
+  """A metric by which the best checkpoints of a run are kept.
+
+  Parameters:
+    metric: Key of the metric as it is logged: the split, `train`, `eval` or
+      `eval_ema` (the evaluation samples with the moving average of
+      parameters, which inference checkpoints hold), then `/` and the key of
+      a metric of an evaluation, such as
+      `eval_ema/<evaluation name>.<data key>.rmse_P500_24h/<variable>` (see
+      `EvalMetricsConfig`), or `<split>/loss.total` for the loss of the
+      most frequent evaluation.
+    mode: Whether lower (`min`) or higher (`max`) values are better.
+  """
+
+  metric: str
+  mode: Literal['min', 'max']
+
+  def __post_init__(self):
+    if self.mode not in ('min', 'max'):
+      raise ValueError(f'mode must be min or max, got {self.mode!r}.')
 
 
 @dataclasses.dataclass
@@ -1123,6 +1189,15 @@ class CheckpointConfig:
     preserve_stage_ends: Whether a checkpoint is also saved at the end of
       every stage, and preserved. If false, stages before the last end
       without one unless `save_every` falls there.
+    best: Criteria by which the best checkpoints are kept, by name. After
+      every evaluation giving a criterion's metric a value better than any
+      before in the run, the training and inference checkpoints of the step
+      replace those in `best/<name>/train_checkpoint` and
+      `best/<name>/inference_checkpoint` of the experiment directory, apart
+      from the checkpoints saved by `save_every`, which this does not change.
+      Their custom metadata records the criterion and the value, from which a
+      resumed run takes the best value so far. Names are of letters, digits,
+      `_` and `-`.
   """
 
   save_every: int = 1000
@@ -1130,8 +1205,17 @@ class CheckpointConfig:
   save_after_seconds: int | None = 1000
   preserve_every: int | None = None
   preserve_stage_ends: bool = True
+  best: dict[str, BestCheckpointConfig] = dataclasses.field(
+      default_factory=dict
+  )
 
   def __post_init__(self):
+    for name in self.best:
+      if not re.fullmatch(r'[A-Za-z0-9_-]+', name):
+        raise ValueError(
+            'Names of best checkpoints must be of letters, digits, _ and -,'
+            f' got {name!r}.'
+        )
     if self.save_every < 1:
       raise ValueError(f'save_every must be positive, got {self.save_every}.')
     seconds = self.save_after_seconds
@@ -1160,6 +1244,13 @@ class CheckpointConfig:
         preserve_every=self.preserve_every,
         boundaries=tuple(ends),
     )
+
+  def best_criteria(self) -> list[checkpointing.BestCriterion]:
+    """Returns the criteria by which the best checkpoints are kept."""
+    return [
+        checkpointing.BestCriterion(name, best.metric, best.mode)
+        for name, best in self.best.items()
+    ]
 
 
 @dataclasses.dataclass
@@ -1243,6 +1334,20 @@ class TrainConfig:
         raise ValueError(
             f'Metrics {missing} of evaluation {e.name} have no dataset in data.'
         )
+    if self.checkpoints.best:
+      keys = [k for e in self.evals for k in e.metric_keys()]
+      # The loss is evaluated with the most frequent evaluation, if any.
+      keys += ['loss.total'] if self.evals else []
+      logged = {f'{split}/{k}' for split in _SPLITS for k in keys}
+      for name, best in self.checkpoints.best.items():
+        if best.metric not in logged:
+          raise ValueError(
+              f'The metric {best.metric!r} of best checkpoints {name} is not'
+              ' logged by the evaluations. Their metrics are keyed'
+              f' <split>/<key>, the split one of {", ".join(_SPLITS)} and the'
+              ' key loss.total or a key of EvalConfig.metric_keys, such as'
+              f' {min(logged, default="none, without evaluations")}.'
+          )
 
   @classmethod
   def from_dict(cls, config: dict) -> TrainConfig:
@@ -1423,6 +1528,10 @@ class TrainConfig:
             [int(end) for end in np.cumsum([s.steps for s in stages])]
         ),
         code_version=provenance.this_code_version(),
+        best={
+            checkpointing.best_checkpoint_dir(self.experiment_dir, c): c
+            for c in self.checkpoints.best_criteria()
+        },
         evaluations=evaluations,
         loss_evaluation=loss_evaluation,
         savers=functools.partial(self._savers, options),
@@ -1689,6 +1798,15 @@ class Training:
   set, see `InitFromConfig`, and saves its first checkpoint after its first
   step, as a run from scratch does.
 
+  After the evaluations of a step, the training and inference checkpoints of
+  the step replace the best checkpoints of each criterion of `best` whose
+  metric they give a better value than any before, see
+  `checkpointing.replace_best`. A resumed run takes the best values so far
+  from the checkpoints it kept, which may be of steps after the one it
+  resumes from, and replaces them only by better values. Training
+  checkpoints record the metrics of the evaluations of their step, if any,
+  under `checkpointing.METRICS` in their custom metadata.
+
   Attributes:
     model: The model, whose parameters are the initial ones. Its
       normalization statistics are set by calibration or from a checkpoint.
@@ -1714,6 +1832,8 @@ class Training:
       preserved. Its boundaries are ends of `stages`, the last among them.
     code_version: Version of the code of the run, recorded in the metadata of
       every checkpoint it saves.
+    best: Criteria of the best checkpoints, by the directory of their
+      checkpoints, see `checkpointing.best_checkpoint_dir`.
     evaluations: Returns the evaluations of the training state during every
       stage. Called once the model's normalization statistics are set, which
       the evaluations hold.
@@ -1736,6 +1856,7 @@ class Training:
   log_every: int
   checkpoint_schedule: checkpointing.CheckpointSchedule
   code_version: provenance.CodeVersion
+  best: Mapping[str, checkpointing.BestCriterion]
   evaluations: Callable[[], Sequence[_Evaluation]] = list
   loss_evaluation: Callable[[coordinates.TimeDelta], _Evaluation] | None = None
   savers: Callable[[], _Savers] = _no_savers
@@ -1744,18 +1865,78 @@ class Training:
     """Returns the normalization statistics of the model."""
     return nnx.state(self.model, NORMALIZATION_STATISTICS)
 
+  def _metadata(self, step: int) -> dict[str, Any]:
+    """Returns the custom metadata of the checkpoints of `step`.
+
+    It names the code that can restore them, and the step, for copies of them
+    elsewhere.
+    """
+    return self.code_version.metadata() | {checkpointing.STEP: step}
+
   def _save_inference_checkpoint(
-      self, step: int, state: training.TrainState
+      self,
+      path: str,
+      state: training.TrainState,
+      custom_metadata: Mapping[str, Any],
   ) -> None:
-    """Saves the inference checkpoint of `state` at `step`, if missing."""
+    """Saves the inference checkpoint of `state` to `path`, if missing."""
     checkpointing.save_inference_checkpoint(
-        self.inference_checkpoint_dir,
-        step,
+        path,
         self.model_config,
         self.model_data,
         self.model,
         state.ema_params,
+        custom_metadata,
     )
+
+  def _save_best(
+      self,
+      directory: str,
+      criterion: checkpointing.BestCriterion,
+      step: int,
+      value: float,
+      metrics: Mapping[str, float],
+      state: training.TrainState,
+  ) -> None:
+    """Saves the checkpoints of `step` as the best of `criterion`.
+
+    Args:
+      directory: Directory of the best checkpoints of `criterion`.
+      criterion: The criterion.
+      step: Step of `state`.
+      value: Value of the criterion's metric at `step`.
+      metrics: Values of the metrics of the evaluations of `step`.
+      state: The training state.
+    """
+    metadata = self._metadata(step) | {
+        checkpointing.METRICS: dict(metrics),
+        checkpointing.BEST: criterion.record(value),
+    }
+
+    def write(staged: str) -> None:
+      self._save_inference_checkpoint(
+          checkpointing.best_inference_checkpoint(staged), state, metadata
+      )
+      checkpointing.save(
+          checkpointing.best_train_checkpoint(staged),
+          checkpointing.save_args(state, self.statistics(), self.model_config),
+          metadata,
+      )
+
+    checkpointing.replace_best(directory, write)
+    logging.info(
+        'Saved the checkpoints of step %d as the best by %s, whose %s is %s,'
+        ' to %s.',
+        step,
+        criterion.name,
+        criterion.metric,
+        value,
+        directory,
+    )
+
+  def _inference_path(self, step: int) -> str:
+    """Returns the path of the inference checkpoint of `step`."""
+    return os.path.join(self.inference_checkpoint_dir, str(step))
 
   def _start(self) -> None:
     """Prepares the model for a run that does not resume."""
@@ -1869,7 +2050,9 @@ class Training:
         )
         nnx.update(self.model, statistics)
         if schedule.preserves(start):
-          self._save_inference_checkpoint(start, state)
+          self._save_inference_checkpoint(
+              self._inference_path(start), state, self._metadata(start)
+          )
       elif self.initial_checkpoint is not None:
         start, state = self._start_from(self.initial_checkpoint, state)
         if start >= total_steps:
@@ -1885,6 +2068,20 @@ class Training:
         return state
 
       saved_step = start
+      best_values = {
+          directory: checkpointing.best_value(directory, criterion)
+          for directory, criterion in self.best.items()
+      }
+      for directory, value in best_values.items():
+        if value is not None:
+          logging.info(
+              'The best checkpoints in %s have %s %s.',
+              directory,
+              self.best[directory].metric,
+              value,
+          )
+      # Step and values of the metrics of the latest evaluations.
+      evaluated_step, evaluated = None, {}
 
       def save_checkpoint(step, force=False):
         # Saves when the schedule does only, unless forced, as on SIGTERM,
@@ -1893,18 +2090,17 @@ class Training:
         args = checkpointing.save_args(
             state, self.statistics(), self.model_config
         )
+        metadata = self._metadata(step)
+        if evaluated_step == step:
+          metadata[checkpointing.METRICS] = evaluated
         if checkpoints.save(
-            step,
-            args=args,
-            force=force,
-            # Names the code that can restore the checkpoint, and the step
-            # for copies of it elsewhere.
-            custom_metadata=self.code_version.metadata()
-            | {checkpointing.STEP: step},
+            step, args=args, force=force, custom_metadata=metadata
         ):
           saved_step = step
           if not force and schedule.preserves(step):
-            self._save_inference_checkpoint(step, state)
+            self._save_inference_checkpoint(
+                self._inference_path(step), state, metadata
+            )
 
       def stop_if_terminating(step):
         if not terminating():
@@ -1921,7 +2117,7 @@ class Training:
         raise checkpointing.TrainingInterrupted(message)
 
       def evaluate(step, evaluations):
-        nonlocal train_seconds, train_steps
+        nonlocal train_seconds, train_steps, evaluated_step, evaluated
         if not evaluations:
           return
         metrics = terrax_trainer._merge_online_metrics(  # pylint: disable=protected-access
@@ -1933,6 +2129,14 @@ class Training:
           train_seconds, train_steps = 0.0, 0
         for saver in savers:
           saver.save(step, metrics)
+        evaluated_step, evaluated = step, metrics_lib.flat_values(metrics)
+        for directory, criterion in self.best.items():
+          value = evaluated.get(criterion.metric)
+          if value is not None and criterion.improves(
+              value, best_values[directory]
+          ):
+            self._save_best(directory, criterion, step, value, evaluated, state)
+            best_values[directory] = value
 
       evaluations = list(self.evaluations())
       train_step = self.trainer.train_step_fn(self.model)
