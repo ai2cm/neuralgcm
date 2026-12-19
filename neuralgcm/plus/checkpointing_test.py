@@ -456,6 +456,108 @@ class LayoutTest(absltest.TestCase):
       checkpointing.restore_ema_params(path, more, template_statistics)
 
 
+_LOWEST = checkpointing.BestCriterion('lowest', 'eval/rmse', 'min')
+
+
+def _write_best(
+    staged: str, value: float, step: int, criterion=_LOWEST, stage: int = 0
+) -> None:
+  """Writes a best training checkpoint of `value` at `step` to `staged`."""
+  state, statistics = _state(value)
+  checkpointing.save(
+      checkpointing.best_train_checkpoint(staged),
+      checkpointing.save_args(state, statistics, _tiny_model_config()),
+      {
+          checkpointing.STEP: step,
+          checkpointing.BEST: criterion.record(value, stage),
+      },
+  )
+
+
+class BestCheckpointsTest(absltest.TestCase):
+
+  def _directory(self) -> str:
+    return os.path.join(self.create_tempdir().full_path, 'best', 'lowest')
+
+  def _assert_best(self, directory: str, value: float, step: int) -> None:
+    """Asserts `directory` alone holds the best checkpoint of `value`."""
+    self.assertEqual(checkpointing.best_value(directory, _LOWEST, 0), value)
+    path = checkpointing.best_train_checkpoint(directory)
+    self.assertEqual(checkpointing.recorded_step(path), step)
+    restored, _ = checkpointing.restore(path, *_state(0.0))
+    jax.tree.map(np.testing.assert_array_equal, restored, _state(value)[0])
+    self.assertEqual(os.listdir(os.path.dirname(directory)), ['lowest'])
+
+  def test_replaces_the_best_checkpoint(self):
+    directory = self._directory()
+    self.assertIsNone(checkpointing.best_value(directory, _LOWEST, 0))
+    checkpointing.replace_best(directory, lambda d: _write_best(d, 2.0, 1))
+    self._assert_best(directory, 2.0, 1)
+    checkpointing.replace_best(directory, lambda d: _write_best(d, 1.0, 3))
+    self._assert_best(directory, 1.0, 3)
+
+  def test_keeps_the_best_checkpoint_if_writing_its_replacement_fails(self):
+    directory = self._directory()
+    checkpointing.replace_best(directory, lambda d: _write_best(d, 2.0, 1))
+
+    def fail(staged):
+      os.makedirs(checkpointing.best_inference_checkpoint(staged))
+      raise OSError('No space left on device')
+
+    with self.assertRaises(OSError):
+      checkpointing.replace_best(directory, fail)
+    self._assert_best(directory, 2.0, 1)
+
+  def test_finishes_a_replacement_interrupted_while_swapping(self):
+    directory = self._directory()
+    checkpointing.replace_best(directory, lambda d: _write_best(d, 2.0, 1))
+    # The class of local paths, which overrides `rename`.
+    local = type(epath.Path(directory))
+    rename = local.rename
+
+    def interrupted(path, target):
+      # Interrupted once the checkpoint is moved away, before its replacement
+      # is moved in.
+      if str(target) == directory:
+        raise KeyboardInterrupt
+      return rename(path, target)
+
+    with mock.patch.object(local, 'rename', interrupted):
+      with self.assertRaises(KeyboardInterrupt):
+        checkpointing.replace_best(directory, lambda d: _write_best(d, 1.0, 3))
+    self._assert_best(directory, 1.0, 3)
+
+  def test_ignores_the_checkpoint_of_another_criterion(self):
+    directory = self._directory()
+    highest = dataclasses.replace(_LOWEST, mode='max')
+    checkpointing.replace_best(
+        directory, lambda d: _write_best(d, 2.0, 1, highest)
+    )
+    with self.assertLogs(level='WARNING'):
+      self.assertIsNone(checkpointing.best_value(directory, _LOWEST, 0))
+    self.assertEqual(checkpointing.best_value(directory, highest, 0), 2.0)
+
+  def test_ignores_the_checkpoint_of_another_stage(self):
+    directory = self._directory()
+    checkpointing.replace_best(
+        directory, lambda d: _write_best(d, 2.0, 1, stage=0)
+    )
+    self.assertEqual(checkpointing.best_value(directory, _LOWEST, 0), 2.0)
+    self.assertIsNone(checkpointing.best_value(directory, _LOWEST, 1))
+
+  def test_improves(self):
+    highest = dataclasses.replace(_LOWEST, mode='max')
+    self.assertTrue(_LOWEST.improves(1.0, None))
+    self.assertTrue(_LOWEST.improves(1.0, 2.0))
+    self.assertFalse(_LOWEST.improves(2.0, 2.0))
+    self.assertTrue(highest.improves(3.0, 2.0))
+    self.assertFalse(highest.improves(1.0, 2.0))
+    for value in (float('nan'), float('inf'), float('-inf')):
+      with self.subTest(value=value):
+        self.assertFalse(_LOWEST.improves(value, None))
+        self.assertFalse(highest.improves(value, 2.0))
+
+
 class CheckpointStepTest(absltest.TestCase):
 
   def test_returns_the_step_or_the_latest(self):

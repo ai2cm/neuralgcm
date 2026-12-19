@@ -53,6 +53,7 @@ def _save(
       _model_data(),
       model,
       average,
+      custom_metadata={},
   )
   return model
 
@@ -162,7 +163,12 @@ class InferenceCheckpointTest(absltest.TestCase):
     nnx.update(model, jax.jit(lambda state: state)(constants))
     self.assertNotEqual([a.dtype for a in _constants(model)], built_dtypes)
     inference_checkpoint.save(
-        path, test_utils.config(), _model_data(), model, average
+        path,
+        test_utils.config(),
+        _model_data(),
+        model,
+        average,
+        custom_metadata={},
     )
     loaded = inference_checkpoint.load(path, 'none')
     self.assert_constants_equal(loaded, model)
@@ -171,13 +177,32 @@ class InferenceCheckpointTest(absltest.TestCase):
     path = self._path()
     raw, average = test_utils.trained_model()
     inference_checkpoint.save(
-        path, test_utils.config(), _model_data(), raw, average
+        path,
+        test_utils.config(),
+        _model_data(),
+        raw,
+        average,
+        custom_metadata={},
     )
     loaded = nnx.state(inference_checkpoint.load(path, 'none'), nnx.Param)
     for a, b in zip(
         jax.tree.leaves(loaded), jax.tree.leaves(average), strict=True
     ):
       np.testing.assert_array_equal(a, b)
+
+  def test_reads_the_custom_metadata_saved(self):
+    path = self._path()
+    raw, average = test_utils.trained_model()
+    metadata = {'step': 3, 'git_commit': 'abc'}
+    inference_checkpoint.save(
+        path,
+        test_utils.config(),
+        _model_data(),
+        raw,
+        average,
+        custom_metadata=metadata,
+    )
+    self.assertEqual(inference_checkpoint.custom_metadata(path), metadata)
 
   def test_loads_with_the_remat_given(self):
     path = self._path()
@@ -196,6 +221,7 @@ class InferenceCheckpointTest(absltest.TestCase):
           _model_data(),
           model,
           nnx.from_flat_state(flat),
+          custom_metadata={},
       )
 
   def test_loads_the_model_data(self):
@@ -224,7 +250,7 @@ class InferenceCheckpointTest(absltest.TestCase):
     path = self._path()
     model, average = test_utils.trained_model()
     inference_checkpoint.save(
-        path, test_utils.config(), expected, model, average
+        path, test_utils.config(), expected, model, average, custom_metadata={}
     )
     loaded = inference_checkpoint.load_model_data(path)
     xarray.testing.assert_identical(loaded.surface, expected.surface)
@@ -245,6 +271,7 @@ class InferenceCheckpointTest(absltest.TestCase):
           model_data_lib.ModelData(surface=surface, scales=data.scales),
           model,
           average,
+          custom_metadata={},
       )
 
   def test_colliding_names_raise(self):
@@ -339,7 +366,12 @@ class InferenceCheckpointTest(absltest.TestCase):
     average = jax.tree.map(lambda x: x.astype(jnp.float16), average)
     nnx.update(model, average)
     inference_checkpoint.save(
-        path, test_utils.config(), _model_data(), model, average
+        path,
+        test_utils.config(),
+        _model_data(),
+        model,
+        average,
+        custom_metadata={},
     )
     with self.assertRaisesRegex(ValueError, 'type float16'):
       inference_checkpoint.load(path, 'none')
@@ -368,6 +400,7 @@ class InferenceCheckpointTest(absltest.TestCase):
         _model_data(),
         model,
         nnx.state(model, nnx.Param),
+        custom_metadata={},
     )
     loaded = inference_checkpoint.load(path, 'none')
     self.assert_constants_equal(loaded, model)
@@ -375,6 +408,15 @@ class InferenceCheckpointTest(absltest.TestCase):
 
 class GoldenCheckpointTest(absltest.TestCase):
   """Checkpoints of earlier code load and give the model they gave then."""
+
+  def test_golden_checkpoints_have_no_custom_metadata(self):
+    # They were saved before custom metadata was recorded.
+    for version in range(1, inference_checkpoint.FORMAT_VERSION + 1):
+      with self.subTest(version=version):
+        path = os.path.join(
+            test_utils.golden_dir(version), test_utils.CHECKPOINT
+        )
+        self.assertEqual(inference_checkpoint.custom_metadata(path), {})
 
   def test_loads_golden_checkpoints(self):
     for version in range(1, inference_checkpoint.FORMAT_VERSION + 1):

@@ -174,6 +174,14 @@ and its model data. A model is built from one without any other file.
 Training cannot resume from one. A run saves them in
 `inference_checkpoints/<step>` of its experiment directory.
 
+**Best checkpoint** (`checkpoints.best` in a training config): the training
+and inference checkpoints of the step whose evaluation gave the best value of a
+metric so far in the current stage of training, kept for each named criterion
+in `best/<name>` of the experiment directory. They are replaced whenever an
+evaluation does better, and by the first evaluation of each stage. Unlike the
+checkpoints saved every so many steps, which are kept by their step, these are
+kept by their metric.
+
 **Warm start** (`init_from` in a training config, terrax's
 `InitialCheckpoint`): starting a new training run from a training checkpoint
 of another run, named by its path, rather than from initial parameters.
