@@ -1,0 +1,1503 @@
+{
+ "atmosphere_step/dycore/equation/orography/orography": {
+  "dtype": "float32",
+  "sha256": "aba9704f8102e54777279cfd8791f0e03210e24162b617336a89712065387757",
+  "shape": [
+   30,
+   16
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/orography/transform/orography_module/orography": {
+  "dtype": "float64",
+  "sha256": "db2727f6cca9e4dc1f746418d43b74d0f4ce70bdb3c14722c9dc1c91e049fb30",
+  "shape": [
+   32,
+   16
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_sea_mask_transform/features/land_sea_mask": {
+  "dtype": "float64",
+  "sha256": "5192317549c5dfa0cc2ee82bbeb751c02e570228792647b6ba1470db0801a244",
+  "shape": [
+   32,
+   16
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/inputs_transform/transforms/1/stream_norm/counters/sea_ice_cover": {
+  "dtype": "int32",
+  "sha256": "075de2b906dbd7066da008cab735bee896370154603579a50122f9b88545bd45",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/inputs_transform/transforms/1/stream_norm/counters/specific_humidity": {
+  "dtype": "int32",
+  "sha256": "42f4aeb81c1ef81f771f3de8abca9dcf66901c575530e7672e4b1146474ae650",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/inputs_transform/transforms/1/stream_norm/counters/temperature": {
+  "dtype": "int32",
+  "sha256": "7d8e29fa389a36cca29bc0f07a7892dddd6f9070b9e33d12dce8ce3569f81810",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/inputs_transform/transforms/1/stream_norm/m2/sea_ice_cover": {
+  "dtype": "float32",
+  "sha256": "7c8c71f65ca17988a940eb0d29b460f6747ccd950def2b2ab973f9989e693ce1",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/inputs_transform/transforms/1/stream_norm/m2/specific_humidity": {
+  "dtype": "float32",
+  "sha256": "243c5409a153d04f6a135b58c998a43e8dee67770c43d7f313717689266cbb39",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/inputs_transform/transforms/1/stream_norm/m2/temperature": {
+  "dtype": "float32",
+  "sha256": "9bbac0185de7a9c22162e0805b66621be50b81991aa48b0f8cfa8bebe34971e7",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/inputs_transform/transforms/1/stream_norm/means/sea_ice_cover": {
+  "dtype": "float32",
+  "sha256": "d8c6cccb17a83979bf9b6608fa5b4b27a991de5065184649b9209e758c52c35f",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/inputs_transform/transforms/1/stream_norm/means/specific_humidity": {
+  "dtype": "float32",
+  "sha256": "7fb18b53f85c15af41af9dd970dea8baa0d4016d28dbcb4809bbc4a7937c9ffe",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/inputs_transform/transforms/1/stream_norm/means/temperature": {
+  "dtype": "float32",
+  "sha256": "a50612f3cc8bf8da068a6ea8e2e53059bd9ed13627fa7a8a46b5332350ea3acf",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/decode/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/decode/kernel": {
+  "dtype": "float32",
+  "sha256": "7eede26d06c258c990c5cf2013b2bce33d085ad6dbf5a843adb56255ce118a61",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/encode/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/encode/kernel": {
+  "dtype": "float32",
+  "sha256": "98840bc936f0020657242dbfbde8a9adaf8c1c998454a7fc006b2bc68fdac555",
+  "shape": [
+   3,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/process_blocks/0/layers/0/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/process_blocks/0/layers/0/kernel": {
+  "dtype": "float32",
+  "sha256": "20432421fb141a84032d248b5a6a1b45f94c7e5064788c7b0469daff525e07af",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/process_blocks/0/layers/1/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/process_blocks/0/layers/1/kernel": {
+  "dtype": "float32",
+  "sha256": "b5bbd522e4d188eb9b3090783f16ef73ee007b58462314bf2611447516945e5a",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/process_blocks/0/layers/2/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/process_blocks/0/layers/2/kernel": {
+  "dtype": "float32",
+  "sha256": "52b5e9b4819e306278586f473886cd15fc1b1405e83d0db6862c26f122291697",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/process_blocks/0/layers/3/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/land_transform/tower/neural_net/process_blocks/0/layers/3/kernel": {
+  "dtype": "float32",
+  "sha256": "90cc957b338d46803664b64a6379b845ad9f9d589dff8351a267546bbf876631",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/inputs_transform/transforms/1/stream_norm/counters/sea_ice_cover": {
+  "dtype": "int32",
+  "sha256": "cb30e91817239109ffd0a5870046e128f04619da80c7624d921162fdfe514f76",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/inputs_transform/transforms/1/stream_norm/counters/sea_surface_temperature": {
+  "dtype": "int32",
+  "sha256": "43c66c260828c9839f26474151db105481ff92f5e01377f75389d4ce3d2dd574",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/inputs_transform/transforms/1/stream_norm/m2/sea_ice_cover": {
+  "dtype": "float32",
+  "sha256": "4ab423a4c24d877cc7bfc4a4a9298727d8dad10a4b7e36b612f24f75a20e4e82",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/inputs_transform/transforms/1/stream_norm/m2/sea_surface_temperature": {
+  "dtype": "float32",
+  "sha256": "faafc8c0194b555b6731f59226f3f25eb15831ee70ffe806fa5fc5571fc2ca3a",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/inputs_transform/transforms/1/stream_norm/means/sea_ice_cover": {
+  "dtype": "float32",
+  "sha256": "8db0fb570652621c8d9240d9dc5446178bf31f11279f31e84e1be2f6a54d9121",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/inputs_transform/transforms/1/stream_norm/means/sea_surface_temperature": {
+  "dtype": "float32",
+  "sha256": "d4143f6ee36fa20a2102c5164fc9f96ae1433affab27825cb881dec0c405a9b9",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/decode/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/decode/kernel": {
+  "dtype": "float32",
+  "sha256": "e18477ee5331362ca5a20113c2a7808fc5a3923f3700b1f298eb5045df5be6aa",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/encode/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/encode/kernel": {
+  "dtype": "float32",
+  "sha256": "c57316232d8582e429625d655e96d29b887be18c45c5bdd00c4e6c92d44e7091",
+  "shape": [
+   2,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/process_blocks/0/layers/0/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/process_blocks/0/layers/0/kernel": {
+  "dtype": "float32",
+  "sha256": "6f78d35650a75a01c631f486b8403d6bd7a3c789e8b2b66749d75e829f5d5017",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/process_blocks/0/layers/1/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/process_blocks/0/layers/1/kernel": {
+  "dtype": "float32",
+  "sha256": "bfee3e44ca57010948b1eaf353f8fc09d09089f02508d6e13d36ea48fcee3f11",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/process_blocks/0/layers/2/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/process_blocks/0/layers/2/kernel": {
+  "dtype": "float32",
+  "sha256": "63a6301b26d716a2ce4ebca664aba8e71a6e5fb330c38accd8b0182717786801",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/process_blocks/0/layers/3/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/features/computes/surface_embedding/transform/sea_transform/tower/neural_net/process_blocks/0/layers/3/kernel": {
+  "dtype": "float32",
+  "sha256": "a9c0919ccda8681ed19936b01105d74641f65257f28fbc5c892e08487ccf972a",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/cos_latitude": {
+  "dtype": "int32",
+  "sha256": "eba09f2f48f209cfa2dfbf19fc678d755d05559671eceda0164f3e080cb49765",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/log_surface_pressure": {
+  "dtype": "int32",
+  "sha256": "42f4aeb81c1ef81f771f3de8abca9dcf66901c575530e7672e4b1146474ae650",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/log_surface_pressure_del2_0.0": {
+  "dtype": "int32",
+  "sha256": "097328e8c957de2428283954f6a1ee8ff7ad7def12e100a600178407f5decf24",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/log_surface_pressure_dlat_0.0": {
+  "dtype": "int32",
+  "sha256": "097328e8c957de2428283954f6a1ee8ff7ad7def12e100a600178407f5decf24",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/log_surface_pressure_dlon_0.0": {
+  "dtype": "int32",
+  "sha256": "42f4aeb81c1ef81f771f3de8abca9dcf66901c575530e7672e4b1146474ae650",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/orography": {
+  "dtype": "int32",
+  "sha256": "075de2b906dbd7066da008cab735bee896370154603579a50122f9b88545bd45",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/sin_latitude": {
+  "dtype": "int32",
+  "sha256": "eba09f2f48f209cfa2dfbf19fc678d755d05559671eceda0164f3e080cb49765",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/specific_humidity": {
+  "dtype": "int32",
+  "sha256": "8241b56291a36e1f7da6082b3538d02ee1ca6776345c2b670b94f72828ed52dd",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/specific_humidity_del2_0.0": {
+  "dtype": "int32",
+  "sha256": "22f4c424de21d01a68882a9aa358deb2831981026ca748c57507c5c9458b8b6e",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/specific_humidity_dlat_0.0": {
+  "dtype": "int32",
+  "sha256": "21d57ac81e03fa39d39d813a0760c2b4975bc1a4e0ec0d63078f1163b4a9eccb",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/specific_humidity_dlon_0.0": {
+  "dtype": "int32",
+  "sha256": "8f69a0e1fa1037174605850e3eefdbda055d1350ca8cc0057350a8a13b807c79",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/surface_embedding": {
+  "dtype": "int32",
+  "sha256": "7d8e29fa389a36cca29bc0f07a7892dddd6f9070b9e33d12dce8ce3569f81810",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/temperature": {
+  "dtype": "int32",
+  "sha256": "f31a1b565b9250d8a35f0b70ec9c4a28424f981fc1c6b5693a86cef3aabf4a0a",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/temperature_del2_0.0": {
+  "dtype": "int32",
+  "sha256": "6d5ce21e6fb311ebfadb672f8473c8d90f99e90bdaf2dc4e21f31dcb1e96903f",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/temperature_dlat_0.0": {
+  "dtype": "int32",
+  "sha256": "d950af89ac7e4a15058e86d0bef4ba0fca32aea50db90739d287c83208ed1bd3",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/temperature_dlon_0.0": {
+  "dtype": "int32",
+  "sha256": "bcf029d1bc6e7785942c2370945f0cdf6d821c091df05c3172aaf290270b9d4f",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/u_component_of_wind": {
+  "dtype": "int32",
+  "sha256": "c46c08097d082cba2d2a54473ef6df87d01ece7363a4e0ab60a3ea6670ed929d",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/u_component_of_wind_del2_0.0": {
+  "dtype": "int32",
+  "sha256": "17429134cdac1f36a90f39858c2fa2acdd4b69ed8b2ab6ced40fc591a9f9ec36",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/u_component_of_wind_dlat_0.0": {
+  "dtype": "int32",
+  "sha256": "89f995fe3b7114a01a8b93140701781fd3fc191da62a31b68330084ebf509e6b",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/u_component_of_wind_dlon_0.0": {
+  "dtype": "int32",
+  "sha256": "737939d75fc11bd6623c939355afeb20e950ffa6e415d574aa1e339bd0dcd4ab",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/v_component_of_wind": {
+  "dtype": "int32",
+  "sha256": "a8abd552b48e6a526cf1e114f7fa21f3d7e0668fa3ebc12a48e0bcec22e1386e",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/v_component_of_wind_del2_0.0": {
+  "dtype": "int32",
+  "sha256": "b39a6f74435cfe9e0592e318335de925f57dce4649f841aa4628f5badd834430",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/v_component_of_wind_dlat_0.0": {
+  "dtype": "int32",
+  "sha256": "51a26cc3af13a0d360872ffa699f4269d6ad0bc22505e88f0109f973e9223902",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/counters/v_component_of_wind_dlon_0.0": {
+  "dtype": "int32",
+  "sha256": "9150dc46d9db20df56a76d09a5feefde04eb6608d9e527d32afbd560b9ee0e94",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/cos_latitude": {
+  "dtype": "float32",
+  "sha256": "e28bf7fcb62065961800f247355311fa68610fcaeddae3e4f2c08718dfe54a91",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/log_surface_pressure": {
+  "dtype": "float32",
+  "sha256": "34b742a4dd358a8f58392507eded2be1495269e3218e068accecc3ff486f73e6",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/log_surface_pressure_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "b32face195871fcbc90ef86f720dfcfea4a491f0aedf499bd3e82688def84e72",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/log_surface_pressure_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "5d51a157285c71eda5de79039279e5ddda5ce117261cc2ae4ebcef4a1a29e056",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/log_surface_pressure_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "16398902af95512e7895e2ecbd535069e279d6e0fa4c7d119e7a9acbed6bd69f",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/orography": {
+  "dtype": "float32",
+  "sha256": "e940e1968085c72d8b1c5361540e26c520f61c4c1bc3d3de141d9749df311b24",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/sin_latitude": {
+  "dtype": "float32",
+  "sha256": "4a567870fa87ecb384e133e08b1a0b3cca1b1813ea77299734b21d9952d7b0f6",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/specific_humidity": {
+  "dtype": "float32",
+  "sha256": "1198d830e66dbf619602937410d9fff46df98138c3c0e185047d8cdc056a815f",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/specific_humidity_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "9d1523dda8423203348ec0362e09e31de0fbd096742bc1b57ad2a3b419245b31",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/specific_humidity_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "d7f70e575ca75492eb31e9691e17b15e46d18b83c1d28d20fa9ae4152d77ecc1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/specific_humidity_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "143247fdb2c879238364ed7399d93e63791ffe50b95ebae6f3f7d248fe30fd69",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/surface_embedding": {
+  "dtype": "float32",
+  "sha256": "8065dac597827b4eccc875aaf9781fcc2b22dec7e4a502e33ea6a261a46411d6",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/temperature": {
+  "dtype": "float32",
+  "sha256": "993e25ed11c55eff1777e353a459fc3cff2f908f9e0424b6777f05bded308e38",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/temperature_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "fe2f9073a24118bd168d8c7f0f04a39b7b93377a4f30ce17dbdcf6e5537a1557",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/temperature_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "f8941570cba0fbef627b6d3325bc1beb42874ee4fdd76fd0447e92bad4039fab",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/temperature_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "33f38a7e0af7063e56cb94ec29cec6548cab2c5204238c3fcf9f87d2d59937db",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/u_component_of_wind": {
+  "dtype": "float32",
+  "sha256": "274b6b3b68ea59bbd0075fa006d47c83e630bf27b9a3f956ddad93e068901e4c",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/u_component_of_wind_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "75552afe1cb952fd27d2342166a04ac96bfae0c4442cf345a9a240ff23fab0f5",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/u_component_of_wind_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "11eb30c1e55bede2a6bdf768f5d5d2a388136aaa4616e8ba25afaa32df15fa30",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/u_component_of_wind_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "42021153fb9f9289b604f9bb63d7e2fa1485beffa3f9597fdbf49e3e115de445",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/v_component_of_wind": {
+  "dtype": "float32",
+  "sha256": "470970bba7a10f716faf3dff03cb4b0f852ac5a68fe4b16147cd5957e51a8f17",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/v_component_of_wind_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "66118a2f883e34ee8ffd2531c55981fb1bee56c73fe6e6af22b08352bf3aa49e",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/v_component_of_wind_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "bccce892bebd8f24f28b4627711c054cd03c13855964aa8e10b527abfe230a3d",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/m2/v_component_of_wind_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "a40b3bdb529877552c959f6e34a371a1410ed155618553fc8add7f9625c8e71d",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/cos_latitude": {
+  "dtype": "float32",
+  "sha256": "4311b234691e42eb464b8b22317f5cdf4f18776a3a94f4ef9f3a9ee001384d78",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/log_surface_pressure": {
+  "dtype": "float32",
+  "sha256": "6dcd7c74ca73b9f1090fc56228226a4ea3b85de2488e5498924ff9cd93772e6e",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/log_surface_pressure_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "9cd9c3bb8c99de8907b20264d2f559e06e81553d376da9040922cde4207260cb",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/log_surface_pressure_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "c30d5637428da60e729b8485ea0e98db69eb8a0b4db8df7cdeb83e3441cdd0c0",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/log_surface_pressure_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "632cb18b54e97bd0b4db04b360875ea132148c71583f57076733507d28b9b98f",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/orography": {
+  "dtype": "float32",
+  "sha256": "8e86670c841343ba9061189ec8037f8da398ec1160fa5c4674f8fc2d7a874af9",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/sin_latitude": {
+  "dtype": "float32",
+  "sha256": "f0fddfc6102d28ab157f8c4e4e2a5f7b0ce21e049a266495867e2b122d902572",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/specific_humidity": {
+  "dtype": "float32",
+  "sha256": "79a2e38a52a9ab16a74f419d762f590958eab2cafe4f4f50d76d323a3fdd2771",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/specific_humidity_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "42a44a2b860d45715ddc081f0988258b28a9246e0d90dfc70b675183b0deb6a9",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/specific_humidity_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "485d069661d62d5d4ceedef1fa37734c72c2d372d5fa2065eb0c64474e2b8ba0",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/specific_humidity_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "618de342aafcd1936ea40b8a3cc3d2d5e7c5e0b4c8fb4ff2bcf43d053c7fd239",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/surface_embedding": {
+  "dtype": "float32",
+  "sha256": "292a15f02bc48440b38c11ac07d7046d318406c059bf46d4b391c8b961f22225",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/temperature": {
+  "dtype": "float32",
+  "sha256": "a9c2ab6538250269186461b228896ac5844361c2da43cdb00819959090a7798b",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/temperature_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "6ea356ad4fa5854783a981b7af4eb2ea1034900a3104998880927026cea2cbc2",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/temperature_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "ecef35c8a38c011fabd25a1742d62783dbc885e543fcc15e4e461b89b0a2c05b",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/temperature_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "a77930539a811012dcf887080f4a5c0890fe64602defd3fc393ee520226716de",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/u_component_of_wind": {
+  "dtype": "float32",
+  "sha256": "1a84d01eb226939fe54daea9f41293ceff6a1802802fdb3edf6caf89129cad7a",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/u_component_of_wind_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "61642227e576dd6384fab8a8a9ccdca6d8b791ba6e04c2593f43f85978e59484",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/u_component_of_wind_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "43c4a101fe04bedf8671f046f0b860013ac2229a6b4f389b51c46b5171471b52",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/u_component_of_wind_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "21b01879aae060fc3bf8d87ec2fbe005a3b73f0971e5ed951177d3dab1b14efb",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/v_component_of_wind": {
+  "dtype": "float32",
+  "sha256": "23ddfae193481d48d793d702aee30f145bd672494da580db01d37fdeb3535226",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/v_component_of_wind_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "20f39594eb717ede9cc2c068d49a258be03c10219961b6650f286e966cf2e621",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/v_component_of_wind_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "e09504df040b246e0d6f3ba26eb38b8010fa3e0b77301dee6ba9ee0f8fcdfe64",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/features_transform/transforms/0/stream_norm/means/v_component_of_wind_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "e4c271681a9bf33b8398a31dd874390f7fa1111b1e42833b6d45493772b2c23d",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/decode/bias": {
+  "dtype": "float32",
+  "sha256": "55bad5b4efdb7a5a3641a0755c3d5cb25360fa4961b05719d497b13172515330",
+  "shape": [
+   33
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/decode/kernel": {
+  "dtype": "float32",
+  "sha256": "7ca39774eb1a37d044afee70ba8a1ade69e1aa5dffdde762b19cdb1486b78b84",
+  "shape": [
+   8,
+   33
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/encode/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/encode/kernel": {
+  "dtype": "float32",
+  "sha256": "a1f6fd79f7886f2483167d706819a09efbc3556605a88f6611e7402dbbe126b9",
+  "shape": [
+   163,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/process_blocks/0/layers/0/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/process_blocks/0/layers/0/kernel": {
+  "dtype": "float32",
+  "sha256": "75977efe86e85ea66d162dafdfcd50980d3d863e66116083c21e35a296e7c6c5",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/process_blocks/0/layers/1/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/process_blocks/0/layers/1/kernel": {
+  "dtype": "float32",
+  "sha256": "32dfbd6ba932dcc452243033d283dab58438e541f790a415d9cc8ff72cc450db",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/process_blocks/0/layers/2/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/process_blocks/0/layers/2/kernel": {
+  "dtype": "float32",
+  "sha256": "93ff7750ac4c9c43ef11222f4c5f317a59f3868d0c8eb3447885759f1428ab3d",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/process_blocks/0/layers/3/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/nodal_tendency_transform/tower/neural_net/process_blocks/0/layers/3/kernel": {
+  "dtype": "float32",
+  "sha256": "7f87c0c5b030d2e12f668ceca50975115dc5304349703732b3e63f563a4bbdf4",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/tendency_transform/scales/log_surface_pressure": {
+  "dtype": "float64",
+  "sha256": "fc3ea9deb023c71de7e30e2cef64567fcde54da1785bfbec46efdc1b9d98da70",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/tendency_transform/scales/specific_humidity": {
+  "dtype": "float64",
+  "sha256": "b6f092b25607e7ab759d22c3a9d48ae3721901f8bafbb86d1af5695c2b306e3d",
+  "shape": [
+   8
+  ]
+ },
+ "atmosphere_step/learned_physics/parameterization/tendency_transform/scales/temperature": {
+  "dtype": "float64",
+  "sha256": "3c534cdf0ebe10756f8b2270161720cfac840d27fda341072457e5c2b050065d",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/tendency_transform/scales/u_component_of_wind": {
+  "dtype": "float64",
+  "sha256": "663105f860c01ad4bb4edb2f15f7ebc1bee00717722098d027192e9edddbd9be",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/tendency_transform/scales/v_component_of_wind": {
+  "dtype": "float64",
+  "sha256": "2af16ac4af4f81b0f56039e1bbda2264c55f207588c4e5b564b5b82be4a72794",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/tendency_transform/shifts/log_surface_pressure": {
+  "dtype": "float64",
+  "sha256": "25d3fe6c302000983bcc638f762b53983f1047c91c8d461d93376f277ccf74f3",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/tendency_transform/shifts/specific_humidity": {
+  "dtype": "float64",
+  "sha256": "25d3fe6c302000983bcc638f762b53983f1047c91c8d461d93376f277ccf74f3",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/tendency_transform/shifts/temperature": {
+  "dtype": "float64",
+  "sha256": "25d3fe6c302000983bcc638f762b53983f1047c91c8d461d93376f277ccf74f3",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/tendency_transform/shifts/u_component_of_wind": {
+  "dtype": "float64",
+  "sha256": "25d3fe6c302000983bcc638f762b53983f1047c91c8d461d93376f277ccf74f3",
+  "shape": []
+ },
+ "atmosphere_step/learned_physics/parameterization/tendency_transform/shifts/v_component_of_wind": {
+  "dtype": "float64",
+  "sha256": "25d3fe6c302000983bcc638f762b53983f1047c91c8d461d93376f277ccf74f3",
+  "shape": []
+ },
+ "initializer/initializers/1/orography/orography": {
+  "dtype": "float32",
+  "sha256": "a486ae541e62b4a7ce20630f10ac6eb445651b09885578cf74ea7d9c977c89d8",
+  "shape": [
+   32,
+   17
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/cos_latitude": {
+  "dtype": "int32",
+  "sha256": "075de2b906dbd7066da008cab735bee896370154603579a50122f9b88545bd45",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/log_surface_pressure": {
+  "dtype": "int32",
+  "sha256": "075de2b906dbd7066da008cab735bee896370154603579a50122f9b88545bd45",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/log_surface_pressure_del2_0.0": {
+  "dtype": "int32",
+  "sha256": "cb30e91817239109ffd0a5870046e128f04619da80c7624d921162fdfe514f76",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/log_surface_pressure_dlat_0.0": {
+  "dtype": "int32",
+  "sha256": "84fc05949dc1e486652a4ed316afb6434e9437eb30b714594a1d0b4205776602",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/log_surface_pressure_dlon_0.0": {
+  "dtype": "int32",
+  "sha256": "43c66c260828c9839f26474151db105481ff92f5e01377f75389d4ce3d2dd574",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/sin_latitude": {
+  "dtype": "int32",
+  "sha256": "01b4f6bd5d6a06a7b74a8565ceb4f845afe0ae96a0ac05cf5e86066bf7b538ec",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/specific_humidity": {
+  "dtype": "int32",
+  "sha256": "d5c5160085b0e98eb19946979499059f1e6df794fb28a03a14eacddd50d54f85",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/specific_humidity_del2_0.0": {
+  "dtype": "int32",
+  "sha256": "3b3f3b478f1af356582c937c904ca9bbc05858f6dce1fcf78a203daa5fc90b66",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/specific_humidity_dlat_0.0": {
+  "dtype": "int32",
+  "sha256": "ca98ea92028e2f6624c80d79fa8c0c877d002fe3aa995877d8592a5ab58b28bc",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/specific_humidity_dlon_0.0": {
+  "dtype": "int32",
+  "sha256": "5829c7bf32ebda2866aff10277cdb58a860e7979274c48b5fedb51a44aa01d06",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/temperature": {
+  "dtype": "int32",
+  "sha256": "3eacdc6ffa1179a1f7e3d080ad90d4c9d79eb05babeab9cc8cd18c346a694821",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/temperature_del2_0.0": {
+  "dtype": "int32",
+  "sha256": "ba527b36902b28569908cd273e50bfdda7323093819755b89c286174ff51d261",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/temperature_dlat_0.0": {
+  "dtype": "int32",
+  "sha256": "74df38003fb2ad3647e6e931783071af2aee428ec0e99acc07b14933db1dd69c",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/temperature_dlon_0.0": {
+  "dtype": "int32",
+  "sha256": "db012d39433da75069a568c23ccf5ca5f61493d2532484ec757f495b95b4ffe7",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/u_component_of_wind": {
+  "dtype": "int32",
+  "sha256": "e5159be263652bdb305df8e3734cd293de4c9abd343cdb1e0bf41f4dd9b3b2a0",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/u_component_of_wind_del2_0.0": {
+  "dtype": "int32",
+  "sha256": "5c4805a71af70deefebd8691c66b0107d94c15e29ab939f079d0e47cd7a001be",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/u_component_of_wind_dlat_0.0": {
+  "dtype": "int32",
+  "sha256": "a0b076b0e0c2364063b542b634374f0b720335365314e8ee0300f8b260698463",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/u_component_of_wind_dlon_0.0": {
+  "dtype": "int32",
+  "sha256": "013c64a33a15111c00d45bba8d2c2f9f6b651440c72282e0fd64097256f7e9b3",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/v_component_of_wind": {
+  "dtype": "int32",
+  "sha256": "78951861a09916fb41230636b32633917603931281b3cd427849c4597853da53",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/v_component_of_wind_del2_0.0": {
+  "dtype": "int32",
+  "sha256": "4191ec7af28f9509d1fed1a4d6da03b5812d0fb55192436713cb3d5b5fcc7037",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/v_component_of_wind_dlat_0.0": {
+  "dtype": "int32",
+  "sha256": "121c81c74b42121a641971a2f2f534544ae3ba397f9fb5f4a48aed8f52e68e99",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/counters/v_component_of_wind_dlon_0.0": {
+  "dtype": "int32",
+  "sha256": "15a315cd1553e3ce8cfa2272d5ffe77234d6b82570290ee2cb0514cb8e82dda7",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/cos_latitude": {
+  "dtype": "float32",
+  "sha256": "4fffcc6143b6e8874c15d63724b36123eb77c30fec7bb46491a4073eec6ca4fa",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/log_surface_pressure": {
+  "dtype": "float32",
+  "sha256": "29891bb6183f7a591c66a9a6ac7587d638d806bbc716a389ec7a4f886f92b48b",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/log_surface_pressure_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "7549499fd564178c13cfb7ced2ae87f538033b4441ecca97978490864646680a",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/log_surface_pressure_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "0a3201e8b958e3fd1c0007692af2ef73eb6365826d90f2667ffdd596c5234060",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/log_surface_pressure_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "983859661d95e5fbcfeb0d75f5007867aeba892766e430504b8ada89c792c6fb",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/sin_latitude": {
+  "dtype": "float32",
+  "sha256": "0b71513208bc0c9b0a88b1d5fa0d9ff13dd884e9eeedc7cf11db071e216fb0ff",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/specific_humidity": {
+  "dtype": "float32",
+  "sha256": "4cde4706290ebbf87a84b3328ee727c27c667706c75c7777a0822a4ae9373941",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/specific_humidity_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "7e583583268414c804e38eba8b67f96770fa2964005b195ceebc7f9091235edd",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/specific_humidity_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "89db6181616ddca25e6624d49ade11ab22dfe09f87ce06ce25953ee0bbfba8b5",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/specific_humidity_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "619cda90a7f26684fb33b701af9ec96d698ee76b73a7153dfb7729400ce1a820",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/temperature": {
+  "dtype": "float32",
+  "sha256": "86241fbf318b48926ad3aba21ff6049d5913e516ad2d9aaefd72e5d52da39b91",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/temperature_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "be67669ad00cd8889d44315274c10290ba36ab1020fafbb56424915785cff37b",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/temperature_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "9ef4349f399aefd2a9191b1371fcc24da86a5ad9fdd9d5030a561db4d7211ab3",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/temperature_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "1bdf4f2238fc7e3bcdcf7918df651604c093f528f6ec9addac19dbdbd6aa050a",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/u_component_of_wind": {
+  "dtype": "float32",
+  "sha256": "44c60797f8834cf7978f3f974072add47000ab50c22046eea8f3ef5c081fe5c2",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/u_component_of_wind_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "fb0aeb78a7dd8dea243f6934409eccf0ef4006f611c5e9b2ec7b0008cf3bc39f",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/u_component_of_wind_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "faae47170d0c80caf0a40cc81e423edb819ce841dafa09bbae9c7812a9270f9f",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/u_component_of_wind_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "e631226b0303fec7b9427f78285067a9f7125d3878c46979b4922e06b22bea67",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/v_component_of_wind": {
+  "dtype": "float32",
+  "sha256": "10b6c64799b452ff312c1115e6210c435473879c1a32f2d68b3dfa1db5083c9d",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/v_component_of_wind_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "38da3a47a9b1d7f2f3c8da38e6f25c576f95a082c7eba0897790242d2638c29e",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/v_component_of_wind_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "e64f8370272c5b0e1161677f1ec8341be8024320b0787318b717677de5a78466",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/m2/v_component_of_wind_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "8fd7a8fddd75f118e92b4c5031935ecc373ba6f284edadb84bdce5f16fb5ffca",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/cos_latitude": {
+  "dtype": "float32",
+  "sha256": "5f1ce9008db10c0c869d1accc91a919eaf3bc49de8dfb80656be7a879e218155",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/log_surface_pressure": {
+  "dtype": "float32",
+  "sha256": "9fcc6fb0c9dd11b78496017019b0411dbf3859ae7b8f61395768b70fcda06048",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/log_surface_pressure_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "5b0ba2fb399bf08f63ba321a236c9728b7a7b0e84a0ae21b3cc1b770839ab5e0",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/log_surface_pressure_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "1c84b7fae5d1a62fcc20e3a548e4fcb7f8889d7b1aabba7910b6d34e50d4f8fe",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/log_surface_pressure_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "c92c9e9fb50650ea81422db1b8ac94241df777e6ca20821d08f6bd8e785214f8",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/sin_latitude": {
+  "dtype": "float32",
+  "sha256": "8a4ecc61dd8142eec7f570a0af344ac6e627c0fb34002504321b4d4ce1d6a7b3",
+  "shape": []
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/specific_humidity": {
+  "dtype": "float32",
+  "sha256": "15f6ceffe64818d37f4d5fa3b28c9df6143fa3cca7f3bf4f0855390887610932",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/specific_humidity_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "1dab7be96d0ba9409d66d95e67416665c3124c08f7138482702fe4d9d264b958",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/specific_humidity_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "f1a6bde0c47db783413a158a55eb1f88241abc7a70ea8d7d4537c5f6774a53ef",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/specific_humidity_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "4de51f6fa4e69bef9a1da5adb24d80b473f2f302c76d41fde97b2e83bb07049c",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/temperature": {
+  "dtype": "float32",
+  "sha256": "4d4e0b1f15f18f7164a753951ea672b2ea752f26649224c412f9a6ba99b7d7ae",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/temperature_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "75bf0be5585af25d0675b9f7c4bb5f6c642cb388276b50733834259c6994e03f",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/temperature_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "1fa2b5aa200437444b23c25634874ab9387cc118400d14f0ef18a9ae331c68ed",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/temperature_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "5f8ef00b2f8f5aea216104d24eac1b121b3e7b2c36a30cc1f3afb943a75f21a4",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/u_component_of_wind": {
+  "dtype": "float32",
+  "sha256": "fa97da9eca2255a846564d7d97dadbc795efd91c1199821648e0d79ab8d38828",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/u_component_of_wind_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "b72e70bfef51043ba6628f28cb9251728721f47a9bdd04b3517a41e8974c3213",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/u_component_of_wind_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "d5065a862dc98acb18a953e7ed024ebc0561b10761c70f0404413cff734a8599",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/u_component_of_wind_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "25509132811bb087acc3ae3c86604039c27929eb1f04603077146b1dcc305ade",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/v_component_of_wind": {
+  "dtype": "float32",
+  "sha256": "3d5c1c3c7d8295e5d31b3b60346f03e6534a4b6bb239714c1ee78f7f912d8aa5",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/v_component_of_wind_del2_0.0": {
+  "dtype": "float32",
+  "sha256": "ea81bb0f3d23759a434d5de472f4d19da9550a0148a149f80397263a743700e0",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/v_component_of_wind_dlat_0.0": {
+  "dtype": "float32",
+  "sha256": "c193771c72c5d3a9d4ef4485e6631e04c19326ffde8915ad033d7c24d626a8eb",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/inputs_transform/transforms/1/stream_norm/means/v_component_of_wind_dlon_0.0": {
+  "dtype": "float32",
+  "sha256": "e34ae7061b3c795d31dd72d61d037ef5084c7470180375599e4fab49fcdb3384",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/tower/neural_net/decode/bias": {
+  "dtype": "float32",
+  "sha256": "9dae31df76d167e1c34c9a9bc8e3624814c56d28c7cab4a53f20277108f8bfac",
+  "shape": [
+   25
+  ]
+ },
+ "operators/era5:pressure/correction/tower/tower/neural_net/decode/kernel": {
+  "dtype": "float32",
+  "sha256": "87aa76b6d8cc11f67d81160fd52cee0f446f00843bb65fd0f4ff890df961be79",
+  "shape": [
+   8,
+   25
+  ]
+ },
+ "operators/era5:pressure/correction/tower/tower/neural_net/encode/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/tower/neural_net/encode/kernel": {
+  "dtype": "float32",
+  "sha256": "617f2eed4243ffdce41416fc09f39b7aa0bdf04334f953d9132a848da8187ff5",
+  "shape": [
+   134,
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/tower/neural_net/process_blocks/0/layers/0/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/tower/neural_net/process_blocks/0/layers/0/kernel": {
+  "dtype": "float32",
+  "sha256": "604671aa68d08c71169ea01b77cbece89c95565330d8a7a9e573a8516ca58c69",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/tower/neural_net/process_blocks/0/layers/1/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/tower/neural_net/process_blocks/0/layers/1/kernel": {
+  "dtype": "float32",
+  "sha256": "13f0a774dd667597a00eb893751dc540cd5badba37092f848c9c324983acaa06",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/tower/neural_net/process_blocks/0/layers/2/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/tower/neural_net/process_blocks/0/layers/2/kernel": {
+  "dtype": "float32",
+  "sha256": "9a056481b3aede2aef7188b70c72e93623f587780023017b77c14504279d6c72",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/tower/neural_net/process_blocks/0/layers/3/bias": {
+  "dtype": "float32",
+  "sha256": "43fa3c06aabab394e09ef0a1f0075294e14ed31346d3954e3ea33dc9dc4da0f1",
+  "shape": [
+   8
+  ]
+ },
+ "operators/era5:pressure/correction/tower/tower/neural_net/process_blocks/0/layers/3/kernel": {
+  "dtype": "float32",
+  "sha256": "5fc17532103a15eea2ee2b3dac3bba75c22ec5f143172ed377473670b1e78a1f",
+  "shape": [
+   8,
+   8
+  ]
+ },
+ "operators/era5:pressure/correction_scaling/scales/geopotential": {
+  "dtype": "float64",
+  "sha256": "7375c1d0d70fa471424d7abceaf780e35304b7ac724c407e7f11c44951a1a864",
+  "shape": []
+ },
+ "operators/era5:pressure/correction_scaling/scales/specific_humidity": {
+  "dtype": "float64",
+  "sha256": "e078343fe1a8239f64661c297ef7213aefd395e6f37f65f04628db51e733bc5e",
+  "shape": [
+   5
+  ]
+ },
+ "operators/era5:pressure/correction_scaling/scales/temperature": {
+  "dtype": "float64",
+  "sha256": "25e61c016820ace226529552d3edde10581a189955ac3b338ee715d345183b9d",
+  "shape": []
+ },
+ "operators/era5:pressure/correction_scaling/scales/u_component_of_wind": {
+  "dtype": "float64",
+  "sha256": "aba8f2573b6bbc30a3bc9397945cfa51e0a3986a7a89f781885269e69cc84f05",
+  "shape": []
+ },
+ "operators/era5:pressure/correction_scaling/scales/v_component_of_wind": {
+  "dtype": "float64",
+  "sha256": "3ece39e9b8db6c0a9037f4a9d7224ab55054819e139414502b0b0ab7cae71697",
+  "shape": []
+ },
+ "operators/era5:pressure/correction_scaling/shifts/geopotential": {
+  "dtype": "float64",
+  "sha256": "25d3fe6c302000983bcc638f762b53983f1047c91c8d461d93376f277ccf74f3",
+  "shape": []
+ },
+ "operators/era5:pressure/correction_scaling/shifts/specific_humidity": {
+  "dtype": "float64",
+  "sha256": "25d3fe6c302000983bcc638f762b53983f1047c91c8d461d93376f277ccf74f3",
+  "shape": []
+ },
+ "operators/era5:pressure/correction_scaling/shifts/temperature": {
+  "dtype": "float64",
+  "sha256": "25d3fe6c302000983bcc638f762b53983f1047c91c8d461d93376f277ccf74f3",
+  "shape": []
+ },
+ "operators/era5:pressure/correction_scaling/shifts/u_component_of_wind": {
+  "dtype": "float64",
+  "sha256": "25d3fe6c302000983bcc638f762b53983f1047c91c8d461d93376f277ccf74f3",
+  "shape": []
+ },
+ "operators/era5:pressure/correction_scaling/shifts/v_component_of_wind": {
+  "dtype": "float64",
+  "sha256": "25d3fe6c302000983bcc638f762b53983f1047c91c8d461d93376f277ccf74f3",
+  "shape": []
+ },
+ "random_fields/advance_grf/process/batch_grf_core/_init_corr_length": {
+  "dtype": "float32",
+  "sha256": "b7db669e7f0cb74b46d216d005674085b8789d76aa28f7cfc912a412a250bd25",
+  "shape": [
+   20,
+   1
+  ]
+ },
+ "random_fields/advance_grf/process/batch_grf_core/_init_corr_time": {
+  "dtype": "float32",
+  "sha256": "a122193a311283bb7a6fa41ddb2e33a43a2f527113cf35abe7b20e207843089f",
+  "shape": [
+   20,
+   1
+  ]
+ },
+ "random_fields/advance_grf/process/batch_grf_core/_init_variance": {
+  "dtype": "float32",
+  "sha256": "15ed4ad51867c7b0977ff6bb3cfe5846ea584d0ee92535a4e9e01664af876ea5",
+  "shape": [
+   20,
+   1
+  ]
+ },
+ "random_fields/advance_grf/process/batch_grf_core/_raw_corr_length": {
+  "dtype": "float32",
+  "sha256": "4151feecab691c5b514b068b3171b331b54ce4ee1b6a957ef1d4fd98e530564e",
+  "shape": [
+   20,
+   1
+  ]
+ },
+ "random_fields/advance_grf/process/batch_grf_core/_raw_corr_time": {
+  "dtype": "float32",
+  "sha256": "4151feecab691c5b514b068b3171b331b54ce4ee1b6a957ef1d4fd98e530564e",
+  "shape": [
+   20,
+   1
+  ]
+ },
+ "random_fields/advance_grf/process/batch_grf_core/_raw_variance": {
+  "dtype": "float32",
+  "sha256": "6ba6ce0a568543b5fac73dfe723e8f75bbc529b1e5b2e5d35952666a9190df87",
+  "shape": [
+   20,
+   1
+  ]
+ }
+}
