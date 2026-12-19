@@ -60,7 +60,7 @@ class ModelData:
   def from_datasets(
       cls,
       surface: xarray.Dataset,
-      scales: Mapping[str, xarray.Dataset] | None = None,
+      scales: Mapping[str, xarray.Dataset],
   ) -> ModelData:
     """Selects the variables a model uses from `surface` and loads them.
 
@@ -72,7 +72,7 @@ class ModelData:
       keys.append(LAND_SEA_MASK_KEY)
     return cls(
         surface=surface[keys].transpose('longitude', 'latitude').load(),
-        scales={k: v.load() for k, v in (scales or {}).items()},
+        scales={k: v.load() for k, v in scales.items()},
     )
 
   def check_grid(self, grid: coordinates.LonLatGrid):

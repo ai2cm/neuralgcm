@@ -71,9 +71,9 @@ def static_surface(dataset: xarray.Dataset) -> xarray.Dataset:
     The surface fields model data selects, see `ModelData.from_datasets`.
   """
   if 'time' not in dataset.dims:
-    return model_data_lib.ModelData.from_datasets(dataset).surface
+    return model_data_lib.ModelData.from_datasets(dataset, {}).surface
   first = dataset.isel(time=0, drop=True)
-  surface = model_data_lib.ModelData.from_datasets(first).surface
+  surface = model_data_lib.ModelData.from_datasets(first, {}).surface
   last = dataset.isel(time=-1, drop=True)
   for key, values in surface.data_vars.items():
     if not np.array_equal(values.values, last[key].values, equal_nan=True):
