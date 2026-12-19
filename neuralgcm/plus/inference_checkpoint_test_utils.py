@@ -242,11 +242,15 @@ def expected_outputs(directory: str) -> dict[str, np.ndarray]:
 def outputs(model: model_lib.Model, prognostics, forcings):
   """Returns outputs of a step of a golden checkpoint's `model`.
 
-  They are keyed as `expected_outputs` keys them.
+  They are keyed as `expected_outputs` keys them. The step samples a random
+  field, whose values depend on jax's global `jax_threefry_partitionable`
+  flag, so the step runs with it set to its default since jax 0.5, with which
+  golden outputs are written, whatever it is set to elsewhere.
   """
-  stepped, observations = step_and_observe(
-      model, golden_grids(), prognostics, forcings
-  )
+  with jax.threefry_partitionable(True):
+    stepped, observations = step_and_observe(
+        model, golden_grids(), prognostics, forcings
+    )
   return _arrays(_PROGNOSTICS, stepped) | _arrays(
       _OBSERVATIONS, observations[PRESSURE_KEY]
   )
