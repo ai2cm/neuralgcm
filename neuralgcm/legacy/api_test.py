@@ -18,8 +18,6 @@ import numpy as np
 import pytest
 import xarray
 
-jax.config.update('jax_threefry_partitionable', False)
-
 
 def _assert_allclose(actual, desired, *, err_msg=None, range_rtol=1e-5):
   span = desired.max() - desired.min()
@@ -35,6 +33,13 @@ def load_tl63_stochastic_model():
 
 
 class APITest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    # Scoped to these tests rather than set when this module is imported,
+    # which would change the random numbers of every other test that pytest
+    # collects into the same process.
+    self.enter_context(jax.threefry_partitionable(False))
 
   def assertDictEqual(self, actual, desired, *, err_msg=None):
     self.assertEqual(sorted(actual.keys()), sorted(desired.keys()))
