@@ -1,17 +1,73 @@
-"""When checkpoints of training are saved, and which of them are preserved."""
+"""Training checkpoints: when they are saved and preserved, and what they hold.
+
+An experiment directory holds training checkpoints in `train_checkpoints/<step>`
+and inference checkpoints (see `inference_checkpoint`) in
+`inference_checkpoints/<step>`. Runs from before these names kept training
+checkpoints in `checkpoints/<step>`, which a run in such a directory goes on
+using, see `train_checkpoint_dir`.
+
+Layout
+------
+
+A training checkpoint is an orbax checkpoint of the items
+
+- `params`: the parameters being optimized, as `nnx.State`;
+- `ema_params`: the moving average of the parameters, as `nnx.State`;
+- `opt_state`: the optimizer state;
+- `skipped_steps`: the number of steps skipped as not finite, see
+  `training.TrainState.skipped_steps`, in a dict under the same key;
+- `normalization_statistics`: the model's normalization statistics, as
+  `nnx.State`;
+- `model_config`: JSON of the model config, as
+  `inference_checkpoint.model_config_record` records it, so that a run
+  directory says which model its checkpoints are of.
+
+Arrays of each item are stored under their pytree paths, so that one item,
+such as `ema_params`, can be read without the others. Checkpoints written
+before items were named hold one item, `default`, of the leaves of the
+training state and normalization statistics in order, with no model config,
+and those from before `training.TrainState.skipped_steps` lack that leaf;
+`restore` reads them all.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 import contextlib
 import dataclasses
 import datetime
+import os
 import signal
 import threading
+from typing import Any
 
+from absl import logging
+import dacite
+from etils import epath
+from flax import nnx
 import jax
+from neuralgcm.plus import inference_checkpoint
+from neuralgcm.plus import model as model_lib
+from neuralgcm.plus import model_data as model_data_lib
+from neuralgcm.plus import training
 import orbax.checkpoint as ocp
 from orbax.checkpoint import checkpoint_manager
+
+TRAIN_CHECKPOINTS = 'train_checkpoints'
+INFERENCE_CHECKPOINTS = 'inference_checkpoints'
+# Directory of training checkpoints of runs from before `TRAIN_CHECKPOINTS`.
+_OLD_TRAIN_CHECKPOINTS = 'checkpoints'
+
+# Items of a training checkpoint, see the module docstring.
+_PARAMS = 'params'
+_EMA_PARAMS = 'ema_params'
+_OPT_STATE = 'opt_state'
+_SKIPPED_STEPS = 'skipped_steps'
+_STATISTICS = 'normalization_statistics'
+_MODEL_CONFIG = 'model_config'
+# The one item of checkpoints from before items were named, orbax's name for
+# the item of a single-item checkpoint.
+_FLAT = 'default'
 
 # Number of latest checkpoints preserved whatever their steps, so that a run
 # can resume from the one before the latest if the latest is unusable.
@@ -101,23 +157,390 @@ class CheckpointSchedule:
       )
     return ocp.checkpoint_managers.AnySavePolicy(policies)
 
+  def preserves(self, step: int) -> bool:
+    """Returns whether the checkpoint of `step` is preserved for good.
+
+    These are the checkpoints at the boundaries and every `preserve_every`
+    steps, rather than those preserved only while they are among the latest.
+    """
+    if step in self.boundaries:
+      return True
+    every = self.preserve_every
+    return every is not None and step % every == 0
+
   def manager(self, directory: str) -> ocp.CheckpointManager:
     """Returns the manager of the checkpoints of this schedule in `directory`.
 
-    Its `save` skips the steps `save_policy` does not save, unless forced.
-    Checkpoints are saved and restored with `ocp.args.StandardSave` and
-    `ocp.args.StandardRestore`.
+    Its `save` skips the steps `save_policy` does not save, unless forced. It
+    saves `save_args` and reads checkpoints of either layout, see `restore`.
     """
     return ocp.CheckpointManager(
         directory,
-        # Registered so that a checkpoint's metadata can be read before it is
-        # restored.
-        item_handlers=ocp.StandardCheckpointHandler(),
+        item_handlers=_item_handlers(),
         options=ocp.CheckpointManagerOptions(
             save_decision_policy=self.save_policy(),
             preservation_policy=self.preservation_policy(),
         ),
     )
+
+
+def _item_handlers() -> dict[str, ocp.CheckpointHandler]:
+  """Returns handlers of the items of both layouts of training checkpoints."""
+  handlers: dict[str, ocp.CheckpointHandler] = {
+      name: ocp.StandardCheckpointHandler()
+      for name in (
+          _PARAMS,
+          _EMA_PARAMS,
+          _OPT_STATE,
+          _SKIPPED_STEPS,
+          _STATISTICS,
+          _FLAT,
+      )
+  }
+  handlers[_MODEL_CONFIG] = ocp.JsonCheckpointHandler()
+  return handlers
+
+
+def read_only_manager(directory: str) -> ocp.CheckpointManager:
+  """Returns a manager reading the training checkpoints in `directory`."""
+  return ocp.CheckpointManager(
+      directory,
+      item_handlers=_item_handlers(),
+      options=ocp.CheckpointManagerOptions(read_only=True),
+  )
+
+
+def train_checkpoint_dir(experiment_dir: str) -> str:
+  """Returns the directory of training checkpoints of an experiment directory.
+
+  This is `train_checkpoints` in it, unless it has the `checkpoints` directory
+  of a run from before that name and no `train_checkpoints`: then a run goes
+  on using `checkpoints`, which is deprecated, so that it resumes from its
+  checkpoints.
+
+  Raises:
+    ValueError: If the experiment directory has both, which no run makes.
+  """
+  new = os.path.join(experiment_dir, TRAIN_CHECKPOINTS)
+  old = os.path.join(experiment_dir, _OLD_TRAIN_CHECKPOINTS)
+  if not epath.Path(old).exists():
+    return new
+  if epath.Path(new).exists():
+    raise ValueError(
+        f'{experiment_dir} has training checkpoints in both {new} and {old}.'
+        f' Remove or rename {old}, which is the deprecated name of {new}.'
+    )
+  logging.warning(
+      'Using the training checkpoints in %s, the deprecated name of the'
+      ' directory now named %s. Runs in new experiment directories use %s.',
+      old,
+      TRAIN_CHECKPOINTS,
+      TRAIN_CHECKPOINTS,
+  )
+  return old
+
+
+def inference_checkpoint_dir(experiment_dir: str) -> str:
+  """Returns the directory of inference checkpoints of an experiment."""
+  return os.path.join(experiment_dir, INFERENCE_CHECKPOINTS)
+
+
+def save_inference_checkpoint(
+    directory: str,
+    step: int,
+    config: model_lib.ModelConfig,
+    model_data: model_data_lib.ModelData,
+    model: model_lib.Model,
+    ema_params: nnx.State,
+) -> None:
+  """Saves the inference checkpoint of `step` to `directory/<step>`.
+
+  Nothing is saved if that exists: a checkpoint of a step never changes, and
+  orbax writes it to a temporary directory first, so one that exists is
+  whole. Nor in a run of several processes, with a warning:
+  `inference_checkpoint.save` supports single-process runs only.
+
+  Args:
+    directory: Directory of inference checkpoints, see
+      `inference_checkpoint_dir`.
+    step: Step of training of the checkpoint.
+    config: Config of `model`.
+    model_data: Data `model` was built from.
+    model: The model, whose normalization statistics and other constants are
+      saved.
+    ema_params: The moving average of the parameters, saved as the model's
+      parameters.
+  """
+  path = os.path.join(directory, str(step))
+  if epath.Path(path).exists():
+    return
+  if jax.process_count() > 1:
+    logging.warning(
+        'Not saving the inference checkpoint of step %d: saving one from a'
+        ' run of several processes is not supported.',
+        step,
+    )
+    return
+  epath.Path(directory).mkdir(parents=True, exist_ok=True)
+  inference_checkpoint.save(path, config, model_data, model, ema_params)
+  logging.info('Saved the inference checkpoint %s.', path)
+
+
+def save_args(
+    state: training.TrainState,
+    statistics: nnx.State,
+    model_config: model_lib.ModelConfig,
+) -> ocp.args.Composite:
+  """Returns the arguments saving a training checkpoint.
+
+  Args:
+    state: The training state.
+    statistics: The model's normalization statistics.
+    model_config: Config of the model.
+  """
+  return ocp.args.Composite(**{
+      _PARAMS: ocp.args.StandardSave(state.params),
+      _EMA_PARAMS: ocp.args.StandardSave(state.ema_params),
+      _OPT_STATE: ocp.args.StandardSave(state.opt_state),
+      _SKIPPED_STEPS: ocp.args.StandardSave(_skipped_steps(state)),
+      _STATISTICS: ocp.args.StandardSave(statistics),
+      _MODEL_CONFIG: ocp.args.JsonSave(
+          inference_checkpoint.model_config_record(model_config)
+      ),
+  })
+
+
+def _skipped_steps(state: training.TrainState) -> dict[str, Any]:
+  """Returns the item of the count of skipped steps of `state`.
+
+  The count is a scalar, which orbax saves as a standard item only within a
+  tree, so it is in a dict.
+  """
+  return {_SKIPPED_STEPS: state.skipped_steps}
+
+
+def restore(
+    checkpoints: ocp.CheckpointManager,
+    step: int,
+    state: training.TrainState,
+    statistics: nnx.State,
+) -> tuple[training.TrainState, nnx.State]:
+  """Returns the training state and statistics of the checkpoint of `step`.
+
+  Reads checkpoints of both layouts, see the module docstring.
+
+  Args:
+    checkpoints: Manager of the checkpoints, from `CheckpointSchedule.manager`
+      or `read_only_manager`.
+    step: Step of the checkpoint.
+    state: Training state of the structure and shardings restored.
+    statistics: Normalization statistics of the structure and shardings
+      restored.
+  """
+  if _FLAT in checkpoints.item_metadata(step).keys():
+    return _restore_flat(checkpoints, step, state, statistics)
+  restored = checkpoints.restore(
+      step,
+      args=ocp.args.Composite(**{
+          _PARAMS: ocp.args.StandardRestore(state.params),
+          _EMA_PARAMS: ocp.args.StandardRestore(state.ema_params),
+          _OPT_STATE: ocp.args.StandardRestore(state.opt_state),
+          _SKIPPED_STEPS: ocp.args.StandardRestore(_skipped_steps(state)),
+          _STATISTICS: ocp.args.StandardRestore(statistics),
+      }),
+  )
+  return (
+      training.TrainState(
+          params=restored[_PARAMS],
+          opt_state=restored[_OPT_STATE],
+          ema_params=restored[_EMA_PARAMS],
+          skipped_steps=restored[_SKIPPED_STEPS][_SKIPPED_STEPS],
+      ),
+      restored[_STATISTICS],
+  )
+
+
+def _restore_flat(
+    checkpoints: ocp.CheckpointManager,
+    step: int,
+    state: training.TrainState,
+    statistics: nnx.State,
+) -> tuple[training.TrainState, nnx.State]:
+  """Returns the training state and statistics of a flat-layout checkpoint.
+
+  The checkpoint holds the leaves of the training state and of the
+  normalization statistics, restored into the structure of `state` and
+  `statistics`. Checkpoints from before `TrainState.skipped_steps` restore
+  with none skipped.
+  """
+  name = f'of step {step} in {checkpoints.directory}'
+  saved = len(checkpoints.item_metadata(step)[_FLAT])
+
+  def restore_flat(tree):
+    restored = checkpoints.restore(
+        step,
+        args=ocp.args.Composite(
+            **{_FLAT: ocp.args.StandardRestore(jax.tree.leaves(tree))}
+        ),
+    )
+    return jax.tree.unflatten(jax.tree.structure(tree), restored[_FLAT])
+
+  current = (state, statistics)
+  without_skipped = (
+      (state.params, state.opt_state, state.ema_params),
+      statistics,
+  )
+  if saved == len(jax.tree.leaves(current)):
+    return restore_flat(current)
+  if saved == len(jax.tree.leaves(without_skipped)):
+    (params, opt_state, ema_params), statistics = restore_flat(without_skipped)
+    return (
+        training.TrainState(params, opt_state, ema_params, state.skipped_steps),
+        statistics,
+    )
+  raise ValueError(
+      f'The checkpoint {name} has {saved} arrays, which do not match the'
+      f' {len(jax.tree.leaves(current))} of the training state and'
+      ' normalization statistics.'
+  )
+
+
+def restore_ema_params(
+    checkpoints: ocp.CheckpointManager,
+    step: int,
+    ema_params: nnx.State,
+    statistics: nnx.State,
+    train_state: Callable[[], training.TrainState],
+) -> tuple[nnx.State, nnx.State]:
+  """Returns the moving average of parameters and statistics of `step`.
+
+  Only those items are read, except from checkpoints of the flat layout (see
+  the module docstring), which are read in full.
+
+  Args:
+    checkpoints: Manager of the checkpoints, from `CheckpointSchedule.manager`
+      or `read_only_manager`.
+    step: Step of the checkpoint.
+    ema_params: Moving average of parameters of the structure and shardings
+      restored.
+    statistics: Normalization statistics of the structure and shardings
+      restored.
+    train_state: Returns the training state of the structure and shardings
+      restored, called for checkpoints of the flat layout only.
+  """
+  if _FLAT in checkpoints.item_metadata(step).keys():
+    state, statistics = restore(checkpoints, step, train_state(), statistics)
+    return state.ema_params, statistics
+  restored = checkpoints.restore(
+      step,
+      args=ocp.args.Composite(**{
+          _EMA_PARAMS: ocp.args.StandardRestore(ema_params),
+          _STATISTICS: ocp.args.StandardRestore(statistics),
+      }),
+  )
+  return restored[_EMA_PARAMS], restored[_STATISTICS]
+
+
+def model_config_record(
+    checkpoints: ocp.CheckpointManager, step: int
+) -> dict[str, Any] | None:
+  """Returns the model config the checkpoint of `step` records, if any.
+
+  Checkpoints from before items were named record none. See
+  `inference_checkpoint.model_config_record`.
+  """
+  if _MODEL_CONFIG not in checkpoints.item_metadata(step).keys():
+    return None
+  restored = checkpoints.restore(
+      step, args=ocp.args.Composite(**{_MODEL_CONFIG: ocp.args.JsonRestore()})
+  )
+  return restored[_MODEL_CONFIG]
+
+
+def _differences(saved: Any, current: Any, path: str) -> list[str]:
+  """Returns the dotted paths of the entries of two JSON values that differ."""
+  # Records are JSON: dicts are compared by key, other values as a whole.
+  if isinstance(saved, dict) and isinstance(current, dict):
+    return [
+        difference
+        for key in sorted(saved.keys() | current.keys())
+        for difference in _differences(
+            saved.get(key), current.get(key), f'{path}{key}.'
+        )
+    ]
+  return [] if saved == current else [path.rstrip('.') or '(all)']
+
+
+def check_model_config(
+    record: Mapping[str, Any], config: model_lib.ModelConfig, name: str
+) -> None:
+  """Raises if a recorded model config describes another model than `config`.
+
+  Every field of the config but `remat` describes the model, so any other
+  difference fails: resuming would train a model other than the one whose
+  parameters the checkpoint holds. Fields added since the record was written
+  are compared at their defaults, which by the compatibility rules of
+  `inference_checkpoint` reproduce the model of the record. A record of an
+  older format version than the code's is not compared, with a warning, as
+  migrating it would need the arrays of an inference checkpoint.
+
+  Args:
+    record: The record, see `inference_checkpoint.model_config_record`.
+    config: The config of the model being trained.
+    name: Name of the checkpoint, for messages.
+
+  Raises:
+    ValueError: If the configs differ, or the record is of a newer format
+      version or cannot be read as a config.
+  """
+  version = record.get('format_version')
+  if version in range(inference_checkpoint.FORMAT_VERSION):
+    logging.warning(
+        'The model config of the training checkpoint %s is of format version'
+        " %d, older than this code's %d, and is not compared with the"
+        ' current one.',
+        name,
+        version,
+        inference_checkpoint.FORMAT_VERSION,
+    )
+    return
+  try:
+    saved = inference_checkpoint.model_config_from_record(record, config.remat)
+  except (ValueError, dacite.DaciteError) as e:
+    raise ValueError(
+        f'The model config the training checkpoint {name} records cannot be'
+        f' read by this code: {e}'
+    ) from e
+  if differences := _differences(
+      inference_checkpoint.model_config_record(saved)['model'],
+      inference_checkpoint.model_config_record(config)['model'],
+      '',
+  ):
+    raise ValueError(
+        'The model config differs from that of the training checkpoint'
+        f' {name}, at {differences}, so the run would resume training another'
+        ' model. Use the model config of the checkpoint, or another'
+        ' experiment_dir to train a new model.'
+    )
+
+
+def check_latest_model_config(
+    directory: str, config: model_lib.ModelConfig
+) -> None:
+  """Checks the model config of the latest training checkpoint in `directory`.
+
+  This is the checkpoint a run resumes from. See `check_model_config`; a
+  checkpoint without a record, or no checkpoint, passes.
+  """
+  if not epath.Path(directory).is_dir():
+    return
+  with read_only_manager(directory) as checkpoints:
+    step = checkpoints.latest_step()
+    if step is None:
+      return
+    record = model_config_record(checkpoints, step)
+  if record is not None:
+    check_model_config(record, config, os.path.join(directory, str(step)))
 
 
 class TrainingInterrupted(Exception):

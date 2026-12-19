@@ -157,8 +157,27 @@ each variable entering or leaving the model. Datasets and queries whose keys
 start with `nondim_` are in sim units instead.
 
 **Model data** (`ModelData`): values read from data files that a model is
-built from: orography, the land/sea mask and scale tables. They are meant to
-be saved with a checkpoint so that loading the model needs no data files.
+built from: orography, the land/sea mask and scale tables. An inference
+checkpoint holds them, so that loading the model needs no data files.
+
+**Training checkpoint** (`neuralgcm.plus.checkpointing`): what a training run
+needs to continue: the parameters being optimized, the moving average of them,
+the optimizer state and the normalization statistics, as named items, with a
+record of the model config. Reading one also needs the model data files, which
+it does not hold. A run keeps them in `train_checkpoints/<step>` of its
+experiment directory.
+
+**Inference checkpoint** (`inference_checkpoint`): what is needed to run a
+trained model, and nothing else: its config, its constants (the moving
+average of its parameters, normalization statistics and the other constants)
+and its model data. A model is built from one without any other file.
+Training cannot resume from one. A run saves them in
+`inference_checkpoints/<step>` of its experiment directory.
+
+**Golden checkpoint**: a small inference checkpoint of each format version,
+committed with digests of its model's constants and the outputs of a step of
+its model when written, which tests load to check that old checkpoints still
+load and give the same model.
 
 **Scale table**: the physical scale of each output variable, a scalar or a
 vertical profile, which maps network outputs of unit scale to physical values.

@@ -15,10 +15,14 @@ or ``--remat step,observe``. Ensembles are sharded over as many devices as
 their size allows, and batches over the rest.
 
 The configuration is a `TrainConfig`. Training runs its stages in order, saving
-checkpoints of the training state and of the model's normalization statistics
-to the experiment directory, and resumes
-from the latest checkpoint there if there is one. A checkpoint is saved every
-``checkpoints.save_every`` steps, at the end of every stage, and once
+training checkpoints of the training state, the model's normalization
+statistics and the model config to ``train_checkpoints/<step>`` in the
+experiment directory, and resumes from the latest one there if there is one
+(see `checkpointing` for their layout, and for runs from before that name,
+which kept them in ``checkpoints``). A run resumed with a model config other
+than the one its checkpoint records fails before loading any data; checkpoints
+from before records are not checked. A checkpoint is saved
+every ``checkpoints.save_every`` steps, at the end of every stage, and once
 ``checkpoints.save_after_seconds`` have passed since the latest one. The two
 latest checkpoints are preserved, those at the ends of stages, and those every
 ``checkpoints.preserve_every`` steps if that is set, for as long as runs in the
@@ -28,6 +32,15 @@ older than the two latest. A resumed stage draws batches from the start of its
 sample order, as terrax's `RolloutTrainer` does. Set
 ``checkpoints.preserve_stage_ends`` to false for no checkpoints at the ends of
 stages other than the last.
+
+With each training checkpoint preserved for good, those at the ends of stages,
+including the last step, and every ``checkpoints.preserve_every`` steps,
+training also saves an inference checkpoint (see `inference_checkpoint`) of the
+moving average of parameters to ``inference_checkpoints/<step>``. A run resumed
+from such a checkpoint saves its inference checkpoint first if it is missing, as
+after a stop on SIGTERM, which saves none. ``python -m
+neuralgcm.plus.export_inference_checkpoint`` saves one from any training
+checkpoint.
 
 On SIGTERM, which cluster managers commonly send some time before they kill a
 preempted job, training saves a checkpoint at its next step and exits with
@@ -88,7 +101,6 @@ from neuralgcm.plus import timesteps as timesteps_lib
 from neuralgcm.plus import training
 import numpy as np
 import optax
-import orbax.checkpoint as ocp
 import pandas as pd
 from terrax.core import coordinates
 from terrax.core import data_specs
@@ -1031,7 +1043,8 @@ class TrainConfig:
   """Configuration of training a model.
 
   Parameters:
-    experiment_dir: Directory of checkpoints and of a copy of the config.
+    experiment_dir: Directory of training and inference checkpoints, metrics
+      and a copy of the config.
     model: The model.
     model_data: Data the model is built from.
     data: Datasets of inputs, forcings and targets.
@@ -1107,6 +1120,9 @@ class TrainConfig:
         Defaults to sharding batches and ensembles only, without
         rematerialization.
     """
+    checkpoint_dir = checkpointing.train_checkpoint_dir(self.experiment_dir)
+    # Before anything is loaded, so that a mistaken config fails at once.
+    checkpointing.check_latest_model_config(checkpoint_dir, self.model)
     options = options or Parallelism()
     mesh = options.build(self.ensemble_size)
     # Checks that batches divide over the devices before loading anything.
@@ -1249,7 +1265,12 @@ class TrainConfig:
         stages=stages,
         batches=batches,
         calibrate=calibrate,
-        checkpoint_dir=os.path.join(self.experiment_dir, 'checkpoints'),
+        model_config=self.model,
+        model_data=model_data,
+        checkpoint_dir=checkpoint_dir,
+        inference_checkpoint_dir=checkpointing.inference_checkpoint_dir(
+            self.experiment_dir
+        ),
         log_every=self.log_every,
         checkpoint_schedule=self.checkpoints.build(
             [int(end) for end in np.cumsum([s.steps for s in stages])]
@@ -1290,16 +1311,18 @@ class TrainConfig:
     """Trains the model, returning the training state after the last step.
 
     Writes this config to `config.yaml` in the experiment directory, replacing
-    the config of an earlier run there.
+    the config of an earlier run there, once `build` has checked it against
+    the checkpoint the run resumes from.
 
     Args:
       options: Sharding and rematerialization on the devices of this launch,
         see `build`.
     """
+    training_run = self.build(options)
     os.makedirs(self.experiment_dir, exist_ok=True)
     with open(os.path.join(self.experiment_dir, 'config.yaml'), 'w') as f:
       yaml.safe_dump(dataclasses.asdict(self), f, sort_keys=False)
-    return self.build(options).run()
+    return training_run.run()
 
 
 def rollout_specs(
@@ -1510,17 +1533,26 @@ class Training:
   the process, so that a run that does not reach its next step can still be
   stopped. See `checkpointing.termination_requests` for the cases it covers.
 
+  Inference checkpoints are saved with the training checkpoints preserved for
+  good, see `checkpointing.CheckpointSchedule.preserves`, other than on
+  SIGTERM. A run resumed from one of those saves its inference checkpoint first
+  if missing.
+
   Attributes:
     model: The model, whose parameters are the initial ones. Its
       normalization statistics are set by calibration or from a checkpoint.
+    model_config: Config of the model, recorded in training checkpoints and
+      saved in inference checkpoints.
+    model_data: Data the model was built from, saved in inference
+      checkpoints.
     trainer: Trainer of the model's parameters.
     stages: Stages of training, run in order.
     batches: Returns batches of inputs and forcings of rollouts over a stage's
       timedelta.
     calibrate: Sets the model's normalization statistics before the first
       step, unless resuming. Needed if the model has `StreamNorm` modules.
-    checkpoint_dir: Directory of checkpoints of the training state and the
-      normalization statistics.
+    checkpoint_dir: Directory of training checkpoints.
+    inference_checkpoint_dir: Directory of inference checkpoints.
     log_every: Interval in steps between logs of the loss, the global norm of
       its gradient and the number of skipped steps.
     checkpoint_schedule: Steps at which checkpoints are saved, and which are
@@ -1537,11 +1569,14 @@ class Training:
   """
 
   model: model_lib.Model
+  model_config: model_lib.ModelConfig
+  model_data: model_data_lib.ModelData
   trainer: training.Trainer
   stages: Sequence[Stage]
   batches: Batches
   calibrate: Callable[[], None] | None
   checkpoint_dir: str
+  inference_checkpoint_dir: str
   log_every: int
   checkpoint_schedule: checkpointing.CheckpointSchedule
   code_version: provenance.CodeVersion
@@ -1552,6 +1587,19 @@ class Training:
   def statistics(self) -> nnx.State:
     """Returns the normalization statistics of the model."""
     return nnx.state(self.model, NORMALIZATION_STATISTICS)
+
+  def _save_inference_checkpoint(
+      self, step: int, state: training.TrainState
+  ) -> None:
+    """Saves the inference checkpoint of `state` at `step`, if missing."""
+    checkpointing.save_inference_checkpoint(
+        self.inference_checkpoint_dir,
+        step,
+        self.model_config,
+        self.model_data,
+        self.model,
+        state.ema_params,
+    )
 
   def _start(self) -> None:
     """Prepares the model for a run that does not resume."""
@@ -1611,10 +1659,12 @@ class Training:
               ' checkpoint settings and will be deleted at the next save.',
               unpreserved,
           )
-        state, statistics = _restore(
+        state, statistics = checkpointing.restore(
             checkpoints, start, state, self.statistics()
         )
         nnx.update(self.model, statistics)
+        if schedule.preserves(start):
+          self._save_inference_checkpoint(start, state)
       else:
         self._start()
       if start >= total_steps:
@@ -1623,17 +1673,22 @@ class Training:
       saved_step = start
 
       def save_checkpoint(step, force=False):
-        # Saves when the schedule does only, unless forced.
+        # Saves when the schedule does only, unless forced, as on SIGTERM,
+        # when there may be no time for an inference checkpoint.
         nonlocal saved_step
-        leaves = jax.tree.leaves((state, self.statistics()))
+        args = checkpointing.save_args(
+            state, self.statistics(), self.model_config
+        )
         if checkpoints.save(
             step,
-            args=ocp.args.StandardSave(leaves),
+            args=args,
             force=force,
             # Names the code that can restore the checkpoint.
             custom_metadata=self.code_version.metadata(),
         ):
           saved_step = step
+          if not force and schedule.preserves(step):
+            self._save_inference_checkpoint(step, state)
 
       def stop_if_terminating(step):
         if not terminating():
@@ -1733,59 +1788,6 @@ class Training:
       save_checkpoint(total_steps)
       checkpoints.wait_until_finished()
     return state
-
-
-def _restore(
-    checkpoints: ocp.CheckpointManager,
-    step: int,
-    state: training.TrainState,
-    statistics: nnx.State,
-) -> tuple[training.TrainState, nnx.State]:
-  """Returns the training state and statistics of checkpoint `step`.
-
-  Checkpoints hold the leaves of the training state and of the normalization
-  statistics, restored into the structure of `state` and `statistics`.
-  Checkpoints from before `TrainState.skipped_steps` restore with none
-  skipped.
-
-  Args:
-    checkpoints: Manager of the checkpoints, with a
-      `StandardCheckpointHandler` as its item handler.
-    step: Step of the checkpoint.
-    state: Training state of the structure and shardings to restore.
-    statistics: Normalization statistics of the structure and shardings to
-      restore.
-  """
-  name = f'of step {step} in {checkpoints.directory}'
-  metadata = checkpoints.metadata(step).item_metadata
-  if metadata is None:
-    raise ValueError(f'The checkpoint {name} has no metadata of its arrays.')
-  saved = len(metadata.tree)
-
-  def restore(tree):
-    leaves = checkpoints.restore(
-        step, args=ocp.args.StandardRestore(jax.tree.leaves(tree))
-    )
-    return jax.tree.unflatten(jax.tree.structure(tree), leaves)
-
-  current = (state, statistics)
-  without_skipped = (
-      (state.params, state.opt_state, state.ema_params),
-      statistics,
-  )
-  if saved == len(jax.tree.leaves(current)):
-    return restore(current)
-  if saved == len(jax.tree.leaves(without_skipped)):
-    (params, opt_state, ema_params), statistics = restore(without_skipped)
-    return (
-        training.TrainState(params, opt_state, ema_params, state.skipped_steps),
-        statistics,
-    )
-  raise ValueError(
-      f'The checkpoint {name} has {saved} arrays, which do not match the'
-      f' {len(jax.tree.leaves(current))} of the training state and'
-      ' normalization statistics.'
-  )
 
 
 def apply_overrides(config: dict, overrides: Sequence[str]) -> dict:

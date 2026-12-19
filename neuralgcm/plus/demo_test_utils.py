@@ -25,6 +25,7 @@ import jax_datetime as jdt
 import numpy as np
 from neuralgcm.plus import build_context as build_context_lib
 from neuralgcm.plus import features as features_lib
+from neuralgcm.plus import grids as grids_lib
 from neuralgcm.plus import model as model_lib
 from neuralgcm.plus import model_data as model_data_lib
 from neuralgcm.plus import orography as orography_lib
@@ -463,9 +464,16 @@ def plus_model(
   return config.assemble(context, components)
 
 
-def forcings(hours: int = 8) -> dict[str, dict[str, cx.Field]]:
-  """Sea surface temperature and sea ice cover, NaN over land, hourly."""
-  grid = grids().model.lon_lat_grid
+def forcings(
+    hours: int = 8, grid: coordinates.LonLatGrid | None = None
+) -> dict[str, dict[str, cx.Field]]:
+  """Sea surface temperature and sea ice cover, NaN over land, hourly.
+
+  Args:
+    hours: Number of hourly times.
+    grid: Grid of the values. Defaults to the model grid of `grids()`.
+  """
+  grid = grid or grids().model.lon_lat_grid
   timedelta = coordinates.TimeDelta(np.arange(hours, dtype='timedelta64[h]'))
   time = jdt.to_datetime(START) + jdt.to_timedelta(1, 'h') * np.arange(hours)
   lat = np.deg2rad(np.asarray(grid.fields['latitude'].data))
@@ -496,8 +504,16 @@ def set_forcings(module, values=None):
     m.update_dynamic_inputs(values)
 
 
-def prognostics(hours: int = 1) -> dict[str, cx.Field]:
-  """Model prognostics with time, `hours` after the forcings start."""
+def prognostics(
+    hours: int = 1, model_grids: grids_lib.ModelGrids | None = None
+) -> dict[str, cx.Field]:
+  """Model prognostics with time, `hours` after the forcings start.
+
+  Args:
+    hours: Hours after the forcings start.
+    model_grids: Grids of the prognostics. Defaults to `grids()`.
+  """
   time = jdt.to_datetime(START) + jdt.to_timedelta(hours, 'h')
   time_field = cx.field(time)  # pyrefly: ignore[bad-argument-type]
-  return test_utils.initial_state(grids()) | {'time': time_field}
+  state = test_utils.initial_state(model_grids or grids())
+  return state | {'time': time_field}

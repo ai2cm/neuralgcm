@@ -21,6 +21,8 @@ import jax.numpy as jnp
 import jax_datetime as jdt
 from neuralgcm.plus import checkpointing
 from neuralgcm.plus import demo_test_utils
+from neuralgcm.plus import export_inference_checkpoint
+from neuralgcm.plus import inference_checkpoint
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import provenance
 from neuralgcm.plus import test_utils
@@ -30,6 +32,7 @@ from neuralgcm.plus import training
 from neuralgcm.plus import training_test_utils
 from neuralgcm.training.ngcm_2_0 import demo_hybrid_atmosphere_config as demo
 import numpy as np
+import orbax.checkpoint as ocp
 import pytest
 from terrax.core import coordinates
 from terrax.core import normalizations
@@ -262,6 +265,23 @@ def _record_sigterm(test: absltest.TestCase) -> list[int]:
   return received
 
 
+def _train_checkpoint_steps(experiment_dir: str) -> list[str]:
+  return os.listdir(os.path.join(experiment_dir, 'train_checkpoints'))
+
+
+def _inference_checkpoint_steps(experiment_dir: str) -> list[str]:
+  directory = os.path.join(experiment_dir, 'inference_checkpoints')
+  return os.listdir(directory) if os.path.exists(directory) else []
+
+
+def _assert_holds_parameters(path: str, expected: nnx.State) -> None:
+  """Asserts the inference checkpoint at `path` has parameters `expected`."""
+  model = inference_checkpoint.load(path, remat='none')
+  jax.tree.map(
+      np.testing.assert_array_equal, nnx.state(model, nnx.Param), expected
+  )
+
+
 def _terminating_after_first_batch(batches: train.Batches) -> train.Batches:
   """Returns `batches` raising SIGTERM as the second batch of a stage is drawn.
 
@@ -294,14 +314,24 @@ class TrainTest(absltest.TestCase):
     )
     version = provenance.CodeVersion(commit='abc123', dirty=True)
     run = dataclasses.replace(config.build(), code_version=version)
-    run.run()
-    checkpoints = os.path.join(config.experiment_dir, 'checkpoints')
+    trained = run.run()
     # Checkpoints are saved every 2 steps and at the ends of stages, steps 3
     # and 8. Preserved are those of the ends of stages, of step 4 and the two
     # latest, of steps 6 and 8.
-    self.assertCountEqual(os.listdir(checkpoints), ['3', '4', '6', '8'])
+    self.assertCountEqual(
+        _train_checkpoint_steps(config.experiment_dir), ['3', '4', '6', '8']
+    )
+    # Inference checkpoints are of those preserved for good, and the last step.
+    self.assertCountEqual(
+        _inference_checkpoint_steps(config.experiment_dir), ['3', '4', '8']
+    )
+    _assert_holds_parameters(
+        os.path.join(config.experiment_dir, 'inference_checkpoints', '8'),
+        trained.ema_params,
+    )
     with self.subTest('checkpoints_record_the_code_version'):
-      with run.checkpoint_schedule.manager(checkpoints) as manager:
+      checkpoints = os.path.join(config.experiment_dir, 'train_checkpoints')
+      with checkpointing.read_only_manager(checkpoints) as manager:
         for step in (3, 4, 6, 8):
           self.assertEqual(
               manager.metadata(step).custom_metadata,
@@ -343,7 +373,7 @@ class TrainTest(absltest.TestCase):
     counters = nnx.state(run.model, normalizations.StreamingCounter)
     self.assertNotEmpty(jax.tree.leaves(counters))
     self.assertTrue(all((c > 0).all() for c in jax.tree.leaves(counters)))
-    checkpoints = os.path.join(config.experiment_dir, 'checkpoints')
+    checkpoints = os.path.join(config.experiment_dir, 'train_checkpoints')
     self.assertCountEqual(os.listdir(checkpoints), ['1', '2'])
     with self.subTest('saves_metrics'):
       metrics_dir = os.path.join(config.experiment_dir, 'metrics')
@@ -378,9 +408,9 @@ class TrainTest(absltest.TestCase):
           logged[-1]['eval/loss.total'], metrics['eval']['loss.total']
       )
 
-    def resume():
+    def resume(resumed_config=config):
       # A resumed run restores the statistics rather than collecting them.
-      resumed_run = config.build()
+      resumed_run = resumed_config.build()
       with (
           mock.patch.object(
               train.CalibrationConfig, 'calibrate', side_effect=AssertionError
@@ -397,6 +427,22 @@ class TrainTest(absltest.TestCase):
 
     with self.subTest('resumes_without_training'):
       resume()
+    with self.subTest('resumes_with_other_rematerialization'):
+      model = dataclasses.replace(config.model, remat='atmosphere_step')
+      resume(dataclasses.replace(config, model=model))
+    with self.subTest('refuses_another_model'):
+      model = dataclasses.replace(config.model, tracers=[])
+      changed = dataclasses.replace(config, model=model)
+      with (
+          mock.patch.object(changed.model_data, 'load') as load,
+          self.assertRaisesRegex(ValueError, r"differs .*\['tracers'\]"),
+      ):
+        changed.run()
+      # It fails before loading anything or replacing the run's config.
+      load.assert_not_called()
+      self.assertFalse(
+          os.path.exists(os.path.join(config.experiment_dir, 'config.yaml'))
+      )
     with self.subTest('resumes_at_a_stage'):
       # A run stopped after the first stage continues to the same state.
       shutil.rmtree(os.path.join(checkpoints, '2'))
@@ -425,9 +471,11 @@ class TrainTest(absltest.TestCase):
       dataclasses.replace(run, batches=batches).run()
     self.assertEmpty(received)
     self.assertIs(signal.getsignal(signal.SIGTERM), handler)
-    checkpoints = os.path.join(config.experiment_dir, 'checkpoints')
     metrics_dir = os.path.join(config.experiment_dir, 'metrics')
-    self.assertEqual(os.listdir(checkpoints), ['2'])
+    self.assertEqual(_train_checkpoint_steps(config.experiment_dir), ['2'])
+    # Step 2 ends a stage, but a run stopping on SIGTERM saves no inference
+    # checkpoint.
+    self.assertEmpty(_inference_checkpoint_steps(config.experiment_dir))
     # The run stopped before the evaluations of step 2.
     self.assertCountEqual(
         os.listdir(metrics_dir), ['metrics_000000.json', 'metrics_000001.json']
@@ -441,6 +489,10 @@ class TrainTest(absltest.TestCase):
         os.listdir(os.path.join(uninterrupted.experiment_dir, 'metrics')),
     )
     self.assertIn('metrics_000002.json', os.listdir(metrics_dir))
+    # The resumed run saves the inference checkpoint the stop did not.
+    self.assertCountEqual(
+        _inference_checkpoint_steps(config.experiment_dir), ['2', '3']
+    )
 
   @pytest.mark.slow
   def test_saves_a_checkpoint_off_schedule_on_sigterm(self):
@@ -458,6 +510,58 @@ class TrainTest(absltest.TestCase):
       dataclasses.replace(run, batches=batches).run()
     self.assertEmpty(received)
     self.assertEqual(os.listdir(run.checkpoint_dir), ['2'])
+
+  @pytest.mark.slow
+  def test_resumes_from_and_exports_checkpoints_of_older_runs(self):
+    # Two stages of one step, with checkpoints of steps 1 and 2.
+    config = _train_config(self, evals=[], wandb=None)
+    expected = config.run()
+    # Step 1 as runs from before named items and train_checkpoints saved it.
+    run = config.build()
+    with checkpointing.read_only_manager(
+        os.path.join(config.experiment_dir, 'train_checkpoints')
+    ) as checkpoints:
+      state, statistics = checkpointing.restore(
+          checkpoints, 1, run.trainer.init(run.model), run.statistics()
+      )
+    old = dataclasses.replace(
+        config, experiment_dir=config.experiment_dir + '_old'
+    )
+    old_checkpoints = os.path.join(old.experiment_dir, 'checkpoints')
+    with ocp.CheckpointManager(old_checkpoints) as checkpoints:
+      leaves = jax.tree.leaves((state, statistics))
+      checkpoints.save(1, args=ocp.args.StandardSave(leaves))
+      checkpoints.wait_until_finished()
+
+    with self.assertLogs(level='WARNING') as logs:
+      resumed = old.run()
+    self.assertTrue(any('deprecated' in line for line in logs.output))
+    jax.tree.map(np.testing.assert_array_equal, resumed, expected)
+    # The run goes on saving training checkpoints where it found them.
+    self.assertCountEqual(os.listdir(old_checkpoints), ['1', '2'])
+    self.assertFalse(
+        os.path.exists(os.path.join(old.experiment_dir, 'train_checkpoints'))
+    )
+    # It saves the inference checkpoint of step 1, which ends a stage, on
+    # resuming from it.
+    self.assertCountEqual(
+        _inference_checkpoint_steps(old.experiment_dir), ['1', '2']
+    )
+
+    exported = self.create_tempdir().full_path
+    with self.subTest('exports_a_checkpoint_of_the_flat_layout'):
+      path = export_inference_checkpoint.export(
+          old.experiment_dir, step=1, output=os.path.join(exported, 'old')
+      )
+      _assert_holds_parameters(path, state.ema_params)
+    with self.subTest('exports_the_latest_checkpoint_from_the_command_line'):
+      path = os.path.join(exported, 'latest')
+      with flagsaver.flagsaver(output=path):
+        export_inference_checkpoint.main(['export', config.experiment_dir])
+      _assert_holds_parameters(path, expected.ema_params)
+    with self.subTest('refuses_to_replace_a_checkpoint'):
+      with self.assertRaisesRegex(ValueError, 'exists'):
+        export_inference_checkpoint.export(config.experiment_dir, 2, None)
 
   def test_model_with_normalization_needs_calibration(self):
     path = _write_config(self.create_tempdir().full_path)

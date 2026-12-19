@@ -1,4 +1,4 @@
-"""Tests of the schedules of checkpoints of training."""
+"""Tests of training checkpoints: their schedules, directories and layout."""
 
 import contextlib
 import datetime
@@ -8,8 +8,18 @@ import threading
 from unittest import mock
 
 from absl.testing import absltest
+import dacite
+from etils import epath
+from etils.epath import backend as epath_backend
+from flax import nnx
+from fsspec.implementations import memory
 import jax
+import jax.numpy as jnp
 from neuralgcm.plus import checkpointing
+from neuralgcm.plus import inference_checkpoint
+from neuralgcm.plus import model as model_lib
+from neuralgcm.plus import training
+from neuralgcm.plus import training_test_utils
 import numpy as np
 import orbax.checkpoint as ocp
 from orbax.checkpoint import checkpoint_manager
@@ -83,7 +93,8 @@ def _checkpoint_steps(
   """
   with schedule.manager(directory) as manager:
     for step in range(start + 1, steps + 1):
-      manager.save(step, args=ocp.args.StandardSave([np.zeros(1)]))
+      args = ocp.args.Composite(params=ocp.args.StandardSave([np.zeros(1)]))
+      manager.save(step, args=args)
     manager.wait_until_finished()
   return sorted(int(name) for name in os.listdir(directory))
 
@@ -130,6 +141,12 @@ class CheckpointScheduleTest(absltest.TestCase):
     steps = _checkpoint_steps(directory, latest_only, 10, start=9)
     self.assertEqual(steps, [8, 10])
 
+  def test_preserves_for_good_the_boundaries_and_every_preserve_every(self):
+    schedule = _schedule(2, preserve_every=4, boundaries=(3, 9))
+    preserved = [step for step in range(1, 13) if schedule.preserves(step)]
+    self.assertEqual(preserved, [3, 4, 8, 9, 12])
+    self.assertFalse(_schedule(2).preserves(4))
+
   def test_saves_once_save_after_seconds_have_passed(self):
     schedule = _schedule(100, save_after_seconds=1000)
     previous = [_at(5, seconds=0)]
@@ -154,6 +171,220 @@ class CheckpointScheduleTest(absltest.TestCase):
     previous = [_at(5, seconds=0)]
     step = _at(7, seconds=1)
     self.assertTrue(_saves(schedule, step, previous, preempted=True))
+
+
+@contextlib.contextmanager
+def _in_memory_gcs():
+  """Serves `gs://` paths from an empty filesystem in memory, not from GCS.
+
+  Only for paths read through `etils.epath`: orbax reads and writes the arrays
+  of a checkpoint with tensorstore, which would still go to GCS.
+  """
+  filesystem = memory.MemoryFileSystem(skip_instance_cache=True)
+  # fsspec keeps these on the class, shared by every instance.
+  filesystem.store = {}
+  filesystem.pseudo_dirs = ['']
+  with mock.patch.object(
+      epath_backend.fsspec_backend, 'fs', return_value=filesystem
+  ):
+    yield
+
+
+class TrainCheckpointDirTest(absltest.TestCase):
+
+  def test_is_train_checkpoints(self):
+    root = self.create_tempdir().full_path
+    self.assertEqual(
+        checkpointing.train_checkpoint_dir(root),
+        os.path.join(root, 'train_checkpoints'),
+    )
+
+  def test_is_the_checkpoints_directory_of_an_older_run(self):
+    root = self.create_tempdir()
+    old = root.mkdir('checkpoints').full_path
+    with self.assertLogs(level='WARNING') as logs:
+      self.assertEqual(checkpointing.train_checkpoint_dir(root.full_path), old)
+    self.assertIn('deprecated', logs.output[0])
+
+  def test_raises_with_both_directories(self):
+    root = self.create_tempdir()
+    root.mkdir('checkpoints')
+    root.mkdir('train_checkpoints')
+    with self.assertRaisesRegex(ValueError, 'both'):
+      checkpointing.train_checkpoint_dir(root.full_path)
+
+  def test_is_the_checkpoints_directory_of_an_older_run_in_a_bucket(self):
+    root = 'gs://bucket/run'
+    old = f'{root}/checkpoints'
+    with _in_memory_gcs():
+      epath.Path(old).mkdir(parents=True)
+      self.assertEqual(checkpointing.train_checkpoint_dir(root), old)
+
+  def test_raises_with_both_directories_in_a_bucket(self):
+    root = 'gs://bucket/run'
+    with _in_memory_gcs():
+      epath.Path(f'{root}/checkpoints').mkdir(parents=True)
+      epath.Path(f'{root}/train_checkpoints').mkdir(parents=True)
+      with self.assertRaisesRegex(ValueError, 'both'):
+        checkpointing.train_checkpoint_dir(root)
+
+
+def _state(value: float) -> tuple[training.TrainState, nnx.State]:
+  """Returns a small training state and statistics, of arrays of `value`."""
+
+  def tree(size):
+    return nnx.State({'a': np.full(size, value, np.float32)})
+
+  # A jax scalar, as training's count is.
+  skipped_steps = jnp.asarray(value, jnp.int32)
+  state = training.TrainState(
+      tree(2), (tree(3), tree(4)), tree(5), skipped_steps
+  )
+  return state, tree(6)
+
+
+def _tiny_model_config(**changes) -> model_lib.ModelConfig:
+  return dacite.from_dict(
+      model_lib.ModelConfig,
+      training_test_utils.tiny_model_config() | changes,
+      config=dacite.Config(strict=True),
+  )
+
+
+class LayoutTest(absltest.TestCase):
+
+  def test_restores_what_it_saved_with_named_items(self):
+    directory = self.create_tempdir().full_path
+    state, statistics = _state(1.0)
+    config = _tiny_model_config()
+    with _schedule(1).manager(directory) as checkpoints:
+      checkpoints.save(
+          1, args=checkpointing.save_args(state, statistics, config)
+      )
+      checkpoints.wait_until_finished()
+    with checkpointing.read_only_manager(directory) as checkpoints:
+      restored = checkpointing.restore(checkpoints, 1, *_state(0.0))
+      record = checkpointing.model_config_record(checkpoints, 1)
+    jax.tree.map(np.testing.assert_array_equal, restored, (state, statistics))
+    self.assertEqual(record, inference_checkpoint.model_config_record(config))
+    with self.subTest('items_are_read_by_name'):
+      template = _state(0.0)[0].ema_params
+      with ocp.CheckpointManager(directory) as checkpoints:
+        ema_params = checkpoints.restore(
+            1,
+            args=ocp.args.Composite(
+                ema_params=ocp.args.StandardRestore(template)
+            ),
+        )['ema_params']
+      jax.tree.map(np.testing.assert_array_equal, ema_params, state.ema_params)
+
+  def test_restores_the_flat_layout_of_older_runs(self):
+    directory = self.create_tempdir().full_path
+    state, statistics = _state(1.0)
+    # How runs from before items were named saved checkpoints.
+    with ocp.CheckpointManager(directory) as checkpoints:
+      checkpoints.save(
+          1, args=ocp.args.StandardSave(jax.tree.leaves((state, statistics)))
+      )
+      checkpoints.wait_until_finished()
+    with _schedule(1).manager(directory) as checkpoints:
+      restored = checkpointing.restore(checkpoints, 1, *_state(0.0))
+      self.assertIsNone(checkpointing.model_config_record(checkpoints, 1))
+      # A resumed run saves later checkpoints with named items.
+      args = checkpointing.save_args(*_state(2.0), _tiny_model_config())
+      checkpoints.save(2, args=args)
+      checkpoints.wait_until_finished()
+      latest = checkpointing.restore(checkpoints, 2, *_state(0.0))
+    jax.tree.map(np.testing.assert_array_equal, restored, (state, statistics))
+    jax.tree.map(np.testing.assert_array_equal, latest, _state(2.0))
+
+  def test_restores_the_moving_average_of_parameters_of_both_layouts(self):
+    directory = self.create_tempdir().full_path
+    state, statistics = _state(1.0)
+    with ocp.CheckpointManager(directory) as checkpoints:
+      checkpoints.save(
+          1, args=ocp.args.StandardSave(jax.tree.leaves((state, statistics)))
+      )
+      checkpoints.wait_until_finished()
+    with _schedule(1).manager(directory) as checkpoints:
+      args = checkpointing.save_args(*_state(2.0), _tiny_model_config())
+      checkpoints.save(2, args=args)
+      checkpoints.wait_until_finished()
+      template, template_statistics = _state(0.0)
+
+      def unneeded():
+        raise AssertionError('Named items are read without the train state.')
+
+      flat = checkpointing.restore_ema_params(
+          checkpoints,
+          1,
+          template.ema_params,
+          template_statistics,
+          lambda: template,
+      )
+      named = checkpointing.restore_ema_params(
+          checkpoints, 2, template.ema_params, template_statistics, unneeded
+      )
+    jax.tree.map(
+        np.testing.assert_array_equal, flat, (state.ema_params, statistics)
+    )
+    latest, latest_statistics = _state(2.0)
+    jax.tree.map(
+        np.testing.assert_array_equal,
+        named,
+        (latest.ema_params, latest_statistics),
+    )
+
+
+class CheckModelConfigTest(absltest.TestCase):
+
+  def _check(self, record, config=None):
+    checkpointing.check_model_config(
+        record, config or _tiny_model_config(), 'name'
+    )
+
+  def test_passes_the_same_config(self):
+    self._check(inference_checkpoint.model_config_record(_tiny_model_config()))
+
+  def test_passes_another_rematerialization(self):
+    record = inference_checkpoint.model_config_record(_tiny_model_config())
+    self._check(record, _tiny_model_config(remat='atmosphere_step'))
+
+  def test_passes_a_record_without_a_field_at_its_default(self):
+    # As a record written before the field was added would be.
+    record = inference_checkpoint.model_config_record(_tiny_model_config())
+    del record['model']['prognostics_data_key']
+    self._check(record)
+
+  def test_raises_naming_the_differing_fields(self):
+    record = inference_checkpoint.model_config_record(_tiny_model_config())
+    other = _tiny_model_config(tracers=['specific_humidity', 'cloud_water'])
+    with self.assertRaisesRegex(ValueError, r"differs .*\['tracers'\]"):
+      self._check(record, other)
+    timesteps = {'timestep': '2h', 'dycore_substeps': 1}
+    with self.assertRaisesRegex(ValueError, r"\['timesteps.timestep'\]"):
+      self._check(record, _tiny_model_config(timesteps=timesteps))
+
+  def test_raises_for_a_record_it_cannot_read(self):
+    record = inference_checkpoint.model_config_record(_tiny_model_config())
+    record['model']['unknown_field'] = 1
+    with self.assertRaisesRegex(ValueError, 'cannot be read'):
+      self._check(record)
+    record = inference_checkpoint.model_config_record(_tiny_model_config())
+    record['format_version'] = inference_checkpoint.FORMAT_VERSION + 1
+    with self.assertRaisesRegex(ValueError, 'cannot be read'):
+      self._check(record)
+
+  def test_warns_for_a_record_of_an_older_version(self):
+    # A record of the current version, read by code of the next.
+    record = inference_checkpoint.model_config_record(_tiny_model_config())
+    newer = inference_checkpoint.FORMAT_VERSION + 1
+    with (
+        mock.patch.object(inference_checkpoint, 'FORMAT_VERSION', newer),
+        self.assertLogs(level='WARNING') as logs,
+    ):
+      self._check(record, _tiny_model_config(tracers=[]))
+    self.assertIn('not compared', logs.output[0])
 
 
 class TerminationRequestsTest(absltest.TestCase):
