@@ -401,7 +401,10 @@ class Trainer:
     ensemble_axis: Axis of the ensemble members of each sample.
     ema_num_steps: Number of training steps the moving average of parameters
       is averaged over, as the span of an exponential moving average.
-    random_process_rng_seed: Seed of the keys of the ensemble members.
+    random_process_rng_seed: Seed of the keys of the ensemble members in
+      training steps.
+    eval_random_process_rng_seed: Seed of the keys of the ensemble members in
+      evaluations.
     process_observations: Transform of predictions and targets before the
       loss evaluates them, see `rollout_loss`. Defaults to none.
     mesh: Mesh sharding batches and ensembles of rollouts, whose field
@@ -421,7 +424,8 @@ class Trainer:
   queries_spec: data_specs.QueriesSpec
   ensemble_axis: cx.SizedAxis
   ema_num_steps: int
-  random_process_rng_seed: int = 0
+  random_process_rng_seed: int = dataclasses.field(kw_only=True)
+  eval_random_process_rng_seed: int = dataclasses.field(kw_only=True)
   process_observations: ProcessObservations = dataclasses.field(
       default_factory=transforms.Identity
   )
@@ -575,9 +579,10 @@ class Trainer:
     """Returns a jitted function evaluating rollouts of `model`.
 
     The function takes parameters of the model, the index of the batch, from
-    which the keys of the ensemble are drawn with seed 0 as in terrax's
-    `RolloutTrainer`, and the inputs and forcings of a batch. It returns the
-    aggregations of each of `evaluations`, see `rollout_aggregations`.
+    which the keys of the ensemble are drawn with seed
+    `eval_random_process_rng_seed`, and the inputs and forcings of a batch. It
+    returns the aggregations of each of `evaluations`, see
+    `rollout_aggregations`.
 
     Args:
       model: Model whose parameters are replaced by those given.
@@ -589,7 +594,9 @@ class Trainer:
     @jax.jit
     def jitted_step(params, batch, inputs, forcings, states):
       field = jax.tree.leaves(inputs, is_leaf=cx.is_field)[0]
-      rng = self._rng(field.axes['batch'], 0, batch)
+      rng = self._rng(
+          field.axes['batch'], self.eval_random_process_rng_seed, batch
+      )
       model, process_observations = merge(params, states)
       return rollout_aggregations(
           model,

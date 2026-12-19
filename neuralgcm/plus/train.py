@@ -46,6 +46,7 @@ import os
 import time
 import types
 from typing import Literal
+import warnings
 
 from absl import app
 from absl import flags
@@ -238,7 +239,6 @@ class DataConfig:
       of the size of the batch axis of the parallelism mesh, see
       `Parallelism`.
     shuffle_buffer_size: Bytes of data shuffled together.
-    seed: Seed of the order of samples.
   """
 
   datasets: dict[str, str]
@@ -246,7 +246,6 @@ class DataConfig:
   time_sample_offset: str = '6h'
   batch_size: int = 1
   shuffle_buffer_size: int = 2**30
-  seed: int = 0
 
   def __post_init__(self):
     if self.batch_size < 1:
@@ -260,8 +259,16 @@ class DataConfig:
       loader: data_loading.DataLoader,
       inputs_spec: Specs,
       forcings_spec: Specs,
+      seed: int,
   ) -> Iterator[tuple[training.Datasets, training.Datasets]]:
-    """Returns batches of inputs and forcings of `loader`'s datasets."""
+    """Returns batches of inputs and forcings of `loader`'s datasets.
+
+    Args:
+      loader: Loader of the datasets.
+      inputs_spec: Coordinates of inputs, by data key and variable.
+      forcings_spec: Coordinates of forcings, by data key and variable.
+      seed: Seed of the order of samples.
+    """
     return loader.build_train_inputs(
         inputs_spec,
         forcings_spec,
@@ -269,7 +276,7 @@ class DataConfig:
             self.batch_size, loader.parallelism_mesh
         ),
         shuffle_buffer_size_in_bytes=self.shuffle_buffer_size,
-        dataset_rng_seed=self.seed,
+        dataset_rng_seed=seed,
         time_sample_offset=timesteps_lib.parse_timedelta(
             self.time_sample_offset
         ),
@@ -642,12 +649,10 @@ class CalibrationConfig:
   Parameters:
     time_slice: Start and end times of the samples.
     batch_count: Number of samples.
-    seed: Seed of the keys of the model's random processes.
   """
 
   time_slice: TimeSlice
   batch_count: int = 10
-  seed: int = 0
 
   def __post_init__(self):
     if self.batch_count < 1:
@@ -661,6 +666,7 @@ class CalibrationConfig:
       targets: Mapping[str, Sequence[str]],
       timedelta: coordinates.TimeDelta,
       time_sample_offset: np.timedelta64,
+      seed: int,
   ) -> None:
     """Sets the statistics of `model` from samples of `loader`.
 
@@ -672,6 +678,7 @@ class CalibrationConfig:
         step.
       timedelta: Initial time and target times of the first stage's rollouts.
       time_sample_offset: Interval between the initial times of samples.
+      seed: Seed of the keys of the model's random processes.
     """
     inputs_spec, forcings_spec = rollout_specs(
         timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
@@ -690,7 +697,7 @@ class CalibrationConfig:
     start, end = self.time_slice.as_tuple()
     calibrator = model_calibrators.CollectNormalizationStats(
         train_stage_idx=0,
-        rng_seed=self.seed,
+        rng_seed=seed,
         time_start=start,
         time_end=end,
         batch_count=self.batch_count,
@@ -941,6 +948,74 @@ class WandbConfig:
   name: str | None = None
 
 
+# Settings that `TrainConfig.seed` replaced, by the section they were in.
+_REMOVED_SEEDS = ('data', 'calibration')
+# Default the removed settings had, which configs saved before they were
+# removed contain.
+_REMOVED_SEED_DEFAULT = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class Seeds:
+  """Seeds of each use of randomness in training, derived from one seed.
+
+  Each use has the seed of its own child of `numpy.random.SeedSequence(seed)`,
+  so the random streams of different uses are independent of each other, and
+  all of them change with `seed`. A child is identified by a fixed index, so
+  adding a use leaves the seeds of the others as they were.
+
+  Seeds are below 2**31 so that they fit a signed int32, which is what JAX
+  uses without 64-bit mode: JAX raises for a Python int of 2**31 or more given
+  as an int32 (e.g. a jit argument or `jnp.asarray`), and terrax's
+  `combine_rng_seeds` puts its uint32 seeds in an int64 NumPy array that JAX
+  silently wraps to int32.
+
+  Attributes:
+    seed: Seed the others are derived from.
+  """
+
+  seed: int
+
+  def __post_init__(self):
+    if self.seed < 0:
+      raise ValueError(f'seed must not be negative, got {self.seed}.')
+
+  def _child(self, index: int) -> int:
+    child = np.random.SeedSequence(self.seed, spawn_key=(index,))
+    return int(child.generate_state(1, np.uint32)[0] >> 1)
+
+  @property
+  def initialization(self) -> int:
+    """Seed of the model's initial parameters."""
+    return self._child(0)
+
+  @property
+  def train_ensemble(self) -> int:
+    """Seed of the keys of ensemble members in training steps.
+
+    The initial states of the model's random fields are drawn from these keys.
+    """
+    return self._child(1)
+
+  @property
+  def eval_ensemble(self) -> int:
+    """Seed of the keys of ensemble members in evaluations.
+
+    The initial states of the model's random fields are drawn from these keys.
+    """
+    return self._child(2)
+
+  @property
+  def data_order(self) -> int:
+    """Seed of the order of training samples."""
+    return self._child(3)
+
+  @property
+  def calibration(self) -> int:
+    """Seed of the keys of the model's random processes in calibration."""
+    return self._child(4)
+
+
 @dataclasses.dataclass
 class CheckpointConfig:
   """Configuration of when checkpoints are saved, and which are preserved.
@@ -995,7 +1070,10 @@ class TrainConfig:
     wandb: Run that losses and evaluations are also logged to, if any.
     ensemble_size: Number of ensemble members of each sample.
     ema_num_steps: Number of steps the moving average of parameters spans.
-    seed: Seed of the model's initial parameters and ensemble keys.
+    seed: Seed of all randomness in training: the model's initial parameters,
+      the keys of ensemble members in training steps and in evaluations, the
+      order of training samples and the keys of calibration. Each has its own
+      seed derived from this one, see `Seeds`.
     log_every: Interval in steps between logs of the loss, the global norm of
       its gradient and the number of skipped steps. Training takes fewer
       further steps than this after a step whose loss, gradient or updated
@@ -1026,6 +1104,7 @@ class TrainConfig:
   def __post_init__(self):
     if not self.stages:
       raise ValueError('Training needs at least one stage.')
+    self.seeds()
     # CRPS estimates the spread of the ensemble from pairs of its members.
     if self.ensemble_size < 2:
       raise ValueError(
@@ -1047,7 +1126,42 @@ class TrainConfig:
 
   @classmethod
   def from_dict(cls, config: dict) -> TrainConfig:
+    """Returns the config `config` describes, as read from YAML.
+
+    The `seed` entries that sections `data` and `calibration` once had are
+    replaced by `seed`, which now sets every seed. One at its old default, 0,
+    is ignored with a `DeprecationWarning`, and any other value raises.
+
+    Args:
+      config: Configuration as nested dicts and lists.
+
+    Raises:
+      ValueError: If a removed `seed` entry is not at its old default.
+    """
+    config = dict(config)
+    for section in _REMOVED_SEEDS:
+      if 'seed' in (config.get(section) or {}):
+        removed = config[section]['seed']
+        if removed != _REMOVED_SEED_DEFAULT:
+          raise ValueError(
+              f'{section}.seed has been removed, got {removed!r}: set the'
+              ' top-level `seed` instead, from which every seed of training'
+              ' is derived.'
+          )
+        warnings.warn(
+            f'{section}.seed is ignored and will be removed: the top-level'
+            ' seed now sets every seed of training.',
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        config[section] = {
+            k: v for k, v in config[section].items() if k != 'seed'
+        }
     return dacite.from_dict(cls, config, config=dacite.Config(strict=True))
+
+  def seeds(self) -> Seeds:
+    """Returns the seeds of each use of randomness, derived from `seed`."""
+    return Seeds(self.seed)
 
   def build(self, options: Parallelism | None = None) -> Training:
     """Returns the training this config describes.
@@ -1066,7 +1180,8 @@ class TrainConfig:
     ]:
       batch_size_per_device(batch_size, mesh)
     model_data = self.model_data.load()
-    model = self.model.build(mesh, model_data, nnx.Rngs(self.seed))
+    seeds = self.seeds()
+    model = self.model.build(mesh, model_data, nnx.Rngs(seeds.initialization))
     datasets = self.data.open()
     targets = {
         key: list(targets.variables)
@@ -1079,7 +1194,8 @@ class TrainConfig:
         queries_spec=_queries_spec(coords),
         ensemble_axis=cx.SizedAxis('ensemble', self.ensemble_size),
         ema_num_steps=self.ema_num_steps,
-        random_process_rng_seed=self.seed,
+        random_process_rng_seed=seeds.train_ensemble,
+        eval_random_process_rng_seed=seeds.eval_ensemble,
         process_observations=self.loss.process_observations(mesh),
         mesh=mesh,
         remat=options.remat,
@@ -1097,7 +1213,9 @@ class TrainConfig:
       inputs_spec, forcings_spec = rollout_specs(
           timedelta, model.inputs_spec, model.forcings_spec, targets, datasets
       )
-      return self.data.batches(loader, inputs_spec, forcings_spec)
+      return self.data.batches(
+          loader, inputs_spec, forcings_spec, seeds.data_order
+      )
 
     def evaluation(
         name: str,
@@ -1191,6 +1309,7 @@ class TrainConfig:
             targets,
             stages[0].timedelta,
             time_sample_offset,
+            seeds.calibration,
         )
 
     return Training(

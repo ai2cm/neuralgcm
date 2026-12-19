@@ -154,6 +154,8 @@ class TrainerConfigTest(absltest.TestCase):
           queries_spec={},
           ensemble_axis=training_test_utils.ENSEMBLE,
           ema_num_steps=0,
+          random_process_rng_seed=0,
+          eval_random_process_rng_seed=0,
           skip_non_finite=False,
       )
 

@@ -75,6 +75,8 @@ def _trainer(
       queries_spec=train._queries_spec(train._target_coords(datasets, TARGETS)),  # pylint: disable=protected-access
       ensemble_axis=training_test_utils.ENSEMBLE,
       ema_num_steps=10,
+      random_process_rng_seed=0,
+      eval_random_process_rng_seed=0,
       skip_non_finite=skip_non_finite,
   )
 
