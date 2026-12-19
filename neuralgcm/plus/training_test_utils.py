@@ -180,6 +180,8 @@ def plus_trainer(
       queries_spec=stage.queries_spec,
       ensemble_axis=ENSEMBLE,
       random_process_rng_seed=stage.random_process_rng_seed,
+      # The evaluation seed of `RolloutTrainer`.
+      eval_random_process_rng_seed=0,
       skip_non_finite=False,
       **kwargs,
   )

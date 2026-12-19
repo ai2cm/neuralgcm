@@ -404,7 +404,7 @@ class Trainer:
     random_process_rng_seed: Seed of the keys of the ensemble members in
       training steps.
     eval_random_process_rng_seed: Seed of the keys of the ensemble members in
-      evaluations. Defaults to 0, the seed of terrax's `RolloutTrainer`.
+      evaluations.
     process_observations: Transform of predictions and targets before the
       loss evaluates them, see `rollout_loss`. Defaults to none.
     mesh: Mesh sharding batches and ensembles of rollouts, whose field
@@ -425,7 +425,7 @@ class Trainer:
   ensemble_axis: cx.SizedAxis
   ema_num_steps: int
   random_process_rng_seed: int = 0
-  eval_random_process_rng_seed: int = 0
+  eval_random_process_rng_seed: int = dataclasses.field(kw_only=True)
   process_observations: ProcessObservations = dataclasses.field(
       default_factory=transforms.Identity
   )
