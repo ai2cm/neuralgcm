@@ -80,8 +80,8 @@ _STATISTICS = 'normalization_statistics'
 _MODEL_CONFIG = 'model_config'
 # Keys of the custom metadata of a training checkpoint: the step of training;
 # the values of the metrics of the evaluations of that step, if any, by their
-# logged keys; and of a best checkpoint, the record of its criterion, value and
-# stage, see `BestCriterion.record`.
+# logged keys; and of a best checkpoint, the record of its criterion and value,
+# see `BestCriterion.record`.
 STEP = 'step'
 METRICS = 'metrics'
 BEST = 'best'
@@ -413,20 +413,13 @@ class BestCriterion:
       return True
     return value < best if self.mode == 'min' else value > best
 
-  def record(self, value: float, stage: int) -> dict[str, Any]:
-    """Returns the record of `value` of the metric, see `BEST`.
-
-    Args:
-      value: Value of the metric.
-      stage: Index of the stage of training whose evaluation gave `value`,
-        since best values are compared within a stage only.
-    """
+  def record(self, value: float) -> dict[str, Any]:
+    """Returns the record of `value` of the metric, see `BEST`."""
     return {
         'criterion': self.name,
         'metric': self.metric,
         'mode': self.mode,
         'value': value,
-        'stage': stage,
     }
 
 
@@ -520,21 +513,17 @@ def replace_best(directory: str, write: Callable[[str], None]) -> None:
   )
 
 
-def best_value(
-    directory: str, criterion: BestCriterion, stage: int
-) -> float | None:
-  """Returns the value of the metric of the best checkpoints of `stage`, if any.
+def best_value(directory: str, criterion: BestCriterion) -> float | None:
+  """Returns the value of the metric of the best checkpoints, if any.
 
   This is the value recorded with the training checkpoint of `directory`,
   after finishing a replacement of its checkpoints that was interrupted.
-  None if there is none, if its record is of another metric or mode, as
-  after changing a criterion's config, or if it is of another stage of
-  training: then the next evaluation replaces it.
+  None if there is none, or if its record is of another metric or mode, as
+  after changing a criterion's config: then the next evaluation replaces it.
 
   Args:
     directory: Directory of the best checkpoints of `criterion`.
     criterion: The criterion.
-    stage: Index of the current stage of training.
   """
   _on_primary_host(
       f'neuralgcm_plus_best_recover:{directory}',
@@ -555,15 +544,6 @@ def best_value(
         criterion.metric,
         criterion.mode,
         criterion.name,
-    )
-    return None
-  if record.get('stage') != stage:
-    logging.info(
-        'The best checkpoints in %s are of stage %s, not of the current stage'
-        ' %d, so the next evaluation replaces them.',
-        directory,
-        record.get('stage'),
-        stage,
     )
     return None
   return float(record['value'])

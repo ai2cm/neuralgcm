@@ -460,17 +460,14 @@ _LOWEST = checkpointing.BestCriterion('lowest', 'eval/rmse', 'min')
 
 
 def _write_best(
-    staged: str, value: float, step: int, criterion=_LOWEST, stage: int = 0
+    staged: str, value: float, step: int, criterion=_LOWEST
 ) -> None:
   """Writes a best training checkpoint of `value` at `step` to `staged`."""
   state, statistics = _state(value)
   checkpointing.save(
       checkpointing.best_train_checkpoint(staged),
       checkpointing.save_args(state, statistics, _tiny_model_config()),
-      {
-          checkpointing.STEP: step,
-          checkpointing.BEST: criterion.record(value, stage),
-      },
+      {checkpointing.STEP: step, checkpointing.BEST: criterion.record(value)},
   )
 
 
@@ -481,7 +478,7 @@ class BestCheckpointsTest(absltest.TestCase):
 
   def _assert_best(self, directory: str, value: float, step: int) -> None:
     """Asserts `directory` alone holds the best checkpoint of `value`."""
-    self.assertEqual(checkpointing.best_value(directory, _LOWEST, 0), value)
+    self.assertEqual(checkpointing.best_value(directory, _LOWEST), value)
     path = checkpointing.best_train_checkpoint(directory)
     self.assertEqual(checkpointing.recorded_step(path), step)
     restored, _ = checkpointing.restore(path, *_state(0.0))
@@ -490,7 +487,7 @@ class BestCheckpointsTest(absltest.TestCase):
 
   def test_replaces_the_best_checkpoint(self):
     directory = self._directory()
-    self.assertIsNone(checkpointing.best_value(directory, _LOWEST, 0))
+    self.assertIsNone(checkpointing.best_value(directory, _LOWEST))
     checkpointing.replace_best(directory, lambda d: _write_best(d, 2.0, 1))
     self._assert_best(directory, 2.0, 1)
     checkpointing.replace_best(directory, lambda d: _write_best(d, 1.0, 3))
@@ -534,16 +531,8 @@ class BestCheckpointsTest(absltest.TestCase):
         directory, lambda d: _write_best(d, 2.0, 1, highest)
     )
     with self.assertLogs(level='WARNING'):
-      self.assertIsNone(checkpointing.best_value(directory, _LOWEST, 0))
-    self.assertEqual(checkpointing.best_value(directory, highest, 0), 2.0)
-
-  def test_ignores_the_checkpoint_of_another_stage(self):
-    directory = self._directory()
-    checkpointing.replace_best(
-        directory, lambda d: _write_best(d, 2.0, 1, stage=0)
-    )
-    self.assertEqual(checkpointing.best_value(directory, _LOWEST, 0), 2.0)
-    self.assertIsNone(checkpointing.best_value(directory, _LOWEST, 1))
+      self.assertIsNone(checkpointing.best_value(directory, _LOWEST))
+    self.assertEqual(checkpointing.best_value(directory, highest), 2.0)
 
   def test_improves(self):
     highest = dataclasses.replace(_LOWEST, mode='max')
