@@ -2,6 +2,7 @@
 
 import copy
 import dataclasses
+import functools
 import inspect
 import json
 import os
@@ -25,6 +26,7 @@ from neuralgcm.plus import export_inference_checkpoint
 from neuralgcm.plus import inference_checkpoint
 from neuralgcm.plus import metrics as metrics_lib
 from neuralgcm.plus import provenance
+from neuralgcm.plus import terrax_model
 from neuralgcm.plus import test_utils
 from neuralgcm.plus import timesteps
 from neuralgcm.plus import train
@@ -269,6 +271,11 @@ def _train_checkpoint_steps(experiment_dir: str) -> list[str]:
   return os.listdir(os.path.join(experiment_dir, 'train_checkpoints'))
 
 
+def _train_checkpoint(config: train.TrainConfig, step: int) -> str:
+  """Returns the path of the training checkpoint of `step` of a run."""
+  return os.path.join(config.experiment_dir, 'train_checkpoints', str(step))
+
+
 def _inference_checkpoint_steps(experiment_dir: str) -> list[str]:
   directory = os.path.join(experiment_dir, 'inference_checkpoints')
   return os.listdir(directory) if os.path.exists(directory) else []
@@ -329,13 +336,13 @@ class TrainTest(absltest.TestCase):
         os.path.join(config.experiment_dir, 'inference_checkpoints', '8'),
         trained.ema_params,
     )
-    with self.subTest('checkpoints_record_the_code_version'):
+    with self.subTest('checkpoints_record_the_code_version_and_step'):
       checkpoints = os.path.join(config.experiment_dir, 'train_checkpoints')
       with checkpointing.read_only_manager(checkpoints) as manager:
         for step in (3, 4, 6, 8):
           self.assertEqual(
               manager.metadata(step).custom_metadata,
-              {'git_commit': 'abc123', 'git_dirty': True},
+              {'git_commit': 'abc123', 'git_dirty': True, 'step': step},
           )
 
   @pytest.mark.slow
@@ -518,12 +525,11 @@ class TrainTest(absltest.TestCase):
     expected = config.run()
     # Step 1 as runs from before named items and train_checkpoints saved it.
     run = config.build()
-    with checkpointing.read_only_manager(
-        os.path.join(config.experiment_dir, 'train_checkpoints')
-    ) as checkpoints:
-      state, statistics = checkpointing.restore(
-          checkpoints, 1, run.trainer.init(run.model), run.statistics()
-      )
+    state, statistics = checkpointing.restore(
+        _train_checkpoint(config, 1),
+        run.trainer.init(run.model),
+        run.statistics(),
+    )
     old = dataclasses.replace(
         config, experiment_dir=config.experiment_dir + '_old'
     )
@@ -572,6 +578,309 @@ class TrainTest(absltest.TestCase):
       config.run()
 
 
+def _warm_start(
+    source: train.TrainConfig, name: str, **init_from
+) -> train.TrainConfig:
+  """Returns `source` in experiment directory `name` beside its own.
+
+  The run starts from a checkpoint of `source`, as `init_from` describes,
+  and uses its data files.
+  """
+  return dataclasses.replace(
+      source,
+      experiment_dir=os.path.join(os.path.dirname(source.experiment_dir), name),
+      init_from=train.InitFromConfig(**init_from),
+  )
+
+
+def _run_without_calibration(
+    run: train.Training, stages: list[train.Stage] | None = None
+) -> training.TrainState:
+  """Returns the state `run` trains to, failing if it calibrates.
+
+  Args:
+    run: The run.
+    stages: Stages run instead of those of `run`, if any; with none, the run
+      returns the state it starts from.
+  """
+  if stages is not None:
+    run = dataclasses.replace(run, stages=stages)
+  with mock.patch.object(
+      train.CalibrationConfig, 'calibrate', side_effect=AssertionError
+  ):
+    return run.run()
+
+
+def _assert_equal(actual: Any, expected: Any) -> None:
+  jax.tree.map(np.testing.assert_array_equal, actual, expected)
+
+
+class InitFromTest(absltest.TestCase):
+  """A run starting from another's checkpoint, as terrax's warm start does.
+
+  `ReferenceInitialCheckpointTest` checks that terrax's `RolloutTrainer`
+  starts from the same parts of a checkpoint, at the same step.
+  """
+
+  def _source(self, **changes) -> tuple[train.TrainConfig, train.Training]:
+    """Returns a run trained for two steps, a stage each, and its config."""
+    config = _train_config(self, evals=[], wandb=None, **changes)
+    run = config.build()
+    run.run()
+    return config, run
+
+  def _checkpoint(
+      self, config: train.TrainConfig, run: train.Training, step: int
+  ) -> tuple[training.TrainState, nnx.State]:
+    """Returns the training state and statistics of a checkpoint of `run`."""
+    return checkpointing.restore(
+        _train_checkpoint(config, step),
+        run.trainer.init(run.model),
+        run.statistics(),
+    )
+
+  @pytest.mark.slow
+  def test_continues_another_runs_training_and_then_resumes_its_own(self):
+    source, source_run = self._source()
+    expected, expected_statistics = self._checkpoint(source, source_run, 1)
+    trained, _ = self._checkpoint(source, source_run, 2)
+    # A copy of the checkpoint of step 1 in a directory of another name, as
+    # of a checkpoint kept as the best.
+    copy = os.path.join(os.path.dirname(source.experiment_dir), 'kept', 'best')
+    shutil.copytree(_train_checkpoint(source, 1), copy)
+    config = _warm_start(source, 'continued', checkpoint=copy)
+
+    with self.subTest('starts_from_the_whole_checkpoint'):
+      run = config.build()
+      _assert_equal(_run_without_calibration(run, stages=[]), expected)
+      _assert_equal(run.statistics(), expected_statistics)
+
+    with self.subTest('continues_at_its_step'):
+      # Step 1 starts the second stage, which ends at the source's step 2.
+      run = config.build()
+      _assert_equal(_run_without_calibration(run), trained)
+      # The run saves its own checkpoints, after its first step.
+      self.assertEqual(_train_checkpoint_steps(config.experiment_dir), ['2'])
+
+    with self.subTest('resumes_from_its_own_checkpoints'):
+      shutil.rmtree(source.experiment_dir)
+      shutil.rmtree(copy)
+      with self.assertLogs(level='INFO') as logs:
+        run = config.build()
+      self.assertTrue(any('is ignored' in line for line in logs.output))
+      _assert_equal(_run_without_calibration(run), trained)
+
+  @pytest.mark.slow
+  def test_resets_the_optimizer_state(self):
+    source, source_run = self._source()
+    source_state, source_statistics = self._checkpoint(source, source_run, 1)
+    # Another optimizer, whose state has another structure: the decay of the
+    # learning rate adds a count of steps.
+    optimizer = train.OptimizerConfig(
+        learning_rate=1e-3,
+        decay=train.LearningRateDecayConfig(
+            transition_begin=0, transition_steps=10, decay_rate=0.5
+        ),
+    )
+    config = dataclasses.replace(
+        _warm_start(
+            source,
+            'reset',
+            checkpoint=_train_checkpoint(source, 1),
+            reset_optimizer_state=True,
+        ),
+        optimizer=optimizer,
+    )
+
+    with self.subTest('starts_from_the_moving_average'):
+      run = config.build()
+      initial = _run_without_calibration(run, stages=[])
+      _assert_equal(initial.params, source_state.ema_params)
+      _assert_equal(initial.ema_params, source_state.ema_params)
+      _assert_equal(
+          initial.opt_state,
+          optimizer.build().init(source_state.ema_params),
+      )
+      _assert_equal(run.statistics(), source_statistics)
+
+    with self.subTest('trains_from_step_0'):
+      run = config.build()
+      trained = _run_without_calibration(run)
+      self.assertCountEqual(
+          _train_checkpoint_steps(config.experiment_dir), ['1', '2']
+      )
+
+    with self.subTest('resumes_from_its_own_checkpoints'):
+      shutil.rmtree(source.experiment_dir)
+      run = config.build()
+      _assert_equal(_run_without_calibration(run), trained)
+
+  @pytest.mark.slow
+  def test_refuses_another_optimizer_or_model(self):
+    source, _ = self._source(stages=[{'steps': 1, 'rollout': '2h'}])
+
+    with self.subTest('another_optimizer_without_reset'):
+      decay = train.LearningRateDecayConfig(
+          transition_begin=0, transition_steps=10, decay_rate=0.5
+      )
+      config = dataclasses.replace(
+          _warm_start(
+              source, 'other_optimizer', checkpoint=_train_checkpoint(source, 1)
+          ),
+          optimizer=train.OptimizerConfig(decay=decay),
+      )
+      with self.assertRaisesRegex(ValueError, 'reset_optimizer_state'):
+        _run_without_calibration(config.build())
+
+    with self.subTest('another_model'):
+      config = _warm_start(
+          source, 'other_model', checkpoint=_train_checkpoint(source, 1)
+      )
+      config = dataclasses.replace(
+          config, model=dataclasses.replace(config.model, tracers=[])
+      )
+      with (
+          mock.patch.object(config.model_data, 'load') as load,
+          self.assertRaisesRegex(
+              ValueError, r"differs .*\['tracers'\].*init_from"
+          ),
+      ):
+        config.run()
+      # It fails before loading anything.
+      load.assert_not_called()
+
+    with self.subTest('a_missing_checkpoint'):
+      config = _warm_start(
+          source, 'missing', checkpoint=_train_checkpoint(source, 5)
+      )
+      with self.assertRaisesRegex(ValueError, 'no training checkpoint at'):
+        config.build()
+
+    with self.subTest('a_checkpoint_of_its_own'):
+      with self.assertRaisesRegex(ValueError, "run's own experiment_dir"):
+        dataclasses.replace(
+            source,
+            init_from=train.InitFromConfig(_train_checkpoint(source, 1)),
+        )
+
+  @pytest.mark.slow
+  def test_starts_from_the_flat_layout_of_older_runs(self):
+    source, source_run = self._source(stages=[{'steps': 1, 'rollout': '2h'}])
+    state, statistics = self._checkpoint(source, source_run, 1)
+    # The checkpoint as runs from before named items and train_checkpoints
+    # saved it.
+    old = os.path.join(os.path.dirname(source.experiment_dir), 'old')
+    with ocp.CheckpointManager(os.path.join(old, 'checkpoints')) as checkpoints:
+      leaves = jax.tree.leaves((state, statistics))
+      checkpoints.save(1, args=ocp.args.StandardSave(leaves))
+      checkpoints.wait_until_finished()
+
+    flat = os.path.join(old, 'checkpoints', '1')
+
+    with self.subTest('cannot_continue_without_a_recorded_step'):
+      config = _warm_start(source, 'continued', checkpoint=flat)
+      with self.assertRaisesRegex(
+          ValueError, 'records no step.*reset_optimizer_state'
+      ):
+        config.build()
+
+    with self.subTest('resets_with_another_optimizer'):
+      decay = train.LearningRateDecayConfig(
+          transition_begin=0, transition_steps=10, decay_rate=0.5
+      )
+      optimizer = train.OptimizerConfig(decay=decay)
+      config = dataclasses.replace(
+          _warm_start(
+              source, 'reset', checkpoint=flat, reset_optimizer_state=True
+          ),
+          optimizer=optimizer,
+      )
+      with self.assertLogs(level='WARNING') as logs:
+        run = config.build()
+      self.assertTrue(any('records no model config' in l for l in logs.output))
+      initial = _run_without_calibration(run, stages=[])
+      _assert_equal(initial.params, state.ema_params)
+      _assert_equal(initial.ema_params, state.ema_params)
+      _assert_equal(initial.opt_state, optimizer.build().init(state.ema_params))
+      _assert_equal(run.statistics(), statistics)
+
+
+def _reference_ema(state: trainer.ExperimentState) -> Any:
+  # The trainer's moving average is one `nnx.Param` holding a state.
+  ema: Any = state.ema_params['pytree_ema']
+  return ema.get_value()
+
+
+class ReferenceInitialCheckpointTest(absltest.TestCase):
+  """terrax's warm start takes what `InitFromTest` checks a run takes.
+
+  But for the moving average terrax resets to, which a terrax bug makes
+  differ, see below.
+  """
+
+  @pytest.mark.slow
+  def test_starts_from_another_experiments_checkpoint(self):
+    model = training_test_utils.tiny_model()
+    source_dir = self.create_tempdir().full_path
+    source = training_test_utils.rollout_trainer(
+        terrax_model.TerraxModel(nnx.clone(model)), source_dir
+    )
+    _, auto_restart, state = source.initialize_experiment()
+    batches, train_step, _ = source.build_train_and_eval_iterators(0)
+    state, _ = train_step(state, 0, *next(batches))
+    # A step the trainer's checkpoint interval saves at.
+    step = 10
+    source.save_checkpoint(step, auto_restart, state)
+    source.checkpoint_manager.wait_until_finished()
+    # A terrax bug, fixed by https://github.com/neuralgcm/terrax/pull/204,
+    # updates the moving average once more with the latest parameters before
+    # saving it, so its reset starts from that rather than from the moving
+    # average it trains with, which `training.Trainer`'s equals and plus
+    # resets to.
+    # TODO: once the pinned terrax has that fix, expect
+    # `_reference_ema(state)` here, compared exactly below.
+    decay = 1 - 2 / (training_test_utils.EMA_NUM_STEPS + 1)
+    ema_params = jax.tree.map(
+        lambda ema, params: decay * ema + (1 - decay) * params,
+        _reference_ema(state),
+        state.params,
+    )
+
+    def initial(reset_optimizer_state):
+      reference = training_test_utils.rollout_trainer(
+          terrax_model.TerraxModel(nnx.clone(model)),
+          self.create_tempdir().full_path,
+          initial_checkpoint=trainer.InitialCheckpoint(
+              checkpoint_dir=os.path.join(source_dir, 'checkpoints'),
+              reset_optimizer_state=reset_optimizer_state,
+          ),
+      )
+      start, _, initial_state = reference.initialize_experiment()
+      return start, initial_state
+
+    with self.subTest('continues_the_whole_state_at_its_step'):
+      start, initial_state = initial(reset_optimizer_state=False)
+      self.assertEqual(start, step)
+      _assert_equal(initial_state, state)
+
+    with self.subTest('resets_to_the_moving_average'):
+      start, initial_state = initial(reset_optimizer_state=True)
+      self.assertEqual(start, 0)
+      # The expected value, computed here eagerly to match the terrax bug
+      # above that terrax computes jitted, is equal to float32 rounding, a few
+      # units in the last place. TODO: compare exactly once the pinned terrax
+      # has https://github.com/neuralgcm/terrax/pull/204.
+      close = functools.partial(np.testing.assert_allclose, rtol=1e-6, atol=0)
+      jax.tree.map(close, initial_state.params, ema_params)
+      jax.tree.map(close, _reference_ema(initial_state), ema_params)
+      _assert_equal(
+          initial_state.opt_state,
+          training_test_utils.DEMO_OPTIMIZER.init(ema_params),
+      )
+      # Statistics and other variables that are not trained.
+      _assert_equal(initial_state.non_params, state.non_params)
+
+
 class ConfigTest(absltest.TestCase):
 
   def setUp(self):
@@ -601,6 +910,33 @@ class ConfigTest(absltest.TestCase):
     )
     calibration = dict(self.config['calibration'], batch_count=0)
     self._assert_raises('batch_count', calibration=calibration)
+
+  def test_init_from(self):
+    with self.subTest('is_unset_in_configs_without_it'):
+      self.assertNotIn('init_from', self.config)
+      self.assertIsNone(train.TrainConfig.from_dict(self.config).init_from)
+    with self.subTest('parses'):
+      init_from = {'checkpoint': '/a/best', 'reset_optimizer_state': True}
+      config = train.TrainConfig.from_dict(
+          self.config | {'init_from': init_from}
+      )
+      self.assertEqual(
+          config.init_from,
+          train.InitFromConfig(
+              checkpoint='/a/best', reset_optimizer_state=True
+          ),
+      )
+    own = self.config['experiment_dir']
+    for init_from, regex in [
+        ({'checkpoint': ''}, 'must not be empty'),
+        ({'checkpoint': own + '/'}, "run's own experiment_dir"),
+        (
+            {'checkpoint': own + '/train_checkpoints/1'},
+            "run's own experiment_dir",
+        ),
+    ]:
+      with self.subTest(init_from=init_from):
+        self._assert_raises(regex, init_from=init_from)
 
   def test_preserve_stage_ends(self):
     for preserve, boundaries in [(True, (3, 8)), (False, (8,))]:
@@ -854,6 +1190,18 @@ class DemoParityTest(absltest.TestCase):
     checkpoints = config.checkpoints
     self.assertEqual(checkpoints.save_every, demo_config.save_interval_steps)
     self.assertEqual(checkpoints.preserve_every, demo_config.keep_every_n_steps)
+
+  def test_init_from(self):
+    # The demo starts from scratch, and a warm start continues the optimizer
+    # state by default as terrax's does.
+    self.assertIsNone(train.TrainConfig.from_dict(DEMO_TRAINING).init_from)
+    initial = self.demo['initial_checkpoint']
+    self.assertIsNone(initial.checkpoint_dir)
+    default = train.InitFromConfig(checkpoint='/a/train_checkpoints/1')
+    self.assertEqual(
+        default.reset_optimizer_state,
+        trainer.InitialCheckpoint().reset_optimizer_state,
+    )
 
   def test_parallelism(self):
     # The demo shards ensembles over 2 devices by default, as train.py does on

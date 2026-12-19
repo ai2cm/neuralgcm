@@ -42,6 +42,14 @@ after a stop on SIGTERM, which saves none. ``python -m
 neuralgcm.plus.export_inference_checkpoint`` saves one from any training
 checkpoint.
 
+A run without training checkpoints of its own can start from a training
+checkpoint of another run, named by its path in ``init_from.checkpoint`` (see
+`InitFromConfig`): a warm start, either
+continuing that run's training at its step or, with
+``init_from.reset_optimizer_state``, starting at step 0 from its moving
+average of parameters with a new optimizer state. A run with checkpoints of
+its own resumes from them and ignores ``init_from``.
+
 On SIGTERM, which cluster managers commonly send some time before they kill a
 preempted job, training saves a checkpoint at its next step and exits with
 status 143; a second SIGTERM ends it at once. A relaunch with the same
@@ -64,9 +72,11 @@ not finite, before saving a checkpoint of a state that step updated, unless
 
 Each checkpoint records the git commit of the code that saved it, and whether
 that code had uncommitted changes, as ``git_commit`` and ``git_dirty`` in its
-custom metadata (``CheckpointManager.metadata(step).custom_metadata``). A
-checkpoint restores only into code with the same model and training state, so
-this is how to find the code for an old checkpoint.
+custom metadata (``CheckpointManager.metadata(step).custom_metadata``, or
+`checkpointing.custom_metadata` of its path). A checkpoint restores only into
+code with the same model and training state, so this is how to find the code
+for an old checkpoint. It also records its step, as ``step``, so that a copy of
+it in a directory of any name still says which step it is of.
 """
 
 from __future__ import annotations
@@ -193,6 +203,12 @@ def _open(path: str) -> xarray.Dataset:
   if path.endswith('.nc'):
     return xarray.open_dataset(path)
   return xarray.open_zarr(path, chunks=None)
+
+
+def _is_within(path: str, directory: str) -> bool:
+  """Returns whether `path` is `directory` or in it, by their names."""
+  path, directory = os.path.normpath(path), os.path.normpath(directory)
+  return path == directory or path.startswith(directory.rstrip('/') + '/')
 
 
 def _coordinate(dataset: xarray.Dataset, name: str) -> cx.Coordinate:
@@ -976,6 +992,114 @@ class WandbConfig:
   name: str | None = None
 
 
+@dataclasses.dataclass(frozen=True)
+class InitialCheckpoint:
+  """A training checkpoint of another run that a new run starts from.
+
+  See `InitFromConfig`, which builds it. Unlike terrax's `InitialCheckpoint`,
+  it names one checkpoint by its path, and its step is the one the checkpoint
+  records, read when the run is built.
+
+  Attributes:
+    path: Path of the training checkpoint.
+    step: Step the run starts at: the checkpoint's own, or 0 with
+      `reset_optimizer_state`.
+    reset_optimizer_state: Whether the run starts at step 0 from the
+      checkpoint's moving average of parameters with a new optimizer state,
+      rather than continuing from the whole checkpoint at its step.
+  """
+
+  path: str
+  step: int
+  reset_optimizer_state: bool
+
+
+@dataclasses.dataclass
+class InitFromConfig:
+  """A training checkpoint of another run that a new run starts from.
+
+  This is a warm start, as terrax's `RolloutTrainer` does with its
+  `InitialCheckpoint`. It applies only to a run without training checkpoints
+  of its own: a run that has some, such as one restarted after preemption,
+  resumes from its latest, ignoring this, so that it never goes back to the
+  other run's checkpoint.
+
+  The checkpoint's normalization statistics are always taken, so
+  calibration is skipped. With `reset_optimizer_state` false, the run
+  continues from the whole checkpoint as if resuming it: its parameters,
+  moving average of parameters and optimizer state, at the step the
+  checkpoint records, from which stages, learning rate schedules and
+  evaluations continue. This needs an optimizer of the same state structure
+  as the other run's, and a checkpoint saved since checkpoints record their
+  step. With `reset_optimizer_state` true, the run starts at step 0 from the
+  checkpoint's moving average of parameters, as both its parameters and
+  their moving average, with the new optimizer state of the run's optimizer,
+  which may differ from the other run's. That moving average is the one the
+  run trains, evaluates and exports. terrax's differs: a bug updates its
+  moving average once more with the latest parameters before it evaluates
+  or saves it, so it counts them twice, and it resets to that value. The fix
+  is https://github.com/neuralgcm/terrax/pull/204. Either way the run saves
+  its own checkpoints, from its first step on, in its own experiment
+  directory.
+
+  The checkpoint is checked to be of the run's model: the model config it
+  records must equal the run's, but for `remat`, as on resuming. Checkpoints
+  without a record, of the flat layout of older runs (see `checkpointing`),
+  are checked only to have arrays of the shapes of the run's.
+
+  Parameters:
+    checkpoint: Path of one training checkpoint, such as
+      `<experiment_dir>/train_checkpoints/<step>` of the other run, or a copy
+      of one in a directory of any name. It must not be in the run's own
+      experiment directory.
+    reset_optimizer_state: Whether to start at step 0 from the moving average
+      of parameters with a new optimizer state, as above. False by default,
+      as in terrax's `InitialCheckpoint`.
+  """
+
+  checkpoint: str
+  # The default of terrax's `InitialCheckpoint`.
+  reset_optimizer_state: bool = False
+
+  def __post_init__(self):
+    if not self.checkpoint:
+      raise ValueError('init_from.checkpoint must not be empty.')
+
+  def build(self, model: model_lib.ModelConfig) -> InitialCheckpoint:
+    """Returns the checkpoint, checked to be of `model`.
+
+    Raises:
+      ValueError: If there is no checkpoint at the path, it records another
+        model config, or the run continues from it and it records no step.
+    """
+    path = self.checkpoint
+    record = checkpointing.model_config_record(path)
+    if record is None:
+      logging.warning(
+          'The training checkpoint %s, which init_from names, records no'
+          ' model config, so it is not compared with the model config.',
+          path,
+      )
+    else:
+      checkpointing.check_model_config(
+          record,
+          model,
+          path,
+          'Use the model config of the checkpoint init_from names.',
+      )
+    if self.reset_optimizer_state:
+      return InitialCheckpoint(path, 0, reset_optimizer_state=True)
+    step = checkpointing.recorded_step(path)
+    if step is None:
+      raise ValueError(
+          f'The training checkpoint {path}, which init_from names, records no'
+          ' step, as it was saved before checkpoints recorded theirs, so a'
+          ' run cannot continue from it. Set init_from.reset_optimizer_state'
+          ' to start at step 0 from its moving average of parameters.'
+      )
+    return InitialCheckpoint(path, step, reset_optimizer_state=False)
+
+
 @dataclasses.dataclass
 class CheckpointConfig:
   """Configuration of when checkpoints are saved, and which are preserved.
@@ -1052,7 +1176,8 @@ class TrainConfig:
     stages: Stages of training, run in order.
     optimizer: Optimizer of the model's parameters.
     calibration: Collection of the model's normalization statistics. Needed
-      for a model with `StreamNorm` modules, unless resuming.
+      for a model with `StreamNorm` modules, unless resuming or starting from
+      `init_from`, whose checkpoint holds them.
     evals: Evaluations during training. Their metrics are saved as JSON in
       the `metrics` directory of the experiment directory.
     wandb: Run that losses and evaluations are also logged to, if any.
@@ -1064,6 +1189,8 @@ class TrainConfig:
       further steps than this after a step whose loss, gradient or updated
       state is not finite before it stops, see `Training`.
     checkpoints: When checkpoints are saved, and which are preserved.
+    init_from: Training checkpoint of another run that the run starts from,
+      if it has none of its own, see `InitFromConfig`.
   """
 
   experiment_dir: str
@@ -1085,6 +1212,7 @@ class TrainConfig:
   checkpoints: CheckpointConfig = dataclasses.field(
       default_factory=CheckpointConfig
   )
+  init_from: InitFromConfig | None = None
 
   def __post_init__(self):
     if not self.stages:
@@ -1097,6 +1225,14 @@ class TrainConfig:
     for name in ('ema_num_steps', 'log_every'):
       if getattr(self, name) < 1:
         raise ValueError(f'{name} must be positive, got {getattr(self, name)}.')
+    if self.init_from is not None and _is_within(
+        self.init_from.checkpoint, self.experiment_dir
+    ):
+      raise ValueError(
+          f'init_from.checkpoint {self.init_from.checkpoint} is in the'
+          f" run's own experiment_dir {self.experiment_dir}, whose"
+          ' checkpoints a run resumes from without it.'
+      )
     if missing := sorted(set(self.loss.targets) - set(self.data.datasets)):
       raise ValueError(f'Loss targets {missing} have no dataset in data.')
     names = [e.name for e in self.evals]
@@ -1123,6 +1259,16 @@ class TrainConfig:
     checkpoint_dir = checkpointing.train_checkpoint_dir(self.experiment_dir)
     # Before anything is loaded, so that a mistaken config fails at once.
     checkpointing.check_latest_model_config(checkpoint_dir, self.model)
+    initial_checkpoint = None
+    if self.init_from is not None:
+      if checkpointing.has_checkpoints(checkpoint_dir):
+        logging.info(
+            'The run resumes from its own training checkpoints in %s, so'
+            ' init_from, which applies only to a run without any, is ignored.',
+            checkpoint_dir,
+        )
+      else:
+        initial_checkpoint = self.init_from.build(self.model)
     options = options or Parallelism()
     mesh = options.build(self.ensemble_size)
     # Checks that batches divide over the devices before loading anything.
@@ -1265,6 +1411,7 @@ class TrainConfig:
         stages=stages,
         batches=batches,
         calibrate=calibrate,
+        initial_checkpoint=initial_checkpoint,
         model_config=self.model,
         model_data=model_data,
         checkpoint_dir=checkpoint_dir,
@@ -1538,6 +1685,10 @@ class Training:
   SIGTERM. A run resumed from one of those saves its inference checkpoint first
   if missing.
 
+  A run without checkpoints of its own starts from `initial_checkpoint` if
+  set, see `InitFromConfig`, and saves its first checkpoint after its first
+  step, as a run from scratch does.
+
   Attributes:
     model: The model, whose parameters are the initial ones. Its
       normalization statistics are set by calibration or from a checkpoint.
@@ -1550,7 +1701,11 @@ class Training:
     batches: Returns batches of inputs and forcings of rollouts over a stage's
       timedelta.
     calibrate: Sets the model's normalization statistics before the first
-      step, unless resuming. Needed if the model has `StreamNorm` modules.
+      step, unless resuming or starting from `initial_checkpoint`. Needed
+      otherwise if the model has `StreamNorm` modules.
+    initial_checkpoint: Training checkpoint of another run that a run without
+      checkpoints of its own starts from, or None to start from the model's
+      parameters.
     checkpoint_dir: Directory of training checkpoints.
     inference_checkpoint_dir: Directory of inference checkpoints.
     log_every: Interval in steps between logs of the loss, the global norm of
@@ -1575,6 +1730,7 @@ class Training:
   stages: Sequence[Stage]
   batches: Batches
   calibrate: Callable[[], None] | None
+  initial_checkpoint: InitialCheckpoint | None
   checkpoint_dir: str
   inference_checkpoint_dir: str
   log_every: int
@@ -1614,12 +1770,59 @@ class Training:
           ' calibration config.'
       )
 
+  def _start_from(
+      self, initial: InitialCheckpoint, state: training.TrainState
+  ) -> tuple[int, training.TrainState]:
+    """Returns the step and training state a run starts at from `initial`.
+
+    Sets the model's normalization statistics to the checkpoint's, and with
+    `initial.reset_optimizer_state` its parameters to the checkpoint's moving
+    average of them.
+
+    Args:
+      initial: The checkpoint.
+      state: Training state of the structure and shardings restored.
+    """
+    if initial.reset_optimizer_state:
+      logging.info(
+          'Starting at step 0 from the moving average of parameters and the'
+          ' normalization statistics of the training checkpoint %s, with a'
+          ' new optimizer state.',
+          initial.path,
+      )
+      ema_params, statistics = checkpointing.restore_ema_params(
+          initial.path, state.ema_params, self.statistics()
+      )
+      nnx.update(self.model, ema_params, statistics)
+      return 0, self.trainer.init(self.model)
+    logging.info(
+        'Continuing from the training checkpoint %s at its step %d: its'
+        ' parameters, moving average, optimizer state and normalization'
+        ' statistics.',
+        initial.path,
+        initial.step,
+    )
+    try:
+      state, statistics = checkpointing.restore(
+          initial.path, state, self.statistics()
+      )
+    except ValueError as e:
+      raise ValueError(
+          f'The training checkpoint {initial.path} cannot be restored into'
+          f" this run's training state: {e} If the optimizer differs from"
+          ' that of the run that saved it, set'
+          ' init_from.reset_optimizer_state to start from its moving average'
+          ' of parameters with a new optimizer state.'
+      ) from e
+    nnx.update(self.model, statistics)
+    return initial.step, state
+
   def run(self) -> training.TrainState:
     """Returns the training state after the last step.
 
     As in terrax's `RolloutTrainer`, an evaluation evaluates the state after
     `step` training steps if its cadence divides `step + 1`, as well as the
-    state before the first step of a run that does not resume and the state
+    state before the first step of a run that starts at step 0 and the state
     after the last step, and its metrics are saved under `step`. With the
     metrics of the evaluations at their most frequent cadence is saved the
     mean duration of the training steps since the last such evaluation.
@@ -1660,11 +1863,22 @@ class Training:
               unpreserved,
           )
         state, statistics = checkpointing.restore(
-            checkpoints, start, state, self.statistics()
+            checkpointing.step_path(checkpoints, start),
+            state,
+            self.statistics(),
         )
         nnx.update(self.model, statistics)
         if schedule.preserves(start):
           self._save_inference_checkpoint(start, state)
+      elif self.initial_checkpoint is not None:
+        start, state = self._start_from(self.initial_checkpoint, state)
+        if start >= total_steps:
+          logging.warning(
+              'Nothing to train: the run continues from step %d of its'
+              ' initial checkpoint, and its stages end at step %d.',
+              start,
+              total_steps,
+          )
       else:
         self._start()
       if start >= total_steps:
@@ -1683,8 +1897,10 @@ class Training:
             step,
             args=args,
             force=force,
-            # Names the code that can restore the checkpoint.
-            custom_metadata=self.code_version.metadata(),
+            # Names the code that can restore the checkpoint, and the step
+            # for copies of it elsewhere.
+            custom_metadata=self.code_version.metadata()
+            | {checkpointing.STEP: step},
         ):
           saved_step = step
           if not force and schedule.preserves(step):
