@@ -30,6 +30,8 @@ from terrax.core import units
 
 _PROGNOSTICS = 'prognostics'
 P_PLUS_E_KEY = 'precipitation_plus_evaporation_rate'
+# Default name of evaporation predicted by a surface operator.
+DEFAULT_EVAPORATION_KEY = 'mean_evaporation_rate'
 
 State = prognostics_lib.State
 
@@ -470,7 +472,7 @@ class WaterBudgetConstraintConfig:
 
   constrain: str
   precipitation: str = 'precipitation'
-  evaporation: str = 'mean_evaporation_rate'
+  evaporation: str = DEFAULT_EVAPORATION_KEY
 
   def __post_init__(self):
     if self.constrain not in (self.precipitation, self.evaporation):

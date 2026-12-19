@@ -32,7 +32,7 @@ class ModelDataTest(parameterized.TestCase):
     surface = test_utils.orography_dataset(grid)
     surface['land_sea_mask'] = test_utils.land_sea_mask(grid)
     surface['unused'] = surface['orography'] * 2
-    data = model_data.ModelData.from_datasets(surface)
+    data = model_data.ModelData.from_datasets(surface, {})
     self.assertEqual(
         sorted(map(str, data.surface.data_vars)), ['land_sea_mask', 'orography']
     )
@@ -41,19 +41,19 @@ class ModelDataTest(parameterized.TestCase):
     grid = test_utils.small_grids(False).model.lon_lat_grid
     surface = test_utils.orography_dataset(grid)
     surface = surface.rename(orography='geopotential_at_surface')
-    data = model_data.ModelData.from_datasets(surface)
+    data = model_data.ModelData.from_datasets(surface, {})
     self.assertEqual(list(data.surface.data_vars), ['geopotential_at_surface'])
 
   def test_missing_orography_raises(self):
     grid = test_utils.small_grids(False).model.lon_lat_grid
     surface = test_utils.land_sea_mask(grid).to_dataset(name='land_sea_mask')
     with self.assertRaisesRegex(ValueError, 'needs one of'):
-      model_data.ModelData.from_datasets(surface)
+      model_data.ModelData.from_datasets(surface, {})
 
   def test_missing_land_sea_mask_raises_when_read(self):
     grid = test_utils.small_grids(False).model.lon_lat_grid
     data = model_data.ModelData.from_datasets(
-        test_utils.orography_dataset(grid)
+        test_utils.orography_dataset(grid), {}
     )
     with self.assertRaisesRegex(ValueError, "no 'land_sea_mask'"):
       data.land_sea_mask()
@@ -69,7 +69,7 @@ class ModelDataTest(parameterized.TestCase):
     grid = test_utils.small_grids(False).model.lon_lat_grid
     surface = test_utils.model_data(grid).surface
     data = model_data.ModelData.from_datasets(
-        surface.transpose('latitude', 'longitude')
+        surface.transpose('latitude', 'longitude'), {}
     )
     data.check_grid(grid)
     xarray.testing.assert_identical(data.surface, surface)

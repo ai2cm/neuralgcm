@@ -110,7 +110,7 @@ class ComponentFeaturesConfig:
   groups: list[str] = dataclasses.field(default_factory=list)
   names: list[str] = dataclasses.field(default_factory=list)
   random_fields: list[str] = dataclasses.field(default_factory=list)
-  input_clip: float = 15.0
+  input_clip: float = features_lib.DEFAULT_INPUT_CLIP
 
   def __post_init__(self):
     networks.check_positive(input_clip=self.input_clip)

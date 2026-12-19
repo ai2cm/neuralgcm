@@ -80,7 +80,7 @@ def model_data(
   """Synthetic orography and land/sea mask on `lon_lat_grid`."""
   surface = orography_dataset(lon_lat_grid)
   surface['land_sea_mask'] = land_sea_mask(lon_lat_grid)
-  return model_data_lib.ModelData.from_datasets(surface, scales)
+  return model_data_lib.ModelData.from_datasets(surface, scales or {})
 
 
 def _jw_dynamics(grids: grids_lib.ModelGrids, **kwargs) -> dict[str, cx.Field]:

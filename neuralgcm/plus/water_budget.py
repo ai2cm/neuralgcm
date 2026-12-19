@@ -309,7 +309,7 @@ class AccumulationConfig:
   operator: str
   intervals: dict[str, str]
   resolution: str
-  evaporation_key: str = 'mean_evaporation_rate'
+  evaporation_key: str = operators_lib.DEFAULT_EVAPORATION_KEY
   observed_as: str | None = None
 
   def __post_init__(self):

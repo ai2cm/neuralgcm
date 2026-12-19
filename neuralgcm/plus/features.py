@@ -37,6 +37,8 @@ State = prognostics_lib.State
 ForcingRead = forcings_lib.ForcingRead
 ForcingValues = forcings_lib.ForcingValues
 Samples = random_fields_lib.Samples
+# Default magnitude normalized inputs of column networks are clipped to.
+DEFAULT_INPUT_CLIP = 15.0
 
 
 class FeatureCompute(Protocol):
@@ -326,7 +328,7 @@ class LandSeaIceEmbeddingConfig(FeatureConfig):
   size: int
   network: networks.NetworkSelector
   forcing_key: str
-  input_clip: float = 15.0
+  input_clip: float = DEFAULT_INPUT_CLIP
 
   def __post_init__(self):
     networks.check_positive(size=self.size, input_clip=self.input_clip)

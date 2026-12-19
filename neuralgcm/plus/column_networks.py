@@ -19,7 +19,7 @@ _HORIZONTAL_DIMS = ('longitude', 'latitude')
 def stream_norm(
     feature_shapes: dict[str, cx.Field],
     independent_axes: tuple[cx.Coordinate, ...],
-    skip: Collection[str] = (),
+    skip: Collection[str],
 ) -> transforms.StreamNorm:
   """Normalizes features by statistics accumulated over training data.
 
@@ -71,12 +71,12 @@ def normalized_column_network(
     network_factory: towers.ForwardTowerFactory,
     mesh: parallelism.Mesh,
     rngs: nnx.Rngs,
+    result_sharding_schema: str,
     skip_normalization: Collection[str] = (),
     independent_axes: tuple[cx.Coordinate, ...] = (),
     levels: cx.Coordinate | None = None,
     post_norm_transforms: Sequence[typing.Transform] = (),
     out_transform: typing.Transform | None = None,
-    result_sharding_schema: str = 'vertical',
 ) -> learned_transforms.ForwardTowerTransform:
   """A column network reading normalized features of its inputs.
 
@@ -87,13 +87,13 @@ def normalized_column_network(
     network_factory: Builds the network from input and output sizes.
     mesh: Mesh of the model.
     rngs: Random number generators for parameter initialization.
+    result_sharding_schema: Sharding of outputs.
     skip_normalization: Keys of features that are not normalized.
     independent_axes: Axes along which normalization statistics are separate.
     levels: Levels the network operates along, as a CNN along levels does,
       rather than folded into its input channels.
     post_norm_transforms: Transforms of normalized features, e.g. a clip.
     out_transform: Transform of the network's outputs.
-    result_sharding_schema: Sharding of outputs.
 
   Returns:
     The network, as a terrax `ForwardTowerTransform`.

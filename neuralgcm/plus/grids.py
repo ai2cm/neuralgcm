@@ -87,8 +87,8 @@ class ModelGrids:
       levels: coordinates.SigmaLevels,
       mesh: parallelism.Mesh,
       radius: float,
-      dycore_lon_lat_grid: coordinates.LonLatGrid | None = None,
-      dycore_ylm_grid: coordinates.SphericalHarmonicGrid | None = None,
+      dycore_lon_lat_grid: coordinates.LonLatGrid | None,
+      dycore_ylm_grid: coordinates.SphericalHarmonicGrid | None,
   ) -> ModelGrids:
     """Creates grids sharing `mesh` and `radius`.
 
