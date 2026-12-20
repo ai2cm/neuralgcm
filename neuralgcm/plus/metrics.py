@@ -121,8 +121,12 @@ def loss_values(
   return values
 
 
-def _flat(online_metrics: OnlineEvalMetrics) -> dict[str, float]:
-  """Returns values of `online_metrics` keyed `{split}/{key}`."""
+def flat_values(online_metrics: OnlineEvalMetrics) -> dict[str, float]:
+  """Returns values of `online_metrics` keyed `{split}/{key}`, as logged.
+
+  Splits are `train`, `eval` and `eval_ema`, and timings are keyed by their
+  names alone.
+  """
   values = {}
   for field in dataclasses.fields(online_metrics):
     value = getattr(online_metrics, field.name)
@@ -148,7 +152,7 @@ class WandbMetricsSaver(OnlineMetricsSaver):
   run: Any
 
   def save(self, step: int, online_metrics: OnlineEvalMetrics) -> None:
-    self.run.log(_flat(online_metrics), step=step)
+    self.run.log(flat_values(online_metrics), step=step)
 
   def log_train(self, step: int, values: Mapping[str, float]) -> None:
     """Logs values, such as the loss, of the training step ending at `step`."""

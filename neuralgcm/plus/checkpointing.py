@@ -43,10 +43,11 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 import contextlib
 import dataclasses
 import datetime
+import math
 import os
 import signal
 import threading
-from typing import Any
+from typing import Any, Literal
 
 from absl import logging
 import dacite
@@ -63,6 +64,10 @@ from orbax.checkpoint import checkpoint_manager
 
 TRAIN_CHECKPOINTS = 'train_checkpoints'
 INFERENCE_CHECKPOINTS = 'inference_checkpoints'
+# Directory of the best checkpoints of each criterion, see `BestCriterion`.
+BEST_CHECKPOINTS = 'best'
+_BEST_TRAIN = 'train_checkpoint'
+_BEST_INFERENCE = 'inference_checkpoint'
 # Directory of training checkpoints of runs from before `TRAIN_CHECKPOINTS`.
 _OLD_TRAIN_CHECKPOINTS = 'checkpoints'
 
@@ -73,8 +78,13 @@ _OPT_STATE = 'opt_state'
 _SKIPPED_STEPS = 'skipped_steps'
 _STATISTICS = 'normalization_statistics'
 _MODEL_CONFIG = 'model_config'
-# Key of the step of training in the custom metadata of a training checkpoint.
+# Keys of the custom metadata of a training checkpoint: the step of training;
+# the values of the metrics of the evaluations of that step, if any, by their
+# logged keys; and of a best checkpoint, the record of its criterion and value,
+# see `BestCriterion.record`.
 STEP = 'step'
+METRICS = 'metrics'
+BEST = 'best'
 # The one item of checkpoints from before items were named, orbax's name for
 # the item of a single-item checkpoint.
 _FLAT = 'default'
@@ -310,44 +320,233 @@ def inference_checkpoint_dir(experiment_dir: str) -> str:
 
 
 def save_inference_checkpoint(
-    directory: str,
-    step: int,
+    path: str,
     config: model_lib.ModelConfig,
     model_data: model_data_lib.ModelData,
     model: model_lib.Model,
     ema_params: nnx.State,
+    custom_metadata: Mapping[str, Any],
 ) -> None:
-  """Saves the inference checkpoint of `step` to `directory/<step>`.
+  """Saves an inference checkpoint to `path`, if missing.
 
-  Nothing is saved if that exists: a checkpoint of a step never changes, and
-  orbax writes it to a temporary directory first, so one that exists is
+  Nothing is saved if `path` exists: a checkpoint of a step never changes,
+  and orbax writes it to a temporary directory first, so one that exists is
   whole. Nor in a run of several processes, with a warning:
   `inference_checkpoint.save` supports single-process runs only.
 
   Args:
-    directory: Directory of inference checkpoints, see
+    path: Path of the checkpoint, such as `<step>` in the directory
       `inference_checkpoint_dir`.
-    step: Step of training of the checkpoint.
     config: Config of `model`.
     model_data: Data `model` was built from.
     model: The model, whose normalization statistics and other constants are
       saved.
     ema_params: The moving average of the parameters, saved as the model's
       parameters.
+    custom_metadata: Custom metadata saved with the checkpoint, such as the
+      git commit of the code and the step of training.
   """
-  path = os.path.join(directory, str(step))
   if epath.Path(path).exists():
     return
   if jax.process_count() > 1:
     logging.warning(
-        'Not saving the inference checkpoint of step %d: saving one from a'
-        ' run of several processes is not supported.',
-        step,
+        'Not saving the inference checkpoint %s: saving one from a run of'
+        ' several processes is not supported.',
+        path,
     )
     return
-  epath.Path(directory).mkdir(parents=True, exist_ok=True)
-  inference_checkpoint.save(path, config, model_data, model, ema_params)
+  epath.Path(path).parent.mkdir(parents=True, exist_ok=True)
+  inference_checkpoint.save(
+      path, config, model_data, model, ema_params, custom_metadata
+  )
   logging.info('Saved the inference checkpoint %s.', path)
+
+
+def save(
+    path: str,
+    args: ocp.args.Composite,
+    custom_metadata: Mapping[str, Any],
+) -> None:
+  """Saves a training checkpoint to `path`, which must not exist.
+
+  This is for a checkpoint outside the directories of the checkpoint
+  managers of training, such as a best checkpoint.
+
+  Args:
+    path: Path of the checkpoint.
+    args: Items of the checkpoint, see `save_args`.
+    custom_metadata: Custom metadata saved with the checkpoint, see
+      `custom_metadata`.
+  """
+  with _checkpointer() as checkpointer:
+    checkpointer.save(path, args, custom_metadata=dict(custom_metadata))
+
+
+@dataclasses.dataclass(frozen=True)
+class BestCriterion:
+  """A metric of evaluations by which a run keeps its best checkpoints.
+
+  Training keeps, for each criterion, the training and inference
+  checkpoints of the step whose evaluation gave the best value of the
+  metric so far, see `best_checkpoint_dir`.
+
+  Attributes:
+    name: Name of the criterion, the name of the directory of its
+      checkpoints.
+    metric: Key of the metric, as it is logged, such as
+      `eval_ema/<evaluation name>.<data key>.rmse_P500_24h/temperature`.
+    mode: Whether lower (`min`) or higher (`max`) values are better.
+  """
+
+  name: str
+  metric: str
+  mode: Literal['min', 'max']
+
+  def improves(self, value: float, best: float | None) -> bool:
+    """Returns whether `value` is better than `best`, the best so far if any.
+
+    Values that are not finite are never better.
+    """
+    if not math.isfinite(value):
+      return False
+    if best is None:
+      return True
+    return value < best if self.mode == 'min' else value > best
+
+  def record(self, value: float) -> dict[str, Any]:
+    """Returns the record of `value` of the metric, see `BEST`."""
+    return {
+        'criterion': self.name,
+        'metric': self.metric,
+        'mode': self.mode,
+        'value': value,
+    }
+
+
+def best_checkpoint_dir(experiment_dir: str, criterion: BestCriterion) -> str:
+  """Returns the directory of the best checkpoints of `criterion`.
+
+  It holds the training checkpoint `train_checkpoint` and the inference
+  checkpoint `inference_checkpoint` of the step with the best value of the
+  criterion's metric, see `replace_best`.
+  """
+  return os.path.join(experiment_dir, BEST_CHECKPOINTS, criterion.name)
+
+
+def best_train_checkpoint(directory: str) -> str:
+  """Returns the path of the training checkpoint of a best directory."""
+  return os.path.join(directory, _BEST_TRAIN)
+
+
+def best_inference_checkpoint(directory: str) -> str:
+  """Returns the path of the inference checkpoint of a best directory."""
+  return os.path.join(directory, _BEST_INFERENCE)
+
+
+def _staged(directory: str) -> str:
+  """Returns the sibling of `directory` that replacing checkpoints writes."""
+  return directory + '.new'
+
+
+def _replaced(directory: str) -> str:
+  """Returns the sibling `directory` moves to while it is replaced."""
+  return directory + '.old'
+
+
+def _on_primary_host(name: str, action: Callable[[], None]) -> None:
+  """Runs `action` on the first process only, which the others wait for."""
+  if jax.process_index() == 0:
+    action()
+  ocp.multihost.sync_global_processes(name)
+
+
+def _finish_replacing(directory: str) -> None:
+  """Finishes replacing the checkpoints of `directory`, if interrupted.
+
+  The staged checkpoints replace those of `directory` if whole, which they
+  are once their training checkpoint, written last, is there. Otherwise they
+  are deleted. See `replace_best`.
+  """
+  staged = epath.Path(_staged(directory))
+  replaced = epath.Path(_replaced(directory))
+  current = epath.Path(directory)
+  if epath.Path(best_train_checkpoint(str(staged))).exists():
+    if current.exists():
+      current.rename(replaced)
+    staged.rename(current)
+  elif staged.exists():
+    staged.rmtree()
+  if replaced.exists():
+    replaced.rmtree()
+
+
+def replace_best(directory: str, write: Callable[[str], None]) -> None:
+  """Replaces the best checkpoints of `directory` with those `write` writes.
+
+  `write` is called on every process with the path of an empty sibling of
+  `directory`, to which it writes the inference checkpoint and then the
+  training checkpoint. Once both are written, the sibling is swapped in for
+  `directory` by renaming, so that `directory` always holds the checkpoints
+  of one step. A run interrupted partway finishes or undoes the swap when it
+  next reads the directory, see `best_value`. Renaming a directory is atomic
+  on local and network file systems, but not on object stores such as GCS,
+  where an interrupted swap may lose the checkpoints being replaced.
+
+  Args:
+    directory: Directory of the best checkpoints of a criterion, see
+      `best_checkpoint_dir`.
+    write: Writes the checkpoints to the directory it is given, the training
+      checkpoint last.
+  """
+  staged = epath.Path(_staged(directory))
+
+  def clear():
+    if staged.exists():
+      staged.rmtree()
+    staged.parent.mkdir(parents=True, exist_ok=True)
+
+  _on_primary_host(f'neuralgcm_plus_best_clear:{directory}', clear)
+  write(str(staged))
+  _on_primary_host(
+      f'neuralgcm_plus_best_swap:{directory}',
+      lambda: _finish_replacing(directory),
+  )
+
+
+def best_value(directory: str, criterion: BestCriterion) -> float | None:
+  """Returns the value of the metric of the best checkpoints, if any.
+
+  This is the value recorded with the training checkpoint of `directory`,
+  after finishing a replacement of its checkpoints that was interrupted.
+  None if there is none, or if its record is of another metric or mode, as
+  after changing a criterion's config: then the next evaluation replaces it.
+
+  Args:
+    directory: Directory of the best checkpoints of `criterion`.
+    criterion: The criterion.
+  """
+  _on_primary_host(
+      f'neuralgcm_plus_best_recover:{directory}',
+      lambda: _finish_replacing(directory),
+  )
+  path = best_train_checkpoint(directory)
+  if not epath.Path(path).exists():
+    return None
+  record = custom_metadata(path).get(BEST) or {}
+  if (record.get('metric'), record.get('mode')) != (
+      criterion.metric,
+      criterion.mode,
+  ):
+    logging.warning(
+        'The best checkpoints in %s are not of the metric %s and mode %s of'
+        ' the criterion %s, so the next evaluation of it replaces them.',
+        directory,
+        criterion.metric,
+        criterion.mode,
+        criterion.name,
+    )
+    return None
+  return float(record['value'])
 
 
 def save_args(
