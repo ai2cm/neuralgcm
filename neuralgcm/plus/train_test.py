@@ -811,6 +811,17 @@ def _reference_ema(state: trainer.ExperimentState) -> Any:
   return ema.get_value()
 
 
+# Version of the code that runs of `_build` record. That of the checkout, as
+# `config.build` takes it, can change while a slow test runs, as when a commit
+# is made, between runs of one test whose checkpoints are compared with it.
+_CODE_VERSION = provenance.CodeVersion(commit='abc123', dirty=True)
+
+
+def _build(config: train.TrainConfig) -> train.Training:
+  """Returns the run of `config`, recording `_CODE_VERSION`."""
+  return dataclasses.replace(config.build(), code_version=_CODE_VERSION)
+
+
 # A metric of the evaluation of `_write_config`, as logged.
 _EVAL_RMSE = 'eval_ema/eval.era5:pressure.rmse_P500_2h/temperature'
 
@@ -874,9 +885,7 @@ class BestCheckpointsTest(absltest.TestCase):
         },
     )
     self.assertEqual(metadata['metrics'][metric], values[step])
-    self.assertEqual(
-        metadata['git_commit'], provenance.this_code_version().commit
-    )
+    self.assertEqual(metadata['git_commit'], _CODE_VERSION.commit)
     inference = os.path.join(directory, 'inference_checkpoint')
     self.assertEqual(inference_checkpoint.custom_metadata(inference), metadata)
     state, _ = checkpointing.restore(
@@ -900,7 +909,7 @@ class BestCheckpointsTest(absltest.TestCase):
     config = _train_config(
         self, wandb=None, checkpoints={'save_every': 1, 'best': best}
     )
-    run = config.build()
+    run = _build(config)
     run.run()
 
     with self.subTest('of_the_best_evaluations'):
@@ -922,7 +931,7 @@ class BestCheckpointsTest(absltest.TestCase):
       config = dataclasses.replace(
           config, stages=[*config.stages, config.stages[-1]]
       )
-      run = config.build()
+      run = _build(config)
       run.run()
       self.assertLen(_logged(config.experiment_dir, _EVAL_RMSE), 4)
       for name, criterion in best.items():
@@ -965,7 +974,7 @@ class BestCheckpointsTest(absltest.TestCase):
             best={'lowest': train.BestCheckpointConfig(metric, 'min')},
         ),
     )
-    run = config.build()
+    run = _build(config)
     run.run()
 
     with self.subTest('equals_the_loss_of_the_same_rollouts'):
